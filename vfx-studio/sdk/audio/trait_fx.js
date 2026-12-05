@@ -352,7 +352,7 @@ export const TRAIT_AUDIO_FX = {
       const subGain = 0.25 * thick * 0.22;
       const pulse35 = pulse * 0.35;
       const envData = meta.env?.data;
-      const hop = meta.env?.hop || 441;
+      const hop = Number.isFinite(meta.env?.hop) && meta.env.hop > 0 ? Math.max(1, Math.floor(meta.env.hop)) : 441;
       const envLen = envData ? envData.length : 0;
 
       let i = 0;

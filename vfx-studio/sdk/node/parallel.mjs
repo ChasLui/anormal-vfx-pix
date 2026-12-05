@@ -294,11 +294,18 @@ export function renderPipelineBatchParallel(rawVfxFiles, opts = {}) {
 
   for (let i = 0; i < rawVfxFiles.length; i++) {
     const loaded = loadVfxInput(rawVfxFiles[i]);
-    const itemPals = mergeCustomPalettes(
-      mergeCustomPalettes(basePals, customPalettes),
-      Array.isArray(loaded.customPalettes) ? loaded.customPalettes : []
-    );
-    const reg = itemPals.length > 0 ? createRegistry(itemPals) : defaultReg;
+    let itemPals;
+    let reg;
+    if (regOpt) {
+      itemPals = basePals;
+      reg = regOpt;
+    } else {
+      itemPals = mergeCustomPalettes(
+        Array.isArray(loaded.customPalettes) ? loaded.customPalettes : [],
+        customPalettes
+      );
+      reg = itemPals.length > 0 ? createRegistry(itemPals) : defaultReg;
+    }
     const prep = prepareProject(loaded, { registry: reg });
     loadedList[i] = loaded;
     preparedList[i] = { project: prep.project, registry: reg };
@@ -557,11 +564,7 @@ export function renderPreviewsParallel(rawVfxFiles, opts = {}) {
   const weights = new Array(rawVfxFiles.length);
   for (let i = 0; i < rawVfxFiles.length; i++) {
     const loaded = loadVfxInput(rawVfxFiles[i]);
-    const itemPals = mergeCustomPalettes(
-      customPalettes,
-      Array.isArray(loaded.customPalettes) ? loaded.customPalettes : []
-    );
-    batchItems[i] = { raw: loaded, customPalettes: itemPals };
+    batchItems[i] = { raw: loaded, customPalettes };
     const frames = loaded?.playback?.frames || loaded?.clip?.frameCount || 20;
     const nodes = loaded?.graph?.nodes?.length || loaded?.layers?.length || 1;
     weights[i] = frames * (1 + nodes * 0.25);

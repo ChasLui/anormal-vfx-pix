@@ -32,13 +32,14 @@ import {
   generatePostProcessShaders
 } from "../mc3d/glsl-templates.js";
 
-export const CTRL_BYTES = 8192;
+export const CTRL_BYTES = 16384;
 export const PAYLOAD_BYTES = 8 * 1024 * 1024;
 export const ARENA_BYTES = 96 * 1024 * 1024;
 export const MAX_SHARDS = 32;
 export const MAX_BARRIERS = 32;
 export const MAX_TARGET_FRAMES = 768;
 export const MAX_SURF_BANK = 16;
+export const WORKER_GEN_STRIDE = 32;
 
 // Cache-line padded (128-byte / 32-int32 stride on Apple Silicon) to avoid false sharing
 export const CTRL = {
@@ -68,7 +69,9 @@ export const CTRL = {
   BARRIER_BASE: 224,
   SHARD_START_BASE: 256,
   SHARD_END_BASE: 288,
-  TARGET_BASE: 320
+  TARGET_BASE: 320,
+  POOL_DEAD: 1088,
+  WORKER_GEN_BASE: 1120
 };
 
 export const CMD = {
@@ -123,7 +126,7 @@ function getWorkerDefaultRegistry() {
 
 // @section align8 | 将字节偏移向上对齐到八字节边界
 export function align8(n) {
-  return (n + 7) & ~7;
+  return Math.ceil(n / 8) * 8;
 }
 
 // @section get_thread_surfaces | 获取或扩容当前线程复用的索引画布组
@@ -525,8 +528,12 @@ function writeBatchResultToArena(ctrl, arenaSab, headerI32, itemIdx, metaObj, bi
   const metaAligned = align8(metaLen);
   const binAligned = align8(binLen);
   const totalBytes = metaAligned + binAligned;
+  if (!Number.isSafeInteger(totalBytes) || totalBytes > arenaSab.byteLength) {
+    Atomics.store(ctrl, CTRL.ERROR_FLAG, 2);
+    return false;
+  }
   const baseOff = Atomics.add(ctrl, CTRL.RES_WRITE_OFF, totalBytes);
-  if (baseOff + totalBytes > arenaSab.byteLength) {
+  if (baseOff < 0 || baseOff + totalBytes > arenaSab.byteLength) {
     Atomics.store(ctrl, CTRL.ERROR_FLAG, 2);
     return false;
   }
@@ -656,7 +663,7 @@ function executeBatchItem(batchKind, item, opts, ctrl, arenaSab, headerI32, item
       frameLimit: opts?.frameLimit ?? 8,
       scale: opts?.scale ?? 1,
       layer: opts?.layer ?? "front",
-      customPalettes: item.customPalettes || []
+      customPalettes: item.customPalettes ?? opts?.customPalettes ?? []
     });
     const pngBuf = Buffer.from(pv.png, "base64");
     const meta = {
@@ -770,6 +777,37 @@ function runWorkerLoop() {
   const { workerIdx, ctrlSab, payloadSab, arenaSab } = workerData;
   const ctrl = new Int32Array(ctrlSab);
   const shardId = workerIdx + 1;
+  const myGenSlot = CTRL.WORKER_GEN_BASE + workerIdx * WORKER_GEN_STRIDE;
+
+  let inJob = false;
+  let crashed = false;
+  let shuttingDown = false;
+
+  const signalWorkerAbort = () => {
+    if (crashed || shuttingDown) return;
+    crashed = true;
+    Atomics.store(ctrl, CTRL.POOL_DEAD, 1);
+    Atomics.store(ctrl, CTRL.ERROR_FLAG, 1);
+    if (inJob) {
+      inJob = false;
+      Atomics.sub(ctrl, CTRL.PENDING, 1);
+    }
+    Atomics.notify(ctrl, CTRL.PENDING);
+    Atomics.notify(ctrl, CTRL.WORKER_READY);
+    wakeAllBarriers(ctrl);
+  };
+
+  process.on("uncaughtException", () => {
+    signalWorkerAbort();
+    process.exit(1);
+  });
+
+  process.on("exit", () => {
+    signalWorkerAbort();
+  });
+
+  // Initialize doorbell generation BEFORE signaling WORKER_READY to prevent boot missed-wakeup
+  let lastGen = Atomics.load(ctrl, myGenSlot);
 
   // Pre-warm default built-in registry once at worker boot
   getWorkerDefaultRegistry();
@@ -778,19 +816,19 @@ function runWorkerLoop() {
   Atomics.add(ctrl, CTRL.WORKER_READY, 1);
   Atomics.notify(ctrl, CTRL.WORKER_READY);
 
-  let lastGen = Atomics.load(ctrl, CTRL.GEN);
   while (true) {
-    Atomics.wait(ctrl, CTRL.GEN, lastGen);
-    const nextGen = Atomics.load(ctrl, CTRL.GEN);
+    Atomics.wait(ctrl, myGenSlot, lastGen);
+    const nextGen = Atomics.load(ctrl, myGenSlot);
     if (nextGen === lastGen) continue;
     lastGen = nextGen;
 
     const cmd = Atomics.load(ctrl, CTRL.CMD);
-    if (cmd === CMD.SHUTDOWN) break;
+    if (cmd === CMD.SHUTDOWN) {
+      shuttingDown = true;
+      break;
+    }
 
-    const activeWorkers = Atomics.load(ctrl, CTRL.ACTIVE_WORKERS);
-    if (workerIdx >= activeWorkers) continue;
-
+    inJob = true;
     try {
       if (cmd === CMD.CLIP_SLICE || cmd === CMD.FRAMES_SLICE) {
         const projectId = Atomics.load(ctrl, CTRL.PROJECT_ID);
@@ -804,8 +842,11 @@ function runWorkerLoop() {
       Atomics.store(ctrl, CTRL.ERROR_FLAG, 1);
       wakeAllBarriers(ctrl);
     } finally {
-      if (Atomics.sub(ctrl, CTRL.PENDING, 1) === 1) {
-        Atomics.notify(ctrl, CTRL.PENDING);
+      if (inJob) {
+        inJob = false;
+        if (Atomics.sub(ctrl, CTRL.PENDING, 1) === 1) {
+          Atomics.notify(ctrl, CTRL.PENDING);
+        }
       }
     }
   }

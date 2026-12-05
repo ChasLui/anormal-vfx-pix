@@ -1119,8 +1119,14 @@ export function composeAudio(dry, wired, elementIds) {
     const ensureFullCoreAndSub = () => {
       if (core0 > 0) { coreL.fill(0, 0, core0); coreR.fill(0, 0, core0); }
       if (core1 < n) { coreL.fill(0, core1, n); coreR.fill(0, core1, n); }
-      if (sub0 > 0) { subL.fill(0, 0, sub0); subR.fill(0, 0, sub0); }
-      if (sub1 < n) { subL.fill(0, sub1, n); subR.fill(0, sub1, n); }
+      if (sub0 > 0) {
+        subL.fill(0, 0, sub0); subR.fill(0, 0, sub0);
+        if (!skipCrossover) { midL.fill(0, 0, sub0); midR.fill(0, 0, sub0); }
+      }
+      if (sub1 < n) {
+        subL.fill(0, sub1, n); subR.fill(0, sub1, n);
+        if (!skipCrossover) { midL.fill(0, sub1, n); midR.fill(0, sub1, n); }
+      }
       core0 = 0; core1 = n;
       sub0 = 0; sub1 = n;
     };
@@ -1142,14 +1148,12 @@ export function composeAudio(dry, wired, elementIds) {
       const fx = TRAIT_AUDIO_FX[wt.traitId];
       if (!fx) continue;
       if (wt.traitId === "power_outline") {
-        if (sub0 > 0) { midL.fill(0, 0, sub0); midR.fill(0, 0, sub0); }
-        if (sub1 < n) { midL.fill(0, sub1, n); midR.fill(0, sub1, n); }
-      } else if (!_RANGE_AWARE_TRAITS.has(wt.traitId)) {
-        ensureFullCoreAndSub();
         if (!skipCrossover) {
           if (sub0 > 0) { midL.fill(0, 0, sub0); midR.fill(0, 0, sub0); }
           if (sub1 < n) { midL.fill(0, sub1, n); midR.fill(0, sub1, n); }
         }
+      } else if (!_RANGE_AWARE_TRAITS.has(wt.traitId)) {
+        ensureFullCoreAndSub();
       }
       const ctx = {
         midL, midR, coreL, coreR, subL, subR,
@@ -1331,8 +1335,10 @@ export function bakeClipAudio(render, project, registry) {
     const n = dry.len;
     const reentrant = _customAudioInUse;
     if (!reentrant) _customAudioInUse = true;
+    let pinned = false;
     const allocHook = slot => (reentrant ? new Float32Array(n) : getScratchF32(slot, n, true));
     try {
+      pinned = !reentrant && pinWasmArena(n);
       const busL = allocHook(10), busR = allocHook(11);
       let activeHooks = 0;
       for (let idx = 0; idx < customAudioHooks.length; idx++) {
@@ -1390,6 +1396,7 @@ export function bakeClipAudio(render, project, registry) {
         wetPeaks = masterLimitPass2(wL, wR, n, peak, 0.92, { peaksBars: 160 }).peaks;
       }
     } finally {
+      if (pinned) unpinWasmArena();
       if (!reentrant) _customAudioInUse = false;
     }
   }

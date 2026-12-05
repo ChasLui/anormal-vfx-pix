@@ -105,30 +105,25 @@ static inline double k_cos(double x, double y) {
 static NOINLINE int32_t rem_pio2_cw(double x, double *y0, double *y1) {
   const double INV_PIO2 = 6.36619772367581382433e-01;
   const double PIO2_1   = 1.57079632673412561417e+00;
-  const double PIO2_1T  = 6.07710050650619224932e-11;
   const double PIO2_2   = 6.07710050630396597660e-11;
-  const double PIO2_2T  = 2.02226624879595063154e-21;
   const double PIO2_3   = 2.02226624871116645580e-21;
   const double PIO2_3T  = 8.47842766036889956997e-32;
   double fn = __builtin_rint(x * INV_PIO2);
   int32_t n = (int32_t)fn;
   double r = x - fn * PIO2_1;
-  double w = fn * PIO2_1T;
-  double t = r;
+  double w = fn * PIO2_2;
   double y = r - w;
-  double c = (t - y) - w;
+  double t = y - r;
+  double c = (r - (y - t)) - (w + t);
   r = y;
-  w = fn * PIO2_2;
-  t = r;
-  y = r - w;
-  c += (t - y) - w;
-  r = y;
-  w = fn * PIO2_2T;
+  w = fn * PIO2_3;
   double y_hi = r - w;
-  double y_lo = ((r - y_hi) - w) + c - fn * PIO2_3 - fn * PIO2_3T;
+  t = y_hi - r;
+  double y_lo = ((r - (y_hi - t)) - (w + t)) + c - fn * PIO2_3T;
   double s = y_hi + y_lo;
+  t = s - y_hi;
   *y0 = s;
-  *y1 = (y_hi - s) + y_lo;
+  *y1 = (y_hi - (s - t)) + (y_lo - t);
   return n;
 }
 
@@ -559,8 +554,10 @@ EXPORT void wasm_add_dark_rim(
   int32_t copyY1 = y1 + 1; if (copyY1 > h - 1) copyY1 = h - 1;
   mem_copy(rimSrc + copyY0 * w, level + copyY0 * w, (size_t)(copyY1 - copyY0 + 1) * (size_t)w);
 
+  if (minNeighborLv > 255) return;
+  if (minNeighborLv < 1) minNeighborLv = 1;
   v128_t v_zero = wasm_i8x16_splat(0);
-  uint8_t minLv8 = (uint8_t)(minNeighborLv < 0 ? 0 : (minNeighborLv > 255 ? 255 : minNeighborLv));
+  uint8_t minLv8 = (uint8_t)minNeighborLv;
   v128_t v_minLv = wasm_i8x16_splat((int8_t)minLv8);
 
   for (int32_t y = y0; y <= y1; y++) {
@@ -627,7 +624,7 @@ EXPORT void wasm_compute_fields(
   int32_t maxBand, int32_t needDist, int32_t mask,
   int32_t wroteEdgeDist, int32_t prevEdY0, int32_t prevEdY1,
   int32_t *edgeOut, int32_t *hotOut, int32_t maxPts,
-  int32_t *statsOut
+  int32_t *statsOut, double *sumOut
 ) {
   int32_t b[4];
   scan_bounds_impl(level, w, h, b);
@@ -635,6 +632,7 @@ EXPORT void wasm_compute_fields(
   statsOut[4] = 0; statsOut[5] = 0; statsOut[6] = 0;
   statsOut[7] = 0; statsOut[8] = 0;
   statsOut[9] = wroteEdgeDist; statsOut[10] = prevEdY0; statsOut[11] = prevEdY1;
+  sumOut[0] = 0.0; sumOut[1] = 0.0;
 
   if (b[0] > b[1]) {
     if (needDist && wroteEdgeDist && prevEdY1 >= prevEdY0) {
@@ -922,7 +920,8 @@ EXPORT void wasm_compute_fields(
   int32_t x1 = b[1] > w - 2 ? w - 2 : b[1];
   int32_t wantEdge = (mask & 1) != 0;
   int32_t wantHot = (mask & 2) != 0;
-  int32_t count = 0, sx = 0, sy = 0;
+  int32_t count = 0;
+  int64_t sx = 0, sy = 0;
   int32_t edgeCount = 0, hotCount = 0;
   v128_t v_six = wasm_i8x16_splat(MAX_LEVEL);
 
@@ -938,8 +937,8 @@ EXPORT void wasm_compute_fields(
       uint32_t nzMask = (uint32_t)wasm_i8x16_bitmask(nzVec);
       if (nzMask == 0xffffu) {
         count += 16;
-        sx += 16 * x + 120;
-        sy += 16 * y;
+        sx += (int64_t)16 * (int64_t)x + 120;
+        sy += (int64_t)16 * (int64_t)y;
       } else {
         uint32_t lo8 = nzMask & 0xffu;
         uint32_t hi8 = nzMask >> 8;
@@ -947,8 +946,8 @@ EXPORT void wasm_compute_fields(
         int32_t cHi = __builtin_popcount(hi8);
         int32_t cnt = cLo + cHi;
         count += cnt;
-        sx += cnt * x + (int32_t)BIT_INDEX_SUM[lo8] + (int32_t)BIT_INDEX_SUM[hi8] + 8 * cHi;
-        sy += cnt * y;
+        sx += (int64_t)cnt * (int64_t)x + (int64_t)BIT_INDEX_SUM[lo8] + (int64_t)BIT_INDEX_SUM[hi8] + (int64_t)(8 * cHi);
+        sy += (int64_t)cnt * (int64_t)y;
       }
       if (wantHot) {
         uint32_t hm = (uint32_t)wasm_i8x16_bitmask(wasm_i8x16_eq(lv16, v_six));
@@ -990,10 +989,12 @@ EXPORT void wasm_compute_fields(
   }
 
   statsOut[4] = count;
-  statsOut[5] = sx;
-  statsOut[6] = sy;
+  statsOut[5] = 0;
+  statsOut[6] = 0;
   statsOut[7] = edgeCount;
   statsOut[8] = hotCount;
+  sumOut[0] = (double)sx;
+  sumOut[1] = (double)sy;
 }
 
 /* ============================================================================
@@ -1158,29 +1159,23 @@ EXPORT int32_t wasm_compose_core(
 
       if (!rowHasLight) {
         int32_t x = 0;
-        if (!hasBack) {
-          for (; x + 16 <= w; x += 16) {
-            int32_t i0 = row + x;
-            v128_t lv16 = wasm_v128_load(level + i0);
-            if (!wasm_v128_any_true(lv16)) continue;
+        for (; x + 16 <= w; x += 16) {
+          int32_t i0 = row + x;
+          v128_t lv16 = wasm_v128_load(level + i0);
+          if (!wasm_v128_any_true(lv16)) continue;
+          if (!wasm_v128_any_true(wasm_v128_load(zone + i0))) {
             swizzle_write_16(front + (i0 << 2), lv16, v_six, v_zero, v_palR, v_palG, v_palB, v_palA);
+            continue;
           }
-        } else {
-          for (; x + 16 <= w; x += 16) {
-            int32_t i0 = row + x;
-            v128_t lv16 = wasm_v128_load(level + i0);
-            if (!wasm_v128_any_true(lv16)) continue;
-            if (!wasm_v128_any_true(wasm_v128_load(zone + i0))) {
-              swizzle_write_16(front + (i0 << 2), lv16, v_six, v_zero, v_palR, v_palG, v_palB, v_palA);
-              continue;
-            }
-            for (int32_t j = 0; j < 16; j++) {
-              int32_t i = i0 + j;
-              uint8_t lv = level[i];
-              if (!lv) continue;
-              uint8_t clv = lv > 6 ? 6 : lv;
-              if (zone[i] == 1) { back32[i] = palBack32[clv]; wroteBack = 1; }
-              else front32[i] = palFront32[clv];
+          for (int32_t j = 0; j < 16; j++) {
+            int32_t i = i0 + j;
+            uint8_t lv = level[i];
+            if (!lv) continue;
+            uint8_t clv = lv > 6 ? 6 : lv;
+            if (zone[i] == 1) {
+              if (back32) { back32[i] = palBack32[clv]; wroteBack = 1; }
+            } else {
+              front32[i] = palFront32[clv];
             }
           }
         }
@@ -1207,10 +1202,13 @@ EXPORT int32_t wasm_compose_core(
         v128_t l1 = wasm_v128_load(light + i0 + 4);
         v128_t l2 = wasm_v128_load(light + i0 + 8);
         v128_t l3 = wasm_v128_load(light + i0 + 12);
-        v128_t lMax = wasm_f32x4_max(wasm_f32x4_max(l0, l1), wasm_f32x4_max(l2, l3));
 
+        v128_t g0 = wasm_f32x4_gt(l0, v_008f);
+        v128_t g1 = wasm_f32x4_gt(l1, v_008f);
+        v128_t g2 = wasm_f32x4_gt(l2, v_008f);
+        v128_t g3 = wasm_f32x4_gt(l3, v_008f);
         int32_t anyLv = wasm_v128_any_true(lv16);
-        int32_t anyGlowLt = wasm_v128_any_true(wasm_f32x4_gt(lMax, v_008f));
+        int32_t anyGlowLt = wasm_v128_any_true(wasm_v128_or(wasm_v128_or(g0, g1), wasm_v128_or(g2, g3)));
         if (!anyLv) {
           if (!hasGlow || !anyGlowLt) continue;
           for (int32_t j = 0; j < 16; j++) {
@@ -1229,17 +1227,24 @@ EXPORT int32_t wasm_compose_core(
           }
           continue;
         }
-        int32_t anyBoostLt = wasm_v128_any_true(wasm_f32x4_gt(lMax, v_04f));
-        if (!anyBoostLt && (!hasBack || !wasm_v128_any_true(wasm_v128_load(zone + i0))) &&
+        v128_t lt0 = wasm_f32x4_lt(l0, v_04f);
+        v128_t lt1 = wasm_f32x4_lt(l1, v_04f);
+        v128_t lt2 = wasm_f32x4_lt(l2, v_04f);
+        v128_t lt3 = wasm_f32x4_lt(l3, v_04f);
+        int32_t anyBoostLt = !wasm_i32x4_all_true(wasm_v128_and(wasm_v128_and(lt0, lt1), wasm_v128_and(lt2, lt3)));
+        int32_t anyZone = wasm_v128_any_true(wasm_v128_load(zone + i0));
+        if (!anyBoostLt && !anyZone &&
             (!hasGlow || !anyGlowLt || wasm_i8x16_all_true(lv16))) {
           swizzle_write_16(front + (i0 << 2), lv16, v_six, v_zero, v_palR, v_palG, v_palB, v_palA);
           continue;
         }
-        v128_t lVecs[4] = { l0, l1, l2, l3 };
+        v128_t ltVecs[4] = { lt0, lt1, lt2, lt3 };
+        v128_t gVecs[4] = { g0, g1, g2, g3 };
         for (int32_t q = 0; q < 4; q++) {
           int32_t q0 = i0 + (q << 2);
-          int32_t qBoost = anyBoostLt && wasm_v128_any_true(wasm_f32x4_gt(lVecs[q], v_04f));
-          if (!qBoost && !hasBack && (!hasGlow || !wasm_v128_any_true(wasm_f32x4_gt(lVecs[q], v_008f)))) {
+          int32_t qBoost = anyBoostLt && !wasm_i32x4_all_true(ltVecs[q]);
+          int32_t qGlow = hasGlow && anyGlowLt && wasm_v128_any_true(gVecs[q]);
+          if (!qBoost && !qGlow && (!anyZone || !(zone[q0] | zone[q0 + 1] | zone[q0 + 2] | zone[q0 + 3]))) {
             for (int32_t j = 0; j < 4; j++) {
               uint8_t lv = level[q0 + j];
               if (lv) front32[q0 + j] = palFront32[lv > 6 ? 6 : lv];
@@ -2783,13 +2788,13 @@ static NOINLINE void ribbon_col_crescent(RibbonColCtx *rc) {
 
   const double s = rc->s, rel = rc->rel, life = rc->life, erode = rc->erode;
   const int32_t seed = rc->seed, vs = rc->vs, w = rc->w, wm1 = rc->wm1, hm1 = rc->hm1;
-  const double ix0 = rc->ix0, iy0 = rc->iy0, dx = rc->dx, dy = rc->dy, invVs = 1.0 / (double)vs;
+  const double ix0 = rc->ix0, iy0 = rc->iy0, dx = rc->dx, dy = rc->dy;
   const double trailCut = 0.24 + (1.0 - rel) * 0.28 + erode * 0.42;
   const double bTh = erode * 0.78 + (1.0 - rel) * erode * 0.35;
   ColCache *cc = rc->cc;
 
   for (int32_t k = 0; k <= vs; k++) {
-    double v = (double)k * invVs;
+    double v = (double)k / (double)vs;
     int32_t xi = js_round_i32(ix0 + dx * v);
     int32_t yi = js_round_i32(iy0 + dy * v);
     if (xi < 1 || yi < 1 || xi >= wm1 || yi >= hm1) continue;
@@ -2944,12 +2949,12 @@ static NOINLINE void ribbon_col_flame(RibbonColCtx *rc) {
 
   const double s = rc->s, rel = rc->rel, life = rc->life, erode = rc->erode;
   const int32_t seed = rc->seed, vs = rc->vs, w = rc->w, wm1 = rc->wm1, hm1 = rc->hm1;
-  const double ix0 = rc->ix0, iy0 = rc->iy0, dx = rc->dx, dy = rc->dy, invVs = 1.0 / (double)vs;
+  const double ix0 = rc->ix0, iy0 = rc->iy0, dx = rc->dx, dy = rc->dy;
   const double tailOff = erode * 0.72 + (1.0 - rel) * 0.18;
   ColCache *cc = rc->cc;
 
   for (int32_t k = 0; k <= vs; k++) {
-    double v = (double)k * invVs;
+    double v = (double)k / (double)vs;
     int32_t xi = js_round_i32(ix0 + dx * v);
     int32_t yi = js_round_i32(iy0 + dy * v);
     if (xi < 1 || yi < 1 || xi >= wm1 || yi >= hm1) continue;
@@ -3079,13 +3084,13 @@ static NOINLINE void ribbon_col_ink(RibbonColCtx *rc) {
 
   const double s = rc->s, rel = rc->rel, life = rc->life, erode = rc->erode;
   const int32_t seed = rc->seed, vs = rc->vs, w = rc->w, wm1 = rc->wm1, hm1 = rc->hm1;
-  const double ix0 = rc->ix0, iy0 = rc->iy0, dx = rc->dx, dy = rc->dy, invVs = 1.0 / (double)vs;
+  const double ix0 = rc->ix0, iy0 = rc->iy0, dx = rc->dx, dy = rc->dy;
   const double inkSub = erode * 0.62 + (1.0 - rel) * 0.22;
   const int32_t canEdge6 = (rel > 0.35 && erode < 0.45);
   ColCache *cc = rc->cc;
 
   for (int32_t k = 0; k <= vs; k++) {
-    double v = (double)k * invVs;
+    double v = (double)k / (double)vs;
     int32_t xi = js_round_i32(ix0 + dx * v);
     int32_t yi = js_round_i32(iy0 + dy * v);
     if (xi < 1 || yi < 1 || xi >= wm1 || yi >= hm1) continue;
@@ -3104,7 +3109,7 @@ static NOINLINE void ribbon_col_ink(RibbonColCtx *rc) {
     }
     double bristle = vfx_sin((v + ibWarp) * PI * 6.5) * 0.5 + 0.5;
     double baseInk = bristle * 0.52 - inkSub;
-    double minInk = isEdge6 ? 0.34 : (needLv >= 4 ? 0.55 : (needLv == 3 ? 0.70 : (needLv == 2 ? 0.52 : 0.34)));
+    double minInk = isEdge6 ? 0.34 : (needLv >= 4 ? 0.55 : (needLv == 3 ? (v > 0.78 ? 0.55 : 0.70) : (needLv == 2 ? 0.52 : 0.34)));
     if (baseInk + 0.58 < minInk - 1e-9) continue;
     if (v < 0.18 && hash2_d((int32_t)d_floor(s * 48.0), (int32_t)d_floor(v * 20.0), seed) < 0.42) continue;
 
@@ -3174,9 +3179,9 @@ static NOINLINE void ribbon_col_arc(RibbonColCtx *rc) {
   double z2b = hash2_d(seg + 1, alTSnap + 9, seed + 17) * 0.76 + 0.12;
   double alSpine2 = z2a + (z2b - z2a) * f;
 
-  const double ix0 = rc->ix0, iy0 = rc->iy0, dx = rc->dx, dy = rc->dy, invVs = 1.0 / (double)vs;
+  const double ix0 = rc->ix0, iy0 = rc->iy0, dx = rc->dx, dy = rc->dy;
   for (int32_t k = 0; k <= vs; k++) {
-    double v = (double)k * invVs;
+    double v = (double)k / (double)vs;
     int32_t xi = js_round_i32(ix0 + dx * v);
     int32_t yi = js_round_i32(iy0 + dy * v);
     if (xi < 1 || yi < 1 || xi >= wm1 || yi >= hm1) continue;
@@ -3214,9 +3219,9 @@ static NOINLINE void ribbon_col_shard(RibbonColCtx *rc) {
   int32_t leadingFace = seLocal >= apex;
   int32_t nearApex = d_abs(seLocal - apex) < 0.06;
 
-  const double ix0 = rc->ix0, iy0 = rc->iy0, dx = rc->dx, dy = rc->dy, invVs = 1.0 / (double)vs;
+  const double ix0 = rc->ix0, iy0 = rc->iy0, dx = rc->dx, dy = rc->dy;
   for (int32_t k = 0; k <= vs; k++) {
-    double v = (double)k * invVs;
+    double v = (double)k / (double)vs;
     double distFromOuter = 1.0 - v;
     if (distFromOuter > toothDepth) continue;
     int32_t xi = js_round_i32(ix0 + dx * v);

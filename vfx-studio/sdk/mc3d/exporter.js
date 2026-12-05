@@ -13,7 +13,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { createRegistry } from "../assets/registry.js";
+import { BUILTIN, createRegistry } from "../assets/registry.js";
 import { compileVfxFile } from "../core/vfx-file.js";
 import { renderClip } from "../core/pipeline.js";
 import { bakeClipAudio } from "../audio/clip-audio.js";
@@ -51,6 +51,12 @@ const PNG_CACHE_LIMIT = 16;
 const _noisePngCache = new Map();
 const _flowPngCache = new Map();
 let _defaultRegistry = null;
+const BUILTIN_MAP = {};
+for (const [type, list] of Object.entries(BUILTIN)) {
+  const m = new Map();
+  for (let i = 0; i < list.length; i++) m.set(list[i].id, list[i]);
+  BUILTIN_MAP[type] = m;
+}
 
 // @section get_default_registry | 惰性获取内置资产默认注册表单例
 function getDefaultRegistry() {
@@ -305,16 +311,18 @@ function loadJsonIncremental(realRoot, filePath, defaultObj, verifiedDirs = null
   return structuredClone(defaultObj);
 }
 
-// @section build_clip_registry | 合并基础注册表与工程自定义色板而不丢失扩展资产
+// @section build_clip_registry | 合并基础注册表与工程自定义色板
 function buildClipRegistry(baseReg, customPalettes) {
   if (!Array.isArray(customPalettes) || customPalettes.length === 0) return baseReg;
   const extra = [];
   for (const type of ["texture", "body", "trait", "element", "mc_shader", "mc_postfx"]) {
+    const biMap = BUILTIN_MAP[type];
     for (const a of baseReg.list(type)) {
-      if (a.aiGenerated || a.custom) extra.push(a);
+      if (!a || biMap.get(a.id) !== a) extra.push(a);
     }
   }
-  const existingCustomPals = baseReg.list("palette").filter(p => p.custom);
+  const biPalMap = BUILTIN_MAP.palette;
+  const existingCustomPals = baseReg.list("palette").filter(p => p && biPalMap.get(p.id) !== p);
   return createRegistry([...existingCustomPals, ...customPalettes], extra);
 }
 

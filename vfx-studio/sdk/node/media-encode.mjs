@@ -25,9 +25,17 @@ let _compFrame = Buffer.alloc(0);
 
 // @section crc32 | 计算数据块校验值并优先硬件加速
 function crc32(buf) {
-  if (HAS_NATIVE_CRC32) return zlib.crc32(buf) >>> 0;
+  if (typeof zlib.crc32 === "function") return zlib.crc32(buf) >>> 0;
   const wCrc = wasmCrc32Bytes(buf);
   if (wCrc >= 0) return wCrc;
+  if (!CRC32_TABLE) {
+    CRC32_TABLE = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (c & 1 ? 0xedb88320 : 0);
+      CRC32_TABLE[i] = c >>> 0;
+    }
+  }
   let c = 0xffffffff;
   const tbl = CRC32_TABLE;
   for (let i = 0; i < buf.length; i++) {
@@ -40,6 +48,8 @@ function crc32(buf) {
 function assembleRgbaPng(w, h, idat) {
   const idatLen = idat.length;
   const out = Buffer.allocUnsafe(57 + idatLen);
+  // Copy idat out first so WASM linear-memory views cannot be clobbered by wasmCrc32Bytes()
+  idat.copy(out, 41);
   PNG_SIG.copy(out, 0);
 
   // IHDR chunk at offset 8
@@ -52,10 +62,9 @@ function assembleRgbaPng(w, h, idat) {
   out[26] = 0; out[27] = 0; out[28] = 0;
   out.writeUInt32BE(crc32(out.subarray(12, 29)), 29);
 
-  // IDAT chunk at offset 33
+  // IDAT chunk at offset 33 (payload already copied at 41)
   out.writeUInt32BE(idatLen, 33);
   out[37] = 73; out[38] = 68; out[39] = 65; out[40] = 84; // "IDAT"
-  idat.copy(out, 41);
   out.writeUInt32BE(crc32(out.subarray(37, 41 + idatLen)), 41 + idatLen);
 
   // IEND chunk

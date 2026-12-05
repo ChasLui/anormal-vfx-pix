@@ -596,7 +596,17 @@ EXPORT int32_t wasm_bake_seamless_noise_rgba(int32_t size, int32_t seed, uint8_t
 
   uint32_t *out32 = (uint32_t *)out;
   const int can_vor_strip = (size >= 32 && (size % 32) == 0);
-  const int32_t stripStep = can_vor_strip ? (((size / 16) > 16) ? 16 : (size / 16)) : 1;
+  int32_t stripStep = 1;
+  if (can_vor_strip) {
+    int32_t cellH = size / 16;
+    if (cellH <= 16) {
+      stripStep = cellH;
+    } else {
+      for (int32_t d = 16; d >= 1; d--) {
+        if ((cellH % d) == 0) { stripStep = d; break; }
+      }
+    }
+  }
   double dsize = (double)size;
 
   int32_t prevRI0 = -1, prevRI1 = -1, prevRI2 = -1, prevRI3 = -1;
@@ -1173,7 +1183,6 @@ static NOINLINE uint32_t deflate_rgba_fast(const uint8_t *src, uint32_t src_len,
   if (has_row) bw_encode_dist(row_stride, &row_dcode, &row_dbits);
 
   uint32_t i = 0;
-  const uint32_t limit = (src_len >= 4u) ? (src_len - 4u) : 0u;
 
   while (i < src_len) {
     if (bw.overflow) return 0;
@@ -1192,7 +1201,7 @@ static NOINLINE uint32_t deflate_rgba_fast(const uint8_t *src, uint32_t src_len,
       continue;
     }
 
-    if (i <= limit) {
+    if (i + 4u <= src_len) {
       uint32_t px = load32_u(src + i);
 
       /* Fast path 2: 4-byte pixel repeat (dist=4) */
@@ -1665,7 +1674,7 @@ EXPORT void wasm_encode_sheet_scaled(const uint8_t *frames_rgba, const uint32_t 
       last_byte = row_buf[stride - 1u];
 
       if (scaleK > 1u) {
-        if (stride <= 32768u) {
+        if (stride <= 32768u && (scaleK - 1u) * stride >= 3u) {
           bw_put_long_match(&bw, (scaleK - 1u) * stride, stride);
         } else {
           for (uint32_t ky = 1u; ky < scaleK; ky++) {

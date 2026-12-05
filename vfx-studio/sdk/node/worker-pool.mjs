@@ -23,6 +23,7 @@ import {
   PAYLOAD_BYTES,
   TELE_KEYS,
   TELE_STRIDE,
+  WORKER_GEN_STRIDE,
   align8,
   executeBatchQueue,
   executeClipOrFramesShard,
@@ -35,6 +36,7 @@ const MIN_PARALLEL_FRAMES = 4;
 const BOOT_TIMEOUT_MS = 4000;
 const JOB_TIMEOUT_MS = 30000;
 const MAIN_CACHE_LIMIT = 48;
+const WORKER_LRU_SAFE_WINDOW = 60;
 
 // Fast lookup maps of unmodified built-in asset references
 const BUILTIN_MAP = {};
@@ -48,6 +50,7 @@ let _pool = null;
 let _poolBroken = false;
 let _dispatching = false;
 let _nextProjectId = 1;
+let _nextPoolId = 1;
 
 // Main-thread project serialization & prepared-layer cache (48-entry LRU < worker 64-entry LRU)
 const _projWeakCache = new WeakMap();
@@ -72,6 +75,15 @@ export function resolveWorkerCount() {
   return Math.max(1, Math.min(7, cpus - 1));
 }
 
+// @section notify_workers | 仅唤醒指定数量工作线程的独立门铃槽
+function notifyWorkers(ctrl, count) {
+  for (let w = 0; w < count; w++) {
+    const slot = CTRL.WORKER_GEN_BASE + w * WORKER_GEN_STRIDE;
+    Atomics.add(ctrl, slot, 1);
+    Atomics.notify(ctrl, slot, 1);
+  }
+}
+
 // @section shutdown_worker_pool | 安全通知并关闭全部持久化工作线程
 export function shutdownWorkerPool() {
   const p = _pool;
@@ -83,9 +95,7 @@ export function shutdownWorkerPool() {
   try {
     Atomics.store(p.ctrl, CTRL.ERROR_FLAG, 1);
     Atomics.store(p.ctrl, CTRL.CMD, CMD.SHUTDOWN);
-    const nextGen = (Atomics.load(p.ctrl, CTRL.GEN) + 1) | 0;
-    Atomics.store(p.ctrl, CTRL.GEN, nextGen);
-    Atomics.notify(p.ctrl, CTRL.GEN);
+    notifyWorkers(p.ctrl, p.workerCount);
     wakeAllBarriers(p.ctrl);
   } catch {}
   for (let i = 0; i < p.workers.length; i++) {
@@ -107,7 +117,9 @@ export function ensureWorkerPool() {
   const workers = new Array(targetWorkers);
 
   const pool = {
+    poolId: ++_nextPoolId,
     workerCount: targetWorkers,
+    workerEpoch: new Float64Array(targetWorkers),
     ctrlSab,
     payloadSab,
     arenaSab,
@@ -120,6 +132,7 @@ export function ensureWorkerPool() {
   const handleWorkerFailure = () => {
     if (pool.shuttingDown || pool.dead) return;
     pool.dead = true;
+    Atomics.store(ctrl, CTRL.POOL_DEAD, 1);
     Atomics.store(ctrl, CTRL.ERROR_FLAG, 1);
     Atomics.store(ctrl, CTRL.PENDING, 0);
     Atomics.notify(ctrl, CTRL.PENDING);
@@ -160,7 +173,8 @@ export function ensureWorkerPool() {
   while (true) {
     const ready = Atomics.load(ctrl, CTRL.WORKER_READY);
     if (ready >= targetWorkers) break;
-    if (pool.dead) {
+    if (pool.dead || Atomics.load(ctrl, CTRL.POOL_DEAD) !== 0 || Atomics.load(ctrl, CTRL.ERROR_FLAG) !== 0) {
+      pool.dead = true;
       _poolBroken = true;
       for (let i = 0; i < workers.length; i++) {
         try { workers[i].terminate(); } catch {}
@@ -217,7 +231,7 @@ function isStrictlySerializable(val, seen = new Set()) {
   seen.add(val);
   if (Array.isArray(val)) {
     for (let i = 0; i < val.length; i++) {
-      if (!isStrictlySerializable(val[i], seen)) return false;
+      if (!(i in val) || val[i] === undefined || !isStrictlySerializable(val[i], seen)) return false;
     }
     seen.delete(val);
     return true;
@@ -361,7 +375,8 @@ function getOrCacheProject(project, layers, registry, customPalettes) {
     sig,
     payloadJson,
     payloadBytes,
-    cachedUpTo: 0,
+    poolId: 0,
+    workerLastEpoch: new Float64Array(MAX_SHARDS),
     cachedEntry: { project, registry, layers, preps }
   };
   _projWeakCache.set(project, entry);
@@ -408,8 +423,10 @@ function waitWorkersDone(pool) {
   while (true) {
     const pending = Atomics.load(ctrl, CTRL.PENDING);
     if (pending <= 0) break;
-    if (pool.dead) {
+    if (pool.dead || Atomics.load(ctrl, CTRL.POOL_DEAD) !== 0) {
+      pool.dead = true;
       Atomics.store(ctrl, CTRL.ERROR_FLAG, 1);
+      wakeAllBarriers(ctrl);
       return false;
     }
     const rem = deadline - performance.now();
@@ -421,6 +438,10 @@ function waitWorkersDone(pool) {
       return false;
     }
     Atomics.wait(ctrl, CTRL.PENDING, pending, Math.min(20, rem));
+  }
+  if (Atomics.load(ctrl, CTRL.POOL_DEAD) !== 0) {
+    pool.dead = true;
+    return false;
   }
   return Atomics.load(ctrl, CTRL.ERROR_FLAG) === 0 && !pool.dead;
 }
@@ -482,6 +503,13 @@ function dispatchClipInternal(project, registry, layers, W, H, N, fps, isSparse,
   if (isSparse && totalSlots > MAX_TARGET_FRAMES) return null;
   if (W * H * totalSlots * layers.length < MIN_PIXEL_FRAME_WORK) return null;
 
+  const L = layers.length;
+  const frameBytes = W * H * 4;
+  const frontBackBytes = totalSlots * frameBytes * 2;
+  if (!Number.isSafeInteger(frameBytes) || !Number.isSafeInteger(frontBackBytes) || frontBackBytes > ARENA_BYTES) {
+    return null;
+  }
+
   const pool = ensureWorkerPool();
   if (!pool) return null;
 
@@ -494,15 +522,16 @@ function dispatchClipInternal(project, registry, layers, W, H, N, fps, isSparse,
   const execInfo = classifyExecMode(cacheEntry.cachedEntry.preps);
   if (!execInfo) return null;
 
-  const L = layers.length;
-  const frameBytes = W * H * 4;
   const frontBase = 0;
   const backBase = totalSlots * frameBytes;
-  const teleOffset = align8(backBase + totalSlots * frameBytes);
+  const teleOffset = align8(frontBackBytes);
   const teleBytes = L * totalSlots * TELE_STRIDE * 8;
   const p1Offset = align8(teleOffset + teleBytes);
   const p1Bytes = execInfo.mode === EXEC_MODE.STRIDED_SHOCK ? (L * N * 4 * 8) : 0;
-  if (p1Offset + p1Bytes > ARENA_BYTES) return null;
+  const totalArenaNeeded = p1Offset + p1Bytes;
+  if (!Number.isSafeInteger(totalArenaNeeded) || totalArenaNeeded > ARENA_BYTES) {
+    return null;
+  }
 
   const maxThreads = pool.workerCount + 1;
   let numShards = Math.min(maxThreads, totalSlots);
@@ -514,8 +543,21 @@ function dispatchClipInternal(project, registry, layers, W, H, N, fps, isSparse,
   const activeWorkers = numShards - 1;
 
   const ctrl = pool.ctrl;
+  let needsPayload = cacheEntry.poolId !== pool.poolId;
+  if (needsPayload) {
+    cacheEntry.workerLastEpoch.fill(0);
+    cacheEntry.poolId = pool.poolId;
+  } else {
+    for (let w = 0; w < activeWorkers; w++) {
+      const last = cacheEntry.workerLastEpoch[w];
+      if (last <= 0 || (pool.workerEpoch[w] - last) >= WORKER_LRU_SAFE_WINDOW) {
+        needsPayload = true;
+        break;
+      }
+    }
+  }
   let sendPayloadLen = 0;
-  if (activeWorkers > cacheEntry.cachedUpTo) {
+  if (needsPayload) {
     Buffer.from(pool.payloadSab, 0, cacheEntry.payloadBytes).write(cacheEntry.payloadJson, 0, "utf8");
     sendPayloadLen = cacheEntry.payloadBytes;
   }
@@ -563,9 +605,7 @@ function dispatchClipInternal(project, registry, layers, W, H, N, fps, isSparse,
       }
     }
 
-    const nextGen = (Atomics.load(ctrl, CTRL.GEN) + 1) | 0;
-    Atomics.store(ctrl, CTRL.GEN, nextGen);
-    Atomics.notify(ctrl, CTRL.GEN, pool.workerCount);
+    notifyWorkers(ctrl, activeWorkers);
 
     // Main thread participates as shard 0
     try {
@@ -576,10 +616,17 @@ function dispatchClipInternal(project, registry, layers, W, H, N, fps, isSparse,
     }
 
     const ok = waitWorkersDone(pool);
-    if (!ok) return null;
+    for (let w = 0; w < activeWorkers; w++) {
+      pool.workerEpoch[w] += 1;
+    }
+    if (!ok) {
+      cacheEntry.workerLastEpoch.fill(0);
+      return null;
+    }
 
-    if (activeWorkers > cacheEntry.cachedUpTo) {
-      cacheEntry.cachedUpTo = activeWorkers;
+    cacheEntry.poolId = pool.poolId;
+    for (let w = 0; w < activeWorkers; w++) {
+      cacheEntry.workerLastEpoch[w] = pool.workerEpoch[w];
     }
 
     return unpackClipResults(
@@ -637,6 +684,9 @@ export function renderClipFramesParallel(project, registry, layers, W, H, N, fps
 // @section dispatch_batch_sync | 跨核原子窃取同步批处理直读调度器
 export function dispatchBatchSync(batchKind, items, opts = {}, order = null, onMainBeforeSteal = null, unpacker = null) {
   if (_dispatching || !Array.isArray(items) || items.length < 2) return null;
+  if (!isStrictlySerializable(items) || !isStrictlySerializable(opts) || !isStrictlySerializable(order)) {
+    return null;
+  }
   const pool = ensureWorkerPool();
   if (!pool) return null;
 
@@ -652,7 +702,7 @@ export function dispatchBatchSync(batchKind, items, opts = {}, order = null, onM
 
   const total = items.length;
   const headerBytes = align8(total * 16);
-  if (headerBytes >= ARENA_BYTES) return null;
+  if (!Number.isSafeInteger(headerBytes) || headerBytes >= ARENA_BYTES) return null;
 
   const maxThreads = pool.workerCount + 1;
   const activeWorkers = Math.min(pool.workerCount, onMainBeforeSteal ? total : Math.max(1, total - 1));
@@ -673,14 +723,12 @@ export function dispatchBatchSync(batchKind, items, opts = {}, order = null, onM
     Atomics.store(ctrl, CTRL.QUEUE_CURSOR, 0);
     Atomics.store(ctrl, CTRL.RES_WRITE_OFF, headerBytes);
 
-    const nextGen = (Atomics.load(ctrl, CTRL.GEN) + 1) | 0;
-    Atomics.store(ctrl, CTRL.GEN, nextGen);
-    Atomics.notify(ctrl, CTRL.GEN, pool.workerCount);
+    notifyWorkers(ctrl, activeWorkers);
 
     try {
       if (typeof onMainBeforeSteal === "function") onMainBeforeSteal();
       if (maxThreads > 1) {
-        executeBatchQueue(ctrl, pool.payloadSab, pool.arenaSab, batchObj);
+        executeBatchQueue(ctrl, pool.payloadSab, pool.arenaSab, JSON.parse(payloadJson));
       }
     } catch {
       Atomics.store(ctrl, CTRL.ERROR_FLAG, 1);

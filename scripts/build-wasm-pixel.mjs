@@ -138,15 +138,15 @@ let _mBhF32Off = 0;
 let _mBhCapPixels = 0;
 let _mBhKeyW = 0;
 let _mBhKeyH = 0;
-let _mLastPal0 = null;
-let _mLastPalLen = 0;
 let _mPoolStart = 0;
 let _mPoolEnd = 0;
 
 // Free-list for zero-copy IndexSurface pool inside _main ([_mPoolStart .. _mPoolEnd))
 const _poolBlocks = [];
 const _poolRegistry = typeof FinalizationRegistry !== "undefined"
-  ? new FinalizationRegistry(block => freePoolBlock(block))
+  ? new FinalizationRegistry(holder => {
+      if (--holder.refs === 0) freePoolBlock(holder.block);
+    })
   : null;
 
 // @section init_main_wasm | 同步初始化主固定内存 WASM 实例
@@ -242,12 +242,16 @@ function allocPoolBlock(sizeBytes) {
   return null;
 }
 
+const MAX_SCRATCH_PAGES = 8192;
+
 // @section ensure_scratch_inst | 按需初始化或扩容临时 WASM 实例
 function ensureScratch(minBytes) {
   if (!_ready || !_module) return null;
+  if (minBytes + 131072 > MAX_SCRATCH_PAGES * PAGE_SIZE) return null;
   if (!_scratch) {
     const initPages = Math.max(32, Math.ceil((minBytes + 131072) / PAGE_SIZE));
-    const mem = new WebAssembly.Memory({ initial: initPages, maximum: 8192 });
+    if (initPages > MAX_SCRATCH_PAGES) return null;
+    const mem = new WebAssembly.Memory({ initial: initPages, maximum: MAX_SCRATCH_PAGES });
     const inst = new WebAssembly.Instance(_module, { env: { memory: mem } });
     const base = ALIGN16(Math.max(131072, inst.exports.get_heap_base()));
     _scratch = {
@@ -264,7 +268,12 @@ function ensureScratch(minBytes) {
   const needed = _scratch.base + minBytes;
   if (needed > _scratch.mem.buffer.byteLength) {
     const addPages = Math.ceil((needed - _scratch.mem.buffer.byteLength) / PAGE_SIZE);
-    _scratch.mem.grow(addPages);
+    if ((_scratch.mem.buffer.byteLength / PAGE_SIZE) + addPages > MAX_SCRATCH_PAGES) return null;
+    try {
+      _scratch.mem.grow(addPages);
+    } catch {
+      return null;
+    }
     _scratch.v = makeViews(_scratch.mem);
   }
   return _scratch;
@@ -300,16 +309,33 @@ export function allocSurfaceBacking(surf, w, h) {
   const lightOff = off;     const light = new Float32Array(buf, off, n); off += 4 * n16;
   const ucoordOff = off;    const ucoord = new Float32Array(buf, off, n);
 
+  const _level32 = (w & 3) === 0 ? new Uint32Array(buf, levelOff, n >> 2) : null;
+  const _rimSrc32 = (w & 3) === 0 ? new Uint32Array(buf, rimSrcOff, n >> 2) : null;
+  const _light32 = new Uint32Array(buf, lightOff, n);
+
   const meta = {
     block,
     levelOff, tintOff, zoneOff, lightTintOff, edgeDistOff, rimSrcOff,
     dist16Off, flowXOff, flowYOff, lightOff, ucoordOff
   };
-  if (_poolRegistry) _poolRegistry.register(surf, block);
+  if (_poolRegistry) {
+    const targets = [
+      surf,
+      level, tint, zone, lightTint, edgeDist, _rimSrc,
+      _dist16, flowX, flowY, light, ucoord, _light32
+    ];
+    if (_level32) targets.push(_level32);
+    if (_rimSrc32) targets.push(_rimSrc32);
+    const holder = { block, refs: targets.length };
+    for (let i = 0; i < targets.length; i++) {
+      _poolRegistry.register(targets[i], holder);
+    }
+  }
   return {
     meta,
     level, tint, zone, lightTint, edgeDist, _rimSrc,
-    _dist16, flowX, flowY, light, ucoord
+    _dist16, flowX, flowY, light, ucoord,
+    _level32, _rimSrc32, _light32
   };
 }
 
@@ -386,10 +412,12 @@ export function wasmDisk(surf, cx, cy, r, ilv, fx, fy, hasFlow, zone) {
 // @section wasm_add_dark_rim | 加速形体外缘暗影收边绘制
 export function wasmAddDarkRim(surf, minNeighborLv) {
   if (!_ready) return false;
+  if (Number.isNaN(minNeighborLv) || minNeighborLv > 255) return true;
+  const minLv = Math.max(1, Math.ceil(minNeighborLv));
   const { w, h, level, tint, zone } = surf;
   const m = surf._wasm;
   if (m) {
-    _main.exp.wasm_add_dark_rim(m.levelOff, m.tintOff, m.zoneOff, m.rimSrcOff, w, h, minNeighborLv | 0);
+    _main.exp.wasm_add_dark_rim(m.levelOff, m.tintOff, m.zoneOff, m.rimSrcOff, w, h, minLv);
     return true;
   }
   const n = w * h;
@@ -403,7 +431,7 @@ export function wasmAddDarkRim(surf, minNeighborLv) {
   sc.v.u8.set(level, lvOff);
   sc.v.u8.set(tint, tnOff);
   sc.v.u8.set(zone, znOff);
-  sc.exp.wasm_add_dark_rim(lvOff, tnOff, znOff, rsOff, w, h, minNeighborLv | 0);
+  sc.exp.wasm_add_dark_rim(lvOff, tnOff, znOff, rsOff, w, h, minLv);
   level.set(sc.v.u8.subarray(lvOff, lvOff + n));
   tint.set(sc.v.u8.subarray(tnOff, tnOff + n));
   zone.set(sc.v.u8.subarray(znOff, znOff + n));
@@ -425,23 +453,23 @@ function unpackPoints(i32View, offsetBytes, count) {
 export function wasmComputeFields(surf, maxBand, needDist, mask) {
   if (!_ready) return false;
   const { w, h, level, edgeDist } = surf;
+  if (w > 65535 || h > 65535) return false;
   const n = w * h;
   const m = surf._wasm;
 
   if (m && n <= 65536 && (!needDist || maxBand <= 20)) {
+    const sumOff = _mStatsOff + 48;
     _main.exp.wasm_compute_fields(
       m.levelOff, m.edgeDistOff, m.dist16Off, 0,
       w, h, maxBand | 0, needDist ? 1 : 0, mask | 0,
       surf._wroteEdgeDist ? 1 : 0, surf._edY0, surf._edY1,
-      _mEdgeOff, _mHotOff, 65536, _mStatsOff
+      _mEdgeOff, _mHotOff, 65536, _mStatsOff, sumOff
     );
     const s = _main.v.i32;
     const base = _mStatsOff >> 2;
     const b = surf._bounds;
     b.minX = s[base]; b.maxX = s[base + 1]; b.minY = s[base + 2]; b.maxY = s[base + 3];
     const count = s[base + 4];
-    const sx = s[base + 5];
-    const sy = s[base + 6];
     const edgeCount = s[base + 7];
     const hotCount = s[base + 8];
     surf._wroteEdgeDist = s[base + 9] !== 0;
@@ -453,6 +481,10 @@ export function wasmComputeFields(surf, maxBand, needDist, mask) {
       surf.count = 0;
       return true;
     }
+    const f64 = _main.v.f64;
+    const sumBase = sumOff >> 3;
+    const sx = f64[sumBase];
+    const sy = f64[sumBase + 1];
     surf.edgePoints = edgeCount ? unpackPoints(s, _mEdgeOff, edgeCount) : [];
     surf.hotPoints = hotCount ? unpackPoints(s, _mHotOff, hotCount) : [];
     surf.count = count;
@@ -463,18 +495,25 @@ export function wasmComputeFields(surf, maxBand, needDist, mask) {
   /* Growable scratch instance for oversized canvases or maxBand > 20 */
   const n16 = ALIGN16(n);
   const needF32 = needDist && maxBand > 20;
-  const maxPts = Math.min(n, 262144);
-  const totalBytes = 2 * n16 + 2 * n16 + (needF32 ? 4 * n16 : 0) + 2 * maxPts * 4 + 128;
+  const wantEdge = (mask & 1) !== 0;
+  const wantHot = (mask & 2) !== 0;
+  const edBytes = needDist ? n16 : 0;
+  const d16Bytes = needDist && !needF32 ? 2 * n16 : 0;
+  const df32Bytes = needF32 ? 4 * n16 : 0;
+  const edgeBytes = wantEdge ? ALIGN16(n * 4) : 0;
+  const hotBytes = wantHot ? ALIGN16(n * 4) : 0;
+  const totalBytes = n16 + edBytes + d16Bytes + df32Bytes + edgeBytes + hotBytes + 128;
   const sc = ensureScratch(totalBytes);
   if (!sc) return false;
   let off = sc.base;
   const lvOff = off; off += n16;
-  const edOff = off; off += n16;
-  const d16Off = off; off += 2 * n16;
-  const df32Off = needF32 ? off : 0; if (needF32) off += 4 * n16;
-  const edgeOff = off; off += maxPts * 4;
-  const hotOff = off; off += maxPts * 4;
+  const edOff = edBytes ? off : 0; off += edBytes;
+  const d16Off = d16Bytes ? off : 0; off += d16Bytes;
+  const df32Off = df32Bytes ? off : 0; off += df32Bytes;
+  const edgeOff = edgeBytes ? off : 0; off += edgeBytes;
+  const hotOff = hotBytes ? off : 0; off += hotBytes;
   const stOff = off;
+  const sumOff = stOff + 48;
 
   sc.v.u8.set(level, lvOff);
   if (needDist) sc.v.u8.set(edgeDist, edOff);
@@ -482,7 +521,7 @@ export function wasmComputeFields(surf, maxBand, needDist, mask) {
     lvOff, edOff, d16Off, df32Off,
     w, h, maxBand | 0, needDist ? 1 : 0, mask | 0,
     surf._wroteEdgeDist ? 1 : 0, surf._edY0, surf._edY1,
-    edgeOff, hotOff, maxPts, stOff
+    edgeOff, hotOff, n, stOff, sumOff
   );
   if (needDist) edgeDist.set(sc.v.u8.subarray(edOff, edOff + n));
   const s = sc.v.i32;
@@ -490,8 +529,6 @@ export function wasmComputeFields(surf, maxBand, needDist, mask) {
   const b = surf._bounds;
   b.minX = s[base]; b.maxX = s[base + 1]; b.minY = s[base + 2]; b.maxY = s[base + 3];
   const count = s[base + 4];
-  const sx = s[base + 5];
-  const sy = s[base + 6];
   const edgeCount = s[base + 7];
   const hotCount = s[base + 8];
   surf._wroteEdgeDist = s[base + 9] !== 0;
@@ -503,6 +540,10 @@ export function wasmComputeFields(surf, maxBand, needDist, mask) {
     surf.count = 0;
     return true;
   }
+  const f64 = sc.v.f64;
+  const sumBase = sumOff >> 3;
+  const sx = f64[sumBase];
+  const sy = f64[sumBase + 1];
   surf.edgePoints = edgeCount ? unpackPoints(s, edgeOff, edgeCount) : [];
   surf.hotPoints = hotCount ? unpackPoints(s, hotOff, hotCount) : [];
   surf.count = count;
@@ -568,11 +609,7 @@ export function wasmComposeCore(surf, palettes, front, back, glow, blendOverMode
     if (yStart > yEnd) return false;
     const hasBack = st[sb + 2] !== 0;
 
-    if (!(palCount === 1 && _mLastPalLen === 1 && _mLastPal0 === palettes[0])) {
-      uploadPalettes(_main.v, _mPalFrontOff, _mPalBackOff, _mPalGlowOff, _mPalRawOff, palettes);
-      _mLastPalLen = palCount;
-      _mLastPal0 = palCount === 1 ? palettes[0] : null;
-    }
+    uploadPalettes(_main.v, _mPalFrontOff, _mPalBackOff, _mPalGlowOff, _mPalRawOff, palettes);
 
     const rowByteStart = (yStart * w) << 2;
     const rowByteEnd = ((yEnd + 1) * w) << 2;

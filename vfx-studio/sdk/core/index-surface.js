@@ -40,6 +40,9 @@ export class IndexSurface {
       this.ucoord = backing.ucoord;
       this._dist16 = backing._dist16;
       this._rimSrc = backing._rimSrc;
+      this._level32 = backing._level32;
+      this._rimSrc32 = backing._rimSrc32;
+      this._light32 = backing._light32;
     } else {
       this._wasm = null;
       this.level = new Uint8Array(n);
@@ -53,11 +56,11 @@ export class IndexSurface {
       this.ucoord = new Float32Array(n);
       this._dist16 = new Uint16Array(n);
       this._rimSrc = new Uint8Array(n);
+      this._level32 = (w & 3) === 0 ? new Uint32Array(this.level.buffer, this.level.byteOffset, n >> 2) : null;
+      this._rimSrc32 = (w & 3) === 0 ? new Uint32Array(this._rimSrc.buffer, this._rimSrc.byteOffset, n >> 2) : null;
+      this._light32 = new Uint32Array(this.light.buffer, this.light.byteOffset, n);
     }
     this._dist = null;
-    this._level32 = (w & 3) === 0 ? new Uint32Array(this.level.buffer, this.level.byteOffset, n >> 2) : null;
-    this._rimSrc32 = (w & 3) === 0 ? new Uint32Array(this._rimSrc.buffer, this._rimSrc.byteOffset, n >> 2) : null;
-    this._light32 = new Uint32Array(this.light.buffer, this.light.byteOffset, n);
     this._xs = [];
     this._wroteFlow = true;
     this._fMinY = 0;

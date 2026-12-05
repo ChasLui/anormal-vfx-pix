@@ -34,8 +34,9 @@ function compileWasmBinary() {
       SRC_PATH
     ];
     const res = spawnSync("zig", args, { encoding: "utf8" });
-    if (res.status !== 0) {
-      throw new Error(`zig cc failed (exit ${res.status}):\n${res.stderr || res.stdout || ""}`);
+    if (res.error || res.status !== 0) {
+      const detail = [res.error?.message, res.stderr, res.stdout].filter(Boolean).join("\n");
+      throw new Error(`zig cc failed (exit ${res.status}):\n${detail}`);
     }
     return fs.readFileSync(wasmPath);
   } finally {
@@ -122,9 +123,9 @@ export function getWasmNoisePng() {
 
 // @section ensure_wasm_capacity | 安全按需扩展线性内存并校验边界上限
 export function ensureWasmCapacity(state, needBytes) {
-  if (!state || !Number.isFinite(needBytes) || needBytes < 0) return false;
-  const totalNeed = state.heapBase + Math.ceil(needBytes);
-  if (totalNeed > 0x7FFF0000) return false;
+  if (!state || !Number.isSafeInteger(needBytes) || needBytes < 0 || needBytes > 0x7FFF0000) return false;
+  const totalNeed = state.heapBase + needBytes;
+  if (!Number.isSafeInteger(totalNeed) || totalNeed > 0x7FFF0000) return false;
   const curBytes = state.memory.buffer.byteLength;
   if (totalNeed > curBytes) {
     const growPages = Math.ceil((totalNeed - curBytes) / 65536);
@@ -142,7 +143,7 @@ export function ensureWasmCapacity(state, needBytes) {
 
 // @section align16 | 将字节偏移量向上按 16 字节对齐
 export function align16(n) {
-  return (n + 15) & ~15;
+  return Math.ceil(n / 16) * 16;
 }
 
 // @section wasm_bake_noise | 加速烘焙无缝四通道噪声纹理
@@ -181,7 +182,11 @@ export function wasmBakeSeamlessCurlFlowmapRgba(size, seed) {
 export function wasmCrc32Bytes(buf) {
   const st = getWasmNoisePng();
   if (!st || !buf) return -1;
-  const len = buf.length >>> 0;
+  const len = buf.length;
+  if (!Number.isSafeInteger(len) || len < 0 || len > 0x7FFF0000) return -1;
+  if (buf.buffer === st.buf) {
+    return st.exports.wasm_crc32(buf.byteOffset, len) >>> 0;
+  }
   if (!ensureWasmCapacity(st, len + 16)) return -1;
   const ptr = st.heapBase;
   st.u8.set(buf, ptr);

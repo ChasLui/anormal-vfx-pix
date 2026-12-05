@@ -263,11 +263,36 @@ function copyOutIfStaged(arr, ptr, s0, s1) {
   arr.set(_f32.subarray(fOff + s0, fOff + s1), s0);
 }
 
+// @section valid_range | 校验样本索引范围合法且在边界内
+function validRange(s0, s1, len) {
+  return Number.isInteger(s0) && Number.isInteger(s1) && s0 >= 0 && s0 <= s1 && s1 <= len;
+}
+
+// @section views_overlap | 检测两个类型化数组视图是否存在重叠
+function viewsOverlap(a, b) {
+  if (a === b) return true;
+  if (a.buffer !== b.buffer) return false;
+  return a.byteOffset < b.byteOffset + b.byteLength && b.byteOffset < a.byteOffset + a.byteLength;
+}
+
+// @section force_stage | 强制拷贝输入切片至非别名暂存槽位
+function forceStage(arr, stageSlot, s0, s1) {
+  const off = slotByteOff(stageSlot);
+  if (s0 < s1) _f32.set(arr.subarray(s0, s1), (off >>> 2) + s0);
+  if (stageSlot === 26 || stageSlot === 27) { _cachedLoopRef = null; _cachedLoopLen = 0; }
+  return off;
+}
+
 // @section wasm_early_space_dc_block | 融合早期反射空间直流阻断与峰值扫描
 export function wasmEarlySpaceAndDcBlock(srcL, srcR, dstL, dstR, s0, s1, wetGain, tL0, tL1, tL2, tR0, tR1, tR2, b0, b1, b2, a1, a2) {
-  if (!HAS_WASM_AUDIO || !_lutsBound || !ensureWasmArena(Math.max(srcL.length, dstL.length))) return -1;
-  const pSrcL = ptrOrStage(srcL, 24, s0, s1, true);
-  const pSrcR = ptrOrStage(srcR, 25, s0, s1, true);
+  const minLen = Math.min(srcL.length, srcR.length, dstL.length, dstR.length);
+  if (!HAS_WASM_AUDIO || !_lutsBound || !validRange(s0, s1, minLen)) return -1;
+  if (tL0 < 0 || tL1 < tL0 || tL2 < tL1 || tR0 < 0 || tR1 < tR0 || tR2 < tR1 || tR2 < tL2) return -1;
+  if (s0 === s1) return 0;
+  if (!ensureWasmArena(s1)) return -1;
+  const alias = viewsOverlap(srcL, dstL) || viewsOverlap(srcR, dstR) || viewsOverlap(srcL, dstR) || viewsOverlap(srcR, dstL);
+  const pSrcL = alias ? forceStage(srcL, 24, s0, s1) : ptrOrStage(srcL, 24, s0, s1, true);
+  const pSrcR = alias ? forceStage(srcR, 25, s0, s1) : ptrOrStage(srcR, 25, s0, s1, true);
   const pDstL = ptrOrStage(dstL, 28, s0, s1, false);
   const pDstR = ptrOrStage(dstR, 29, s0, s1, false);
   const peak = _exports.early_space_dc_block_f32(
@@ -285,8 +310,12 @@ export function wasmEarlySpaceAndMasterLimit(
   tL0, tL1, tL2, tR0, tR1, tR2, b0, b1, b2, a1, a2,
   ceil, envHop, envFrames, peaksBars
 ) {
-  if (!HAS_WASM_AUDIO || !_lutsBound || !ensureWasmArena(n)) return null;
-  if (peaksBars > 1024 || envFrames > _slotStride) return null;
+  const minLen = Math.min(srcL.length, srcR.length, dstL.length, dstR.length);
+  if (!HAS_WASM_AUDIO || !_lutsBound || !Number.isInteger(n) || n < 0 || n > minLen || !validRange(dry0, dryEnd, n)) return null;
+  if (tL0 < 0 || tL1 < tL0 || tL2 < tL1 || tR0 < 0 || tR1 < tR0 || tR2 < tR1 || tR2 < tL2) return null;
+  if (!Number.isInteger(envHop) || envHop <= 0 || !Number.isInteger(envFrames) || envFrames < 1) return null;
+  if (!Number.isInteger(peaksBars) || peaksBars < 0 || peaksBars > 1024) return null;
+  if (!ensureWasmArena(n) || envFrames > _slotStride) return null;
   const pSrcL = ptrOrStage(srcL, 24, dry0, dryEnd, true);
   const pSrcR = ptrOrStage(srcR, 25, dry0, dryEnd, true);
   const pMidL = slotByteOff(28);
@@ -319,7 +348,9 @@ export function wasmEarlySpaceAndMasterLimit(
 
 // @section wasm_master_limit_dc_scan | 执行母带直流阻断与安全峰值扫描
 export function wasmMasterLimitDcScan(L, R, n) {
-  if (!HAS_WASM_AUDIO || !_lutsBound || !ensureWasmArena(n)) return -1;
+  if (!HAS_WASM_AUDIO || !_lutsBound || !Number.isInteger(n) || n < 0 || n > L.length || n > R.length) return -1;
+  if (n === 0) return 0;
+  if (!ensureWasmArena(n)) return -1;
   const pL = ptrOrStage(L, 24, 0, n, true);
   const pR = ptrOrStage(R, 25, 0, n, true);
   const peak = _exports.master_limit_dc_scan_f32(pL, pR, n);
@@ -330,8 +361,10 @@ export function wasmMasterLimitDcScan(L, R, n) {
 
 // @section wasm_master_limit_pass2 | 向量化九次多项式软限幅与统计融合
 export function wasmMasterLimitPass2(L, R, n, peak, ceil, act0, act1, wantEnv, envHop, envArr, envFrames, wantPeaks, peaksBars, peaks) {
-  if (!HAS_WASM_AUDIO || !_lutsBound || !ensureWasmArena(n)) return null;
-  if (wantPeaks && peaksBars > 1024) return null;
+  if (!HAS_WASM_AUDIO || !_lutsBound || !Number.isInteger(n) || n < 0 || n > L.length || n > R.length || !validRange(act0, act1, n)) return null;
+  if (wantEnv && (!Number.isInteger(envHop) || envHop <= 0 || !Number.isInteger(envFrames) || envFrames < 1 || (envArr && envArr.length < envFrames))) return null;
+  if (wantPeaks && (!Number.isInteger(peaksBars) || peaksBars < 1 || peaksBars > 1024 || (peaks && peaks.length < peaksBars))) return null;
+  if (!ensureWasmArena(n)) return null;
   if (wantEnv && envFrames > _slotStride) return null;
   const pL = ptrOrStage(L, 24, act0, act1, true);
   const pR = ptrOrStage(R, 25, act0, act1, true);
@@ -357,7 +390,10 @@ export function wasmMasterLimitPass2(L, R, n, peak, ceil, act0, act1, wantEnv, e
 
 // @section wasm_mix_and_limit_dry_subboost | 单次融合干声低频混音与母带限幅
 export function wasmMixDrySubBoostAndLimit(dryL, dryR, busL, busR, outL, outR, n, wet0, wet1, comp, hasBus, aLp, bLp, ceil, peaksBars) {
-  if (!HAS_WASM_AUDIO || !_lutsBound || !ensureWasmArena(n) || peaksBars > 1024) return null;
+  if (!HAS_WASM_AUDIO || !_lutsBound || !Number.isInteger(n) || n < 0 || !validRange(wet0, wet1, n)) return null;
+  if (wet1 > dryL.length || wet1 > dryR.length || wet1 > outL.length || wet1 > outR.length) return null;
+  if (hasBus && (!busL || !busR || wet1 > busL.length || wet1 > busR.length)) return null;
+  if (!Number.isInteger(peaksBars) || peaksBars < 0 || peaksBars > 1024 || !ensureWasmArena(n)) return null;
   const pDryL = ptrOrStage(dryL, 24, wet0, wet1, true);
   const pDryR = ptrOrStage(dryR, 25, wet0, wet1, true);
   const pBusL = hasBus ? ptrOrStage(busL, 26, wet0, wet1, true) : 0;
@@ -387,7 +423,10 @@ export function wasmMixDrySubBoostAndLimit(dryL, dryR, busL, busR, outL, outR, n
 
 // @section wasm_mix_and_limit_sub_core_bus | 单次融合三路总线混音与母带限幅
 export function wasmMixSubCoreBusAndLimit(subL, subR, coreL, coreR, busL, busR, outL, outR, n, wet0, wet1, comp, hasBus, ceil, peaksBars) {
-  if (!HAS_WASM_AUDIO || !_lutsBound || !ensureWasmArena(n) || peaksBars > 1024) return null;
+  if (!HAS_WASM_AUDIO || !_lutsBound || !Number.isInteger(n) || n < 0 || !validRange(wet0, wet1, n)) return null;
+  if (wet1 > subL.length || wet1 > subR.length || wet1 > coreL.length || wet1 > coreR.length || wet1 > outL.length || wet1 > outR.length) return null;
+  if (hasBus && (!busL || !busR || wet1 > busL.length || wet1 > busR.length)) return null;
+  if (!Number.isInteger(peaksBars) || peaksBars < 0 || peaksBars > 1024 || !ensureWasmArena(n)) return null;
   const pSubL = ptrOrStage(subL, 24, wet0, wet1, true);
   const pSubR = ptrOrStage(subR, 25, wet0, wet1, true);
   let pCoreL, pCoreR;
@@ -427,8 +466,10 @@ export function wasmMixSubCoreBusAndLimit(subL, subR, coreL, coreR, busL, busR, 
 
 // @section wasm_crossover_split | 立体声双极点相位一致分频处理器
 export function wasmCrossoverSplit(L, R, lowL, lowR, highL, highR, s0, s1, a, b) {
-  const n = Math.min(L.length, R.length);
-  if (!HAS_WASM_AUDIO || !_lutsBound || !ensureWasmArena(n)) return false;
+  const n = Math.min(L.length, R.length, lowL.length, lowR.length, highL.length, highR.length);
+  if (!HAS_WASM_AUDIO || !_lutsBound || !validRange(s0, s1, n)) return false;
+  if (s0 === s1) return true;
+  if (!ensureWasmArena(s1)) return false;
   const pL = ptrOrStage(L, 24, s0, s1, true);
   const pR = ptrOrStage(R, 25, s0, s1, true);
   const pLowL = ptrOrStage(lowL, 26, s0, s1, false);
@@ -445,8 +486,10 @@ export function wasmCrossoverSplit(L, R, lowL, lowR, highL, highR, s0, s1, a, b)
 
 // @section wasm_biquad_stereo | 调用 WASM 立体声双二阶滤波器
 export function wasmBiquadStereo(L, R, dstL, dstR, s0, s1, b0, b1, b2, a1, a2) {
-  const n = Math.min(L.length, R.length);
-  if (!HAS_WASM_AUDIO || !_lutsBound || !ensureWasmArena(n)) return false;
+  const n = Math.min(L.length, R.length, dstL.length, dstR.length);
+  if (!HAS_WASM_AUDIO || !_lutsBound || !validRange(s0, s1, n)) return false;
+  if (s0 === s1) return true;
+  if (!ensureWasmArena(s1)) return false;
   const inPlace = dstL === L && dstR === R;
   const pL = ptrOrStage(L, 24, s0, s1, true);
   const pR = ptrOrStage(R, 25, s0, s1, true);
@@ -460,7 +503,9 @@ export function wasmBiquadStereo(L, R, dstL, dstR, s0, s1, b0, b1, b2, a1, a2) {
 
 // @section wasm_biquad_mono | 调用 WASM 单声道双二阶滤波器
 export function wasmBiquadMono(input, out, n, b0, b1, b2, a1, a2) {
-  if (!HAS_WASM_AUDIO || !_lutsBound || !ensureWasmArena(n)) return false;
+  if (!HAS_WASM_AUDIO || !_lutsBound || !Number.isInteger(n) || n < 0 || n > input.length || n > out.length) return false;
+  if (n === 0) return true;
+  if (!ensureWasmArena(n)) return false;
   const inPlace = out === input;
   const pIn = ptrOrStage(input, 24, 0, n, true);
   const pOut = inPlace ? pIn : ptrOrStage(out, 28, 0, n, false);
@@ -471,7 +516,10 @@ export function wasmBiquadMono(input, out, n, b0, b1, b2, a1, a2) {
 
 // @section wasm_comb_stereo | 调用 WASM 立体声梳状谐振器
 export function wasmCombStereo(L, R, dstL, dstR, n, dL, dR, fb, wMix) {
-  if (!HAS_WASM_AUDIO || !_lutsBound || dL > 2048 || dR > 2048 || !ensureWasmArena(n)) return false;
+  if (!HAS_WASM_AUDIO || !_lutsBound || !Number.isInteger(n) || n < 0 || n > L.length || n > R.length || n > dstL.length || n > dstR.length) return false;
+  if (!Number.isInteger(dL) || dL < 1 || dL > 2048 || !Number.isInteger(dR) || dR < 1 || dR > 2048) return false;
+  if (n === 0) return true;
+  if (!ensureWasmArena(n)) return false;
   const inPlace = dstL === L && dstR === R;
   const pL = ptrOrStage(L, 24, 0, n, true);
   const pR = ptrOrStage(R, 25, 0, n, true);
@@ -485,10 +533,15 @@ export function wasmCombStereo(L, R, dstL, dstR, n, dL, dR, fb, wMix) {
 
 // @section wasm_mix_stamp | 向量化立体声贴片混音与变调重采样
 export function wasmMixStamp(dstL, dstR, srcL, srcR, dstLen, fullSrcLen, start, sStart, sEnd, gL, gR, pitch) {
-  if (!HAS_WASM_AUDIO || !_lutsBound || !ensureWasmArena(Math.max(dstLen, fullSrcLen))) return false;
+  if (!HAS_WASM_AUDIO || !_lutsBound || !(pitch > 0) || !Number.isFinite(pitch) || !Number.isFinite(start)) return false;
+  if (!Number.isInteger(dstLen) || dstLen < 0 || dstLen > dstL.length || dstLen > dstR.length) return false;
+  if (!Number.isInteger(fullSrcLen) || fullSrcLen < 0 || fullSrcLen > srcL.length || fullSrcLen > srcR.length) return false;
+  if (!validRange(sStart, sEnd, fullSrcLen)) return false;
+  if (sStart === sEnd || dstLen === 0 || fullSrcLen === 0) return true;
+  if (!ensureWasmArena(Math.max(dstLen, fullSrcLen))) return false;
   const sameBuf = dstL === srcL || dstR === srcR;
   if (sameBuf) return false;
-  const d0 = Math.max(0, start + (pitch === 1 ? sStart : Math.floor(sStart / pitch) - 2));
+  const d0 = Math.max(0, start + (pitch === 1 ? sStart : Math.floor((sStart > 0 ? sStart - 1 : 0) / pitch)));
   const d1 = Math.min(dstLen, start + (pitch === 1 ? sEnd : Math.ceil(sEnd / pitch) + 2));
   if (d0 >= d1) return true;
   const pDstL = ptrOrStage(dstL, 24, d0, d1, true);
@@ -508,12 +561,15 @@ export function wasmSynthLayerDry(
   fps, invMaxAdv, t0Pts, rngA,
   fLo, fSpan, f2Lo, f2Span, invQ1, invQ2, matGain141, mixType, flags
 ) {
-  if (!HAS_WASM_AUDIO || !_lutsBound || nPts > PTS_MAX || !ensureWasmArena(bL.length)) return null;
+  const minLen = Math.min(bL.length, bR.length);
+  if (!HAS_WASM_AUDIO || !_lutsBound || !validRange(s0, s1, minLen) || !Number.isInteger(nPts) || nPts <= 0 || nPts > PTS_MAX) return null;
+  if (ptsT.length < nPts || ptsAdv.length < nPts || ptsPan.length < nPts || ptsErode.length < nPts) return null;
+  if (!ensureWasmArena(s1)) return null;
   const dOff = _ptsOff >>> 3;
-  _f64.set(ptsT, dOff);
-  _f64.set(ptsAdv, dOff + PTS_MAX);
-  _f64.set(ptsPan, dOff + PTS_MAX * 2);
-  _f64.set(ptsErode, dOff + PTS_MAX * 3);
+  _f64.set(ptsT.subarray(0, nPts), dOff);
+  _f64.set(ptsAdv.subarray(0, nPts), dOff + PTS_MAX);
+  _f64.set(ptsPan.subarray(0, nPts), dOff + PTS_MAX * 2);
+  _f64.set(ptsErode.subarray(0, nPts), dOff + PTS_MAX * 3);
   const pL = ptrOrStage(bL, 24, s0, s1, true);
   const pR = ptrOrStage(bR, 25, s0, s1, true);
   _exports.synth_layer_dry_f32(
@@ -530,7 +586,10 @@ export function wasmSynthLayerDry(
 
 // @section wasm_duck_region | 调用 WASM 撞击前真空闪避包络
 export function wasmDuckRegion(L, R, s0, s1, depth) {
-  if (!HAS_WASM_AUDIO || !_lutsBound || !ensureWasmArena(Math.min(L.length, R.length))) return false;
+  const minLen = Math.min(L.length, R.length);
+  if (!HAS_WASM_AUDIO || !_lutsBound || !validRange(s0, s1, minLen)) return false;
+  if (s0 === s1) return true;
+  if (!ensureWasmArena(s1)) return false;
   const pL = ptrOrStage(L, 24, s0, s1, true);
   const pR = ptrOrStage(R, 25, s0, s1, true);
   _exports.duck_region_f32(pL, pR, s0, s1, depth);
@@ -541,9 +600,11 @@ export function wasmDuckRegion(L, R, s0, s1, depth) {
 
 // @section wasm_add_chest_kick | 调用 WASM 重击胸腔低频瞬态合成
 export function wasmAddChestKick(L, R, nBuf, s0, len, fStart, fEnd, gain, drive, pan, sr) {
-  if (!HAS_WASM_AUDIO || !_lutsBound || !ensureWasmArena(nBuf)) return false;
+  if (!HAS_WASM_AUDIO || !_lutsBound || !Number.isInteger(nBuf) || nBuf < 0 || nBuf > L.length || nBuf > R.length) return false;
+  if (!Number.isInteger(s0) || !Number.isInteger(len) || len <= 0 || !Number.isFinite(sr) || sr <= 0) return false;
   const r0 = Math.max(0, s0), r1 = Math.min(nBuf, s0 + len);
   if (r0 >= r1) return true;
+  if (!ensureWasmArena(nBuf)) return false;
   const pL = ptrOrStage(L, 24, r0, r1, true);
   const pR = ptrOrStage(R, 25, r0, r1, true);
   _exports.add_chest_kick_f32(pL, pR, nBuf, s0, len, fStart, fEnd, gain, drive, pan, sr);
@@ -554,9 +615,11 @@ export function wasmAddChestKick(L, R, nBuf, s0, len, fStart, fEnd, gain, drive,
 
 // @section wasm_add_sub_cannon | 调用 WASM 超低音冲击炮合成
 export function wasmAddSubCannon(L, R, nBuf, s0, len, fStart, fEnd, gain, sr) {
-  if (!HAS_WASM_AUDIO || !_lutsBound || !ensureWasmArena(nBuf)) return false;
+  if (!HAS_WASM_AUDIO || !_lutsBound || !Number.isInteger(nBuf) || nBuf < 0 || nBuf > L.length || nBuf > R.length) return false;
+  if (!Number.isInteger(s0) || !Number.isInteger(len) || len <= 0 || !Number.isFinite(sr) || sr <= 0) return false;
   const r0 = Math.max(0, s0), r1 = Math.min(nBuf, s0 + len);
   if (r0 >= r1) return true;
+  if (!ensureWasmArena(nBuf)) return false;
   const pL = ptrOrStage(L, 24, r0, r1, true);
   const pR = ptrOrStage(R, 25, r0, r1, true);
   _exports.add_sub_cannon_f32(pL, pR, nBuf, s0, len, fStart, fEnd, gain, sr);
@@ -567,9 +630,11 @@ export function wasmAddSubCannon(L, R, nBuf, s0, len, fStart, fEnd, gain, sr) {
 
 // @section wasm_add_transient_crack | 调用 WASM 高频裂空瞬态合成
 export function wasmAddTransientCrack(L, R, nBuf, s0, len, gain, seed, pan, sr) {
-  if (!HAS_WASM_AUDIO || !_lutsBound || !ensureWasmArena(nBuf)) return false;
+  if (!HAS_WASM_AUDIO || !_lutsBound || !Number.isInteger(nBuf) || nBuf < 0 || nBuf > L.length || nBuf > R.length) return false;
+  if (!Number.isInteger(s0) || !Number.isInteger(len) || len <= 0 || !Number.isFinite(sr) || sr <= 0) return false;
   const r0 = Math.max(0, s0), r1 = Math.min(nBuf, s0 + len);
   if (r0 >= r1) return true;
+  if (!ensureWasmArena(nBuf)) return false;
   const pL = ptrOrStage(L, 24, r0, r1, true);
   const pR = ptrOrStage(R, 25, r0, r1, true);
   _exports.add_transient_crack_f32(pL, pR, nBuf, s0, len, gain, seed >>> 0, pan, sr);
@@ -580,9 +645,11 @@ export function wasmAddTransientCrack(L, R, nBuf, s0, len, gain, seed, pan, sr) 
 
 // @section wasm_add_swept_whoosh | 调用 WASM 扫频带通破风声合成
 export function wasmAddSweptWhoosh(L, R, nBuf, s0, len, safeF0, safeF1, Q, gain, pan0, pan1, seed, sr) {
-  if (!HAS_WASM_AUDIO || !_lutsBound || !ensureWasmArena(nBuf)) return false;
+  if (!HAS_WASM_AUDIO || !_lutsBound || !Number.isInteger(nBuf) || nBuf < 0 || nBuf > L.length || nBuf > R.length) return false;
+  if (!Number.isInteger(s0) || !Number.isInteger(len) || len <= 0 || !Number.isFinite(sr) || sr <= 0 || !(safeF0 > 0) || !(safeF1 > 0)) return false;
   const r0 = Math.max(0, s0), r1 = Math.min(nBuf, s0 + len);
   if (r0 >= r1) return true;
+  if (!ensureWasmArena(nBuf)) return false;
   const pL = ptrOrStage(L, 24, r0, r1, true);
   const pR = ptrOrStage(R, 25, r0, r1, true);
   _exports.add_swept_whoosh_f32(pL, pR, nBuf, s0, len, safeF0, safeF1, Q, gain, pan0, pan1, seed >>> 0, sr);
@@ -593,9 +660,11 @@ export function wasmAddSweptWhoosh(L, R, nBuf, s0, len, safeF0, safeF1, Q, gain,
 
 // @section wasm_add_modal_ring | 多模态金属与晶体阻尼共振合成器
 export function wasmAddModalRing(L, R, nBuf, s0, len, hz, ratios, gain, pan, decayBase, sr) {
-  if (!HAS_WASM_AUDIO || !_lutsBound || ratios.length > 8 || !ensureWasmArena(nBuf)) return false;
+  if (!HAS_WASM_AUDIO || !_lutsBound || !ratios || ratios.length > 8 || !Number.isInteger(nBuf) || nBuf < 0 || nBuf > L.length || nBuf > R.length) return false;
+  if (!Number.isInteger(s0) || !Number.isInteger(len) || len <= 0 || !Number.isFinite(sr) || sr <= 0) return false;
   const r0 = Math.max(0, s0), r1 = Math.min(nBuf, s0 + len);
-  if (r0 >= r1) return true;
+  if (r0 >= r1 || ratios.length === 0) return true;
+  if (!ensureWasmArena(nBuf)) return false;
   const dOff = _stateOff >>> 3;
   for (let k = 0; k < ratios.length; k++) _f64[dOff + k] = ratios[k];
   const pL = ptrOrStage(L, 24, r0, r1, true);
@@ -608,8 +677,10 @@ export function wasmAddModalRing(L, R, nBuf, s0, len, hz, ratios, gain, pan, dec
 
 // @section wasm_color_fire | 火元素垂直向量双二阶过载染色器
 export function wasmColorFire(L, R, dstL, dstR, s0, s1, b0, b1, b2, a1, a2, drive, bias, biasTanh, dryKeep, wetScale) {
-  const n = Math.min(L.length, R.length);
-  if (!HAS_WASM_AUDIO || !_lutsBound || !ensureWasmArena(n)) return false;
+  const n = Math.min(L.length, R.length, dstL.length, dstR.length);
+  if (!HAS_WASM_AUDIO || !_lutsBound || !validRange(s0, s1, n)) return false;
+  if (s0 === s1) return true;
+  if (!ensureWasmArena(s1)) return false;
   const inPlace = dstL === L && dstR === R;
   const pL = ptrOrStage(L, 24, s0, s1, true);
   const pR = ptrOrStage(R, 25, s0, s1, true);
@@ -623,8 +694,12 @@ export function wasmColorFire(L, R, dstL, dstR, s0, s1, b0, b1, b2, a1, a2, driv
 
 // @section wasm_color_ice | 冰元素双梳高架垂直向量染色器
 export function wasmColorIce(L, R, dstL, dstR, s0, s1, fb1, w1, dry1, d1L, d1R, fb2, w2, dry2, d2L, d2R, b0, b1, b2, a1, a2, outBlend) {
-  const n = Math.min(L.length, R.length);
-  if (!HAS_WASM_AUDIO || !_lutsBound || d1L > 2048 || d1R > 2048 || d2L > 2048 || d2R > 2048 || !ensureWasmArena(n)) return false;
+  const n = Math.min(L.length, R.length, dstL.length, dstR.length);
+  if (!HAS_WASM_AUDIO || !_lutsBound || !validRange(s0, s1, n)) return false;
+  if (!Number.isInteger(d1L) || d1L < 1 || d1L > 2048 || !Number.isInteger(d1R) || d1R < 1 || d1R > 2048) return false;
+  if (!Number.isInteger(d2L) || d2L < 1 || d2L > 2048 || !Number.isInteger(d2R) || d2R < 1 || d2R > 2048) return false;
+  if (s0 === s1) return true;
+  if (!ensureWasmArena(s1)) return false;
   const inPlace = dstL === L && dstR === R;
   const pL = ptrOrStage(L, 24, s0, s1, true);
   const pR = ptrOrStage(R, 25, s0, s1, true);
@@ -638,8 +713,10 @@ export function wasmColorIce(L, R, dstL, dstR, s0, s1, fb1, w1, dry1, d1L, d1R, 
 
 // @section wasm_color_thunder | 雷元素垂直向量斩波过载染色器
 export function wasmColorThunder(L, R, dstL, dstR, s0, s1, b0, b1, b2, a1, a2, drv, mix, oneMinusMix, amDepth, sr) {
-  const n = Math.min(L.length, R.length);
-  if (!HAS_WASM_AUDIO || !_lutsBound || !ensureWasmArena(n)) return false;
+  const n = Math.min(L.length, R.length, dstL.length, dstR.length);
+  if (!HAS_WASM_AUDIO || !_lutsBound || !validRange(s0, s1, n) || !Number.isFinite(sr) || sr <= 0) return false;
+  if (s0 === s1) return true;
+  if (!ensureWasmArena(s1)) return false;
   const inPlace = dstL === L && dstR === R;
   const pL = ptrOrStage(L, 24, s0, s1, true);
   const pR = ptrOrStage(R, 25, s0, s1, true);
@@ -653,8 +730,10 @@ export function wasmColorThunder(L, R, dstL, dstR, s0, s1, b0, b1, b2, a1, a2, d
 
 // @section wasm_color_venom | 毒元素带通移相融合染色处理器
 export function wasmColorVenom(L, R, dstL, dstR, s0, s1, dryKeep, wetBp, sr) {
-  const n = Math.min(L.length, R.length);
-  if (!HAS_WASM_AUDIO || !_lutsBound || !ensureWasmArena(n)) return false;
+  const n = Math.min(L.length, R.length, dstL.length, dstR.length);
+  if (!HAS_WASM_AUDIO || !_lutsBound || !validRange(s0, s1, n) || !Number.isFinite(sr) || sr <= 0) return false;
+  if (s0 === s1) return true;
+  if (!ensureWasmArena(s1)) return false;
   const inPlace = dstL === L && dstR === R;
   const pL = ptrOrStage(L, 24, s0, s1, true);
   const pR = ptrOrStage(R, 25, s0, s1, true);
@@ -668,8 +747,10 @@ export function wasmColorVenom(L, R, dstL, dstR, s0, s1, dryKeep, wetBp, sr) {
 
 // @section wasm_color_void | 虚空元素环调降调垂直向量染色器
 export function wasmColorVoid(srcL, srcR, dstL, dstR, s0, s1, b0, b1, b2, a1, a2, dryBase, rmScale, downScale, outBlend, sr) {
-  const n = Math.min(srcL.length, srcR.length);
-  if (!HAS_WASM_AUDIO || !_lutsBound || !ensureWasmArena(n)) return false;
+  const n = Math.min(srcL.length, srcR.length, dstL.length, dstR.length);
+  if (!HAS_WASM_AUDIO || !_lutsBound || !validRange(s0, s1, n) || !Number.isFinite(sr) || sr <= 0) return false;
+  if (s0 === s1) return true;
+  if (!ensureWasmArena(s1)) return false;
   const pSrcL = ptrOrStage(srcL, 24, s0, s1, true);
   const pSrcR = ptrOrStage(srcR, 25, s0, s1, true);
   const pDstL = ptrOrStage(dstL, 28, s0, s1, false);
@@ -682,7 +763,10 @@ export function wasmColorVoid(srcL, srcR, dstL, dstR, s0, s1, b0, b1, b2, a1, a2
 
 // @section wasm_color_holy | 圣光元素泛音梳状垂直向量染色器
 export function wasmColorHoly(srcL, srcR, dstL, dstR, n, fb, wMix, dry, dL, dR, b0, b1, b2, a1, a2, g5, g8, outBlend) {
-  if (!HAS_WASM_AUDIO || !_lutsBound || dL > 2048 || dR > 2048 || !ensureWasmArena(n)) return false;
+  if (!HAS_WASM_AUDIO || !_lutsBound || !Number.isInteger(n) || n < 0 || n > srcL.length || n > srcR.length || n > dstL.length || n > dstR.length) return false;
+  if (!Number.isInteger(dL) || dL < 1 || dL > 2048 || !Number.isInteger(dR) || dR < 1 || dR > 2048) return false;
+  if (n === 0) return true;
+  if (!ensureWasmArena(n)) return false;
   const pSrcL = ptrOrStage(srcL, 24, 0, n, true);
   const pSrcR = ptrOrStage(srcR, 25, 0, n, true);
   const pDstL = ptrOrStage(dstL, 28, 0, n, false);
@@ -695,20 +779,25 @@ export function wasmColorHoly(srcL, srcR, dstL, dstR, n, fb, wMix, dry, dL, dR, 
 
 // @section wasm_add_env_bed | 包络跟随元素循环底噪向量化混音
 export function wasmAddEnvelopeFollowedBed(dstL, dstR, n, loopL, loopR, loopLen, envData, envLen, hop, gain, initLi) {
-  if (!HAS_WASM_AUDIO || !_lutsBound || !ensureWasmArena(Math.max(n, loopLen, envLen))) return false;
+  if (!HAS_WASM_AUDIO || !_lutsBound || !Number.isInteger(n) || n < 0 || n > dstL.length || n > dstR.length) return false;
+  if (!Number.isInteger(loopLen) || loopLen <= 0 || loopLen > loopL.length || loopLen > loopR.length) return false;
+  if (!Number.isInteger(envLen) || envLen < 0 || (envLen > 0 && (!envData || envLen > envData.length))) return false;
+  if (!Number.isInteger(hop) || hop <= 0) return false;
+  if (n === 0 || envLen === 0) return true;
+  if (!ensureWasmArena(Math.max(n, loopLen, envLen))) return false;
   const pDstL = ptrOrStage(dstL, 24, 0, n, true);
   const pDstR = ptrOrStage(dstR, 25, 0, n, true);
   const pLoopL = slotByteOff(26);
   const pLoopR = slotByteOff(27);
   if (_cachedLoopRef !== loopL || _cachedLoopLen !== loopLen) {
-    _f32.set(loopL, pLoopL >>> 2);
-    _f32.set(loopR, pLoopR >>> 2);
+    _f32.set(loopL.subarray(0, loopLen), pLoopL >>> 2);
+    _f32.set(loopR.subarray(0, loopLen), pLoopR >>> 2);
     _cachedLoopRef = loopL;
     _cachedLoopLen = loopLen;
   }
   const pEnv = slotByteOff(28);
-  _f32.set(envData, pEnv >>> 2);
-  _exports.add_env_bed_f32(pDstL, pDstR, n, pLoopL, pLoopR, loopLen, pEnv, envLen, hop, gain, initLi);
+  _f32.set(envData.subarray(0, envLen), pEnv >>> 2);
+  _exports.add_env_bed_f32(pDstL, pDstR, n, pLoopL, pLoopR, loopLen, pEnv, envLen, hop, gain, initLi | 0);
   copyOutIfStaged(dstL, pDstL, 0, n);
   copyOutIfStaged(dstR, pDstR, 0, n);
   return true;
@@ -716,12 +805,15 @@ export function wasmAddEnvelopeFollowedBed(dstL, dstR, n, loopL, loopR, loopLen,
 
 // @section wasm_trait_edge_crackle | 轮廓爬电高频微弧特性合成处理器
 export function wasmTraitEdgeCrackle(outL, outR, n, envData, envLen, hop, sparkCount, sparkLen, seed, sr) {
-  if (!HAS_WASM_AUDIO || !_lutsBound || !ensureWasmArena(Math.max(n, envLen))) return null;
+  if (!HAS_WASM_AUDIO || !_lutsBound || !Number.isInteger(n) || n < 0 || n > outL.length || n > outR.length) return null;
+  if (!Number.isInteger(envLen) || envLen < 0 || (envLen > 0 && (!envData || envLen > envData.length))) return null;
+  if (!Number.isInteger(sparkCount) || sparkCount < 0 || !Number.isInteger(sparkLen) || sparkLen < 0 || !Number.isFinite(sr) || sr <= 0) return null;
+  if (!ensureWasmArena(Math.max(n, envLen))) return null;
   const pOutL = ptrOrStage(outL, 24, 0, n, true);
   const pOutR = ptrOrStage(outR, 25, 0, n, true);
   const pEnv = slotByteOff(28);
-  if (envLen > 0) _f32.set(envData, pEnv >>> 2);
-  _exports.trait_edge_crackle_f32(pOutL, pOutR, n, pEnv, envLen, hop, sparkCount, sparkLen, seed >>> 0, sr);
+  if (envLen > 0) _f32.set(envData.subarray(0, envLen), pEnv >>> 2);
+  _exports.trait_edge_crackle_f32(pOutL, pOutR, n, pEnv, envLen, hop | 0, sparkCount, sparkLen, seed >>> 0, sr);
   const st = _statsOff >>> 3;
   const a0 = _f64[st] | 0, a1 = _f64[st + 1] | 0;
   if (a0 < a1) {
@@ -733,7 +825,10 @@ export function wasmTraitEdgeCrackle(outL, outR, n, envData, envLen, hop, sparkC
 
 // @section wasm_trait_cross_flare | 三重阻尼复振荡器金属星芒清鸣
 export function wasmTraitCrossFlare(outL, outR, n, s0, iEnd, base, gL, gR, dStep, sr) {
-  if (!HAS_WASM_AUDIO || !_lutsBound || !ensureWasmArena(n)) return false;
+  if (!HAS_WASM_AUDIO || !_lutsBound || !Number.isInteger(n) || n < 0 || n > outL.length || n > outR.length) return false;
+  if (!Number.isInteger(s0) || !Number.isInteger(iEnd) || s0 < 0 || iEnd < 0 || s0 + iEnd > n || !Number.isFinite(sr) || sr <= 0) return false;
+  if (iEnd === 0) return true;
+  if (!ensureWasmArena(n)) return false;
   const pOutL = ptrOrStage(outL, 24, s0, s0 + iEnd, true);
   const pOutR = ptrOrStage(outR, 25, s0, s0 + iEnd, true);
   _exports.trait_cross_flare_f32(pOutL, pOutR, s0, iEnd, base, gL, gR, dStep, sr);
@@ -744,7 +839,10 @@ export function wasmTraitCrossFlare(outL, outR, n, s0, iEnd, base, gL, gR, dStep
 
 // @section wasm_trait_fbm_erosion | 向量化分块分形噪波门控啃蚀处理
 export function wasmTraitFbmErosion(coreL, coreR, a0, a1, thresh, invThresh, rateOverSr, seedOff) {
-  if (!HAS_WASM_AUDIO || !_lutsBound || !ensureWasmArena(coreL.length)) return false;
+  const n = Math.min(coreL.length, coreR.length);
+  if (!HAS_WASM_AUDIO || !_lutsBound || !validRange(a0, a1, n)) return false;
+  if (a0 === a1) return true;
+  if (!ensureWasmArena(a1)) return false;
   const pL = ptrOrStage(coreL, 24, a0, a1, true);
   const pR = ptrOrStage(coreR, 25, a0, a1, true);
   _exports.trait_fbm_erosion_f32(pL, pR, a0, a1, thresh, invThresh, rateOverSr, seedOff);
@@ -755,8 +853,10 @@ export function wasmTraitFbmErosion(coreL, coreR, a0, a1, thresh, invThresh, rat
 
 // @section wasm_trait_light_bend | 立体声相位弯折镶边特性处理器
 export function wasmTraitLightBend(midL, midR, outL, outR, a0, a1, midDelay, halfSpan, wStep) {
-  const n = Math.min(midL.length, midR.length);
-  if (!HAS_WASM_AUDIO || !_lutsBound || !ensureWasmArena(n)) return false;
+  const n = Math.min(midL.length, midR.length, outL.length, outR.length);
+  if (!HAS_WASM_AUDIO || !_lutsBound || !validRange(a0, a1, n)) return false;
+  if (a0 === a1) return true;
+  if (!ensureWasmArena(a1)) return false;
   const pMidL = ptrOrStage(midL, 24, 0, a1, true);
   const pMidR = ptrOrStage(midR, 25, 0, a1, true);
   const pOutL = ptrOrStage(outL, 28, a0, a1, false);
@@ -769,7 +869,11 @@ export function wasmTraitLightBend(midL, midR, outL, outR, a0, a1, midDelay, hal
 
 // @section wasm_trait_power_outline | 霸气次八度谐波过载厚壁合成器
 export function wasmTraitPowerOutline(midL, midR, outL, outR, n, envData, envLen, hop, drive, subGain, pulse35) {
-  if (!HAS_WASM_AUDIO || !_lutsBound || !ensureWasmArena(Math.max(n, envLen))) return false;
+  if (!HAS_WASM_AUDIO || !_lutsBound || !Number.isInteger(n) || n < 0 || n > midL.length || n > midR.length || n > outL.length || n > outR.length) return false;
+  if (!Number.isInteger(envLen) || envLen < 0) return false;
+  if (envLen > 0 && (!Number.isInteger(hop) || hop <= 0 || !envData || envLen > envData.length)) return false;
+  if (n === 0) return true;
+  if (!ensureWasmArena(Math.max(n, envLen))) return false;
   const pMidL = ptrOrStage(midL, 24, 0, n, true);
   const pMidR = ptrOrStage(midR, 25, 0, n, true);
   const pOutL = ptrOrStage(outL, 28, 0, n, false);
@@ -777,9 +881,9 @@ export function wasmTraitPowerOutline(midL, midR, outL, outR, n, envData, envLen
   const pEnv = slotByteOff(26);
   if (envLen > 0) {
     _cachedLoopRef = null; _cachedLoopLen = 0;
-    _f32.set(envData, pEnv >>> 2);
+    _f32.set(envData.subarray(0, envLen), pEnv >>> 2);
   }
-  _exports.trait_power_outline_f32(pMidL, pMidR, pOutL, pOutR, n, pEnv, envLen, hop, drive, subGain, pulse35);
+  _exports.trait_power_outline_f32(pMidL, pMidR, pOutL, pOutR, n, pEnv, envLen, hop | 0, drive, subGain, pulse35);
   copyOutIfStaged(outL, pOutL, 0, n);
   copyOutIfStaged(outR, pOutR, 0, n);
   return true;
@@ -787,12 +891,14 @@ export function wasmTraitPowerOutline(midL, midR, outL, outR, n, envData, envLen
 
 // @section wasm_trait_chromatic_split | 左右声道哈斯延迟与微失谐色散
 export function wasmTraitChromaticSplit(coreL, coreR, outL, outR, n, delaySamps, upRate, dnRate, mix) {
-  if (!HAS_WASM_AUDIO || !_lutsBound || !ensureWasmArena(n)) return false;
+  if (!HAS_WASM_AUDIO || !_lutsBound || !Number.isInteger(n) || n < 2 || n > coreL.length || n > coreR.length || n > outL.length || n > outR.length) return false;
+  if (!Number.isFinite(upRate) || upRate < 0 || !Number.isFinite(dnRate) || dnRate < 0) return false;
+  if (!ensureWasmArena(n)) return false;
   const pCoreL = ptrOrStage(coreL, 24, 0, n, true);
   const pCoreR = ptrOrStage(coreR, 25, 0, n, true);
   const pOutL = ptrOrStage(outL, 28, 0, n, false);
   const pOutR = ptrOrStage(outR, 29, 0, n, false);
-  _exports.trait_chromatic_split_f32(pCoreL, pCoreR, pOutL, pOutR, n, delaySamps, upRate, dnRate, mix);
+  _exports.trait_chromatic_split_f32(pCoreL, pCoreR, pOutL, pOutR, n, delaySamps | 0, upRate, dnRate, mix);
   copyOutIfStaged(outL, pOutL, 0, n);
   copyOutIfStaged(outR, pOutR, 0, n);
   return true;
@@ -800,7 +906,10 @@ export function wasmTraitChromaticSplit(coreL, coreR, outL, outR, n, delaySamps,
 
 // @section wasm_vec_add_scaled_stereo | 向量化立体声总线缩放累加混音
 export function wasmVecAddScaledStereo(dstL, dstR, srcL, srcR, s0, s1, g) {
-  if (!HAS_WASM_AUDIO || !ensureWasmArena(Math.max(dstL.length, srcL.length))) return false;
+  const n = Math.min(dstL.length, dstR.length, srcL.length, srcR.length);
+  if (!HAS_WASM_AUDIO || !validRange(s0, s1, n)) return false;
+  if (s0 === s1) return true;
+  if (!ensureWasmArena(s1)) return false;
   const pDstL = ptrOrStage(dstL, 24, s0, s1, true);
   const pDstR = ptrOrStage(dstR, 25, s0, s1, true);
   const pSrcL = ptrOrStage(srcL, 28, s0, s1, true);
@@ -813,8 +922,10 @@ export function wasmVecAddScaledStereo(dstL, dstR, srcL, srcR, s0, s1, g) {
 
 // @section wasm_vec_mix2_stereo | 向量化双路立体声加权线性混合
 export function wasmVecMix2Stereo(dstL, dstR, aL, aR, bL, bR, s0, s1, wa, wb) {
-  const n = Math.max(dstL.length, aL.length, bL.length);
-  if (!HAS_WASM_AUDIO || !ensureWasmArena(n)) return false;
+  const n = Math.min(dstL.length, dstR.length, aL.length, aR.length, bL.length, bR.length);
+  if (!HAS_WASM_AUDIO || !validRange(s0, s1, n)) return false;
+  if (s0 === s1) return true;
+  if (!ensureWasmArena(s1)) return false;
   const pAL = ptrOrStage(aL, 24, s0, s1, true);
   const pAR = ptrOrStage(aR, 25, s0, s1, true);
   const pBL = ptrOrStage(bL, 26, s0, s1, true);

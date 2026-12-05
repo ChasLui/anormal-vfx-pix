@@ -148,6 +148,10 @@ static inline int vec_all_finite_f32x4(v128_t v) {
       && is_finite_f32(wasm_f32x4_extract_lane(v, 3));
 }
 
+static inline v128_t sanitize_finite_f32x4(v128_t x) {
+  return wasm_v128_and(x, wasm_f32x4_lt(wasm_f32x4_abs(x), wasm_f32x4_splat(__builtin_inff())));
+}
+
 static __attribute__((noinline)) double w_exp(double x) {
   if (x < -709.0) return 0.0;
   if (x > 709.0) return 1.7976931348623157e+308;
@@ -203,6 +207,7 @@ static inline float fast_tanh_f(float x) {
 }
 
 static inline v128_t fast_tanh_f32x4(v128_t x) {
+  x = wasm_v128_and(x, wasm_f32x4_eq(x, x));
   v128_t xc = wasm_f32x4_pmax(wasm_f32x4_splat(-3.4f), wasm_f32x4_pmin(wasm_f32x4_splat(3.4f), x));
   v128_t x2 = wasm_f32x4_mul(xc, xc);
   v128_t num = wasm_f32x4_mul(xc, wasm_f32x4_add(wasm_f32x4_splat(945.0f), wasm_f32x4_mul(x2, wasm_f32x4_add(wasm_f32x4_splat(105.0f), x2))));
@@ -416,7 +421,7 @@ double early_space_dc_block_f32(
   int tR0, int tR1, int tR2,
   double b0d, double b1d, double b2d, double a1d, double a2d
 ) {
-  if (s0 >= s1) return 0.0;
+  if (s0 < 0 || s0 >= s1 || tL0 < 0 || tL1 < tL0 || tL2 < tL1 || tR0 < 0 || tR1 < tR0 || tR2 < tR1 || tR2 < tL2) return 0.0;
   const float b0 = (float)b0d, b1 = (float)b1d, b2 = (float)b2d, a1 = (float)a1d, a2 = (float)a2d;
   const float wg = (float)wetGain;
   float zL1 = 0.0f, zL2 = 0.0f, zR1 = 0.0f, zR2 = 0.0f;
@@ -570,6 +575,7 @@ double early_space_dc_block_f32(
 
 AUDIO_EXPORT("master_limit_dc_scan_f32")
 double master_limit_dc_scan_f32(float *L, float *R, int n) {
+  if (n <= 0) return 0.0;
   float xL1 = 0.0f, yL1 = 0.0f, xR1 = 0.0f, yR1 = 0.0f, pkL = 0.0f, pkR = 0.0f;
   for (int i = 0; i < n; i++) {
     float xL = L[i]; if (!is_finite_f32(xL)) xL = 0.0f;
@@ -813,6 +819,9 @@ double master_limit_pass2_f32(
   int wantEnv, int envHop, float *envArr, int envFrames,
   int wantPeaks, int peaksBars, float *peaks
 ) {
+  if (n <= 0 || act0 < 0 || act1 < act0 || act1 > n) return 1e-6;
+  if (wantEnv && (envHop <= 0 || envFrames <= 0 || !envArr)) wantEnv = 0;
+  if (wantPeaks && (peaksBars < 1 || peaksBars > 1024 || !peaks)) wantPeaks = 0;
   if (wantEnv) { for (int f = 0; f < envFrames; f++) envArr[f] = 0.0f; }
   if (wantPeaks) { for (int b = 0; b < peaksBars; b++) peaks[b] = 0.0f; }
   double safePeak = peak;
@@ -851,9 +860,9 @@ double master_limit_pass2_f32(
 
   double envPeak = 1e-6;
   int envF = wantEnv ? (act0 / envHop) : 0;
-  int envEnd = wantEnv ? ((envF + 1) * envHop < n ? (envF + 1) * envHop : n) : n;
+  int envEnd = (wantEnv && envF < envFrames) ? ((envF + 1) * envHop < n ? (envF + 1) * envHop : n) : n;
   double envSum = 0.0;
-  int envCount = wantEnv ? (envEnd - envF * envHop) : 1;
+  int envCount = (wantEnv && envF < envFrames) ? (envEnd - envF * envHop) : 1;
 
   double barStep = wantPeaks ? (double)n / (double)peaksBars : (double)n;
   int barIdx = 0, barEnd = n;
@@ -885,9 +894,14 @@ double master_limit_pass2_f32(
         envArr[envF++] = (float)rms;
         if (rms > envPeak) envPeak = rms;
         envSum = 0.0;
-        int nextEnd = envEnd + envHop;
-        envEnd = nextEnd < n ? nextEnd : n;
-        envCount = envEnd - (i + 1);
+        if (envF >= envFrames) {
+          envEnd = n;
+          envCount = 1;
+        } else {
+          int nextEnd = envEnd + envHop;
+          envEnd = nextEnd < n ? nextEnd : n;
+          envCount = envEnd - (i + 1);
+        }
       }
     }
     if (wantPeaks) {
@@ -934,9 +948,14 @@ double master_limit_pass2_f32(
         envArr[envF++] = (float)rms;
         if (rms > envPeak) envPeak = rms;
         envSum = 0.0;
-        int nextEnd = envEnd + envHop;
-        envEnd = nextEnd < n ? nextEnd : n;
-        envCount = envEnd - i;
+        if (envF >= envFrames) {
+          envEnd = n;
+          envCount = 1;
+        } else {
+          int nextEnd = envEnd + envHop;
+          envEnd = nextEnd < n ? nextEnd : n;
+          envCount = envEnd - i;
+        }
       }
       if (wantPeaks && i >= barEnd && barIdx < peaksBars) {
         float flushed = barMax; barMax = 0.0f;
@@ -964,9 +983,14 @@ double master_limit_pass2_f32(
         envArr[envF++] = (float)rms;
         if (rms > envPeak) envPeak = rms;
         envSum = 0.0;
-        int nextEnd = envEnd + envHop;
-        envEnd = nextEnd < n ? nextEnd : n;
-        envCount = envEnd - (j + 1);
+        if (envF >= envFrames) {
+          envEnd = n;
+          envCount = 1;
+        } else {
+          int nextEnd = envEnd + envHop;
+          envEnd = nextEnd < n ? nextEnd : n;
+          envCount = envEnd - (j + 1);
+        }
       }
     }
     if (wantPeaks) {
@@ -1005,6 +1029,7 @@ double mix_dry_subboost_dc_stereo_f32(
   int wet0, int wet1, double compD, int hasBus,
   double aLpD, double bLpD
 ) {
+  if (wet0 < 0 || wet1 <= wet0) return 0.0;
   const float aLp = (float)aLpD, bLp = (float)bLpD, comp = (float)compD;
   float s1L = 0.0f, s2L = 0.0f, x1L = 0.0f, y1L = 0.0f, pkL = 0.0f;
   float s1R = 0.0f, s2R = 0.0f, x1R = 0.0f, y1R = 0.0f, pkR = 0.0f;
@@ -1173,6 +1198,7 @@ double mix_sub_core_bus_dc_stereo_f32(
   float *dstL, float *dstR,
   int wet0, int wet1, double compD, int hasBus
 ) {
+  if (wet0 < 0 || wet1 <= wet0) return 0.0;
   const float comp = (float)compD;
   float x1L = 0.0f, y1L = 0.0f, pkL = 0.0f;
   float x1R = 0.0f, y1R = 0.0f, pkR = 0.0f;
@@ -1299,6 +1325,7 @@ void crossover_split_f32(
   float *lowL, float *lowR, float *highL, float *highR,
   int s0, int s1, double aD, double bD
 ) {
+  if (s0 < 0 || s1 <= s0) return;
   const float a = (float)aD, b = (float)bD;
   float s1L = 0.0f, s2L = 0.0f, s1R = 0.0f, s2R = 0.0f;
   for (int i = s0; i < s1; i++) {
@@ -1317,6 +1344,7 @@ void biquad_stereo_f32(
   int s0, int s1,
   double b0d, double b1d, double b2d, double a1d, double a2d
 ) {
+  if (s0 < 0 || s1 <= s0) return;
   const float b0 = (float)b0d, b1 = (float)b1d, b2 = (float)b2d, a1 = (float)a1d, a2 = (float)a2d;
   int span = s1 - s0;
   if (span >= 4096) {
@@ -1374,6 +1402,7 @@ void biquad_mono_f32(
   const float *in, float *out, int n,
   double b0d, double b1d, double b2d, double a1d, double a2d
 ) {
+  if (n <= 0) return;
   const float b0 = (float)b0d, b1 = (float)b1d, b2 = (float)b2d, a1 = (float)a1d, a2 = (float)a2d;
   float z1 = 0.0f, z2 = 0.0f;
   for (int i = 0; i < n; i++) {
@@ -1386,6 +1415,7 @@ void comb_stereo_f32(
   const float *L, const float *R, float *dstL, float *dstR,
   int n, int dL, int dR, double fbD, double wMixD
 ) {
+  if (n <= 0 || dL < 1 || dL > 2048 || dR < 1 || dR > 2048) return;
   float *bufL = g_comb1L, *bufR = g_comb1R;
   for (int i = 0; i < dL; i++) bufL[i] = 0.0f;
   for (int i = 0; i < dR; i++) bufR[i] = 0.0f;
@@ -1409,6 +1439,7 @@ void mix_stamp_f32(
   int sStart, int sEnd,
   double gLd, double gRd, double pitch
 ) {
+  if (dstLen <= 0 || fullSrcLen <= 0 || sStart < 0 || sStart >= sEnd || sEnd > fullSrcLen || !is_finite_f64(pitch) || !(pitch > 0.0)) return;
   const float gL = (float)gLd, gR = (float)gRd;
   int i0 = start < 0 ? -start : 0;
   int maxDst = dstLen - start;
@@ -1749,6 +1780,11 @@ void synth_layer_dry_f32(
   int mixType, int flags
 ) {
   (void)ptsT;
+  if (s0 < 0 || s1 <= s0 || nPts <= 0) {
+    g_out_stats[0] = (double)(s1 > 0 ? s1 : 0);
+    g_out_stats[1] = 0.0;
+    return;
+  }
   const double SR = 44100.0;
   const double invSr = 1.0 / SR;
   const double piOverSr = PI_D * invSr;
@@ -2283,8 +2319,8 @@ void synth_layer_dry_f32(
 
 AUDIO_EXPORT("duck_region_f32")
 void duck_region_f32(float *L, float *R, int s0, int s1, double depthD) {
+  if (s0 < 0 || s1 <= s0) return;
   int span = s1 - s0;
-  if (span <= 0) return;
   double step = PI_D / (double)span, sStepD, cStepD;
   w_sincos(step, &sStepD, &cStepD);
   float sStep = (float)sStepD, cStep = (float)cStepD, depth = (float)depthD;
@@ -2301,6 +2337,7 @@ void add_chest_kick_f32(
   float *L, float *R, int nBuf, int s0, int len,
   double fStart, double fEnd, double gain, double driveD, double pan, double sr
 ) {
+  if (nBuf <= 0 || len <= 0 || !(sr > 0.0)) return;
   int i0 = s0 < 0 ? -s0 : 0;
   int i1 = s0 + len > nBuf ? nBuf - s0 : len;
   if (i0 >= i1) return;
@@ -2386,6 +2423,7 @@ void add_sub_cannon_f32(
   float *L, float *R, int nBuf, int s0, int len,
   double fStart, double fEnd, double gain, double sr
 ) {
+  if (nBuf <= 0 || len <= 0 || !(sr > 0.0)) return;
   int i0 = s0 < 0 ? -s0 : 0;
   int i1 = s0 + len > nBuf ? nBuf - s0 : len;
   if (i0 >= i1) return;
@@ -2469,6 +2507,7 @@ void add_transient_crack_f32(
   float *L, float *R, int nBuf, int s0, int len,
   double gain, uint32_t seed, double pan, double sr
 ) {
+  if (nBuf <= 0 || len <= 0 || !(sr > 0.0)) return;
   uint32_t a = seed;
   int i0 = s0 < 0 ? -s0 : 0;
   int i1 = s0 + len > nBuf ? nBuf - s0 : len;
@@ -2512,6 +2551,7 @@ void add_swept_whoosh_f32(
   double safeF0, double safeF1, double Q, double gain,
   double pan0, double pan1, uint32_t seed, double sr
 ) {
+  if (nBuf <= 0 || len <= 0 || !(sr > 0.0) || !(safeF0 > 0.0) || !(safeF1 > 0.0)) return;
   uint32_t a = seed;
   int i0 = s0 < 0 ? -s0 : 0;
   int i1 = s0 + len > nBuf ? nBuf - s0 : len;
@@ -2681,6 +2721,7 @@ void add_modal_ring_f32(
   double hz, const double *ratios, int nModes,
   double gain, double pan, double decayBase, double sr
 ) {
+  if (nBuf <= 0 || len <= 0 || !(sr > 0.0)) return;
   int i0 = s0 < 0 ? -s0 : 0;
   int i1 = s0 + len > nBuf ? nBuf - s0 : len;
   if (i0 >= i1 || nModes <= 0 || nModes > 8) return;
@@ -2832,6 +2873,7 @@ void color_fire_f32(
   double driveD, double biasD, double biasTanhD, double dryKeepD, double wetScaleD
 ) {
   (void)biasTanhD;
+  if (s0 < 0 || s1 <= s0) return;
   const float b0 = (float)b0d, b1 = (float)b1d, b2 = (float)b2d, a1 = (float)a1d, a2 = (float)a2d;
   const float drive = (float)driveD, bias = (float)biasD;
   const float biasU = clamp_f(bias * drive, -3.4f, 3.4f), bU2 = biasU * biasU;
@@ -2847,7 +2889,8 @@ void color_fire_f32(
     float zL1b = 0.0f, zL2b = 0.0f, zR1b = 0.0f, zR2b = 0.0f;
     int warm0 = mid - 256; if (warm0 < s0) warm0 = s0;
     for (int i = warm0; i < mid; i++) {
-      float xL = L[i], xR = R[i];
+      float xL = L[i]; if (!is_finite_f32(xL)) xL = 0.0f;
+      float xR = R[i]; if (!is_finite_f32(xR)) xR = 0.0f;
       float wL = b0 * xL + zL1b; zL1b = b1 * xL - a1 * wL + zL2b; zL2b = b2 * xL - a2 * wL;
       float wR = b0 * xR + zR1b; zR1b = b1 * xR - a1 * wR + zR2b; zR2b = b2 * xR - a2 * wR;
     }
@@ -2861,8 +2904,10 @@ void color_fire_f32(
 
     for (int k = 0; k < h; k += 4) {
       int ia = s0 + k, ib = mid + k;
-      v128_t xLa = wasm_v128_load(L + ia), xRa = wasm_v128_load(R + ia);
-      v128_t xLb = wasm_v128_load(L + ib), xRb = wasm_v128_load(R + ib);
+      v128_t xLa = sanitize_finite_f32x4(wasm_v128_load(L + ia));
+      v128_t xRa = sanitize_finite_f32x4(wasm_v128_load(R + ia));
+      v128_t xLb = sanitize_finite_f32x4(wasm_v128_load(L + ib));
+      v128_t xRb = sanitize_finite_f32x4(wasm_v128_load(R + ib));
       v128_t x0 = xLa, x1 = xRa, x2 = xLb, x3 = xRb;
       transpose4x4_f32(&x0, &x1, &x2, &x3);
 
@@ -2890,11 +2935,14 @@ void color_fire_f32(
     zL1b = wasm_f32x4_extract_lane(vz1, 2); zR1b = wasm_f32x4_extract_lane(vz1, 3);
     zL2b = wasm_f32x4_extract_lane(vz2, 2); zR2b = wasm_f32x4_extract_lane(vz2, 3);
     for (int i = mid + h; i < s1; i++) {
-      float xL = L[i], xR = R[i];
+      float xL = L[i]; if (!is_finite_f32(xL)) xL = 0.0f;
+      float xR = R[i]; if (!is_finite_f32(xR)) xR = 0.0f;
       float wL = b0 * xL + zL1b; zL1b = b1 * xL - a1 * wL + zL2b; zL2b = b2 * xL - a2 * wL;
       float wR = b0 * xR + zR1b; zR1b = b1 * xR - a1 * wR + zR2b; zR2b = b2 * xR - a2 * wR;
-      float uL = clamp_f((wL + bias) * drive, -3.4f, 3.4f); float uL2 = uL * uL;
-      float uR = clamp_f((wR + bias) * drive, -3.4f, 3.4f); float uR2 = uR * uR;
+      float uL = (wL + bias) * drive; if (!(uL == uL)) uL = 0.0f;
+      float uR = (wR + bias) * drive; if (!(uR == uR)) uR = 0.0f;
+      uL = clamp_f(uL, -3.4f, 3.4f); float uL2 = uL * uL;
+      uR = clamp_f(uR, -3.4f, 3.4f); float uR2 = uR * uR;
       float tL = (uL * (945.0f + uL2 * (105.0f + uL2))) / (945.0f + uL2 * (420.0f + uL2 * 15.0f));
       float tR = (uR * (945.0f + uR2 * (105.0f + uR2))) / (945.0f + uR2 * (420.0f + uR2 * 15.0f));
       dstL[i] = xL * dryKeep + (tL - biasTanh) * wetScale;
@@ -2905,11 +2953,14 @@ void color_fire_f32(
 
   float zL1 = 0.0f, zL2 = 0.0f, zR1 = 0.0f, zR2 = 0.0f;
   for (int i = s0; i < s1; i++) {
-    float xL = L[i], xR = R[i];
+    float xL = L[i]; if (!is_finite_f32(xL)) xL = 0.0f;
+    float xR = R[i]; if (!is_finite_f32(xR)) xR = 0.0f;
     float wL = b0 * xL + zL1; zL1 = b1 * xL - a1 * wL + zL2; zL2 = b2 * xL - a2 * wL;
     float wR = b0 * xR + zR1; zR1 = b1 * xR - a1 * wR + zR2; zR2 = b2 * xR - a2 * wR;
-    float uL = clamp_f((wL + bias) * drive, -3.4f, 3.4f); float uL2 = uL * uL;
-    float uR = clamp_f((wR + bias) * drive, -3.4f, 3.4f); float uR2 = uR * uR;
+    float uL = (wL + bias) * drive; if (!(uL == uL)) uL = 0.0f;
+    float uR = (wR + bias) * drive; if (!(uR == uR)) uR = 0.0f;
+    uL = clamp_f(uL, -3.4f, 3.4f); float uL2 = uL * uL;
+    uR = clamp_f(uR, -3.4f, 3.4f); float uR2 = uR * uR;
     float tL = (uL * (945.0f + uL2 * (105.0f + uL2))) / (945.0f + uL2 * (420.0f + uL2 * 15.0f));
     float tR = (uR * (945.0f + uR2 * (105.0f + uR2))) / (945.0f + uR2 * (420.0f + uR2 * 15.0f));
     dstL[i] = xL * dryKeep + (tL - biasTanh) * wetScale;
@@ -3021,6 +3072,7 @@ void color_ice_f32(
   double b0d, double b1d, double b2d, double a1d, double a2d,
   double outBlendD
 ) {
+  if (s0 < 0 || s1 <= s0 || d1L < 1 || d1L > 2048 || d1R < 1 || d1R > 2048 || d2L < 1 || d2L > 2048 || d2R < 1 || d2R > 2048) return;
   float *c1L = g_comb1L, *c1R = g_comb1R, *c2L = g_comb2L, *c2R = g_comb2R;
   for (int i = 0; i < d1L; i++) c1L[i] = 0.0f;
   for (int i = 0; i < d1R; i++) c1R[i] = 0.0f;
@@ -3104,6 +3156,7 @@ void color_thunder_f32(
   double b0d, double b1d, double b2d, double a1d, double a2d,
   double drvD, double mixD, double oneMinusMixD, double amDepthD, double sr
 ) {
+  if (s0 < 0 || s1 <= s0 || !(sr > 0.0)) return;
   const float b0 = (float)b0d, b1 = (float)b1d, b2 = (float)b2d, a1 = (float)a1d, a2 = (float)a2d;
   const float drv = (float)drvD, mix = (float)mixD, oneMinusMix = (float)oneMinusMixD, amDepth = (float)amDepthD;
   double invSr = 1.0 / sr, w72Lut = (TWO_PI_D * 72.0 * invSr) * SIN_LUT_SCALE_D;
@@ -3117,7 +3170,8 @@ void color_thunder_f32(
     float zL1b = 0.0f, zL2b = 0.0f, zR1b = 0.0f, zR2b = 0.0f;
     int warm0 = mid - 256; if (warm0 < s0) warm0 = s0;
     for (int i = warm0; i < mid; i++) {
-      float xL = L[i], xR = R[i];
+      float xL = L[i]; if (!is_finite_f32(xL)) xL = 0.0f;
+      float xR = R[i]; if (!is_finite_f32(xR)) xR = 0.0f;
       float yL = b0 * xL + zL1b; zL1b = b1 * xL - a1 * yL + zL2b; zL2b = b2 * xL - a2 * yL;
       float yR = b0 * xR + zR1b; zR1b = b1 * xR - a1 * yR + zR2b; zR2b = b2 * xR - a2 * yR;
     }
@@ -3150,8 +3204,10 @@ void color_thunder_f32(
         float sB3 = g_sin_lut[(phB >> 20) & SIN_LUT_MASK]; phB += stepFx;
         v128_t amB = wasm_f32x4_mul(wasm_f32x4_sub(vone, wasm_f32x4_mul(vamD, wasm_f32x4_add(vhalf, wasm_f32x4_mul(vhalf, wasm_f32x4_make(sB0, sB1, sB2, sB3))))), vmix);
 
-        v128_t xAL = wasm_v128_load(L + iA), xAR = wasm_v128_load(R + iA);
-        v128_t xBL = wasm_v128_load(L + iB), xBR = wasm_v128_load(R + iB);
+        v128_t xAL = sanitize_finite_f32x4(wasm_v128_load(L + iA));
+        v128_t xAR = sanitize_finite_f32x4(wasm_v128_load(R + iA));
+        v128_t xBL = sanitize_finite_f32x4(wasm_v128_load(L + iB));
+        v128_t xBR = sanitize_finite_f32x4(wasm_v128_load(R + iB));
         v128_t x0 = xAL, x1 = xAR, x2 = xBL, x3 = xBR;
         transpose4x4_f32(&x0, &x1, &x2, &x3);
 
@@ -3165,10 +3221,14 @@ void color_thunder_f32(
         #undef TBQ
 
         transpose4x4_f32(&y0, &y1, &y2, &y3);
-        v128_t c0 = wasm_f32x4_pmax(vNeg82, wasm_f32x4_pmin(vPos82, wasm_f32x4_mul(y0, vdrv)));
-        v128_t c1 = wasm_f32x4_pmax(vNeg82, wasm_f32x4_pmin(vPos82, wasm_f32x4_mul(y1, vdrv)));
-        v128_t c2 = wasm_f32x4_pmax(vNeg82, wasm_f32x4_pmin(vPos82, wasm_f32x4_mul(y2, vdrv)));
-        v128_t c3 = wasm_f32x4_pmax(vNeg82, wasm_f32x4_pmin(vPos82, wasm_f32x4_mul(y3, vdrv)));
+        v128_t u0 = wasm_f32x4_mul(y0, vdrv); u0 = wasm_v128_and(u0, wasm_f32x4_eq(u0, u0));
+        v128_t u1 = wasm_f32x4_mul(y1, vdrv); u1 = wasm_v128_and(u1, wasm_f32x4_eq(u1, u1));
+        v128_t u2 = wasm_f32x4_mul(y2, vdrv); u2 = wasm_v128_and(u2, wasm_f32x4_eq(u2, u2));
+        v128_t u3 = wasm_f32x4_mul(y3, vdrv); u3 = wasm_v128_and(u3, wasm_f32x4_eq(u3, u3));
+        v128_t c0 = wasm_f32x4_pmax(vNeg82, wasm_f32x4_pmin(vPos82, u0));
+        v128_t c1 = wasm_f32x4_pmax(vNeg82, wasm_f32x4_pmin(vPos82, u1));
+        v128_t c2 = wasm_f32x4_pmax(vNeg82, wasm_f32x4_pmin(vPos82, u2));
+        v128_t c3 = wasm_f32x4_pmax(vNeg82, wasm_f32x4_pmin(vPos82, u3));
         wasm_v128_store(dstL + iA, wasm_f32x4_add(wasm_f32x4_mul(xAL, vomm), wasm_f32x4_mul(c0, amA)));
         wasm_v128_store(dstR + iA, wasm_f32x4_add(wasm_f32x4_mul(xAR, vomm), wasm_f32x4_mul(c1, amA)));
         wasm_v128_store(dstL + iB, wasm_f32x4_add(wasm_f32x4_mul(xBL, vomm), wasm_f32x4_mul(c2, amB)));
@@ -3186,11 +3246,14 @@ void color_thunder_f32(
       for (; i < blkEnd; i++) {
         float am = (1.0f - amDepth * (0.5f + 0.5f * g_sin_lut[(phFx >> 20) & SIN_LUT_MASK])) * mix;
         phFx += stepFx;
-        float xL = L[i], xR = R[i];
+        float xL = L[i]; if (!is_finite_f32(xL)) xL = 0.0f;
+        float xR = R[i]; if (!is_finite_f32(xR)) xR = 0.0f;
         float yL = b0 * xL + zL1b; zL1b = b1 * xL - a1 * yL + zL2b; zL2b = b2 * xL - a2 * yL;
         float yR = b0 * xR + zR1b; zR1b = b1 * xR - a1 * yR + zR2b; zR2b = b2 * xR - a2 * yR;
-        dstL[i] = xL * oneMinusMix + clamp_f(yL * drv, -0.82f, 0.82f) * am;
-        dstR[i] = xR * oneMinusMix + clamp_f(yR * drv, -0.82f, 0.82f) * am;
+        float uL = yL * drv; if (!(uL == uL)) uL = 0.0f;
+        float uR = yR * drv; if (!(uR == uR)) uR = 0.0f;
+        dstL[i] = xL * oneMinusMix + clamp_f(uL, -0.82f, 0.82f) * am;
+        dstR[i] = xR * oneMinusMix + clamp_f(uR, -0.82f, 0.82f) * am;
       }
     }
     return;
@@ -3205,11 +3268,14 @@ void color_thunder_f32(
     for (; i < blkEnd; i++) {
       float am = (1.0f - amDepth * (0.5f + 0.5f * g_sin_lut[(phFx >> 20) & SIN_LUT_MASK])) * mix;
       phFx += stepFx;
-      float xL = L[i], xR = R[i];
+      float xL = L[i]; if (!is_finite_f32(xL)) xL = 0.0f;
+      float xR = R[i]; if (!is_finite_f32(xR)) xR = 0.0f;
       float yL = b0 * xL + zL1; zL1 = b1 * xL - a1 * yL + zL2; zL2 = b2 * xL - a2 * yL;
       float yR = b0 * xR + zR1; zR1 = b1 * xR - a1 * yR + zR2; zR2 = b2 * xR - a2 * yR;
-      dstL[i] = xL * oneMinusMix + clamp_f(yL * drv, -0.82f, 0.82f) * am;
-      dstR[i] = xR * oneMinusMix + clamp_f(yR * drv, -0.82f, 0.82f) * am;
+      float uL = yL * drv; if (!(uL == uL)) uL = 0.0f;
+      float uR = yR * drv; if (!(uR == uR)) uR = 0.0f;
+      dstL[i] = xL * oneMinusMix + clamp_f(uL, -0.82f, 0.82f) * am;
+      dstR[i] = xR * oneMinusMix + clamp_f(uR, -0.82f, 0.82f) * am;
     }
   }
 }
@@ -3219,6 +3285,7 @@ void color_venom_f32(
   const float *L, const float *R, float *dstL, float *dstR,
   int s0, int s1, double dryKeepD, double wetBpD, double sr
 ) {
+  if (s0 < 0 || s1 <= s0 || !(sr > 0.0)) return;
   const float dryKeep = (float)dryKeepD, wetBp = (float)wetBpD;
   float lpL = 0.0f, bpL = 0.0f, lpR = 0.0f, bpR = 0.0f;
   double piOverSr = PI_D / sr, wLfo = (TWO_PI_D * 7.5) / sr;
@@ -3252,6 +3319,7 @@ void color_void_f32(
   double b0d, double b1d, double b2d, double a1d, double a2d,
   double dryBaseD, double rmScaleD, double downScaleD, double outBlendD, double sr
 ) {
+  if (s0 < 0 || s1 <= s0 || !(sr > 0.0)) return;
   const float b0 = (float)b0d, b1 = (float)b1d, b2 = (float)b2d, a1 = (float)a1d, a2 = (float)a2d;
   const float dryBase = (float)dryBaseD, rmScale = (float)rmScaleD, downScale = (float)downScaleD;
   const float outBlend = (float)outBlendD, obDry = (float)(1.0 - outBlendD);
@@ -3474,6 +3542,7 @@ void color_holy_f32(
   double b0d, double b1d, double b2d, double a1d, double a2d,
   double g5d, double g8d, double outBlendD
 ) {
+  if (n <= 0 || dL < 1 || dL > 2048 || dR < 1 || dR > 2048) return;
   float *cL = g_comb1L, *cR = g_comb1R;
   for (int i = 0; i < dL; i++) cL[i] = 0.0f;
   for (int i = 0; i < dR; i++) cR[i] = 0.0f;
@@ -3573,7 +3642,9 @@ void add_env_bed_f32(
   const float *envData, int envLen, int hop,
   double gain, int initLi
 ) {
-  int li = initLi;
+  if (n <= 0 || loopLen <= 0 || envLen <= 0 || hop <= 0) return;
+  int li = initLi % loopLen;
+  if (li < 0) li += loopLen;
   const double p03 = w_pow(0.03, 0.78) * gain;
   for (int f = 0; f < envLen; f++) {
     int s0 = f * hop; if (s0 >= n) break;
@@ -3640,6 +3711,11 @@ void trait_edge_crackle_f32(
   const float *envData, int envLen, int hop,
   int sparkCount, int sparkLen, uint32_t seed, double sr
 ) {
+  if (n <= 0 || sparkCount <= 0 || sparkLen <= 0 || !(sr > 0.0)) {
+    g_out_stats[0] = (double)(n > 0 ? n : 0);
+    g_out_stats[1] = 0.0;
+    return;
+  }
   uint32_t rngA = seed;
   int maxPos = n - sparkLen - 10;
   int a0 = n, a1 = 0;
@@ -3676,6 +3752,7 @@ void trait_cross_flare_f32(
   float *outL, float *outR, int s0, int iEnd,
   double base, double gLd, double gRd, double dStep, double sr
 ) {
+  if (s0 < 0 || iEnd <= 0 || !(sr > 0.0)) return;
   double w[3] = { (TWO_PI_D * base) / sr, (TWO_PI_D * base * 1.5) / sr, (TWO_PI_D * base * 2.005) / sr };
   double re[3] = { 1.0, 0.45, 0.25 }, im[3] = { 0.0, 0.0, 0.0 }, dr[3], di[3];
   for (int k = 0; k < 3; k++) {
@@ -3743,6 +3820,7 @@ void trait_fbm_erosion_f32(
   float *coreL, float *coreR, int a0, int a1,
   double thresh, double invThresh, double rateOverSr, double seedOff
 ) {
+  if (a0 < 0 || a1 <= a0) return;
   int bStart = a0 & ~15;
   double g0 = 1.0, g1 = 1.0;
   if (bStart > 0) {
@@ -3777,21 +3855,27 @@ void trait_light_bend_f32(
   const float *midL, const float *midR, float *outL, float *outR,
   int a0, int a1, double midDelayD, double halfSpanD, double wStep
 ) {
+  if (a0 < 0 || a1 <= a0) return;
   double sDd, cDd, sd, cd;
   w_sincos(wStep, &sDd, &cDd); w_sincos(wStep * (double)a0, &sd, &cd);
   float sD = (float)sDd, cD = (float)cDd, s = (float)sd, c = (float)cd;
   float midDelay = (float)midDelayD, halfSpan = (float)halfSpanD;
+  float maxIdx = (float)(a1 - 1);
   for (int i = a0; i < a1; i++) {
     float fi = (float)i;
     float iL = fi - (midDelay + halfSpan * s);
     float iR = fi - (midDelay + halfSpan * c);
-    if (iL >= 1.0f) {
+    if (iL >= 1.0f && iL < maxIdx) {
       int k = (int)iL; float f = iL - (float)k;
       outL[i] = (midL[k] + (midL[k + 1] - midL[k]) * f) * 0.65f - midL[i] * 0.35f;
+    } else {
+      outL[i] = 0.0f;
     }
-    if (iR >= 1.0f) {
+    if (iR >= 1.0f && iR < maxIdx) {
       int k = (int)iR; float f = iR - (float)k;
       outR[i] = (midR[k] + (midR[k + 1] - midR[k]) * f) * 0.65f - midR[i] * 0.35f;
+    } else {
+      outR[i] = 0.0f;
     }
     float nc = c * cD - s * sD; s = s * cD + c * sD; c = nc;
   }
@@ -3803,6 +3887,7 @@ void trait_power_outline_f32(
   int n, const float *envData, int envLen, int hop,
   double driveD, double subGainD, double pulse35D
 ) {
+  if (n <= 0 || (envLen > 0 && hop <= 0)) return;
   const float drive = (float)driveD, subGain = (float)subGainD, pulse35 = (float)pulse35D;
   int i = 0;
   if (envLen > 0) {
@@ -3834,16 +3919,17 @@ void trait_chromatic_split_f32(
   const float *coreL, const float *coreR, float *outL, float *outR,
   int n, int delaySamps, double upRateD, double dnRateD, double mixD
 ) {
+  if (n < 2) return;
   float mix = (float)mixD, oneMinusMix = (float)(1.0 - mixD);
   float maxPos = (float)(n - 2);
   float upRate = (float)upRateD, dnRate = (float)dnRateD;
   for (int i = 0; i < n; i++) {
-    float pL = (float)i * upRate; if (pL > maxPos) pL = maxPos;
+    float pL = (float)i * upRate; if (pL < 0.0f) pL = 0.0f; else if (pL > maxPos) pL = maxPos;
     int kL = (int)pL; float fL = pL - (float)kL;
     outL[i] = coreL[i] * oneMinusMix + (coreL[kL] + (coreL[kL + 1] - coreL[kL]) * fL) * mix;
 
     if (i >= delaySamps) {
-      float pR = (float)(i - delaySamps) * dnRate; if (pR > maxPos) pR = maxPos;
+      float pR = (float)(i - delaySamps) * dnRate; if (pR < 0.0f) pR = 0.0f; else if (pR > maxPos) pR = maxPos;
       int kR = (int)pR; float fR = pR - (float)kR;
       outR[i] = coreR[i] * oneMinusMix + (coreR[kR] + (coreR[kR + 1] - coreR[kR]) * fR) * mix;
     } else {
@@ -3861,6 +3947,7 @@ void vec_add_scaled_stereo_f32(
   float *dstL, float *dstR, const float *srcL, const float *srcR,
   int s0, int s1, float g
 ) {
+  if (s0 < 0 || s1 <= s0) return;
   v128_t vg = wasm_f32x4_splat(g);
   int i = s0;
   for (; i + 4 <= s1; i += 4) {
@@ -3877,6 +3964,7 @@ void vec_mix2_stereo_f32(
   const float *bL, const float *bR,
   int s0, int s1, float wa, float wb
 ) {
+  if (s0 < 0 || s1 <= s0) return;
   v128_t vwa = wasm_f32x4_splat(wa), vwb = wasm_f32x4_splat(wb);
   int i = s0;
   for (; i + 4 <= s1; i += 4) {
@@ -3888,6 +3976,7 @@ void vec_mix2_stereo_f32(
 
 AUDIO_EXPORT("encode_pcm16_stereo_f32")
 void encode_pcm16_stereo_f32(const float *L, const float *R, int16_t *out, int n) {
+  if (n <= 0) return;
   const v128_t vZero = wasm_f32x4_splat(0.0f);
   const v128_t vNeg1 = wasm_f32x4_splat(-1.0f);
   const v128_t vPos1 = wasm_f32x4_splat(1.0f);

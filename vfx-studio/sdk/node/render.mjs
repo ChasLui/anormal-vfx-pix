@@ -56,9 +56,17 @@ function getZeroSlice(len) {
 
 // @section crc32_buf | 计算数据块校验值并优先硬件加速
 function crc32Buf(buf) {
-  if (HAS_NATIVE_CRC32) return zlib.crc32(buf) >>> 0;
+  if (typeof zlib.crc32 === "function") return zlib.crc32(buf) >>> 0;
   const wCrc = wasmCrc32Bytes(buf);
   if (wCrc >= 0) return wCrc;
+  if (!CRC32_TABLE) {
+    CRC32_TABLE = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+      CRC32_TABLE[n] = c >>> 0;
+    }
+  }
   let c = 0xffffffff;
   const tbl = CRC32_TABLE;
   for (let i = 0; i < buf.length; i++) c = tbl[(c ^ buf[i]) & 255] ^ (c >>> 8);
@@ -165,8 +173,11 @@ function writeChunkInplace(out, off, t0, t1, t2, t3, payload, payloadLen) {
 // @section assemble_indexed_png | 单缓冲零拼接组装索引色板无损 PNG
 function assembleIndexedPng(w, h, bitDepth, plteLen, trnsLen, idat) {
   const idatLen = idat.length;
-  const totalLen = 8 + 25 + (12 + plteLen) + (trnsLen > 0 ? 12 + trnsLen : 0) + (12 + idatLen) + 12;
+  const idatChunkOff = 33 + (12 + plteLen) + (trnsLen > 0 ? 12 + trnsLen : 0);
+  const totalLen = idatChunkOff + (12 + idatLen) + 12;
   const out = Buffer.allocUnsafe(totalLen);
+  // Copy idat out first so WASM linear-memory views cannot be clobbered by wasmCrc32Bytes()
+  if (idatLen > 0) idat.copy(out, idatChunkOff + 8, 0, idatLen);
   PNG_SIG.copy(out, 0);
 
   out.writeUInt32BE(13, 8);
@@ -183,7 +194,10 @@ function assembleIndexedPng(w, h, bitDepth, plteLen, trnsLen, idat) {
   if (trnsLen > 0) {
     off = writeChunkInplace(out, off, 116, 82, 78, 83, _trnsScratch, trnsLen); // "tRNS"
   }
-  off = writeChunkInplace(out, off, 73, 68, 65, 84, idat, idatLen); // "IDAT"
+  out.writeUInt32BE(idatLen, off);
+  out[off + 4] = 73; out[off + 5] = 68; out[off + 6] = 65; out[off + 7] = 84; // "IDAT"
+  out.writeUInt32BE(crc32Buf(out.subarray(off + 4, off + 8 + idatLen)), off + 8 + idatLen);
+  off += 12 + idatLen;
   IEND_CHUNK.copy(out, off);
   return out;
 }
@@ -192,6 +206,8 @@ function assembleIndexedPng(w, h, bitDepth, plteLen, trnsLen, idat) {
 function assembleRgbaPng(w, h, idat) {
   const idatLen = idat.length;
   const out = Buffer.allocUnsafe(57 + idatLen);
+  // Copy idat out first so WASM linear-memory views cannot be clobbered by wasmCrc32Bytes()
+  if (idatLen > 0) idat.copy(out, 41, 0, idatLen);
   PNG_SIG.copy(out, 0);
   out.writeUInt32BE(13, 8);
   out[12] = 73; out[13] = 72; out[14] = 68; out[15] = 82; // "IHDR"
@@ -201,8 +217,10 @@ function assembleRgbaPng(w, h, idat) {
   out[25] = 6;
   out[26] = 0; out[27] = 0; out[28] = 0;
   out.writeUInt32BE(crc32Buf(out.subarray(12, 29)), 29);
-  const off = writeChunkInplace(out, 33, 73, 68, 65, 84, idat, idatLen); // "IDAT"
-  IEND_CHUNK.copy(out, off);
+  out.writeUInt32BE(idatLen, 33);
+  out[37] = 73; out[38] = 68; out[39] = 65; out[40] = 84; // "IDAT"
+  out.writeUInt32BE(crc32Buf(out.subarray(37, 41 + idatLen)), 41 + idatLen);
+  IEND_CHUNK.copy(out, 45 + idatLen);
   return out;
 }
 
