@@ -5,7 +5,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createStudioServer } from "./server.mjs";
+import { createStudioServer, buildPortCandidates, listenWithFallback } from "./server.mjs";
 import {
   staticSafetyCheck,
   sanitizeErrorText,
@@ -13,7 +13,14 @@ import {
   generateVfxAsset,
   testAiConnection,
   persistGeneratedAsset,
-  deleteGeneratedAsset
+  deleteGeneratedAsset,
+  parseCodexHttpProvider,
+  formatCliFailureMessage,
+  formatCliTimeoutError,
+  readClaudeDirectChannel,
+  callOpenAiCompatible,
+  callAnthropicCompatible,
+  isReasoningModelName
 } from "./ai/generator.mjs";
 import {
   indexModuleSections,
@@ -701,4 +708,486 @@ test("symbolic links cannot escape static or project roots", { skip: process.pla
     fs.rmSync(projectLink, { force: true });
     fs.rmSync(danglingLink, { force: true });
   }
+});
+
+test("listenWithFallback handles EADDRINUSE on 127.0.0.1, preserves ephemeral port=0, and blocks non-loopback", async () => {
+  assert.deepEqual(buildPortCandidates(0), [0]);
+  assert.deepEqual(buildPortCandidates("0"), [0]);
+  const cands = buildPortCandidates(4180);
+  assert.equal(cands[0], 4180);
+  assert.equal(cands[cands.length - 1], 0);
+  assert.ok(cands.length <= 10);
+
+  // Rejects non-loopback binding attempts
+  const nonLocalSrv = createStudioServer();
+  await assert.rejects(
+    () => listenWithFallback(nonLocalSrv, 0, "0.0.0.0"),
+    err => err?.code === "ERR_NON_LOOPBACK"
+  );
+
+  // Ephemeral port=0 binds once with preferredPort=0 and no fallback
+  const ephSrv = createStudioServer();
+  try {
+    const bound = await listenWithFallback(ephSrv, 0, "127.0.0.1");
+    assert.equal(bound.preferredPort, 0);
+    assert.equal(bound.fallbackFrom, null);
+    assert.ok(bound.port > 0);
+  } finally {
+    await new Promise(resolve => { ephSrv.close(resolve); ephSrv.closeAllConnections?.(); });
+  }
+
+  // Occupied port triggers automatic fallback to next available loopback port
+  const blocker = http.createServer((_req, res) => res.end("occupied"));
+  await new Promise(resolve => blocker.listen(0, "127.0.0.1", resolve));
+  const occupiedPort = blocker.address().port;
+  const fallbackSrv = createStudioServer();
+  try {
+    const bound = await listenWithFallback(fallbackSrv, occupiedPort, "127.0.0.1");
+    assert.notEqual(bound.port, occupiedPort);
+    assert.equal(bound.preferredPort, occupiedPort);
+    assert.equal(bound.fallbackFrom?.code, "EADDRINUSE");
+    assert.equal(bound.fallbackFrom?.port, occupiedPort);
+    const res = await request(bound.port, "/app/");
+    assert.equal(res.status, 200);
+  } finally {
+    await new Promise(resolve => { fallbackSrv.close(resolve); fallbackSrv.closeAllConnections?.(); });
+    await new Promise(resolve => { blocker.close(resolve); blocker.closeAllConnections?.(); });
+  }
+});
+
+test("formatCliFailureMessage folds Claude cert warnings and redacts secrets", () => {
+  const secret = ["sk", "ant", "cli", "secret", "999999"].join("-");
+  const certSpam = [
+    "Claude Code ignored the certificate with SHA-256 fingerprint AA:BB:CC because NODE_EXTRA_CA_CERTS can break connections that work without it.",
+    "Claude Code ignored the certificate with SHA-256 fingerprint DD:EE:FF because CLAUDE_CODE_DISABLE_SELF_NAMED_CERT_DROP=1 is unset",
+    `Fatal auth error for Bearer ${secret}`
+  ].join("\n");
+  const formatted = formatCliFailureMessage("claude", 1, certSpam, "", [secret]);
+  assert.match(formatted, /claude 退出码 1/);
+  assert.match(formatted, /Fatal auth error/);
+  assert.match(formatted, /NODE_EXTRA_CA_CERTS/);
+  assert.match(formatted, /2 张/);
+  assert.ok(!formatted.includes(secret), `Secret leaked in CLI failure message: ${formatted}`);
+  assert.match(formatted, /\[REDACTED\]/);
+});
+
+test("Anthropic thinking budget, HTTP 400 adaptation, thinking-to-code handoff, and no 3x timeout retries", async () => {
+  assert.equal(isReasoningModelName("minimax-m2"), true);
+  assert.equal(isReasoningModelName("kimi-k2"), true);
+
+  // 1. Deep-mode thinking budget -> 400 budget adaptation -> auto thinking handoff -> disabled-thinking code turn
+  const seenPayloads = [];
+  const antHandoffServer = http.createServer((req, res) => {
+    let raw = "";
+    req.setEncoding("utf8");
+    req.on("data", c => { raw += c; });
+    req.on("end", () => {
+      const body = JSON.parse(raw);
+      seenPayloads.push(body);
+      if (seenPayloads.length === 1) {
+        // First request: verify enabled thinking budget and no temperature, then return 400 requiring smaller budget
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "budget_tokens must be at most 1500" } }));
+        return;
+      }
+      if (seenPayloads.length === 2) {
+        // Second request (adapted budget): stream long thinking until auto handoff triggers
+        res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+        const longThinking = "Design arc geometry and timing carefully. ".repeat(15);
+        res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", delta: { type: "thinking_delta", thinking: longThinking } })}\n\n`);
+        // Keep open briefly so handoff aborts it
+        const t = setTimeout(() => { if (!res.writableEnded) res.end(); }, 2000);
+        res.on("close", () => clearTimeout(t));
+        return;
+      }
+      // Third request (handoff turn): thinking must be disabled and finalized_design_notes included
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        content: [{ type: "text", text: "```json\n{\"ok\":true}\n```" }],
+        stop_reason: "end_turn",
+        model: body.model
+      }));
+    });
+  });
+  await new Promise(resolve => antHandoffServer.listen(0, "127.0.0.1", resolve));
+
+  // 2. Stalling servers to verify NO 3x retry on turn timeout for both Anthropic and OpenAI
+  let antTimeoutHits = 0;
+  const antStallServer = http.createServer((req, res) => {
+    antTimeoutHits += 1;
+    req.resume();
+    const t = setTimeout(() => { if (!res.writableEnded) res.end(); }, 5000);
+    res.on("close", () => clearTimeout(t));
+  });
+  let oaiTimeoutHits = 0;
+  const oaiStallServer = http.createServer((req, res) => {
+    oaiTimeoutHits += 1;
+    req.resume();
+    const t = setTimeout(() => { if (!res.writableEnded) res.end(); }, 5000);
+    res.on("close", () => clearTimeout(t));
+  });
+  await new Promise(resolve => antStallServer.listen(0, "127.0.0.1", resolve));
+  await new Promise(resolve => oaiStallServer.listen(0, "127.0.0.1", resolve));
+
+  try {
+    const stages = [];
+    const out = await callAnthropicCompatible(
+      {
+        anthropicBaseUrl: `http://127.0.0.1:${antHandoffServer.address().port}`,
+        anthropicApiKey: "test-key",
+        anthropicModel: "claude-sonnet-4-20250514"
+      },
+      "system prompt",
+      [{ role: "user", content: "draw a flame slash" }],
+      {
+        mode: "deep",
+        maxThinkingChars: 300,
+        onProgress: ev => stages.push(ev)
+      }
+    );
+    assert.match(out, /"ok":true/);
+    assert.equal(seenPayloads.length, 3);
+    assert.deepEqual(seenPayloads[0].thinking, { type: "enabled", budget_tokens: 2048 });
+    assert.equal(seenPayloads[0].temperature, undefined);
+    assert.ok(seenPayloads[0].max_tokens >= 2048 + 12288);
+    assert.deepEqual(seenPayloads[1].thinking, { type: "enabled", budget_tokens: 1500 });
+    assert.deepEqual(seenPayloads[2].thinking, { type: "disabled" });
+    assert.match(seenPayloads[2].messages.at(-1).content, /<finalized_design_notes>/);
+    assert.ok(stages.some(ev => ev.stage === "handoff" && ev.handoffReason === "auto_budget"));
+
+    await assert.rejects(
+      () => callAnthropicCompatible(
+        {
+          anthropicBaseUrl: `http://127.0.0.1:${antStallServer.address().port}`,
+          anthropicApiKey: "test-key",
+          anthropicModel: "claude-sonnet-4-20250514"
+        },
+        "sys",
+        [{ role: "user", content: "ping" }],
+        { mode: "fast", timeoutMs: 120 }
+      ),
+      /超时/
+    );
+    assert.equal(antTimeoutHits, 1, `Expected 1 Anthropic attempt on timeout, got ${antTimeoutHits}`);
+
+    await assert.rejects(
+      () => callOpenAiCompatible(
+        {
+          baseUrl: `http://127.0.0.1:${oaiStallServer.address().port}/v1`,
+          apiKey: "test-key",
+          model: "gpt-4o-mini"
+        },
+        "sys",
+        [{ role: "user", content: "ping" }],
+        { mode: "fast", timeoutMs: 120 }
+      ),
+      /超时/
+    );
+    assert.equal(oaiTimeoutHits, 1, `Expected 1 OpenAI attempt on timeout, got ${oaiTimeoutHits}`);
+  } finally {
+    await new Promise(resolve => { antHandoffServer.close(resolve); antHandoffServer.closeAllConnections?.(); });
+    await new Promise(resolve => { antStallServer.close(resolve); antStallServer.closeAllConnections?.(); });
+    await new Promise(resolve => { oaiStallServer.close(resolve); oaiStallServer.closeAllConnections?.(); });
+  }
+});
+
+test("Codex custom provider validates 400 cleanly, does not block non-Codex saves, and fails fast on stream timeout", async () => {
+  assert.equal(parseCodexHttpProvider("custom_provider-1"), "custom_provider-1");
+  assert.equal(parseCodexHttpProvider("   "), "");
+  assert.throws(
+    () => parseCodexHttpProvider("bad;rm -rf /"),
+    err => err?.status === 400 && err?.nonRetryable === true
+  );
+
+  const secret = ["sk", "codex", "secret", "123456789"].join("-");
+  const failFastErr = formatCliTimeoutError("codex", 150000, `ERROR stream disconnected for Bearer ${secret}`, "", [secret]);
+  assert.equal(failFastErr.nonRetryable, true);
+  assert.match(failFastErr.message, /HTTP\/SSE/);
+  assert.ok(!failFastErr.message.includes(secret));
+
+  const configuredErr = formatCliTimeoutError("codex", 150000, "sampling_error=request timed out", "custom", []);
+  assert.equal(configuredErr.nonRetryable, undefined);
+  assert.match(configuredErr.message, /HTTP\/SSE/);
+
+  await withSharedAiConfigLock(async () => {
+    await withServer(async port => {
+      const badCodex = await request(port, "/api/ai/config", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ provider: "cli", cliTool: "codex", codexHttpProvider: "bad id!" })
+      });
+      assert.equal(badCodex.status, 400);
+
+      const goodCodex = await request(port, "/api/ai/config", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ provider: "cli", cliTool: "codex", codexHttpProvider: "custom_sse" })
+      });
+      assert.equal(goodCodex.status, 200);
+      assert.equal(JSON.parse(goodCodex.body).config.codexHttpProvider, "custom_sse");
+
+      // Saving a non-Codex provider must not be blocked by a stale invalid hidden Codex input
+      const nonCodexSave = await request(port, "/api/ai/config", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ provider: "openai", codexHttpProvider: "stale bad!" })
+      });
+      assert.equal(nonCodexSave.status, 200);
+      assert.equal(JSON.parse(nonCodexSave.body).config.codexHttpProvider, "custom_sse");
+    });
+  });
+});
+
+test("live trace streaming, manual handoff, editable thinking resume, redaction, and Claude direct channel parsing", async () => {
+  // 1. readClaudeDirectChannel validation (rejects non-HTTP, ignores official Anthropic, strips [1M] suffix)
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vfx-claude-cfg-"));
+  try {
+    const badFile = path.join(tmpDir, "bad.json");
+    fs.writeFileSync(badFile, JSON.stringify({ env: { ANTHROPIC_BASE_URL: "file:///etc/passwd", ANTHROPIC_AUTH_TOKEN: "tok123456" } }));
+    assert.equal(readClaudeDirectChannel({}, "fast", badFile), null);
+
+    const officialFile = path.join(tmpDir, "official.json");
+    fs.writeFileSync(officialFile, JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://api.anthropic.com", ANTHROPIC_AUTH_TOKEN: "tok123456" } }));
+    assert.equal(readClaudeDirectChannel({}, "fast", officialFile), null);
+
+    const thirdPartyFile = path.join(tmpDir, "thirdparty.json");
+    fs.writeFileSync(thirdPartyFile, JSON.stringify({
+      env: {
+        ANTHROPIC_BASE_URL: "https://api.example.test/anthropic/",
+        ANTHROPIC_AUTH_TOKEN: "tok-third-party-123456",
+        ANTHROPIC_DEFAULT_SONNET_MODEL: "MiniMax-M2[1M]"
+      }
+    }));
+    const direct = readClaudeDirectChannel({ cliModel: "sonnet" }, "deep", thirdPartyFile);
+    assert.equal(direct?.kind, "anthropic");
+    assert.equal(direct?.anthropicModel, "MiniMax-M2");
+    assert.equal(direct?.anthropicBaseUrl, "https://api.example.test/anthropic");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 2. Endpoint validation + live NDJSON trace + manual handoff + secret redaction + resumeThinking
+  const secretKey = ["sk", "trace", "redact", "test", "777777"].join("-");
+  const paletteJson = JSON.stringify({
+    name: "炽星",
+    description: "测试色板",
+    colors: ["#100818", "#2a1640", "#4f2c78", "#834db8", "#b980e8", "#e3c4ff", "#ffffff"]
+  });
+  let reqCount = 0;
+  const capturedBodies = [];
+  const traceUpstream = http.createServer((req, res) => {
+    let raw = "";
+    req.setEncoding("utf8");
+    req.on("data", c => { raw += c; });
+    req.on("end", () => {
+      reqCount += 1;
+      const parsed = JSON.parse(raw);
+      capturedBodies.push(parsed);
+      if (reqCount === 1) {
+        // Hold SSE stream open in thinking phase until client calls /api/generate/handoff
+        res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+        const leakThinking = `Planning palette with secret ${secretKey} and dark rim contrast.`;
+        res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", delta: { type: "thinking_delta", thinking: leakThinking } })}\n\n`);
+        const t = setTimeout(() => { if (!res.writableEnded) res.end(); }, 5000);
+        res.on("close", () => clearTimeout(t));
+        return;
+      }
+      // Subsequent turns (handoff turn & resumeThinking turn) return final JSON immediately
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        content: [{ type: "text", text: `\`\`\`json\n${paletteJson}\n\`\`\`` }],
+        stop_reason: "end_turn",
+        model: parsed.model
+      }));
+    });
+  });
+  await new Promise(resolve => traceUpstream.listen(0, "127.0.0.1", resolve));
+
+  try {
+    await withSharedAiConfigLock(async () => {
+      await withServer(async port => {
+        // Validation on /api/generate/handoff and /api/generate resume fields
+        const badHandoff = await request(port, "/api/generate/handoff", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jobId: "../bad" })
+        });
+        assert.equal(badHandoff.status, 400);
+
+        const missingHandoff = await request(port, "/api/generate/handoff", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jobId: "gen_nonexistent_1234" })
+        });
+        assert.equal(missingHandoff.status, 404);
+
+        const badResumeType = await request(port, "/api/generate", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ targetKind: "palette", prompt: "test", resumeThinking: { nope: true } })
+        });
+        assert.equal(badResumeType.status, 400);
+
+        const oversizedResume = await request(port, "/api/generate", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ targetKind: "palette", prompt: "test", resumeThinking: "x".repeat(65 * 1024) })
+        });
+        assert.equal(oversizedResume.status, 400);
+
+        // Configure Anthropic mock upstream
+        const saveRes = await request(port, "/api/ai/config", {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            provider: "anthropic",
+            anthropicBaseUrl: `http://127.0.0.1:${traceUpstream.address().port}`,
+            anthropicApiKey: secretKey,
+            anthropicModel: "claude-sonnet-4-20250514"
+          })
+        });
+        assert.equal(saveRes.status, 200);
+
+        // Stream NDJSON generation, wait for thinkingDelta, trigger manual handoff, verify redaction + completion
+        const ndjsonEvents = await new Promise((resolve, reject) => {
+          const events = [];
+          let buf = "";
+          let jobId = "";
+          let handoffSent = false;
+          const req = http.request({
+            host: "127.0.0.1",
+            port,
+            path: "/api/generate",
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              accept: "application/x-ndjson"
+            }
+          }, res => {
+            res.setEncoding("utf8");
+            res.on("data", chunk => {
+              buf += chunk;
+              const lines = buf.split("\n");
+              buf = lines.pop() ?? "";
+              for (const ln of lines) {
+                if (!ln.trim()) continue;
+                const ev = JSON.parse(ln);
+                events.push(ev);
+                if (ev.type === "meta" && ev.jobId) jobId = ev.jobId;
+                if (ev.type === "progress" && ev.stage === "thinking" && jobId && !handoffSent) {
+                  handoffSent = true;
+                  request(port, "/api/generate/handoff", {
+                    method: "POST",
+                    headers: { "content-type": "application/json" },
+                    body: JSON.stringify({ jobId })
+                  }).catch(reject);
+                }
+              }
+            });
+            res.on("end", () => resolve(events));
+          });
+          req.on("error", reject);
+          req.end(JSON.stringify({ targetKind: "palette", prompt: "炽星色板", mode: "deep" }));
+        });
+
+        const metaEv = ndjsonEvents.find(e => e.type === "meta");
+        assert.ok(metaEv?.jobId?.startsWith("gen_"));
+        const thinkingEv = ndjsonEvents.find(e => e.type === "progress" && e.stage === "thinking");
+        assert.ok(thinkingEv?.thinkingDelta, "Expected live thinkingDelta trace event");
+        assert.ok(!thinkingEv.thinkingDelta.includes(secretKey), "Secret key leaked in live thinkingDelta");
+        assert.match(thinkingEv.thinkingDelta, /\[REDACTED\]/);
+        assert.ok(ndjsonEvents.some(e => e.type === "progress" && e.stage === "handoff" && e.handoffReason === "manual"));
+        const finalEv = ndjsonEvents.find(e => e.type === "result");
+        assert.equal(finalEv?.data?.ok, true);
+        assert.equal(finalEv?.data?.data?.name, "炽星");
+        assert.deepEqual(capturedBodies[1].thinking, { type: "disabled" });
+
+        // Editable thinking resume skips thinking directly on turn 1
+        const resumeRes = await request(port, "/api/generate", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/x-ndjson"
+          },
+          body: JSON.stringify({
+            targetKind: "palette",
+            prompt: "炽星色板",
+            mode: "deep",
+            resumeThinking: "Use warm violet to white-hot core progression."
+          })
+        });
+        assert.equal(resumeRes.status, 200);
+        const resumeEvents = resumeRes.body.trim().split("\n").map(l => JSON.parse(l));
+        assert.ok(resumeEvents.some(e => e.type === "progress" && e.stage === "handoff" && e.handoffReason === "resume"));
+        const resumeFinal = resumeEvents.find(e => e.type === "result");
+        assert.equal(resumeFinal?.data?.ok, true);
+        assert.deepEqual(capturedBodies[2].thinking, { type: "disabled" });
+        assert.match(capturedBodies[2].messages.at(-1).content, /warm violet to white-hot core/);
+      });
+    });
+  } finally {
+    await new Promise(resolve => { traceUpstream.close(resolve); traceUpstream.closeAllConnections?.(); });
+  }
+});
+
+test("MC3D export endpoint enforces strict path/namespace security and degrades cleanly when mc3d module is absent", async () => {
+  await withServer(async port => {
+    const missingFile = await request(port, "/api/export/mc3d", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ namespace: "pixvfx" })
+    });
+    assert.equal(missingFile.status, 400);
+
+    const dummyFile = { format: "vfx-file/1", id: "mc_probe", name: "MC Probe" };
+    for (const badSubdir of ["../escape", "sub/nested", "sub\\nested", "bad\u0000name", "CON", "NUL", ".hidden", "C:evil"]) {
+      const res = await request(port, "/api/export/mc3d", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ file: dummyFile, outSubdir: badSubdir })
+      });
+      assert.equal(res.status, 403, `Expected 403 for outSubdir=${JSON.stringify(badSubdir)}, got ${res.status}`);
+    }
+
+    for (const badNs of ["../evil", "ns/slash", "ns\u0000null", "CON"]) {
+      const res = await request(port, "/api/export/mc3d", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ file: dummyFile, namespace: badNs })
+      });
+      assert.equal(res.status, 400, `Expected 400 for namespace=${JSON.stringify(badNs)}, got ${res.status}`);
+    }
+
+    // Symlink containment check on POSIX
+    if (process.platform !== "win32") {
+      const exportsRoot = path.join(DIR, "projects", "_mc3d_exports");
+      fs.mkdirSync(exportsRoot, { recursive: true });
+      const symSub = path.join(exportsRoot, "sym_escape");
+      fs.rmSync(symSub, { force: true });
+      fs.symlinkSync(os.tmpdir(), symSub);
+      try {
+        const symRes = await request(port, "/api/export/mc3d", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ file: dummyFile, outSubdir: "sym_escape" })
+        });
+        assert.equal(symRes.status, 403);
+      } finally {
+        fs.rmSync(symSub, { force: true });
+        try { fs.rmdirSync(exportsRoot); } catch {}
+      }
+    }
+
+    // When sdk/mc3d/exporter.js is absent in isolated worktree, returns clean 501
+    const hasExporter = fs.existsSync(path.join(DIR, "sdk", "mc3d", "exporter.js"));
+    if (!hasExporter) {
+      const res = await request(port, "/api/export/mc3d", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ file: dummyFile, namespace: "pixvfx", outSubdir: "safe_probe" })
+      });
+      assert.equal(res.status, 501);
+      assert.equal(JSON.parse(res.body).ok, false);
+    }
+  });
 });
