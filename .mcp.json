@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "vfx-studio": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "vfx-studio/agent/mcp.mjs"
+      ]
+    }
+  }
+}

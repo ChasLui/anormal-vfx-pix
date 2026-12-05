@@ -4,6 +4,7 @@
  * - Fine-tune any of the 7 levels (L0 halo .. L6 hot core) with live pixel preview
  */
 import { generateMonotonicPalette } from "../sdk/assets/palettes/index.js";
+import { safeHex } from "./html.js";
 import { renderTexturePreview } from "../sdk/core/preview.js";
 import { hexToRgb } from "../sdk/core/math.js";
 
@@ -109,10 +110,10 @@ export class PaletteModal {
       const cell = document.createElement("label");
       cell.className = "pm-cell";
       cell.innerHTML = `
-        <span class="pm-swatch" style="background:${hex}"></span>
-        <input type="color" value="${hex}" />
+        <span class="pm-swatch" style="background:${safeHex(hex)}"></span>
+        <input type="color" value="${safeHex(hex)}" />
         <span class="pm-lv">${LEVEL_NAMES[idx]}</span>
-        <span class="pm-hex">${hex.toUpperCase()}</span>
+        <span class="pm-hex">${safeHex(hex).toUpperCase()}</span>
       `;
       const inp = cell.querySelector("input");
       inp.addEventListener("input", e => {

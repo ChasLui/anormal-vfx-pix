@@ -237,7 +237,7 @@ function renderPreparedLayerFrame(prep, f, project, surf, tmpSurf, layerStates, 
 
 function layerCacheKey(layer, W, H, N, fps, registry) {
   const pal = resolveLayerPalette(layer, registry);
-  return `${W}x${H}@${N}/${fps}|${JSON.stringify(layer)}|${pal[3]?.join(",") || ""}`;
+  return `${W}x${H}@${N}/${fps}|${JSON.stringify(layer)}|${pal[3]?.join(",") || ""}|${registry?.cacheKey || ""}`;
 }
 
 /**
@@ -324,13 +324,17 @@ export function renderClipFrame(project, registry, targetFrame) {
     if (prep.hasStateful) {
       const startF = Math.max(layer.frameStart || 0, fTarget - 3);
       for (let f = startF; f < fTarget; f++) {
-        // Warm up afterimage ring buffer without compositing intermediate frames
         const dummyF = new Uint8ClampedArray(W * H * 4);
         const dummyB = new Uint8ClampedArray(W * H * 4);
         renderPreparedLayerFrame(prep, f, project, surf, tmpSurf, layerStates, dummyF, dummyB, registry);
       }
     }
-    renderPreparedLayerFrame(prep, fTarget, project, surf, tmpSurf, layerStates, front, back, registry);
+    const lf = new Uint8ClampedArray(W * H * 4);
+    const lb = new Uint8ClampedArray(W * H * 4);
+    if (renderPreparedLayerFrame(prep, fTarget, project, surf, tmpSurf, layerStates, lf, lb, registry)) {
+      blendOver(front, lf);
+      blendOver(back, lb);
+    }
   }
 
   return { front, back };

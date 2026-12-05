@@ -4,6 +4,14 @@
  */
 import { ELEMENT_IDS, PIXEL_NODE_TYPES } from "./categories.js";
 
+
+const ANCHOR_TYPES = new Set(["weapon", "caster_to_target", "target", "caster", "ground", "body"]);
+const WIRE_PORT_TYPES = new Set(["texture", "palette", "element", "trait"]);
+const WIRE_TARGET_TYPES = new Set(["ribbon", "curve", "custom_shape", "body", "projectile", "beam", "emitter"]);
+
+const STAGE_SCENE_IDS = new Set(["cathedral", "plains", "dungeon", "dark"]);
+const isPointList = value => Array.isArray(value) && value.length >= 2 && value.every(p => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite));
+const isValidRibbonGeometry = geometry => !!geometry && typeof geometry === "object" && isPointList(geometry.center) && !!geometry.width && typeof geometry.width === "object";
 export const VFX_FILE_FORMAT = "vfx-file/1";
 
 function randId() {
@@ -245,6 +253,112 @@ export function createVfxFile(presetOrOpts = "curve", maybeOpts = {}) {
   };
 }
 
+/**
+ * Compile a vfx-file/1 graph into the flat layer project consumed by pipeline.js.
+ * Shared by the Node CLI, agent API, and MCP server.
+ */
+export function compileVfxFile(fileObj, registry) {
+  const graph = fileObj.graph || { nodes: [], wires: [] };
+  const byId = new Map(graph.nodes.map(n => [n.id, n]));
+  const layers = [];
+  const fps = fileObj.playback?.fps || 24;
+  let frameCount = fileObj.playback?.frames || 20;
+
+  const LAYER_TYPES = new Set(["custom_shape", "ribbon", "curve", "body", "projectile", "beam", "emitter"]);
+  for (const n of graph.nodes) {
+    if (n.bypass) continue;
+    if (!LAYER_TYPES.has(n.type)) continue;
+    const incoming = graph.wires.filter(w => w.to === n.id);
+    let textureId = (n.type === "ribbon" || n.type === "curve") ? "crescent_blade" : null;
+    let paletteId = null, elementId = null, elementPaletteId = null;
+    const resolveElPal = eid => {
+      const pw = graph.wires.find(x => x.to === eid && x.port === "palette");
+      const pn = pw ? byId.get(pw.from) : null;
+      return (pn && !pn.bypass && pn.type === "palette") ? (pn.data?.assetId || null) : null;
+    };
+    const traits = [];
+    for (const w of incoming) {
+      const src = byId.get(w.from);
+      if (!src || src.bypass) continue;
+      if (w.port === "texture" && src.type === "texture") textureId = src.data?.assetId || textureId;
+      else if (w.port === "palette" && src.type === "palette") paletteId = src.data?.assetId || null;
+      else if (w.port === "element" && src.type === "element") {
+        elementId = src.data?.assetId || null;
+        elementPaletteId = resolveElPal(src.id);
+      } else if (w.port === "trait" && src.type === "trait") {
+        const ew = graph.wires.find(x => x.to === src.id && x.port === "element");
+        const en = ew ? byId.get(ew.from) : null;
+        const validEl = en && !en.bypass && en.type === "element";
+        traits.push({
+          instanceId: src.id,
+          traitId: src.data?.assetId,
+          elementId: validEl ? en.data?.assetId : null,
+          paletteId: validEl ? resolveElPal(en.id) : null,
+          params: { ...(src.data?.params || {}) }
+        });
+      }
+    }
+    if (n.type === "custom_shape") {
+      const d = n.data || {};
+      const curves = Array.isArray(d.curves) ? d.curves.filter(c => c && typeof c === "object") : [];
+      for (const c of curves) frameCount = Math.max(frameCount, (c.frameEnd ?? 12) + 3);
+      layers.push({
+        id: n.id, kind: "custom_shape", name: d.name || "自定义形态", hidden: false,
+        seed: d.seed || 501, paletteId, elementId, elementPaletteId,
+        curves, traits
+      });
+    } else if (n.type === "ribbon" || n.type === "curve") {
+      const d = n.data || {};
+      frameCount = Math.max(frameCount, (d.frameEnd ?? 15) + 3);
+      layers.push({
+        id: n.id, kind: "ribbon", name: d.name || "条带容器", hidden: false,
+        seed: d.seed || 101, textureId, paletteId, elementId, elementPaletteId,
+        frameStart: d.frameStart ?? 5, frameEnd: d.frameEnd ?? 15, peakFrame: d.peakFrame ?? 10,
+        zSplit: d.zSplit || { enabled: false, at: 0.42, backFirst: true },
+        geometry: isValidRibbonGeometry(d.geometry) ? d.geometry : makeDefaultRibbonNode().data.geometry, traits
+      });
+    } else if (n.type === "projectile") {
+      const d = n.data || {};
+      frameCount = Math.max(frameCount, (d.frameEnd ?? 15) + 4);
+      layers.push({
+        id: n.id, kind: "projectile", name: d.name || "弹道飞行", hidden: false,
+        seed: d.seed || 203, textureId, paletteId, elementId, elementPaletteId,
+        projectile: d, motion: d.motion || null, frameStart: d.frameStart ?? 1, frameEnd: d.frameEnd ?? 15, traits
+      });
+    } else if (n.type === "beam") {
+      const d = n.data || {};
+      const tot = (d.chargeFrames ?? 4) + (d.holdFrames ?? 8) + (d.fadeFrames ?? 5);
+      frameCount = Math.max(frameCount, (d.frameStart ?? 1) + tot + 2);
+      layers.push({
+        id: n.id, kind: "beam", name: d.name || "激光射线", hidden: false,
+        seed: d.seed || 307, textureId, paletteId, elementId, elementPaletteId,
+        beam: d, frameStart: d.frameStart ?? 1,
+        chargeFrames: d.chargeFrames ?? 4, holdFrames: d.holdFrames ?? 8, fadeFrames: d.fadeFrames ?? 5,
+        traits
+      });
+    } else if (n.type === "emitter") {
+      const d = n.data || {};
+      layers.push({
+        id: n.id, kind: "emitter", name: d.name || "循环状态", hidden: false,
+        seed: d.seed || 409, paletteId, elementId, elementPaletteId,
+        emitter: d, motion: d.motion || null, traits
+      });
+    } else {
+      const bodyId = n.data?.assetId || "hit_burst";
+      const def = registry.get("body", bodyId);
+      const fStart = n.data?.frameStart ?? 0;
+      frameCount = Math.max(frameCount, fStart + Math.max(12, Math.round((def?.durationSec || 0.8) * fps)));
+      layers.push({
+        id: n.id, kind: "body", name: def?.name || bodyId, hidden: false,
+        seed: n.data?.seed || 109, bodyId, paletteId, elementId, elementPaletteId,
+        frameStart: fStart, offsetX: n.data?.offsetX ?? 0, offsetY: n.data?.offsetY ?? 0,
+        scale: n.data?.scale ?? 1, motion: n.data?.motion || null, traits
+      });
+    }
+  }
+  return { id: fileObj.id, name: fileObj.name, stage: { width: 128, height: 128 }, clip: { frameCount: Math.min(240, frameCount), fps }, layers };
+}
+
 export function validateVfxFile(obj, registry = null) {
   const errors = [];
   const warnings = [];
@@ -254,35 +368,66 @@ export function validateVfxFile(obj, registry = null) {
   if (obj.format !== VFX_FILE_FORMAT) {
     errors.push(`format 必须为 "${VFX_FILE_FORMAT}"，当前为 "${obj.format}"`);
   }
+  if (typeof obj.id !== "string" || !obj.id.trim()) {
+    errors.push("id 必须为非空字符串");
+  }
   if (typeof obj.name !== "string" || !obj.name.trim()) {
     errors.push("name 必须为非空字符串");
   }
-  if (obj.pipeline && obj.pipeline !== "pixel") {
+  if (obj.pipeline !== "pixel") {
     errors.push(`仅支持 pixel 管线，当前为 "${obj.pipeline}"`);
   }
   if (!Array.isArray(obj.elements)) {
     errors.push("elements 必须为数组");
   } else {
     for (const el of obj.elements) {
-      if (!ELEMENT_IDS.includes(el)) warnings.push(`未知元素标签: "${el}"`);
+      if (!ELEMENT_IDS.includes(el)) errors.push(`未知元素标签: "${el}"`);
     }
   }
   if (!obj.playback || typeof obj.playback !== "object") {
     errors.push("缺少 playback 对象");
   } else {
     if (!["oneshot", "loop", "travel"].includes(obj.playback.mode)) errors.push(`无效 playback.mode: "${obj.playback.mode}"`);
-    if (!(obj.playback.frames >= 1 && obj.playback.frames <= 240)) errors.push("playback.frames 必须在 1..240 之间");
-    if (!(obj.playback.fps >= 1 && obj.playback.fps <= 60)) errors.push("playback.fps 必须在 1..60 之间");
+    if (!Number.isInteger(obj.playback.frames) || obj.playback.frames < 1 || obj.playback.frames > 240) errors.push("playback.frames 必须为 1..240 的整数");
+    if (!Number.isInteger(obj.playback.fps) || obj.playback.fps < 1 || obj.playback.fps > 60) errors.push("playback.fps 必须为 1..60 的整数");
   }
-  if (!obj.anchor || typeof obj.anchor !== "object" || typeof obj.anchor.type !== "string") {
-    errors.push("缺少 anchor.type");
+  if (!obj.anchor || typeof obj.anchor !== "object") {
+    errors.push("缺少 anchor 对象");
+  } else {
+    if (typeof obj.anchor.type !== "string" || !ANCHOR_TYPES.has(obj.anchor.type)) {
+      errors.push(`无效 anchor.type: "${obj.anchor.type}"`);
+    }
+    if (obj.anchor.offset !== undefined) {
+      if (!Array.isArray(obj.anchor.offset) || obj.anchor.offset.length !== 2 || obj.anchor.offset.some(v => typeof v !== "number")) {
+        errors.push("anchor.offset 必须为两个数字");
+      }
+    }
+    if (obj.anchor.scale !== undefined && (typeof obj.anchor.scale !== "number" || obj.anchor.scale < 0.1 || obj.anchor.scale > 4)) {
+      errors.push("anchor.scale 必须在 0.1..4 之间");
+    }
+  }
+  if (!obj.stage || typeof obj.stage !== "object" || Array.isArray(obj.stage)) {
+    errors.push("缺少 stage 对象");
+  } else {
+    if (obj.stage.scene !== undefined && !STAGE_SCENE_IDS.has(obj.stage.scene)) {
+      errors.push(`无效 stage.scene: "${obj.stage.scene}"`);
+    }
+    if (obj.stage.target !== undefined && typeof obj.stage.target !== "string") {
+      errors.push("stage.target 必须为字符串");
+    }
+    if (obj.stage.zoom !== undefined && (typeof obj.stage.zoom !== "number" || obj.stage.zoom < 1 || obj.stage.zoom > 4)) {
+      errors.push("stage.zoom 必须在 1..4 之间");
+    }
+    if (obj.stage.triggerFrame !== undefined && (!Number.isInteger(obj.stage.triggerFrame) || obj.stage.triggerFrame < 0 || obj.stage.triggerFrame > 120)) {
+      errors.push("stage.triggerFrame 必须为 0..120 的整数");
+    }
   }
   if (!obj.graph || !Array.isArray(obj.graph.nodes) || !Array.isArray(obj.graph.wires)) {
     errors.push("graph 必须包含 nodes 和 wires 数组");
   } else {
     const ids = new Set();
     for (const n of obj.graph.nodes) {
-      if (!n.id || !n.type) {
+      if (!n || typeof n !== "object" || !n.id || !n.type) {
         errors.push("节点缺少 id 或 type");
         continue;
       }
@@ -291,15 +436,51 @@ export function validateVfxFile(obj, registry = null) {
       if (!PIXEL_NODE_TYPES.has(n.type)) {
         errors.push(`节点 "${n.id}" 类型 "${n.type}" 不受支持`);
       }
+      if (typeof n.x !== "number" || typeof n.y !== "number") {
+        errors.push(`节点 "${n.id}" 缺少数字坐标 x / y`);
+      }
+      if (!n.data || typeof n.data !== "object" || Array.isArray(n.data)) {
+        errors.push(`节点 "${n.id}" 缺少 data 对象`);
+      }
+      if (n.bypass !== undefined && typeof n.bypass !== "boolean") {
+        errors.push(`节点 "${n.id}" 的 bypass 必须为布尔值`);
+      }
+      if (n.type === "ribbon" || n.type === "curve") {
+        const geometry = n.data?.geometry;
+        if (!isValidRibbonGeometry(geometry)) {
+          errors.push(`节点 "${n.id}" 缺少有效的 ribbon geometry.center / width`);
+        }
+      }
+      if (n.type === "custom_shape" && n.data?.curves !== undefined) {
+        if (!Array.isArray(n.data.curves)) {
+          errors.push(`节点 "${n.id}" 的 curves 必须为数组`);
+        } else if (n.data.curves.some(c => !c || typeof c !== "object")) {
+          errors.push(`节点 "${n.id}" 的 curves 包含非法条目`);
+        }
+      }
       if (registry && ["texture", "body", "trait", "element", "palette"].includes(n.type)) {
         if (!n.data?.custom && n.data?.assetId && !registry.get(n.type, n.data.assetId)) {
           errors.push(`节点 "${n.id}" 引用了不存在的 ${n.type} 资产: "${n.data.assetId}"`);
         }
       }
     }
+    const nodesById = new Map(obj.graph.nodes.filter(n => n && typeof n.id === "string").map(n => [n.id, n]));
     for (const w of obj.graph.wires) {
+      if (!w || typeof w.id !== "string" || !w.id || typeof w.from !== "string" || typeof w.to !== "string" || typeof w.port !== "string" || !w.port) {
+        errors.push(`连线 "${w?.id || "?"}" 缺少 id / from / to / port`);
+        continue;
+      }
       if (!ids.has(w.from) || !ids.has(w.to)) {
-        errors.push(`连线 "${w.id || "?"}" 引用了不存在的节点 (${w.from} -> ${w.to})`);
+        errors.push(`连线 "${w.id}" 引用了不存在的节点 (${w.from} -> ${w.to})`);
+        continue;
+      }
+      const fromNode = nodesById.get(w.from);
+      const toNode = nodesById.get(w.to);
+      if (fromNode && WIRE_PORT_TYPES.has(fromNode.type) && w.port !== fromNode.type) {
+        errors.push(`连线 "${w.id}" 的端口 "${w.port}" 与源节点类型 "${fromNode.type}" 不匹配`);
+      }
+      if (toNode && WIRE_TARGET_TYPES.has(toNode.type) && !WIRE_PORT_TYPES.has(w.port)) {
+        errors.push(`连线 "${w.id}" 使用了目标不支持的端口 "${w.port}"`);
       }
     }
   }

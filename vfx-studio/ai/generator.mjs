@@ -1,7 +1,7 @@
 /**
  * Dual-Channel Text-to-VFX Generator (OpenAI-compatible HTTP API + Local CLI fallback).
  * - Dynamically loads matching Sub-Skill SKILL.md + strict code/JSON skeleton template
- * - Runs static security scanner + isolated Node Worker 3-frame render verification
+ * - Runs static security scanner + isolated 5-frame render verification (permissioned child, Worker fallback)
  * - Auto-retries up to 2 times with error feedback on compilation/sandbox failures
  * - Persists verified assets to vfx-studio/projects/.generated/ for 0-reload ESM hot-loading
  */
@@ -10,8 +10,10 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
 import { Worker } from "node:worker_threads";
+import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { indexModuleSections, formatOutline, extractFocusedContext, parseAndApplyPatches } from "./code-indexer.mjs";
+import { withFileLock } from "../sdk/node/catalog-lock.mjs";
 
 const IS_WIN = process.platform === "win32";
 const AI_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -25,6 +27,10 @@ const SDK_CORE_DIR = path.join(STUDIO_DIR, "sdk", "core");
 const SUBSKILLS_DIR = path.resolve(STUDIO_DIR, "../.agents/skills/craft-pixel-vfx-composable/subskills");
 
 const ALLOWED_IMPORTS = new Set(["math.js", "bezier.js", "timeline.js", "ribbon.js", "index-surface.js"]);
+const SANDBOX_CHILD = path.join(AI_DIR, "sandbox-child.mjs");
+const SANDBOX_PERMISSION_FLAG = process.allowedNodeEnvironmentFlags?.has("--permission")
+  ? "--permission"
+  : (process.allowedNodeEnvironmentFlags?.has("--experimental-permission") ? "--experimental-permission" : "");
 
 const FORBIDDEN_PATTERNS = [
   [/\beval\s*\(/, "eval() is forbidden"],
@@ -35,6 +41,12 @@ const FORBIDDEN_PATTERNS = [
   [/\bWebSocket\b/, "WebSocket is forbidden"],
   [/\bimport\s*\(/, "dynamic import() inside generated asset is forbidden"],
   [/\b(window|document|globalThis|process|require)\b/, "host/DOM globals are forbidden"],
+  [/\bglobal\b/, "global object access is forbidden"],
+  [/\bconstructor\b|\b__proto__\b|\bprototype\b/, "prototype/constructor access is forbidden"],
+  [/\bReflect\b|\bProxy\b/, "reflection is forbidden"],
+  [/\bWebAssembly\b/, "WebAssembly is forbidden"],
+  [/\bworker_threads\b|\bparentPort\b/, "worker APIs are forbidden"],
+  [/\bimport\.meta\b/, "import.meta is forbidden"],
   [/\bchild_process\b|\bnode:fs\b/, "Node built-in modules are forbidden"],
   [/\bMath\.random\b/, "Math.random() is forbidden; use deterministic mulberry32 or hash2"]
 ];
@@ -145,27 +157,28 @@ export function revertGeneratedAsset(kind, id) {
   if (!/^[a-z0-9_-]+$/i.test(kind) || !/^[a-z0-9_-]+$/i.test(id)) {
     throw new Error("Invalid asset kind or id");
   }
-  const bak = backupPathFor(kind, id);
-  if (!fs.existsSync(bak)) throw new Error("没有可撤销的历史版本快照");
-  const curPath = path.join(GENERATED_DIR, kind, `${id}.js`);
-  const prevSrc = fs.readFileSync(bak, "utf8");
-  const curSrc = fs.existsSync(curPath) ? fs.readFileSync(curPath, "utf8") : "";
-  fs.writeFileSync(curPath, prevSrc, "utf8");
-  // Swap backup so user can even toggle back if desired
-  if (curSrc) fs.writeFileSync(bak, curSrc, "utf8");
-  else fs.unlinkSync(bak);
+  return withFileLock(`${MANIFEST_PATH}.lock`, () => {
+    const bak = backupPathFor(kind, id);
+    if (!fs.existsSync(bak)) throw new Error("没有可撤销的历史版本快照");
+    const curPath = path.join(GENERATED_DIR, kind, `${id}.js`);
+    const prevSrc = fs.readFileSync(bak, "utf8");
+    const curSrc = fs.existsSync(curPath) ? fs.readFileSync(curPath, "utf8") : "";
+    fs.writeFileSync(curPath, prevSrc, "utf8");
+    if (curSrc) fs.writeFileSync(bak, curSrc, "utf8");
+    else fs.unlinkSync(bak);
 
-  const manifest = readGeneratedManifest();
-  const existing = manifest.assets.find(a => a.kind === kind && a.id === id);
-  const entry = {
-    ...(existing || { kind, id, name: id, description: "" }),
-    url: `/api/generated/module?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(id)}&v=${Date.now()}`,
-    hasBackup: hasBackupSnapshot(kind, id),
-    revertedAt: new Date().toISOString()
-  };
-  manifest.assets = [entry, ...manifest.assets.filter(a => !(a.kind === kind && a.id === id))];
-  writeGeneratedManifest(manifest);
-  return { ok: true, entry };
+    const manifest = readGeneratedManifest();
+    const existing = manifest.assets.find(a => a.kind === kind && a.id === id);
+    const entry = {
+      ...(existing || { kind, id, name: id, description: "" }),
+      url: `/api/generated/module?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(id)}&v=${Date.now()}`,
+      hasBackup: hasBackupSnapshot(kind, id),
+      revertedAt: new Date().toISOString()
+    };
+    manifest.assets = [entry, ...manifest.assets.filter(a => !(a.kind === kind && a.id === id))];
+    writeGeneratedManifest(manifest);
+    return { ok: true, entry };
+  });
 }
 
 export function readGeneratedManifest() {
@@ -181,20 +194,26 @@ export function readGeneratedManifest() {
   }
 }
 
-function writeGeneratedManifest(manifest) {
+export function writeGeneratedManifest(manifest) {
   fs.mkdirSync(GENERATED_DIR, { recursive: true });
   const tmp = `${MANIFEST_PATH}.tmp.${Date.now()}`;
   fs.writeFileSync(tmp, JSON.stringify(manifest, null, 2), "utf8");
   replaceFileSync(tmp, MANIFEST_PATH);
 }
 
+
 export function deleteGeneratedAsset(kind, id) {
-  const manifest = readGeneratedManifest();
-  manifest.assets = manifest.assets.filter(a => !(a.kind === kind && a.id === id));
-  writeGeneratedManifest(manifest);
-  const fp = path.join(GENERATED_DIR, kind, `${id}.js`);
-  if (fs.existsSync(fp)) fs.unlinkSync(fp);
-  return manifest;
+  if (!/^[a-z0-9_-]+$/i.test(kind) || !/^[a-z0-9_-]+$/i.test(id)) {
+    throw Object.assign(new Error("Invalid asset kind or id"), { status: 400 });
+  }
+  return withFileLock(`${MANIFEST_PATH}.lock`, () => {
+    const manifest = readGeneratedManifest();
+    manifest.assets = manifest.assets.filter(a => !(a.kind === kind && a.id === id));
+    writeGeneratedManifest(manifest);
+    const fp = path.join(GENERATED_DIR, kind, `${id}.js`);
+    if (fs.existsSync(fp)) fs.unlinkSync(fp);
+    return manifest;
+  });
 }
 
 export function getGeneratedModuleSource(kind, id) {
@@ -202,6 +221,37 @@ export function getGeneratedModuleSource(kind, id) {
   const fp = path.join(GENERATED_DIR, kind, `${id}.js`);
   if (!fs.existsSync(fp)) return null;
   return fs.readFileSync(fp, "utf8");
+}
+
+export function persistGeneratedAsset({ kind, id, code, name, description = "", prompt = "", mode = "manual", sketchData = null }) {
+  if (!/^[a-z0-9_-]+$/i.test(kind) || !/^[a-z0-9_-]+$/i.test(id)) {
+    throw new Error("Invalid asset kind or id");
+  }
+  return withFileLock(`${MANIFEST_PATH}.lock`, () => {
+    const kindDir = path.join(GENERATED_DIR, kind);
+    fs.mkdirSync(kindDir, { recursive: true });
+    const target = path.join(kindDir, `${id}.js`);
+    const previousSource = fs.existsSync(target) ? fs.readFileSync(target, "utf8") : "";
+    if (previousSource && previousSource !== code) saveBackupSnapshot(kind, id, previousSource);
+    fs.writeFileSync(target, code, "utf8");
+    const manifest = readGeneratedManifest();
+    const prevEntry = manifest.assets.find(a => a.kind === kind && a.id === id);
+    const entry = {
+      kind,
+      id,
+      name: name || prevEntry?.name || id,
+      description: description || prevEntry?.description || "",
+      prompt: prompt || prevEntry?.prompt || "",
+      mode,
+      hasBackup: hasBackupSnapshot(kind, id),
+      ...(sketchData ? { sketchData } : {}),
+      url: `/api/generated/module?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(id)}&v=${Date.now()}`,
+      createdAt: new Date().toISOString()
+    };
+    manifest.assets = [entry, ...manifest.assets.filter(a => !(a.kind === kind && a.id === id))];
+    writeGeneratedManifest(manifest);
+    return entry;
+  });
 }
 
 export function staticSafetyCheck(code) {
@@ -277,10 +327,20 @@ function linkAbortController(parentSignal, timeoutMs) {
 
 export function runSandboxTest(code, kind, timeoutMs = 2500, customAudio = false, signal = null) {
   if (signal?.aborted) return Promise.resolve({ ok: false, cancelled: true, error: "已取消生成" });
+  if (SANDBOX_PERMISSION_FLAG) return runSandboxChild(code, kind, timeoutMs, customAudio, signal);
+  return runSandboxWorker(code, kind, timeoutMs, customAudio, signal);
+}
+
+function runSandboxWorker(code, kind, timeoutMs, customAudio, signal) {
   return new Promise(resolve => {
     const worker = new Worker(path.join(AI_DIR, "sandbox-worker.mjs"), {
-      workerData: { code, kind, sdkCoreDir: SDK_CORE_DIR, customAudio }
+      workerData: { code, kind, sdkCoreDir: SDK_CORE_DIR, customAudio },
+      execArgv: [],
+      stdout: true,
+      stderr: true
     });
+    worker.stdout?.resume();
+    worker.stderr?.resume();
     let settled = false;
     const finish = result => {
       if (settled) return;
@@ -295,9 +355,70 @@ export function runSandboxTest(code, kind, timeoutMs = 2500, customAudio = false
     const timer = setTimeout(() => {
       finish({ ok: false, error: `Sandbox execution timed out after ${timeoutMs}ms (possible infinite loop)` });
     }, timeoutMs);
-
     worker.on("message", msg => finish(msg));
     worker.on("error", err => finish({ ok: false, error: err?.message || String(err) }));
+  });
+}
+
+function runSandboxChild(code, kind, timeoutMs, customAudio, signal) {
+  return new Promise(resolve => {
+    const nonce = randomUUID();
+    const child = spawn(process.execPath, [
+      SANDBOX_PERMISSION_FLAG,
+      "--no-warnings",
+      "--max-old-space-size=512",
+      `--allow-fs-read=${AI_DIR}`,
+      `--allow-fs-read=${SDK_CORE_DIR}`,
+      SANDBOX_CHILD
+    ], {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: process.platform === "win32" ? { SystemRoot: process.env.SystemRoot || "", TEMP: process.env.TEMP || "" } : {},
+      windowsHide: true
+    });
+    let settled = false;
+    let stdout = "";
+    let stderr = "";
+    const finish = result => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener?.("abort", onAbort);
+      try { child.kill(); } catch {}
+      resolve(result);
+    };
+    const onAbort = () => finish({ ok: false, cancelled: true, error: "已取消生成" });
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+    const timer = setTimeout(() => {
+      finish({ ok: false, error: `Sandbox execution timed out after ${timeoutMs}ms (possible infinite loop)` });
+    }, timeoutMs);
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", chunk => {
+      stdout += chunk;
+      if (stdout.length > 1000000) finish({ ok: false, error: "Sandbox output exceeded 1MB" });
+    });
+    child.stderr.on("data", chunk => {
+      stderr = (stderr + chunk).slice(-4000);
+    });
+    child.on("error", err => finish({ ok: false, error: err?.message || String(err) }));
+    child.on("exit", exitCode => {
+      if (settled) return;
+      const line = stdout.trim().split(/\r?\n/).pop();
+      if (line) {
+        try {
+          const parsed = JSON.parse(line);
+          if (parsed.nonce !== nonce) {
+            finish({ ok: false, error: "Sandbox result authentication failed" });
+          } else {
+            const { nonce: _nonce, ...result } = parsed;
+            finish(result);
+          }
+          return;
+        } catch {}
+      }
+      finish({ ok: false, error: stderr.trim() || `Sandbox child exited with code ${exitCode}` });
+    });
+    child.stdin.end(JSON.stringify({ code, kind, sdkCoreDir: SDK_CORE_DIR, customAudio, nonce }));
   });
 }
 
@@ -306,7 +427,7 @@ function readSubskill(name) {
   return fs.existsSync(p) ? fs.readFileSync(p, "utf8") : "";
 }
 
-function normalizeImportsToSdkWeb(code) {
+export function normalizeImportsToSdkWeb(code) {
   return code.replace(
     /(from\s+["'])(?:\.\.\/\.\.\/sdk\/core\/|\.\.\/\.\.\/core\/|\/sdk\/core\/)([a-zA-Z0-9_-]+\.js)(["'])/g,
     "$1/sdk/core/$2$3"
@@ -1750,7 +1871,7 @@ function makeProgressEmitter(onProgress, cfg, mode) {
       } else if (ev.stage === "safety") {
         text = `[${modeTag}] 正在静态安全检查...`;
       } else if (ev.stage === "sandbox") {
-        text = `[${modeTag}] 正在沙箱实跑 3 帧验收...`;
+        text = `[${modeTag}] 正在沙箱实跑 5 帧验收...`;
       } else if (ev.stage === "retry") {
         text = `[${modeTag}] 第 ${ev.attempt} 次未通过 (${String(ev.reason || "").slice(0, 36)})，自动重试...`;
       }
@@ -1894,28 +2015,17 @@ replacement lines
     }
 
     // Passed all gates -> save backup snapshot + overwrite file + update manifest
-    saveBackupSnapshot(kind, uniqueId, existingCode);
-    const kindDir = path.join(GENERATED_DIR, kind);
-    fs.mkdirSync(kindDir, { recursive: true });
-    fs.writeFileSync(path.join(kindDir, `${uniqueId}.js`), normalized, "utf8");
-
-    const manifest = readGeneratedManifest();
-    const prevEntry = manifest.assets.find(a => a.kind === kind && a.id === uniqueId);
-    const sketchData = sketchContext?.rawSketch || prevEntry?.sketchData || null;
-    const entry = {
+    const sketchData = sketchContext?.rawSketch || readGeneratedManifest().assets.find(a => a.kind === kind && a.id === uniqueId)?.sketchData || null;
+    const entry = persistGeneratedAsset({
       kind,
       id: uniqueId,
+      code: normalized,
       name: sandbox.meta.name,
       description: sandbox.meta.description || prompt.slice(0, 48),
       prompt,
       mode,
-      hasBackup: true,
-      ...(sketchData ? { sketchData } : {}),
-      url: `/api/generated/module?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(uniqueId)}&v=${Date.now()}`,
-      createdAt: new Date().toISOString()
-    };
-    manifest.assets = [entry, ...manifest.assets.filter(a => !(a.kind === kind && a.id === uniqueId))];
-    writeGeneratedManifest(manifest);
+      sketchData
+    });
 
     return {
       ok: true,
@@ -1924,7 +2034,7 @@ replacement lines
       surgical: true,
       locatedSections: selectedIds,
       appliedPatches: patchRes.appliedCount,
-      hasBackup: true,
+      hasBackup: entry.hasBackup,
       mode,
       targetKind: kind,
       entry,
@@ -2067,32 +2177,21 @@ export async function generateVfxAsset({
     }
 
     // Passed all gates -> persist to projects/.generated/<kind>/<id>.js & manifest
-    const kindDir = path.join(GENERATED_DIR, resolvedKind);
-    fs.mkdirSync(kindDir, { recursive: true });
     const assetId = isEdit ? uniqueId : (sandbox.meta.id || uniqueId);
     if (isEdit && prevSourceForBackup) {
       saveBackupSnapshot(resolvedKind, assetId, prevSourceForBackup);
     }
-    const outPath = path.join(kindDir, `${assetId}.js`);
-    fs.writeFileSync(outPath, normalized, "utf8");
-
-    const manifest = readGeneratedManifest();
-    const prevEntry = manifest.assets.find(a => a.kind === resolvedKind && a.id === assetId);
-    const sketchData = sketchContext?.rawSketch || prevEntry?.sketchData || null;
-    const entry = {
+    const sketchData = sketchContext?.rawSketch || readGeneratedManifest().assets.find(a => a.kind === resolvedKind && a.id === assetId)?.sketchData || null;
+    const entry = persistGeneratedAsset({
       kind: resolvedKind,
       id: assetId,
+      code: normalized,
       name: sandbox.meta.name,
       description: sandbox.meta.description || prompt.slice(0, 48),
       prompt,
       mode,
-      hasBackup: hasBackupSnapshot(resolvedKind, assetId),
-      ...(sketchData ? { sketchData } : {}),
-      url: `/api/generated/module?kind=${encodeURIComponent(resolvedKind)}&id=${encodeURIComponent(assetId)}&v=${Date.now()}`,
-      createdAt: new Date().toISOString()
-    };
-    manifest.assets = [entry, ...manifest.assets.filter(a => !(a.kind === resolvedKind && a.id === assetId))];
-    writeGeneratedManifest(manifest);
+      sketchData
+    });
 
     return {
       ok: true,

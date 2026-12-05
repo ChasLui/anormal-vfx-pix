@@ -1,16 +1,24 @@
 {
   "name": "anormal-vfx-pix",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "description": "Zero-dependency four-layer white-box pixel VFX engine, procedural DSP audio synthesizer, and VFX Studio",
   "engines": {
     "node": ">=20.0.0"
   },
+  "bin": {
+    "vfx": "vfx-studio/sdk/cli/vfx.mjs"
+  },
   "scripts": {
     "start": "node vfx-studio/server.mjs",
     "doctor": "node vfx-studio/sdk/cli/vfx.mjs doctor",
     "setup": "node vfx-studio/sdk/cli/vfx.mjs doctor --fix",
-    "validate": "node vfx-studio/sdk/cli/vfx.mjs validate"
+    "validate": "node vfx-studio/sdk/cli/vfx.mjs validate",
+    "validate:all": "node vfx-studio/sdk/cli/vfx.mjs validate --all",
+    "mcp": "node vfx-studio/agent/mcp.mjs",
+    "test": "node --test vfx-studio/agent/agent.test.mjs vfx-studio/server.test.mjs vfx-studio/sdk/cli/cli.test.mjs vfx-studio/sdk/core/core.test.mjs",
+    "skill:sync": "node vfx-studio/sdk/cli/sync-skill.mjs",
+    "skill:check": "node vfx-studio/sdk/cli/sync-skill.mjs --check"
   }
 }

@@ -12,6 +12,7 @@ import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { validateVfxFile } from "./sdk/core/vfx-file.js";
 import { findFfmpegExecutable } from "./sdk/cli/doctor.mjs";
+import { withFileLock } from "./sdk/node/catalog-lock.mjs";
 import {
   readAiConfig,
   saveAiConfig,
@@ -26,8 +27,10 @@ import {
 const IS_WIN = process.platform === "win32";
 const DIR = path.dirname(fileURLToPath(import.meta.url));
 const PROJECTS_DIR = path.join(DIR, "projects");
+const APP_DIR = path.join(DIR, "app");
+const SDK_DIR = path.join(DIR, "sdk");
 const TEMPLATES_DIR = path.join(DIR, "sdk", "templates");
-const PORT = Number(process.env.PORT || 4180);
+const PORT = Number(process.env.PORT) || 4180;
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 
 function pathsEqual(a, b) {
@@ -37,6 +40,42 @@ function pathsEqual(a, b) {
 function isSubPath(parent, child) {
   const rel = path.relative(parent, child);
   return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+function isLocalHostname(hostname) {
+  return hostname === "127.0.0.1" || hostname === "localhost" || hostname === "[::1]" || hostname === "::1";
+}
+
+function isLocalHostHeader(host) {
+  if (!host) return true;
+  return isLocalHostname(host.replace(/:\d+$/, "").toLowerCase());
+}
+
+function isLocalOrigin(origin, port) {
+  if (!origin) return true;
+  try {
+    const parsed = new URL(origin);
+    return (parsed.protocol === "http:" || parsed.protocol === "https:")
+      && isLocalHostname(parsed.hostname.toLowerCase())
+      && (parsed.port || (parsed.protocol === "http:" ? "80" : "443")) === String(port);
+  } catch {
+    return false;
+  }
+}
+
+function hasSymlinkAncestor(fullPath) {
+  let current = fullPath;
+  while (current !== PROJECTS_DIR) {
+    try {
+      if (fs.lstatSync(current).isSymbolicLink()) return true;
+    } catch (err) {
+      if (err?.code !== "ENOENT") throw err;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return false;
 }
 
 const MIME = {
@@ -50,6 +89,26 @@ const MIME = {
   ".wav": "audio/wav"
 };
 
+const SECURITY_HEADERS = {
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+  "X-Frame-Options": "DENY"
+};
+const STATIC_CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "media-src 'self' data: blob:",
+  "worker-src 'self'",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "form-action 'self'",
+  "frame-src 'none'",
+  "base-uri 'none'",
+  "frame-ancestors 'none'"
+].join("; ");
+
 function ensureProjectsDir() {
   fs.mkdirSync(PROJECTS_DIR, { recursive: true });
 }
@@ -58,7 +117,8 @@ function sendJson(res, status, payload) {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store"
+    "Cache-Control": "no-store",
+    ...SECURITY_HEADERS
   });
   res.end(body);
 }
@@ -185,6 +245,9 @@ function resolveProjectPath(relInput, { requireVfxExt = false } = {}) {
   const full = path.resolve(PROJECTS_DIR, ...segments);
   if (!isSubPath(PROJECTS_DIR, full)) {
     throw Object.assign(new Error("Path escapes projects directory"), { status: 403 });
+  }
+  if (hasSymlinkAncestor(full)) {
+    throw Object.assign(new Error("Symbolic links are not permitted"), { status: 403 });
   }
   return { full, rel: segments.join("/"), segments };
 }
@@ -367,22 +430,27 @@ async function handleApi(req, res, urlObj) {
     if (pathname === "/api/catalog" && method === "PUT") {
       const body = await readJsonBody(req);
       const catPath = path.join(PROJECTS_DIR, ".catalog.json");
-      let prev = { hidden: [], customPalettes: [] };
-      if (fs.existsSync(catPath)) {
-        try {
-          const parsed = JSON.parse(fs.readFileSync(catPath, "utf8"));
-          if (Array.isArray(parsed?.hidden)) prev.hidden = parsed.hidden;
-          if (Array.isArray(parsed?.customPalettes)) prev.customPalettes = parsed.customPalettes;
-        } catch {}
-      }
-      const hidden = Array.isArray(body?.hidden)
-        ? [...new Set(body.hidden.filter(x => typeof x === "string"))]
-        : prev.hidden;
-      const customPalettes = Array.isArray(body?.customPalettes)
-        ? body.customPalettes.filter(p => p && typeof p.id === "string" && typeof p.name === "string" && Array.isArray(p.colors) && p.colors.length === 7)
-        : prev.customPalettes;
-      const next = { hidden, customPalettes };
-      atomicWriteJson(catPath, next);
+      const next = withFileLock(`${catPath}.lock`, () => {
+        let prev = { hidden: [], customPalettes: [] };
+        if (fs.existsSync(catPath)) {
+          try {
+            const parsed = JSON.parse(fs.readFileSync(catPath, "utf8"));
+            if (Array.isArray(parsed?.hidden)) prev.hidden = parsed.hidden;
+            if (Array.isArray(parsed?.customPalettes)) prev.customPalettes = parsed.customPalettes;
+          } catch {}
+        }
+        const hidden = Array.isArray(body?.hidden)
+          ? [...new Set(body.hidden.filter(x => typeof x === "string"))]
+          : prev.hidden;
+        const customPalettes = Array.isArray(body?.customPalettes)
+          ? body.customPalettes
+            .filter(p => p && /^[a-z0-9_-]+$/i.test(p.id || "") && typeof p.name === "string" && p.name.trim() && Array.isArray(p.colors) && p.colors.length === 7 && p.colors.every(c => typeof c === "string" && /^#[0-9a-f]{6}$/i.test(c)))
+            .map(p => ({ ...p, name: p.name.trim(), colors: p.colors.map(c => c.toLowerCase()) }))
+          : prev.customPalettes;
+        const merged = { hidden, customPalettes };
+        atomicWriteJson(catPath, merged);
+        return merged;
+      });
       return sendJson(res, 200, { ok: true, catalog: next });
     }
 
@@ -502,6 +570,7 @@ async function handleApi(req, res, urlObj) {
 
     if (pathname === "/api/ai/test" && method === "POST") {
       const body = await readJsonBody(req);
+      res.setTimeout?.(0);
       const result = await testAiConnection(body || {});
       return sendJson(res, 200, result);
     }
@@ -542,6 +611,7 @@ async function handleApi(req, res, urlObj) {
       const body = await readJsonBody(req, 32 * 1024 * 1024);
       const frames = Array.isArray(body?.frames) ? body.frames : [];
       if (!frames.length) return sendJson(res, 400, { ok: false, error: "缺少导出帧序列" });
+      res.setTimeout?.(0);
       const { buf: mp4Buf, alphaFallback } = await encodeFramesToMp4({
         frames,
         fps: body?.fps || 24,
@@ -578,6 +648,7 @@ async function handleApi(req, res, urlObj) {
         }
       };
 
+      res.setTimeout?.(0);
       res.writeHead(200, {
         "Content-Type": wantsNdjson ? "application/x-ndjson; charset=utf-8" : "application/json; charset=utf-8",
         "Cache-Control": "no-store",
@@ -645,11 +716,36 @@ async function handleApi(req, res, urlObj) {
 export function createStudioServer() {
   ensureProjectsDir();
   const server = http.createServer((req, res) => {
-    const urlObj = new URL(req.url || "/", `http://127.0.0.1:${PORT}`);
-    const reqPath = decodeURIComponent(urlObj.pathname);
-
+    let urlObj;
+    let reqPath;
+    try {
+      urlObj = new URL(req.url || "/", `http://127.0.0.1:${PORT}`);
+      reqPath = decodeURIComponent(urlObj.pathname);
+    } catch {
+      sendJson(res, 400, { ok: false, error: "Invalid URL" });
+      return;
+    }
+    if (!isLocalHostHeader(req.headers.host)) {
+      sendJson(res, 403, { ok: false, error: "Forbidden host" });
+      return;
+    }
+    if (!isLocalOrigin(req.headers.origin, req.socket.localPort)) {
+      sendJson(res, 403, { ok: false, error: "Forbidden origin" });
+      return;
+    }
     if (reqPath.startsWith("/api/")) {
-      handleApi(req, res, urlObj);
+      handleApi(req, res, urlObj).catch(() => {
+        if (!res.writableEnded) res.destroy();
+      });
+      return;
+    }
+
+    if (reqPath === "/favicon.ico") {
+      res.writeHead(204, {
+        "Cache-Control": "no-store",
+        ...SECURITY_HEADERS
+      });
+      res.end();
       return;
     }
 
@@ -658,23 +754,66 @@ export function createStudioServer() {
       res.end();
       return;
     }
-    let rel = reqPath.replace(/^\/+/, "");
-    if (rel.endsWith("/")) rel += "index.html";
-    const full = path.resolve(DIR, rel);
-    if (!isSubPath(DIR, full) || !fs.existsSync(full) || fs.statSync(full).isDirectory()) {
+
+    const staticRoot = reqPath.startsWith("/app/")
+      ? APP_DIR
+      : (reqPath.startsWith("/sdk/") ? SDK_DIR : null);
+    if (!staticRoot) {
       res.writeHead(404);
       res.end("Not found");
       return;
     }
+
+    const prefix = staticRoot === APP_DIR ? "/app/" : "/sdk/";
+    let rel = reqPath.slice(prefix.length).replace(/^\/+/, "");
+    if (!rel || rel.endsWith("/")) rel += "index.html";
+    const segments = rel.split("/");
+    if (segments.some(segment => !segment || segment === "." || segment === ".." || segment.startsWith("."))) {
+      res.writeHead(404);
+      res.end("Not found");
+      return;
+    }
+
+    const lexical = path.resolve(staticRoot, ...segments);
+    if (!isSubPath(staticRoot, lexical)) {
+      res.writeHead(404);
+      res.end("Not found");
+      return;
+    }
+
+    let realRoot;
+    let realFile;
+    try {
+      realRoot = fs.realpathSync(staticRoot);
+      realFile = fs.realpathSync(lexical);
+    } catch {
+      res.writeHead(404);
+      res.end("Not found");
+      return;
+    }
+    let isFile = false;
+    try { isFile = fs.statSync(realFile).isFile(); } catch {}
+    if (!isSubPath(realRoot, realFile) || !isFile) {
+      res.writeHead(404);
+      res.end("Not found");
+      return;
+    }
+
     res.writeHead(200, {
-      "Content-Type": MIME[path.extname(full).toLowerCase()] || "application/octet-stream",
-      "Cache-Control": "no-store"
+      "Content-Type": MIME[path.extname(realFile).toLowerCase()] || "application/octet-stream",
+      "Cache-Control": "no-store",
+      "Content-Security-Policy": STATIC_CSP,
+      ...SECURITY_HEADERS
     });
-    fs.createReadStream(full).pipe(res);
+    const stream = fs.createReadStream(realFile);
+    stream.on("error", () => {
+      if (!res.headersSent) res.writeHead(500);
+      res.end();
+    });
+    stream.pipe(res);
   });
-  // Disable Node's default 5-minute requestTimeout so long AI generations never drop sockets mid-flight
-  server.requestTimeout = 0;
-  server.headersTimeout = 65000;
+  server.requestTimeout = 60000;
+  server.headersTimeout = 30000;
   server.keepAliveTimeout = 65000;
   return server;
 }

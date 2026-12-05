@@ -5,6 +5,7 @@
  * Strict zero-emoji monochrome SVG aesthetic.
  */
 import { ELEMENTS } from "../sdk/core/categories.js";
+import { esc, safeHex } from "./html.js";
 
 const SVG_FOLDER = `<svg class="ft-ico" viewBox="0 0 16 16"><path d="M2 4.2A1.2 1.2 0 0 1 3.2 3h3l1.3 1.5h5.3A1.2 1.2 0 0 1 14 5.7v6.1a1.2 1.2 0 0 1-1.2 1.2H3.2A1.2 1.2 0 0 1 2 11.8z" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>`;
 const SVG_FILE = `<svg class="ft-ico" viewBox="0 0 16 16"><path d="M4 2.5h5.2L12.5 5.8v7.7a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1z" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="M9 2.5v3.5h3.5" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>`;
@@ -185,7 +186,7 @@ export class SidebarController {
         row.innerHTML = `
           ${SVG_CHEV}
           ${SVG_FOLDER}
-          <span class="ft-label" title="${item.path}">${item.name}</span>
+          <span class="ft-label" title="${esc(item.path)}">${esc(item.name)}</span>
           ${count > 0 ? `<span class="ft-count">${count}</span>` : ""}
           <button class="ft-add-btn" title="在此目录新建">+</button>
         `;
@@ -230,7 +231,7 @@ export class SidebarController {
         row.draggable = true;
         row.innerHTML = `
           ${SVG_FILE}
-          <span class="ft-label" title="${item.path}">${item.name}</span>
+          <span class="ft-label" title="${esc(item.path)}">${esc(item.name)}</span>
           <span class="ft-dots">${dots}</span>
         `;
         row.addEventListener("click", () => this.callbacks.onOpenFile(item.path));
@@ -490,19 +491,19 @@ export class SidebarController {
           row.draggable = true;
           row.title = it.desc;
           const swHtml = it.swatch
-            ? `<div class="nd-swatch">${it.swatch.slice(1).map(c => `<i style="background:${c}"></i>`).join("")}</div>`
+            ? `<div class="nd-swatch">${it.swatch.slice(1).map(c => `<i style="background:${safeHex(c)}"></i>`).join("")}</div>`
             : "";
           const editBtnHtml = (it.customShape || it.customPalette || it.aiKind)
             ? `<button class="nd-edit" title="${it.aiKind ? "AI 编辑此特效" : "编辑"}"><svg viewBox="0 0 14 14" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M9.6 2.4l2 2-6.8 6.8H2.8v-2z"/></svg></button>`
             : "";
           row.innerHTML = `
-            <span class="nd-dot" style="background:${it.color || grp.color}"></span>
+            <span class="nd-dot" style="background:${safeHex(it.color || grp.color)}"></span>
             <div class="nd-row-main">
               <div class="nd-row-top">
-                <span class="nd-row-name">${it.name}</span>
-                ${it.tag ? `<span class="nd-tag ${it.aiGenerated ? "ai" : ""}">${it.tag}</span>` : ""}
+                <span class="nd-row-name">${esc(it.name)}</span>
+                ${it.tag ? `<span class="nd-tag ${it.aiGenerated ? "ai" : ""}">${esc(it.tag)}</span>` : ""}
               </div>
-              ${swHtml || `<div class="nd-row-desc">${it.desc}</div>`}
+              ${swHtml || `<div class="nd-row-desc">${esc(it.desc)}</div>`}
             </div>
             <div class="nd-row-acts">
               ${editBtnHtml}

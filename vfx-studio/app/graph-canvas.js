@@ -7,6 +7,7 @@ import { renderTexturePreview } from "../sdk/core/preview.js";
 import { clamp } from "../sdk/core/math.js";
 import { PIXEL_NODE_TYPES } from "../sdk/core/categories.js";
 import { makeDefaultMotion } from "../sdk/core/vfx-file.js";
+import { esc, safeHex } from "./html.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const PORT_COLORS = {
@@ -192,21 +193,29 @@ export class GraphCanvas {
     this.viewport.addEventListener("dragleave", e => {
       if (!this.viewport.contains(e.relatedTarget)) this.dropHint.classList.add("hidden");
     });
-    this.viewport.addEventListener("drop", e => {
+    this.viewport.addEventListener("drop", async e => {
       e.preventDefault();
       this.dropHint.classList.add("hidden");
-      if (!this.store) return;
       const raw = e.dataTransfer.getData("application/vfx-asset");
       if (!raw) return;
+      const clientX = e.clientX;
+      const clientY = e.clientY;
+      let asset;
       try {
-        const asset = JSON.parse(raw);
-        if (!this.store.canSpawn(asset.kind)) {
-          this.cb.onToast(`当前文件为 ${this.store.file.pipeline} 管线，无法添加 ${asset.kind} 节点`);
-          return;
-        }
-        const wpos = this.screenToWorld(e.clientX, e.clientY);
-        this.store.spawnNode(asset.kind, asset.assetId, wpos.x - 110, wpos.y - 45, this.cb.getRegistry(), this.cb.getCustomShapes?.() || []);
-      } catch {}
+        asset = JSON.parse(raw);
+      } catch {
+        return;
+      }
+      if (!this.store && this.cb.onEnsureStore) {
+        await this.cb.onEnsureStore();
+      }
+      if (!this.store) return;
+      if (!this.store.canSpawn(asset.kind)) {
+        this.cb.onToast(`当前文件为 ${this.store.file.pipeline} 管线，无法添加 ${asset.kind} 节点`);
+        return;
+      }
+      const wpos = this.screenToWorld(clientX, clientY);
+      this.store.spawnNode(asset.kind, asset.assetId, wpos.x - 110, wpos.y - 45, this.cb.getRegistry(), this.cb.getCustomShapes?.() || []);
     });
   }
 
@@ -311,13 +320,13 @@ export class GraphCanvas {
       const monoRgb = reg.get("palette", "mono").rgb;
       el.innerHTML = `
         <div class="gn-head">
-          <div class="gn-title"><span>${tex?.name || assetId}</span><span class="gn-kind">笔触形态</span></div>
+          <div class="gn-title"><span>${esc(tex?.name || assetId)}</span><span class="gn-kind">笔触形态</span></div>
           ${acts}
         </div>
         <div class="gn-body">
-          ${tex ? `<img class="ac-preview" src="${getTexPreview(tex, monoRgb)}" alt="${tex.name}" />` : ""}
+          ${tex ? `<img class="ac-preview" src="${getTexPreview(tex, monoRgb)}" alt="${esc(tex.name)}" />` : ""}
           <div class="gn-ports-row">
-            <span>材质：${tex?.audio?.material || "steel"}</span>
+            <span>材质：${esc(tex?.audio?.material || "steel")}</span>
             <span>输出形态</span>
             <div class="port-dot right" data-port="texture" data-dir="out" style="color:${PORT_COLORS.texture}"></div>
           </div>
@@ -327,11 +336,11 @@ export class GraphCanvas {
       const pal = reg.get("palette", assetId) || reg.get("palette", "mono");
       el.innerHTML = `
         <div class="gn-head">
-          <div class="gn-title"><span>${pal.name}</span><span class="gn-kind">色板</span></div>
+          <div class="gn-title"><span>${esc(pal.name)}</span><span class="gn-kind">色板</span></div>
           ${acts}
         </div>
         <div class="gn-body">
-          <div class="ramp-strip">${pal.colors.map(c => `<span style="background:${c}"></span>`).join("")}</div>
+          <div class="ramp-strip">${pal.colors.map(c => `<span style="background:${safeHex(c)}"></span>`).join("")}</div>
           <div class="gn-ports-row">
             <span>7 阶白模映射</span><span>输出色板</span>
             <div class="port-dot right" data-port="palette" data-dir="out" style="color:${PORT_COLORS.palette}"></div>
@@ -345,16 +354,16 @@ export class GraphCanvas {
       const riseTxt = elem?.motion.rise < 0 ? "上升" : (elem?.motion.rise > 0 ? "下坠" : "凝滞");
       el.innerHTML = `
         <div class="gn-head">
-          <div class="gn-title"><span>${elem?.name || assetId}粒子</span><span class="gn-kind">元素粒子</span></div>
+          <div class="gn-title"><span>${esc(elem?.name || assetId)}粒子</span><span class="gn-kind">元素粒子</span></div>
           ${acts}
         </div>
         <div class="gn-body">
           ${boundPal
-            ? `<div class="ramp-strip">${boundPal.colors.map(c => `<span style="background:${c}"></span>`).join("")}</div>`
+            ? `<div class="ramp-strip">${boundPal.colors.map(c => `<span style="background:${safeHex(c)}"></span>`).join("")}</div>`
             : `<div class="gn-hint-line" style="margin-bottom:6px;">未接色板（继承主体配色）</div>`}
           <div class="gn-ports-row">
             <div class="port-dot left ${boundPal ? "wired" : ""}" data-port="palette" data-dir="in" style="color:${PORT_COLORS.palette}"></div>
-            <span>${boundPal ? `色板：${boundPal.name}` : "输入色板"}</span>
+            <span>${boundPal ? `色板：${esc(boundPal.name)}` : "输入色板"}</span>
             <span class="mono-sm" style="color:var(--text-dim)">${riseTxt}</span>
           </div>
           <div class="gn-ports-row">
@@ -373,20 +382,20 @@ export class GraphCanvas {
           const val = node.data?.params?.[k] ?? spec.value;
           slidersHtml += `
             <div class="field-row">
-              <div class="field-top"><span>${spec.label}</span><span data-pval="${k}">${val}</span></div>
-              <input type="range" data-param="${k}" min="${spec.min}" max="${spec.max}" step="${spec.step}" value="${val}" />
+              <div class="field-top"><span>${esc(spec.label)}</span><span data-pval="${esc(k)}">${esc(val)}</span></div>
+              <input type="range" data-param="${esc(k)}" min="${esc(spec.min)}" max="${esc(spec.max)}" step="${esc(spec.step)}" value="${esc(val)}" />
             </div>`;
         }
       }
       el.innerHTML = `
         <div class="gn-head">
-          <div class="gn-title"><span>${def?.name || assetId}</span><span class="gn-kind">${STAGE_LABELS[def?.stage] || "动态修饰"}</span></div>
+          <div class="gn-title"><span>${esc(def?.name || assetId)}</span><span class="gn-kind">${STAGE_LABELS[def?.stage] || "动态修饰"}</span></div>
           ${acts}
         </div>
         <div class="gn-body">
           <div class="gn-ports-row">
             <div class="port-dot diamond left ${boundElem ? "wired" : ""}" data-port="element" data-dir="in" style="color:${PORT_COLORS.element}"></div>
-            <span>${boundElem ? `元素修饰：${boundElem.name}` : "未接元素"}</span>
+            <span>${boundElem ? `元素修饰：${esc(boundElem.name)}` : "未接元素"}</span>
             <div class="port-dot right" data-port="trait" data-dir="out" style="color:${PORT_COLORS.trait}"></div>
           </div>
           ${slidersHtml}
@@ -407,12 +416,13 @@ export class GraphCanvas {
       const d = node.data || {};
       const trCount = incoming.filter(w => w.port === "trait").length;
       const cCount = d.curves?.length || 0;
-      const dotsHtml = (d.curves || []).slice(0, 6).map(c =>
-        `<span class="sk-mini-dot" style="background:${c.color || "#5e9eff"}" title="#${c.index} ${c.note || ""}">#${c.index}</span>`
-      ).join("");
+      const dotsHtml = (d.curves || []).slice(0, 6).map(c => {
+        const index = esc(c.index);
+        return `<span class="sk-mini-dot" style="background:${safeHex(c.color)}" title="#${index} ${esc(c.note || "")}">#${index}</span>`;
+      }).join("");
       el.innerHTML = `
         <div class="gn-head">
-          <div class="gn-title"><span>${d.name || "自定义形态"}</span><span class="gn-kind">自定义形态</span></div>
+          <div class="gn-title"><span>${esc(d.name || "自定义形态")}</span><span class="gn-kind">自定义形态</span></div>
           ${acts}
         </div>
         <div class="gn-body">
@@ -425,7 +435,7 @@ export class GraphCanvas {
             <div class="gn-ports-row">
               <div class="port-dot diamond left ${hasPort("element") ? "wired" : ""}" data-port="element" data-dir="in" style="color:${PORT_COLORS.element}"></div>
               <span>物理粒子</span>
-              <span class="mono-sm" style="color:var(--text-dim)">${cCount} 条曲线 · ${d.frameCount || 24} 帧</span>
+              <span class="mono-sm" style="color:var(--text-dim)">${cCount} 条曲线 · ${esc(d.frameCount || 24)} 帧</span>
             </div>
             <div class="gn-ports-row">
               <div class="port-dot left ${trCount ? "wired" : ""}" data-port="trait" data-dir="in" style="color:${PORT_COLORS.trait}"></div>
@@ -449,11 +459,11 @@ export class GraphCanvas {
       const d = node.data;
       const trCount = incoming.filter(w => w.port === "trait").length;
       const brushOpts = reg.list("texture").map(t =>
-        `<option value="${t.id}" ${(d.brushId || "crescent_blade") === t.id ? "selected" : ""}>${t.name}</option>`
+        `<option value="${esc(t.id)}" ${(d.brushId || "crescent_blade") === t.id ? "selected" : ""}>${esc(t.name)}</option>`
       ).join("");
       el.innerHTML = `
         <div class="gn-head">
-          <div class="gn-title"><span>${d.name || "条带斩击"}</span><span class="gn-kind">条带斩击</span></div>
+          <div class="gn-title"><span>${esc(d.name || "条带斩击")}</span><span class="gn-kind">条带斩击</span></div>
           ${acts}
         </div>
         <div class="gn-body">
@@ -504,7 +514,7 @@ export class GraphCanvas {
       const mOn = Boolean(bd.motion?.enabled);
       el.innerHTML = `
         <div class="gn-head">
-          <div class="gn-title"><span>${def?.name || assetId}</span><span class="gn-kind">主体特效</span></div>
+          <div class="gn-title"><span>${esc(def?.name || assetId)}</span><span class="gn-kind">主体特效</span></div>
           ${acts}
         </div>
         <div class="gn-body">
@@ -567,7 +577,7 @@ export class GraphCanvas {
       ].map(([v, l]) => `<option value="${v}" ${activePath === v ? "selected" : ""}>${l}</option>`).join("");
       el.innerHTML = `
         <div class="gn-head">
-          <div class="gn-title"><span>${d.name || "弹道飞行"}</span><span class="gn-kind">弹道飞行</span></div>
+          <div class="gn-title"><span>${esc(d.name || "弹道飞行")}</span><span class="gn-kind">弹道飞行</span></div>
           ${acts}
         </div>
         <div class="gn-body">
@@ -659,7 +669,7 @@ export class GraphCanvas {
       const trCount = incoming.filter(w => w.port === "trait").length;
       el.innerHTML = `
         <div class="gn-head">
-          <div class="gn-title"><span>${d.name || "激光射线"}</span><span class="gn-kind">激光射线</span></div>
+          <div class="gn-title"><span>${esc(d.name || "激光射线")}</span><span class="gn-kind">激光射线</span></div>
           ${acts}
         </div>
         <div class="gn-body">
@@ -725,7 +735,7 @@ export class GraphCanvas {
       ].map(([v, l]) => `<option value="${v}" ${(d.pattern || "orbit") === v ? "selected" : ""}>${l}</option>`).join("");
       el.innerHTML = `
         <div class="gn-head">
-          <div class="gn-title"><span>${d.name || "循环状态"}</span><span class="gn-kind">无缝循环</span></div>
+          <div class="gn-title"><span>${esc(d.name || "循环状态")}</span><span class="gn-kind">无缝循环</span></div>
           ${acts}
         </div>
         <div class="gn-body">

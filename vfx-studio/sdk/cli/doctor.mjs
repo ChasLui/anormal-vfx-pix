@@ -12,6 +12,7 @@ import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createRegistry } from "../assets/registry.js";
+import { skillSyncState } from "./sync-skill.mjs";
 
 const IS_WIN = process.platform === "win32";
 const IS_MAC = process.platform === "darwin";
@@ -190,6 +191,7 @@ function parseDoctorArgs(argv) {
     else if (a.startsWith("--install-cli=")) installCli = a.slice("--install-cli=".length).trim().toLowerCase();
     else if (a === "--install-cli" && argv[i + 1]) installCli = String(argv[++i]).trim().toLowerCase();
     else if (a.startsWith("--port=")) port = Number(a.slice("--port=".length)) || port;
+    else if (a === "--port" && argv[i + 1] && !argv[i + 1].startsWith("--")) port = Number(argv[++i]) || port;
   }
   return { fix, json, installCli, port };
 }
@@ -298,6 +300,21 @@ export async function runDoctor(argv = []) {
     add("subskills", "AI Sub-Skills 规范", "OK", `全部 ${requiredSkills.length} 套子规范完整`);
   } else {
     add("subskills", "AI Sub-Skills 规范", "WARN", `缺少子规范: ${missingSkills.join(", ")}`, "请确认仓库已完整克隆 (.agents/skills/)");
+  }
+
+  const skillSdk = skillSyncState();
+  if (!skillSdk.exists) {
+    add("skill_sdk", "Skill 内置 SDK", "OK", "独立 SDK 部署模式（未发现 .agents Skill 副本）");
+  } else if (skillSdk.ok) {
+    add("skill_sdk", "Skill 内置 SDK", "OK", `已与 vfx-studio/sdk 同步 (${skillSdk.files} 个文件)`);
+  } else {
+    add(
+      "skill_sdk",
+      "Skill 内置 SDK",
+      "WARN",
+      `Skill 内 SDK 副本过期（缺失 ${skillSdk.missing.length} / 变更 ${skillSdk.stale.length}）`,
+      "运行 npm run skill:sync 重新生成 Skill 运行时副本"
+    );
   }
 
   // 5. ffmpeg (Optional: for 1024px MP4 export; auto-installable with --fix)

@@ -19,7 +19,7 @@ import { SketchShapeModal } from "./sketch-shape-modal.js";
 import { StagePanel } from "./stage-panel.js";
 import { GenPopover } from "./gen-popover.js";
 import { AiConfigModal, formatAiButtonBadge } from "./ai-config-modal.js";
-
+import { esc } from "./html.js";
 const LEGACY_STORAGE_KEY = "vfx_studio_v62_node_projects";
 let customPalettes = [];
 let customShapes = [];
@@ -244,17 +244,51 @@ const tabs = new TabManager({
   }
 });
 
+let ensuringTabPromise = null;
+async function ensureActiveTab() {
+  if (tabs.activeTab) return tabs.activeTab;
+  if (ensuringTabPromise) return ensuringTabPromise;
+  ensuringTabPromise = (async () => {
+    const existing = new Set();
+    const collectPaths = items => {
+      for (const item of items || []) {
+        if (item?.type === "folder") collectPaths(item.children);
+        else if (item?.path) existing.add(item.path);
+      }
+    };
+    collectPaths(await fsClient.fetchTree());
+    const base = "未命名特效";
+    let name = base;
+    let relPath = `${base}.vfx.json`;
+    for (let n = 2; existing.has(relPath); n++) {
+      name = `${base}_${n}`;
+      relPath = `${name}.vfx.json`;
+    }
+    const obj = createVfxFile("blank", { name });
+    await fsClient.writeFile(relPath, obj);
+    await refreshTree();
+    tabs.openTab(relPath, obj);
+    showToast(`已自动新建 ${relPath}`);
+    return tabs.activeTab;
+  })().catch(err => {
+    showToast(`创建特效文件失败：${err.message}`);
+    return null;
+  }).finally(() => {
+    ensuringTabPromise = null;
+  });
+  return ensuringTabPromise;
+}
+
 const canvas = new GraphCanvas({
   getRegistry: () => registry,
   getCustomShapes: () => customShapes,
   getRuntime: id => getRuntime(id),
+  onEnsureStore: async () => (await ensureActiveTab())?.store || null,
   onOpenCurveEditor: layerId => modal.open(layerId),
   onOpenSketchModal: opts => sketchModal.open(opts),
-  onCanvasContextMenu: (cx, cy, wpos) => {
-    if (!tabs.activeTab) {
-      showToast("请先打开或新建一个特效文件");
-      return;
-    }
+  onCanvasContextMenu: async (cx, cy, wpos) => {
+    const tab = await ensureActiveTab();
+    if (!tab) return;
     genPopover.open(cx, cy, wpos);
   },
   onAiEditAsset: (cx, cy, asset) => {
@@ -265,7 +299,7 @@ const canvas = new GraphCanvas({
 });
 
 async function applyGeneratedResult(res, worldPos = null) {
-  const tab = tabs.activeTab;
+  const tab = tabs.activeTab || await ensureActiveTab();
   const x = Math.round((worldPos?.x ?? (180 + ((tab?.store.nodes.length || 0) % 4) * 52)) - 40);
   const y = Math.round((worldPos?.y ?? (120 + Math.floor((tab?.store.nodes.length || 0) / 4) * 64)) - 20);
 
@@ -668,9 +702,9 @@ const sidebar = new SidebarController({
       navigator.clipboard?.writeText(full).catch(() => {});
       showToast(`已复制路径：${full}`);
     },
-    onSpawnAsset(kind, assetId) {
-      const tab = tabs.activeTab;
-      if (!tab) { showToast("请先打开或新建一个特效文件"); return; }
+    async onSpawnAsset(kind, assetId) {
+      const tab = await ensureActiveTab();
+      if (!tab) return;
       if (!tab.store.canSpawn(kind)) {
         showToast(`无法添加该节点 (${kind})`);
         return;
@@ -762,7 +796,7 @@ function renderTabBar() {
     el.className = `file-tab ${t.path === tabs.activePath ? "active" : ""}`;
     el.innerHTML = `
       ${t.dirty ? `<span class="tab-dirty" title="未保存"></span>` : ""}
-      <span>${t.store.file.name}</span>
+      <span>${esc(t.store.file.name)}</span>
       <button class="tab-close" title="关闭标签">×</button>
     `;
     el.addEventListener("click", e => {
@@ -978,8 +1012,9 @@ document.getElementById("btn-new-file")?.addEventListener("click", e => {
 
 // Floating bottom Text-to-VFX pill opens GenPopover centered on canvas
 const tgInput = document.getElementById("tg-input");
-const openCenteredGen = () => {
-  if (!tabs.activeTab) { showToast("请先打开或新建一个特效文件"); return; }
+const openCenteredGen = async () => {
+  const tab = await ensureActiveTab();
+  if (!tab) return;
   const rect = canvas.viewport.getBoundingClientRect();
   const cx = rect.left + rect.width * 0.5 - 190;
   const cy = Math.max(80, rect.bottom - 290);
@@ -1009,8 +1044,18 @@ fileImp.addEventListener("change", async () => {
   try {
     const raw = JSON.parse(await f.text());
     const vfxObj = raw.format === "vfx-file/1" ? raw : migrateFromVfxGraph(raw);
-    const safe = (vfxObj.name || "导入特效").replace(/[\\/:*?"<>|]/g, "_");
-    const relPath = `${safe}.vfx.json`;
+    const base = ((vfxObj.name || "导入特效").replace(/[\\/:*?"<>|]/g, "_").replace(/\.vfx\.json$/i, "").trim() || "导入特效").slice(0, 80);
+    const existing = new Set();
+    const collectPaths = items => {
+      for (const item of items || []) {
+        if (item?.type === "folder") collectPaths(item.children);
+        else if (item?.path) existing.add(item.path);
+      }
+    };
+    collectPaths(await fsClient.fetchTree());
+    let relPath = `${base}.vfx.json`;
+    for (let n = 2; existing.has(relPath); n++) relPath = `${base}_${n}.vfx.json`;
+    vfxObj.name = base;
     await fsClient.writeFile(relPath, vfxObj);
     await refreshTree();
     tabs.openTab(relPath, vfxObj);
@@ -1096,27 +1141,32 @@ function findFirstFile(entries) {
 }
 
 async function boot() {
-  await migrateLegacyLocalStorage();
-  const [entries, templates, catalog, shapes, genList, aiCfg] = await Promise.all([
-    fsClient.fetchTree(),
-    fsClient.fetchTemplates(),
-    fsClient.fetchCatalog().catch(() => ({ hidden: [], customPalettes: [] })),
-    fsClient.fetchShapes().catch(() => []),
-    fsClient.fetchGeneratedManifest().catch(() => []),
-    fsClient.fetchAiConfig().catch(() => null)
-  ]);
-  updateAiTopbarBadge(aiCfg);
-  customPalettes = catalog.customPalettes || [];
-  customShapes = shapes || [];
-  generatedManifest = genList || [];
-  loadedGenAssets = (await Promise.all(generatedManifest.map(hotLoadGeneratedEntry))).filter(Boolean);
-  rebuildRegistry();
-  sidebar.setData({ entries, templates, hiddenNodes: catalog.hidden || [], customShapes, registry });
-  const first = findFirstFile(entries);
-  if (first) {
-    const data = await fsClient.readFile(first);
-    tabs.openTab(first, data);
-  } else {
+  try {
+    await migrateLegacyLocalStorage();
+    const [entries, templates, catalog, shapes, genList, aiCfg] = await Promise.all([
+      fsClient.fetchTree(),
+      fsClient.fetchTemplates(),
+      fsClient.fetchCatalog().catch(() => ({ hidden: [], customPalettes: [] })),
+      fsClient.fetchShapes().catch(() => []),
+      fsClient.fetchGeneratedManifest().catch(() => []),
+      fsClient.fetchAiConfig().catch(() => null)
+    ]);
+    updateAiTopbarBadge(aiCfg);
+    customPalettes = catalog.customPalettes || [];
+    customShapes = shapes || [];
+    generatedManifest = genList || [];
+    loadedGenAssets = (await Promise.all(generatedManifest.map(hotLoadGeneratedEntry))).filter(Boolean);
+    rebuildRegistry();
+    sidebar.setData({ entries, templates, hiddenNodes: catalog.hidden || [], customShapes, registry });
+    const first = findFirstFile(entries);
+    if (first) {
+      const data = await fsClient.readFile(first);
+      tabs.openTab(first, data);
+    } else {
+      document.getElementById("graph-empty").classList.remove("hidden");
+    }
+  } catch (err) {
+    showToast(err?.message || "无法连接本地 VFX Studio 服务");
     document.getElementById("graph-empty").classList.remove("hidden");
   }
 }

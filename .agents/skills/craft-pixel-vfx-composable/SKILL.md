@@ -1,6 +1,6 @@
 ---
 name: craft-pixel-vfx-composable
-description: V9 白模音画四层可组合像素特效锻造 Skill（内置零依赖纯 ES Module SDK 与 CLI）。采用「色板 → 元素粒子 → 动态修饰 → 形态对象」正交四层链路；支持多曲线自定义形态画板任务包（vfx-sketch-request/1）锻造高精度主体、内置运动曲线（data.motion）、13 套内置及自定义 7 阶色板、图层级 LRU 缓存与遥测驱动三层 DSP 音效引擎。
+description: V9 白模音画四层可组合像素特效锻造 Skill（内置零依赖纯 ES Module SDK、CLI、MCP server 与 Code Mode API）。采用「色板 → 元素粒子 → 动态修饰 → 形态对象」正交四层链路；支持多曲线自定义形态画板任务包（vfx-sketch-request/1）锻造高精度主体、内置运动曲线（data.motion）、13 套内置及自定义 7 阶色板、图层级 LRU 缓存与遥测驱动三层 DSP 音效引擎。
 ---
 
 # Craft Pixel VFX Composable (V9 · 统一四层对象体系 SDK 框架版)
@@ -108,6 +108,36 @@ Step 6 离线渲染 / 内置预览器交付（严禁自写 HTML）
   # 4. 一键启动内置零依赖音画预览台（http://127.0.0.1:4190/preview/viewer.html）
   node sdk/cli/vfx.mjs preview
   ```
+
+---
+
+## 三点五、Agent 集成入口（MCP / Code Mode / CLI）
+
+优先使用下列入口，不要手搓 `compile → renderClip → bakeClipAudio` 管道。
+
+1. **MCP（tool-call agent）**：`node vfx-studio/agent/mcp.mjs`（stdio；仓库根 `.mcp.json` 已注册 `vfx-studio`）。
+   - 工具：`vfx_catalog` / `vfx_validate` / `vfx_create` / `vfx_render` / `vfx_preview` / `vfx_check_asset` / `vfx_install_asset` / `vfx_install_palette` / `vfx_generate` / `vfx_job` / `vfx_run`
+   - 资源：`vfx://skill`、5 个子 Skill、`vfx://schema/vfx-file`、`vfx://docs/postfx`、`vfx://agent-api`、`vfx://agents`
+   - 标准闭环：`vfx_catalog → vfx_create → vfx_validate → vfx_preview（看图验收）→ vfx_render`
+2. **Code Mode（可执行代码的 agent）**：
+   ```js
+   import * as vfx from "vfx-studio/agent/api.mjs";
+   const { file } = vfx.createFile({ preset: "impact", name: "雷霆坠击" });
+   const shot = vfx.renderPreviewFile(file);
+   const out = vfx.renderFile(file, { outDir: "out/thunder" });
+   ```
+   API 参考：`vfx-studio/agent/README.md`。
+3. **CLI（shell agent）**：
+   ```bash
+   node vfx-studio/sdk/cli/vfx.mjs create impact out/thunder.vfx.json --name="雷霆坠击"
+   node vfx-studio/sdk/cli/vfx.mjs check body assets/thunder.js
+   node vfx-studio/sdk/cli/vfx.mjs generate body "紫黑空间裂隙爆发" --mode=fast --out=assets/rift.js
+   node vfx-studio/sdk/cli/vfx.mjs generate palette "赤金余烬" --out=palette.json
+   node vfx-studio/sdk/cli/vfx.mjs palette install palette.json
+   node vfx-studio/sdk/cli/vfx.mjs mcp
+   ```
+
+Skill 内 `sdk/` 是生成副本；改仓库根 `vfx-studio/sdk` 后运行 `npm run skill:sync`。
 
 ---
 
