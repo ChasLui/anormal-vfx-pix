@@ -472,7 +472,7 @@ const KIT_BUILDERS = {
       hits,
       colorAudio(L, R, intensity = 1.0) {
         // Eerie ring modulation + hollow mid-scoop + downward ghost octave
-        const n = L.length;
+        const n = Math.min(L.length, R.length);
         const outL = new Float32Array(n), outR = new Float32Array(n);
         const mix = clamp(intensity * 0.85);
         const oneMinusMix = 1 - mix;
@@ -581,7 +581,7 @@ const KIT_BUILDERS = {
       hits,
       colorAudio(L, R, intensity = 1.0) {
         // Harmonic fifth (1.5x) + octave (2.0x) shimmer + golden comb resonance
-        const n = L.length;
+        const n = Math.min(L.length, R.length);
         const outL = new Float32Array(n), outR = new Float32Array(n);
         for (let i = 0; i < n; i++) {
           const i5 = Math.floor((i * 1.5) % n);
@@ -610,17 +610,20 @@ export function getElementKit(elemId) {
   return kit;
 }
 
+// @section add_envelope_followed_bed | 按干声包络调制元素循环底噪
 /** Envelope-follow an immutable Element loop strictly onto ANY Body's RMS silhouette */
 export function addEnvelopeFollowedBed(dstL, dstR, kit, envObj, gain = 0.35, phaseOffsetSec = 0) {
-  if (!kit) return;
-  const n = dstL.length;
+  if (!kit || !envObj?.data?.length || !(envObj.hop > 0)) return;
+  const n = Math.min(dstL.length, dstR.length);
   const loopL = kit.loopL, loopR = kit.loopR;
   const loopLen = loopL.length;
+  if (loopLen === 0 || n === 0) return;
   const envData = envObj.data;
   const envLen = envData.length;
   const hop = envObj.hop;
   const invHop = 1 / hop;
-  const off = Math.floor(phaseOffsetSec * SR) % loopLen;
+  const rawOff = Number.isFinite(phaseOffsetSec) ? Math.floor(phaseOffsetSec * SR) : 0;
+  const off = ((rawOff % loopLen) + loopLen) % loopLen;
   let li = off;
 
   for (let f = 0; f < envLen; f++) {

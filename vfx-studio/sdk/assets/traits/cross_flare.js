@@ -9,12 +9,14 @@ export default {
     flareLen: { label: "长度", min: 12, max: 52, step: 2, value: 32 },
     count: { label: "个数", min: 1, max: 6, step: 1, value: 3 }
   },
+  // @section apply | 从高亮核心发射宽幅横向耀斑与十字星芒
   apply(surf, ctx, p) {
     const pts = surf.hotPoints;
     if (!pts.length) return;
     const count = Math.min(Math.round(p.count), pts.length);
     const len = Math.round(p.flareLen * 0.35 * (0.7 + ctx.impact * 0.6));
     const step = Math.max(1, Math.floor(pts.length / count));
+    // @section apply:flares | 逐点绘制横纵主轴耀斑与对角菱芒
     for (let k = 0; k < count; k++) {
       const [cx, cy] = pts[(k * step + ctx.frame * 3) % pts.length];
       const L = k === 0 ? len : Math.round(len * 0.62);

@@ -58,6 +58,8 @@ export function fastSinSmall(x) {
 
 // @section lut_pow_sqrt | 基于平方根索引的幂函数查表插值
 export function lutPowFromSqrt(lut, u) {
+  if (!(u > 0)) return 0;
+  if (u >= 1) return lut[POW_N];
   const p = u * POW_N;
   const i = p | 0;
   return lut[i] + (lut[i + 1] - lut[i]) * (p - i);
@@ -68,12 +70,16 @@ const _scratchPool = new Array(16).fill(null);
 
 // @section get_scratch_f32 | 获取可复用的音频浮点临时缓冲槽位
 export function getScratchF32(slot, len, zero = false) {
+  const safeLen = Number.isInteger(len) && len > 0 ? len : 0;
+  if (!Number.isInteger(slot) || slot < 0 || slot >= _scratchPool.length) {
+    return new Float32Array(safeLen);
+  }
   let buf = _scratchPool[slot];
-  if (!buf || buf.length < len) {
-    buf = new Float32Array(Math.max(len, 131072));
+  if (!buf || buf.length < safeLen) {
+    buf = new Float32Array(Math.max(safeLen, 131072));
     _scratchPool[slot] = buf;
   }
-  const view = buf.subarray(0, len);
+  const view = buf.subarray(0, safeLen);
   if (zero) view.fill(0);
   return view;
 }
@@ -101,8 +107,10 @@ export function mulberry32(seed) {
 
 // @section create_stereo | 分配立体声浮点音频缓冲
 export function createStereo(durationSec, sr = SR) {
-  const len = Math.max(1, Math.ceil(durationSec * sr));
-  return { L: new Float32Array(len), R: new Float32Array(len), len, sr, durationSec };
+  const safeSr = Number.isFinite(sr) && sr > 0 ? sr : SR;
+  const safeDur = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 0;
+  const len = Math.max(1, Math.ceil(safeDur * safeSr));
+  return { L: new Float32Array(len), R: new Float32Array(len), len, sr: safeSr, durationSec: safeDur };
 }
 
 // @section clone_stereo | 深拷贝立体声浮点音频缓冲
@@ -167,12 +175,16 @@ export function fbm1(x) {
 export function biquadMono(input, type, freqHz, Q = 0.707, gainDb = 0, sr = SR) {
   const n = input.length;
   const out = new Float32Array(n);
-  const fc = clamp(freqHz, 20, sr * 0.45);
-  const w0 = (TWO_PI * fc) / sr;
+  const safeSr = Number.isFinite(sr) && sr > 0 ? sr : SR;
+  const safeFreq = Number.isFinite(freqHz) ? freqHz : 1000;
+  const safeQ = Number.isFinite(Q) ? Math.max(0.1, Q) : 0.707;
+  const safeGain = Number.isFinite(gainDb) ? gainDb : 0;
+  const fc = clamp(safeFreq, 20, safeSr * 0.45);
+  const w0 = (TWO_PI * fc) / safeSr;
   const cosw = Math.cos(w0);
   const sinw = Math.sin(w0);
-  const alpha = sinw / (2 * Math.max(0.1, Q));
-  const A = Math.pow(10, gainDb / 40);
+  const alpha = sinw / (2 * safeQ);
+  const A = Math.pow(10, safeGain / 40);
 
   let b0 = 1, b1 = 0, b2 = 0, a0 = 1, a1 = 0, a2 = 0;
   if (type === "lowpass") {
@@ -222,14 +234,18 @@ export function biquadMono(input, type, freqHz, Q = 0.707, gainDb = 0, sr = SR) 
 
 // @section biquad_stereo | 立体声双二阶滤波器（共享系数计算）
 export function biquadStereo(L, R, type, freqHz, Q = 0.707, gainDb = 0, sr = SR) {
-  const n = L.length;
+  const n = Math.min(L.length, R.length);
   const outL = new Float32Array(n), outR = new Float32Array(n);
-  const fc = clamp(freqHz, 20, sr * 0.45);
-  const w0 = (TWO_PI * fc) / sr;
+  const safeSr = Number.isFinite(sr) && sr > 0 ? sr : SR;
+  const safeFreq = Number.isFinite(freqHz) ? freqHz : 1000;
+  const safeQ = Number.isFinite(Q) ? Math.max(0.1, Q) : 0.707;
+  const safeGain = Number.isFinite(gainDb) ? gainDb : 0;
+  const fc = clamp(safeFreq, 20, safeSr * 0.45);
+  const w0 = (TWO_PI * fc) / safeSr;
   const cosw = Math.cos(w0);
   const sinw = Math.sin(w0);
-  const alpha = sinw / (2 * Math.max(0.1, Q));
-  const A = Math.pow(10, gainDb / 40);
+  const alpha = sinw / (2 * safeQ);
+  const A = Math.pow(10, safeGain / 40);
 
   let b0 = 1, b1 = 0, b2 = 0, a0 = 1, a1 = 0, a2 = 0;
   if (type === "lowpass") {
@@ -289,12 +305,14 @@ export function biquadStereo(L, R, type, freqHz, Q = 0.707, gainDb = 0, sr = SR)
  * Guarantees sub + midHigh === input (exact reconstruction, zero phase smear!).
  */
 export function crossoverSplit(L, R, cutHz = 180, sr = SR, out = null) {
-  const n = L.length;
+  const n = Math.min(L.length, R.length);
   const lowL = out ? out.lowL : new Float32Array(n);
   const lowR = out ? out.lowR : new Float32Array(n);
   const highL = out ? out.highL : new Float32Array(n);
   const highR = out ? out.highR : new Float32Array(n);
-  const a = 1 - Math.exp((-TWO_PI * cutHz) / sr);
+  const safeSr = Number.isFinite(sr) && sr > 0 ? sr : SR;
+  const safeCut = Number.isFinite(cutHz) && cutHz > 0 ? clamp(cutHz, 10, safeSr * 0.45) : 180;
+  const a = 1 - Math.exp((-TWO_PI * safeCut) / safeSr);
   let sL1 = 0, sL2 = 0, sR1 = 0, sR2 = 0;
   for (let i = 0; i < n; i++) {
     const xL = L[i];
@@ -315,25 +333,29 @@ export function crossoverSplit(L, R, cutHz = 180, sr = SR, out = null) {
 // @section comb_stereo | 立体声梳状谐振器（无取模循环指针）
 /** Metallic / crystalline comb resonator (great for Ice & Holy) */
 export function combStereo(L, R, delayMs, feedback = 0.55, wet = 0.45, sr = SR) {
-  const n = L.length;
-  const dL = Math.max(4, Math.round((delayMs * sr) / 1000));
-  const dR = Math.max(4, Math.round(((delayMs * 1.07) * sr) / 1000));
+  const n = Math.min(L.length, R.length);
+  const safeSr = Number.isFinite(sr) && sr > 0 ? sr : SR;
+  const safeDelay = Number.isFinite(delayMs) && delayMs > 0 ? delayMs : 1;
+  const fb = Number.isFinite(feedback) ? clamp(feedback, -0.99, 0.99) : 0.55;
+  const wMix = Number.isFinite(wet) ? clamp(wet, 0, 1) : 0.45;
+  const dL = Math.max(4, Math.round((safeDelay * safeSr) / 1000));
+  const dR = Math.max(4, Math.round(((safeDelay * 1.07) * safeSr) / 1000));
   const outL = new Float32Array(n), outR = new Float32Array(n);
   const bufL = new Float32Array(dL), bufR = new Float32Array(dR);
   let pL = 0, pR = 0;
-  const dry = 1 - wet * 0.45;
+  const dry = 1 - wMix * 0.45;
   for (let i = 0; i < n; i++) {
     const xL = L[i];
     const tapL = bufL[pL];
-    bufL[pL] = xL + tapL * feedback;
+    bufL[pL] = xL + tapL * fb;
     if (++pL === dL) pL = 0;
-    outL[i] = xL * dry + tapL * wet;
+    outL[i] = xL * dry + tapL * wMix;
 
     const xR = R[i];
     const tapR = bufR[pR];
-    bufR[pR] = xR + tapR * feedback;
+    bufR[pR] = xR + tapR * fb;
     if (++pR === dR) pR = 0;
-    outR[i] = xR * dry + tapR * wet;
+    outR[i] = xR * dry + tapR * wMix;
   }
   return { L: outL, R: outR };
 }
@@ -341,9 +363,12 @@ export function combStereo(L, R, delayMs, feedback = 0.55, wet = 0.45, sr = SR) 
 // @section mix_stamp | 线性插值立体声贴片混音（循环外边界裁剪）
 /** Linear-interpolated stereo stamp with gain, pan, and pitch ratio */
 export function mixStamp(dstL, dstR, srcL, srcR, offsetSec, gain = 1, pan = 0, pitch = 1, sr = SR) {
-  const start = Math.round(offsetSec * sr);
-  const srcLen = srcL.length;
-  const dstLen = dstL.length;
+  if (!Number.isFinite(offsetSec) || !Number.isFinite(pitch) || pitch <= 0 || !Number.isFinite(gain)) return;
+  const safeSr = Number.isFinite(sr) && sr > 0 ? sr : SR;
+  const start = Math.round(offsetSec * safeSr);
+  const srcLen = Math.min(srcL.length, srcR.length);
+  const dstLen = Math.min(dstL.length, dstR.length);
+  if (srcLen === 0 || dstLen === 0) return;
   const p = clamp(pan, -1, 1);
   const ang = ((p + 1) * Math.PI) * 0.25;
   const gL = gain * Math.cos(ang) * 1.414;
@@ -411,9 +436,11 @@ export function extractEnvelope(L, R, sr = SR, hop = 441) {
 
 // @section sample_envelope | 线性插值采样包络值
 export function sampleEnvelope(envObj, sampleIdx) {
-  const f = sampleIdx / envObj.hop;
+  if (!envObj?.data?.length || !(envObj.hop > 0) || !Number.isFinite(sampleIdx)) return 0;
   const maxI = envObj.data.length - 1;
-  const i0 = f < 0 ? 0 : (f > maxI ? maxI : (f | 0));
+  const rawF = sampleIdx / envObj.hop;
+  const f = rawF < 0 ? 0 : (rawF > maxI ? maxI : rawF);
+  const i0 = f | 0;
   const i1 = i0 < maxI ? i0 + 1 : maxI;
   const d0 = envObj.data[i0];
   return d0 + (envObj.data[i1] - d0) * (f - i0);
@@ -422,10 +449,12 @@ export function sampleEnvelope(envObj, sampleIdx) {
 // @section build_wave_peaks | 计算波形显示峰值条
 /** Build waveform display peaks (e.g., 96 bars) for instant visual A/B inspection */
 export function buildWavePeaks(L, R, bars = 96) {
-  const peaks = new Float32Array(bars);
-  const n = L.length;
-  const step = n / bars;
-  for (let b = 0; b < bars; b++) {
+  const safeBars = Math.max(1, bars | 0);
+  const peaks = new Float32Array(safeBars);
+  const n = Math.min(L.length, R.length);
+  if (n === 0) return peaks;
+  const step = n / safeBars;
+  for (let b = 0; b < safeBars; b++) {
     const s0 = Math.floor(b * step);
     const s1 = Math.min(n, Math.ceil((b + 1) * step));
     let mx = 0;
@@ -443,9 +472,12 @@ export function buildWavePeaks(L, R, bars = 96) {
 // @section duck_region | 撞击前真空闪避包络（递推振荡器零三角函数）
 /** Carve a dramatic pre-impact vacuum (makes heavy hits explode out of silence!) */
 export function duckRegion(L, R, startSec, endSec, depth = 0.88, sr = SR) {
+  if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || !Number.isFinite(depth)) return;
+  const n = Math.min(L.length, R.length);
   const s0 = Math.max(0, Math.floor(startSec * sr));
-  const s1 = Math.min(L.length, Math.floor(endSec * sr));
-  const span = Math.max(1, s1 - s0);
+  const s1 = Math.min(n, Math.floor(endSec * sr));
+  if (s0 >= s1) return;
+  const span = s1 - s0;
   const step = Math.PI / span;
   const cStep = Math.cos(step), sStep = Math.sin(step);
   let c = 1, s = 0;
@@ -462,10 +494,12 @@ export function duckRegion(L, R, startSec, endSec, depth = 0.88, sr = SR) {
 // @section add_chest_kick | 重击胸腔低频瞬态合成（几何衰减递推）
 /** Heavy-impact punch primitives (inspired by our V2 heavy-impact SFX synth) */
 export function addChestKick(L, R, t0, fStart = 480, fEnd = 46, dur = 0.24, gain = 0.9, drive = 2.4, pan = 0, sr = SR) {
+  if (!Number.isFinite(t0) || !Number.isFinite(dur) || dur <= 0) return;
+  const nBuf = Math.min(L.length, R.length);
   const s0 = Math.floor(t0 * sr);
   const len = Math.floor(dur * sr);
   const i0 = s0 < 0 ? -s0 : 0;
-  const i1 = s0 + len > L.length ? L.length - s0 : len;
+  const i1 = s0 + len > nBuf ? nBuf - s0 : len;
   if (i0 >= i1) return;
   const gL = gain * (1 - Math.max(0, pan) * 0.4);
   const gR = gain * (1 + Math.min(0, pan) * 0.4);
@@ -497,10 +531,12 @@ export function addChestKick(L, R, t0, fStart = 480, fEnd = 46, dur = 0.24, gain
 
 // @section add_sub_cannon | 超低音冲击炮合成（几何衰减递推）
 export function addSubCannon(L, R, t0, fStart = 64, fEnd = 28, dur = 0.85, gain = 0.85, sr = SR) {
+  if (!Number.isFinite(t0) || !Number.isFinite(dur) || dur <= 0) return;
+  const nBuf = Math.min(L.length, R.length);
   const s0 = Math.floor(t0 * sr);
   const len = Math.floor(dur * sr);
   const i0 = s0 < 0 ? -s0 : 0;
-  const i1 = s0 + len > L.length ? L.length - s0 : len;
+  const i1 = s0 + len > nBuf ? nBuf - s0 : len;
   if (i0 >= i1) return;
   const fDiff = fStart - fEnd;
   const twoPiOverSr = TWO_PI / sr;
@@ -528,11 +564,13 @@ export function addSubCannon(L, R, t0, fStart = 64, fEnd = 28, dur = 0.85, gain 
 
 // @section add_transient_crack | 高频裂空瞬态合成（内联随机数与几何衰减）
 export function addTransientCrack(L, R, t0, dur = 0.032, gain = 0.78, seed = 101, pan = 0, sr = SR) {
+  if (!Number.isFinite(t0) || !Number.isFinite(dur) || dur <= 0) return;
   let a = seed >>> 0;
+  const nBuf = Math.min(L.length, R.length);
   const s0 = Math.floor(t0 * sr);
   const len = Math.floor(dur * sr);
   const i0 = s0 < 0 ? -s0 : 0;
-  const i1 = s0 + len > L.length ? L.length - s0 : len;
+  const i1 = s0 + len > nBuf ? nBuf - s0 : len;
   if (i0 >= i1) return;
   const gL = gain * (1 - Math.max(0, pan) * 0.45);
   const gR = gain * (1 + Math.min(0, pan) * 0.45);
@@ -561,16 +599,20 @@ export function addTransientCrack(L, R, t0, dur = 0.032, gain = 0.78, seed = 101
 // @section add_swept_whoosh | 扫频带通破风声合成（几何扫频与振荡器声像）
 /** Bandpass sweeping noise whoosh (great for meteors, blinks, blades) */
 export function addSweptWhoosh(L, R, t0, dur, f0, f1, Q = 2.4, gain = 0.55, pan0 = 0, pan1 = 0, seed = 303, sr = SR) {
+  if (!Number.isFinite(t0) || !Number.isFinite(dur) || dur <= 0) return;
   let a = seed >>> 0;
+  const nBuf = Math.min(L.length, R.length);
   const s0 = Math.floor(t0 * sr);
   const len = Math.floor(dur * sr);
   const i0 = s0 < 0 ? -s0 : 0;
-  const i1 = s0 + len > L.length ? L.length - s0 : len;
+  const i1 = s0 + len > nBuf ? nBuf - s0 : len;
   if (i0 >= i1) return;
   let lpL = 0, bpL = 0, lpR = 0, bpR = 0;
   const damp = 1 / Math.max(0.7, Q);
   const invLen = 1 / len;
-  const freqMul = Math.pow(f1 / Math.max(20, f0), invLen);
+  const safeF0 = Math.max(20, Number.isFinite(f0) ? f0 : 200);
+  const safeF1 = Math.max(20, Number.isFinite(f1) ? f1 : 200);
+  const freqMul = Math.pow(safeF1 / safeF0, invLen);
   let freq = f0 * Math.pow(freqMul, i0);
   const piOverSr = Math.PI / sr;
   const maxFreq = sr * 0.38;
@@ -640,7 +682,9 @@ export function addSweptWhoosh(L, R, t0, dur, f0, f1, Q = 2.4, gain = 0.55, pan0
 // @section master_limit | 母带直流阻断与软拐点限幅器（查表 tanh 加速）
 /** Master DC block + smooth soft-knee limiter (zero harsh digital clipping!) */
 export function masterLimit(L, R, ceiling = 0.93) {
-  const n = L.length;
+  const n = Math.min(L.length, R.length);
+  if (n === 0) return;
+  const ceil = Number.isFinite(ceiling) ? ceiling : 0.93;
   let xL1 = 0, yL1 = 0, xR1 = 0, yR1 = 0;
   // Pass 1: DC blocker + peak scan
   let peak = 0;
@@ -670,7 +714,8 @@ export function masterLimit(L, R, ceiling = 0.93) {
   // Branchless Padé [7/6] is exact to < 1e-9 (zero Float32 diff) and ~11x faster than LUT/Math.tanh
   const midEnd = fadeStart < n ? fadeStart : n;
   for (let i = 0; i < fadeInEnd; i++) {
-    const fc = ceiling * (i * inv120);
+    let fc = ceil * (i * inv120);
+    if (i > fadeStart) fc *= (n - i) * invFadeOut;
     let x = L[i] * drive;
     let x2 = x * x;
     L[i] = ((x * (135135 + x2 * (17325 + x2 * (378 + x2)))) / (135135 + x2 * (62370 + x2 * (3150 + x2 * 28)))) * fc;
@@ -681,13 +726,14 @@ export function masterLimit(L, R, ceiling = 0.93) {
   for (let i = fadeInEnd; i <= midEnd && i < n; i++) {
     let x = L[i] * drive;
     let x2 = x * x;
-    L[i] = ((x * (135135 + x2 * (17325 + x2 * (378 + x2)))) / (135135 + x2 * (62370 + x2 * (3150 + x2 * 28)))) * ceiling;
+    L[i] = ((x * (135135 + x2 * (17325 + x2 * (378 + x2)))) / (135135 + x2 * (62370 + x2 * (3150 + x2 * 28)))) * ceil;
     x = R[i] * drive;
     x2 = x * x;
-    R[i] = ((x * (135135 + x2 * (17325 + x2 * (378 + x2)))) / (135135 + x2 * (62370 + x2 * (3150 + x2 * 28)))) * ceiling;
+    R[i] = ((x * (135135 + x2 * (17325 + x2 * (378 + x2)))) / (135135 + x2 * (62370 + x2 * (3150 + x2 * 28)))) * ceil;
   }
-  for (let i = midEnd + 1; i < n; i++) {
-    const fc = ceiling * ((n - i) * invFadeOut);
+  const fadeOutStart = midEnd + 1 > fadeInEnd ? midEnd + 1 : fadeInEnd;
+  for (let i = fadeOutStart; i < n; i++) {
+    const fc = ceil * ((n - i) * invFadeOut);
     let x = L[i] * drive;
     let x2 = x * x;
     L[i] = ((x * (135135 + x2 * (17325 + x2 * (378 + x2)))) / (135135 + x2 * (62370 + x2 * (3150 + x2 * 28)))) * fc;
@@ -700,7 +746,8 @@ export function masterLimit(L, R, ceiling = 0.93) {
 // @section encode_stereo_wav_blob | 浏览器端 16-bit PCM WAV 编码
 /** Encode stereo Float32Arrays to a downloadable 16-bit PCM WAV Blob */
 export function encodeStereoWavBlob(L, R, sr = SR) {
-  const n = L.length;
+  const n = Math.min(L.length, R.length);
+  const safeSr = Number.isFinite(sr) && sr > 0 ? Math.round(sr) : SR;
   const dataBytes = n * 4;
   const buf = new ArrayBuffer(44 + dataBytes);
   const dv = new DataView(buf);
@@ -712,8 +759,8 @@ export function encodeStereoWavBlob(L, R, sr = SR) {
   dv.setUint32(16, 16, true);
   dv.setUint16(20, 1, true);
   dv.setUint16(22, 2, true);
-  dv.setUint32(24, sr, true);
-  dv.setUint32(28, sr * 4, true);
+  dv.setUint32(24, safeSr, true);
+  dv.setUint32(28, safeSr * 4, true);
   dv.setUint16(32, 4, true);
   dv.setUint16(34, 16, true);
   writeStr(36, "data");
@@ -721,10 +768,12 @@ export function encodeStereoWavBlob(L, R, sr = SR) {
 
   let off = 44;
   for (let i = 0; i < n; i++) {
-    const sL = clamp(L[i], -1, 1);
-    const sR = clamp(R[i], -1, 1);
-    dv.setInt16(off, sL < 0 ? sL * 32768 : sL * 32767, true);
-    dv.setInt16(off + 2, sR < 0 ? sR * 32768 : sR * 32767, true);
+    let sL = L[i];
+    if (!(sL >= -1)) sL = sL < -1 ? -1 : 0; else if (sL > 1) sL = 1;
+    let sR = R[i];
+    if (!(sR >= -1)) sR = sR < -1 ? -1 : 0; else if (sR > 1) sR = 1;
+    dv.setInt16(off, Math.round(sL < 0 ? sL * 32768 : sL * 32767), true);
+    dv.setInt16(off + 2, Math.round(sR < 0 ? sR * 32768 : sR * 32767), true);
     off += 4;
   }
   return new Blob([buf], { type: "audio/wav" });

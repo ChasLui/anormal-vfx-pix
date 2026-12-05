@@ -10,6 +10,7 @@ import { FLAGSHIP_BODIES, CELESTIAL_SWORD_BLUEPRINT, heavenlyThunderDragon, cele
 const outExpo = t => (t >= 1 ? 1 : 1 - Math.pow(2, -10 * clamp(t)));
 const inCubic = t => Math.pow(clamp(t), 3);
 
+// @section draw_glint | 绘制十字星芒高光辅助函数
 function drawGlint(surf, cx, cy, ax, ay) {
   const ix = Math.round(ax), iy = Math.round(ay);
   for (let d = 1; d <= ix; d++) {
@@ -33,6 +34,7 @@ export const dimensionalSlash = {
   durationSec: 1.35,
   defaultPalette: "azure",
   audio: { material: "steel" },
+  // @section draw | 次元斩击三连弧与空间裂口绘制
   draw(surf, t) {
     const CX = surf.w * 0.5, CY = surf.h * 0.5;
     const slashes = [
@@ -41,6 +43,7 @@ export const dimensionalSlash = {
       { s: 0.36, a: 0.065, h: 0.06, d: 0.22, cx: CX, cy: CY, rx: 48, ry: 28, rot: -0.26, a0: -2.35, a1: 0.95, w: 19 }
     ];
 
+    // @section draw:slashes | 绘制起手闪光与三连高速斩弧
     if (t > 0.02 && t < 0.15) {
       const u = clamp((t - 0.02) / 0.13);
       drawGlint(surf, CX, CY, 14 * Math.sin(u * Math.PI), 8 * Math.sin(u * Math.PI));
@@ -75,6 +78,7 @@ export const dimensionalSlash = {
       }
     }
 
+    // @section draw:rift | 绘制锯齿空间裂口与愈合收口
     // Spatial Rift Tear (0.56..1.22s)
     if (t >= 0.56 && t < 1.22) {
       const age = t - 0.56;
@@ -148,6 +152,7 @@ export const blackHole = {
   durationSec: 1.60,
   defaultPalette: "amethyst",
   audio: { material: "gravity" },
+  // @section draw | 黑洞奇点吸积盘与坍缩冲击波绘制
   draw(surf, t) {
     const CX = surf.w * 0.5, CY = surf.h * 0.5;
     const TILT = -0.36, COS_T = Math.cos(-TILT), SIN_T = Math.sin(-TILT), SQUASH = 0.29;
@@ -157,6 +162,7 @@ export const blackHole = {
     else if (t < 1.12) { horizonR = 15.5; diskScale = 1.0; diskPower = 1.0; }
     else if (t < 1.24) { const u = inCubic((t - 1.12) / 0.12); horizonR = lerp(16, 0, u); diskScale = lerp(1.05, 0.05, u); diskPower = lerp(1.0, 0.25, u); }
 
+    // @section draw:accretion | 绘制倾斜吸积盘、事件视界与引力透镜
     if (t < 1.24 && horizonR > 0.5) {
       const outerR = 46 * diskScale, innerR = Math.max(horizonR * 1.04, 3.5), lensOuter = horizonR * 1.65 + 2 * diskScale;
       const y0 = Math.max(3, Math.floor(CY - outerR - 3)), y1 = Math.min(surf.h - 4, Math.ceil(CY + outerR + 3));
@@ -250,6 +256,7 @@ export const blackHole = {
         }
       }
       surf.addLight(CX - 16 * diskScale, CY + 5 * diskScale, 20 * diskScale, 0.65 * diskPower);
+    // @section draw:collapse_ring | 绘制终末奇点坍缩爆裂冲击环
     } else if (t >= 1.24 && t < 1.56) {
       const age = t - 1.24, u = age / 0.32;
       const rad = lerp(4, 50, easeOutCubic(u)), halfT = Math.max(0.8, lerp(2.8, 0.7, u));
@@ -289,14 +296,17 @@ export const nuclearPlume = {
   durationSec: 1.65,
   defaultPalette: "crimson",
   audio: { material: "blast" },
+  // @section draw | 核爆蘑菇云压缩种子、马赫环与对流云团绘制
   draw(surf, t) {
     const CX = surf.w * 0.5, GND = surf.h * 0.82;
+    // @section draw:seed | 起爆前压缩核心与十字闪光
     if (t >= 0.04 && t < 0.18) {
       const u = (t - 0.04) / 0.14;
       const r = lerp(10, 2.5, inCubic(u));
       surf.disk(CX, GND - 4, r * 1.4, 4); surf.disk(CX, GND - 4, r, 6);
       drawGlint(surf, CX, GND - 4, lerp(4, 18, u), lerp(2, 10, u));
     }
+    // @section draw:plume | 绘制地面马赫冲击环与七团对流蘑菇云
     let impact = 0;
     if (t >= 0.18 && t < 1.60) {
       const age = t - 0.18, u = age / 1.42;
@@ -417,6 +427,7 @@ export const hitBurst = {
   durationSec: 0.50,
   defaultPalette: "aurum",
   audio: { material: "glass" },
+  // @section draw | 十字受击爆发冲击环与放射尖刺绘制
   draw(surf, t) {
     const CX = surf.w * 0.5, CY = surf.h * 0.5;
     const u = clamp(t / 0.46);
@@ -424,6 +435,7 @@ export const hitBurst = {
     const pop = outExpo(clamp(t / 0.08));
     const fade = smoothstep(clamp((u - 0.32) / 0.68));
 
+    // @section draw:ring | 绘制扩张碎裂冲击环
     // Shattered directional impact star + expanding broken shock ring
     const rad = lerp(4, 34, easeOutCubic(u));
     const th = Math.max(0.7, lerp(3.4, 0.7, u));
@@ -443,6 +455,7 @@ export const hitBurst = {
         }
       }
     }
+    // @section draw:spikes | 绘制八向放射受击尖刺与核心闪耀
     // 8 sharp radial impact spikes
     for (let k = 0; k < 8; k++) {
       const a = (k / 8) * Math.PI * 2 + 0.22;

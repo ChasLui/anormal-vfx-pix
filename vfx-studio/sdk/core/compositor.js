@@ -64,9 +64,10 @@ export function composeSurface(surf, palettes, front, back, glow = 0.85) {
       if (lv) {
         const o = i << 2;
         const pal = singlePal ? base : (palettes[tint[i]] || base);
-        const c = pal[lv];
+        const c = pal[lv > 6 ? 6 : lv];
         const isBack = zone[i] === 1;
         const tgt = isBack ? back : front;
+        if (!tgt) continue;
         if (isBack) wroteBack = true;
         const li = rowHasLight ? light[i] : 0;
         if (!isBack && (lv < 2 || li <= 0.4)) {

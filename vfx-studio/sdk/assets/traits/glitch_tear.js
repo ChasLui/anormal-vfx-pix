@@ -9,11 +9,13 @@ export default {
     shift: { label: "错位", min: 2, max: 14, step: 1, value: 7 },
     chaos: { label: "频率", min: 0.2, max: 1, step: 0.05, value: 0.65 }
   },
+  // @section apply | 对含像素扫描行执行随机水平切片错位
   apply(surf, ctx, p) {
     const { w, h } = surf;
     const rng = ctx.rng;
     const power = Math.min(1, p.chaos * (0.45 + ctx.impact * 0.9));
     const lv = surf.level.slice(), tn = surf.tint.slice(), zn = surf.zone.slice();
+    // @section apply:bands | 按随机条带高度偏移像素并叠加高亮噪点
     let y = 1;
     while (y < h - 1) {
       const bandH = 1 + ((rng() * 4) | 0);

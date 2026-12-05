@@ -30,7 +30,7 @@ export function buildRibbon(geom) {
   return {
     geom,
     outer: new ArcCurve(geom.center),
-    inner: geom.mode === "dual" && geom.inner ? new ArcCurve(geom.inner) : null
+    inner: geom.mode === "dual" && Array.isArray(geom.inner) && geom.inner.length === 4 ? new ArcCurve(geom.inner) : null
   };
 }
 

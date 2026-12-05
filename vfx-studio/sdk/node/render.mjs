@@ -57,8 +57,14 @@ function pngChunk(typeStr, data) {
 
 // @section encode_png | 无损 PNG 编码（自动启用 1/8 位索引色板与快速压缩）
 export function encodePng(w, h, rgba) {
+  if (!Number.isInteger(w) || !Number.isInteger(h) || w <= 0 || h <= 0) {
+    throw new RangeError(`encodePng requires positive integer dimensions, got ${w}x${h}`);
+  }
+  const n = w * h;
+  if (!rgba || rgba.length < n * 4) {
+    throw new RangeError(`encodePng buffer too small: need ${n * 4} bytes, got ${rgba?.length ?? 0}`);
+  }
   if (IS_LE && (rgba.byteOffset & 3) === 0) {
-    const n = w * h;
     const u32 = new Uint32Array(rgba.buffer, rgba.byteOffset, n);
 
     // Fast 4-pixel-at-a-time all-zero probe before touching raw buffer or hash table
@@ -237,20 +243,22 @@ export function encodePng(w, h, rgba) {
 
 // @section encode_wav | 立体声 16-bit PCM WAV 快速编码（ArrayBuffer 对齐直写与精确位取整）
 export function encodeWav(L, R, sr = 44100) {
-  const n = L.length, bytes = n * 4;
+  const n = Math.min(L?.length || 0, R?.length || 0);
+  const safeSr = Number.isFinite(sr) && sr > 0 ? Math.round(sr) : 44100;
+  const bytes = n * 4;
   const ab = new ArrayBuffer(44 + bytes);
   const buf = Buffer.from(ab);
   buf.write("RIFF", 0); buf.writeUInt32LE(36 + bytes, 4); buf.write("WAVE", 8); buf.write("fmt ", 12);
   buf.writeUInt32LE(16, 16); buf.writeUInt16LE(1, 20); buf.writeUInt16LE(2, 22);
-  buf.writeUInt32LE(sr, 24); buf.writeUInt32LE(sr * 4, 28); buf.writeUInt16LE(4, 32); buf.writeUInt16LE(16, 34);
+  buf.writeUInt32LE(safeSr, 24); buf.writeUInt32LE(safeSr * 4, 28); buf.writeUInt16LE(4, 32); buf.writeUInt16LE(16, 34);
   buf.write("data", 36); buf.writeUInt32LE(bytes, 40);
   if (IS_LE) {
     const pcm = new Int16Array(ab, 44, n * 2);
     for (let i = 0, o = 0; i < n; i++, o += 2) {
       let sl = L[i];
-      if (sl < -1) sl = -1; else if (sl > 1) sl = 1;
+      if (!(sl >= -1)) sl = sl < -1 ? -1 : 0; else if (sl > 1) sl = 1;
       let sr0 = R[i];
-      if (sr0 < -1) sr0 = -1; else if (sr0 > 1) sr0 = 1;
+      if (!(sr0 >= -1)) sr0 = sr0 < -1 ? -1 : 0; else if (sr0 > 1) sr0 = 1;
       const vl = sl < 0 ? sl * 32768 : sl * 32767;
       const vr = sr0 < 0 ? sr0 * 32768 : sr0 * 32767;
       // Bit-exact with Math.round for all v in [-32768, 32767]: floor(v + 0.5)
@@ -259,7 +267,10 @@ export function encodeWav(L, R, sr = 44100) {
     }
   } else {
     for (let i = 0, o = 44; i < n; i++, o += 4) {
-      const sl = clamp(L[i], -1, 1), sr0 = clamp(R[i], -1, 1);
+      let sl = L[i];
+      if (!(sl >= -1)) sl = sl < -1 ? -1 : 0; else if (sl > 1) sl = 1;
+      let sr0 = R[i];
+      if (!(sr0 >= -1)) sr0 = sr0 < -1 ? -1 : 0; else if (sr0 > 1) sr0 = 1;
       buf.writeInt16LE(Math.round(sl < 0 ? sl * 32768 : sl * 32767), o);
       buf.writeInt16LE(Math.round(sr0 < 0 ? sr0 * 32768 : sr0 * 32767), o + 2);
     }
@@ -290,6 +301,15 @@ export function prepareProject(input, { registry = null, customPalettes = [] } =
   if (isVfxFile) {
     const check = validateVfxFile(raw);
     if (!check.ok) throw new Error(`Invalid VFX file: ${check.errors.join("; ")}`);
+  } else {
+    if (raw.format !== undefined) {
+      throw new Error(`Unsupported VFX format: "${raw.format}" (expected "${VFX_FILE_FORMAT}")`);
+    }
+    if (!raw.stage || !Number.isInteger(raw.stage.width) || !Number.isInteger(raw.stage.height) || raw.stage.width <= 0 || raw.stage.height <= 0
+      || !raw.clip || !Number.isInteger(raw.clip.frameCount) || raw.clip.frameCount <= 0
+      || !Array.isArray(raw.layers)) {
+      throw new Error("Invalid compiled project: requires stage.{width,height}, clip.frameCount, and layers[]");
+    }
   }
   return {
     file: isVfxFile ? raw : null,
@@ -300,7 +320,11 @@ export function prepareProject(input, { registry = null, customPalettes = [] } =
 
 // @section safe_name | 清洗导出文件名前缀
 function safeName(value) {
-  return String(value || "vfx").replace(/[\\/:*?"<>|\s]+/g, "_");
+  const cleaned = String(value || "vfx")
+    .replace(/[\x00-\x1f\\/:*?"<>|\s]+/g, "_")
+    .replace(/^\.+/, "")
+    .replace(/_+$/g, "");
+  return cleaned || "vfx";
 }
 
 // @section stitch_sheet | 拼接多帧序列为横向精灵图
@@ -359,8 +383,20 @@ function upscaleNearest(rgba, w, h, scale) {
 
 // @section encode_png_sheet | 融合帧序列拼接与无损 PNG 编码（零中间精灵图拷贝）
 export function encodePngSheet(frames, W, H, N) {
+  if (!Number.isInteger(W) || !Number.isInteger(H) || !Number.isInteger(N) || W <= 0 || H <= 0 || N <= 0) {
+    throw new RangeError(`encodePngSheet requires positive integer W, H, N; got ${W}x${H}x${N}`);
+  }
+  if (!Array.isArray(frames) || frames.length < N) {
+    throw new RangeError(`encodePngSheet expected at least ${N} frames, got ${frames?.length ?? 0}`);
+  }
+  const frameBytes = W * H * 4;
+  for (let f = 0; f < N; f++) {
+    if (!frames[f] || frames[f].length < frameBytes) {
+      throw new RangeError(`encodePngSheet frame ${f} too small: need ${frameBytes} bytes`);
+    }
+  }
   const w = W * N;
-  if (!IS_LE || N === 0 || (W & 3) !== 0) {
+  if (!IS_LE || (W & 3) !== 0) {
     return encodePng(w, H, stitchSheet(frames, W, H, N));
   }
   const f32 = new Array(N);
@@ -541,7 +577,7 @@ export function renderPreview(input, { frameLimit = 8, scale = 1, layer = "front
   const res = renderClip(project, registry);
   const { width: W, height: H, frameCount: N, fps } = res;
   const limit = Math.max(1, Math.min(24, Math.floor(Number(frameLimit) || 8)));
-  const scaleK = Math.max(1, Math.floor(Number(scale) || 1));
+  const scaleK = Math.max(1, Math.min(8, Math.floor(Number(scale) || 1)));
   const indices = N <= limit
     ? [...Array(N).keys()]
     : (limit === 1

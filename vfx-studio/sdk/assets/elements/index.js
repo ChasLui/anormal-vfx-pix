@@ -122,6 +122,7 @@ export const ice = {
   description: "寒霜色阶 · 凝滞冻结 · 尖锐菱形冰晶棱刺与四芒寒芒",
   palette: ["#061126", "#102b59", "#1a5596", "#2c93d4", "#68e1ff", "#ccf9ff", "#ffffff"],
   motion: { rise: 0, jitter: 0, breakup: 0.18, hollowCore: false },
+  // @section decorate | 沿轮廓生成向外生长菱形冰晶棱刺与星芒
   decorate(surf, pts, ctx) {
     if (!pts.length) return;
     const f = ctx.frame || 0;
@@ -163,6 +164,7 @@ export const thunder = {
   description: "高压雷紫色阶 · 锯齿瞬闪 · 分叉击穿电弧与电离星火",
   palette: ["#11072e", "#2b1670", "#4d32cc", "#4c7cf5", "#7be8ff", "#e2fcff", "#fffff0"],
   motion: { rise: 0, jitter: 2.6, breakup: 0.30, hollowCore: false },
+  // @section decorate | 沿轮廓生成分叉锯齿击穿电弧与电离光晕
   decorate(surf, pts, ctx) {
     if (!pts.length) return;
     const n = Math.min(11, Math.max(4, Math.ceil(pts.length * 0.085)));
@@ -201,6 +203,7 @@ export const venom = {
   description: "酸腐毒绿色阶 · 重力粘稠下滴 · 腐蚀气泡与暗边毒珠",
   palette: ["#130a21", "#1d3823", "#2d6e28", "#5bb828", "#a8ee36", "#e4ff82", "#fbffe0"],
   motion: { rise: 1.5, jitter: 0.9, breakup: 0.52, hollowCore: false },
+  // @section decorate | 沿轮廓生成粘稠下滴毒珠与悬浮腐蚀气泡
   decorate(surf, pts, ctx) {
     if (!pts.length) return;
     const n = Math.min(14, Math.ceil(pts.length * 0.10));
@@ -228,6 +231,7 @@ export const voidElement = {
   description: "深渊暗紫色阶 · 黑曜空洞暗核 · 空间碎裂折射片与引力丝",
   palette: ["#05010d", "#1d073b", "#4f127a", "#9924a8", "#e64292", "#ff99cc", "#fff0fa"],
   motion: { rise: -0.25, jitter: 0.5, breakup: 0.36, hollowCore: true },
+  // @section decorate | 沿轮廓生成黑曜空洞虚空碎片与空间微裂隙
   decorate(surf, pts, ctx) {
     if (!pts.length) return;
     const n = Math.min(14, Math.max(5, Math.ceil(pts.length * 0.10)));
@@ -262,6 +266,7 @@ export const holy = {
   description: "帝王圣金色阶 · 轻盈上升神辉 · 十字星芒微粒与圣光尘埃",
   palette: ["#1c1205", "#4a300c", "#8f5f16", "#d49a24", "#ffd24d", "#fff0a6", "#ffffff"],
   motion: { rise: -0.85, jitter: 0.2, breakup: 0.24, hollowCore: false },
+  // @section decorate | 沿轮廓生成升腾圣光金尘与高十字神辉星芒
   decorate(surf, pts, ctx) {
     if (!pts.length) return;
     const f = ctx.frame || 0;

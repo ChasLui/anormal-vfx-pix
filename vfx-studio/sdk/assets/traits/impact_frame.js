@@ -9,15 +9,18 @@ export default {
     threshold: { label: "触发", min: 0.15, max: 0.85, step: 0.05, value: 0.45 },
     invert: { label: "反相", min: 0, max: 1, step: 1, value: 1 }
   },
+  // @section apply | 命中峰值帧高反差双级压平与放射集中线
   apply(surf, ctx, p) {
     if (ctx.impact < 1 - p.threshold) return;
     const flip = p.invert > 0.5 && ctx.impact < 0.95;
     const { level } = surf;
+    // @section apply:binarize | 将前景白模压平为黑白高反差两级
     for (let i = 0; i < level.length; i++) {
       if (!level[i]) continue;
       const hi = level[i] >= 4;
       level[i] = flip ? (hi ? 1 : 6) : (hi ? 6 : 1);
     }
+    // @section apply:spikes | 围绕冲击中心绘制十四道放射集中线
     const rng = ctx.rng;
     const cx = ctx.tele.headX, cy = ctx.tele.headY;
     for (let k = 0; k < 14; k++) {

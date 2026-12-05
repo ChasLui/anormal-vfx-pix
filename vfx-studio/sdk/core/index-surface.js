@@ -12,6 +12,9 @@ export const MAX_LEVEL = 6;
 // @section index_surface | 白模索引画布类定义
 export class IndexSurface {
   constructor(w, h) {
+    if (!Number.isInteger(w) || !Number.isInteger(h) || w <= 0 || h <= 0) {
+      throw new RangeError(`IndexSurface requires positive integer dimensions, got ${w}x${h}`);
+    }
     this.w = w;
     this.h = h;
     const n = w * h;
@@ -127,17 +130,17 @@ export class IndexSurface {
   // @section index | 浮点坐标取整并映射为一维像素下标
   index(x, y) {
     const xi = Math.round(x), yi = Math.round(y);
-    if (xi < 1 || yi < 1 || xi >= this.w - 1 || yi >= this.h - 1) return -1;
+    if (!(xi >= 1 && yi >= 1 && xi < this.w - 1 && yi < this.h - 1)) return -1;
     return yi * this.w + xi;
   }
 
   // @section put | 最大值混合写入白模分级与流场
   /** Max-blend write: a pixel only gets brighter. */
   put(x, y, lv, fx = 0, fy = 0, u = -1, zone = this.activeZone) {
-    if (lv <= 0) return;
+    if (!(lv > 0)) return;
     const xi = Math.round(x), yi = Math.round(y);
     const w = this.w;
-    if (xi < 1 || yi < 1 || xi >= w - 1 || yi >= this.h - 1) return;
+    if (!(xi >= 1 && yi >= 1 && xi < w - 1 && yi < this.h - 1)) return;
     const i = yi * w + xi;
     let ilv = lv | 0;
     if (ilv > MAX_LEVEL) ilv = MAX_LEVEL;
@@ -160,10 +163,10 @@ export class IndexSurface {
   // @section put_behind | 仅向空白像素写入背景层级
   /** Write only into empty pixels (draw behind existing shapes). */
   putBehind(x, y, lv, zone = this.activeZone) {
-    if (lv <= 0) return;
+    if (!(lv > 0)) return;
     const xi = Math.round(x), yi = Math.round(y);
     const w = this.w;
-    if (xi < 1 || yi < 1 || xi >= w - 1 || yi >= this.h - 1) return;
+    if (!(xi >= 1 && yi >= 1 && xi < w - 1 && yi < this.h - 1)) return;
     const i = yi * w + xi;
     if (this.level[i] > 0) return;
     let ilv = lv | 0;
@@ -175,9 +178,11 @@ export class IndexSurface {
 
   // @section line | 绘制抗断裂像素线段
   line(x0, y0, x1, y1, lv, zone = this.activeZone) {
-    if (lv <= 0) return;
+    if (!(lv > 0) || !Number.isFinite(x0) || !Number.isFinite(y0) || !Number.isFinite(x1) || !Number.isFinite(y1)) return;
     const dx = x1 - x0, dy = y1 - y0;
-    const n = Math.max(1, Math.ceil(Math.sqrt(dx * dx + dy * dy) * 1.4));
+    const dist = Math.sqrt(dx * dx + dy * dy);
+    if (!Number.isFinite(dist)) return;
+    const n = Math.max(1, Math.ceil(dist * 1.4));
     const ilv = Math.min(MAX_LEVEL, lv | 0);
     const { w, h, level, tint, zone: zn, activeTint } = this;
     const wm1 = w - 1, hm1 = h - 1;
@@ -198,7 +203,7 @@ export class IndexSurface {
 
   // @section add_light | 叠加局部径向光晕场
   addLight(x, y, r, amount, tint = this.activeTint) {
-    if (r <= 0) return;
+    if (!(r > 0) || !(amount > 0) || !Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(r) || !Number.isFinite(amount)) return;
     const r2 = r * r;
     const invR2 = 1 / r2;
     const { w, h, light, lightTint } = this;
@@ -233,7 +238,7 @@ export class IndexSurface {
 
   // @section disk | 绘制实心圆盘并写入流场
   disk(cx, cy, r, lv, fx = 0, fy = 0, zone = this.activeZone) {
-    if (lv <= 0) return;
+    if (!(lv > 0) || !(r >= 0) || !Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(r)) return;
     const ilv = Math.min(MAX_LEVEL, lv | 0);
     const r2 = r * r;
     const { w, h, level, tint, zone: zn, flowX, flowY, activeTint } = this;
@@ -356,9 +361,11 @@ export class IndexSurface {
   // @section quad_ribbon | 二次贝塞尔渐变带状光栅化
   /** Auto-dense tapered quadratic Bezier ribbon (horns, slashes, claws, tendrils — zero comb gaps). */
   quadRibbon(p0, p1, p2, wStart, wMid, wEnd, lvEdge = 2, lvMid = 4, lvCore = 6, fx = 0, fy = 0, zone = this.activeZone) {
+    if (!p0 || !p1 || !p2) return;
     const dx01 = p1[0] - p0[0], dy01 = p1[1] - p0[1];
     const dx12 = p2[0] - p1[0], dy12 = p2[1] - p1[1];
     const approxLen = Math.sqrt(dx01 * dx01 + dy01 * dy01) + Math.sqrt(dx12 * dx12 + dy12 * dy12);
+    if (!Number.isFinite(approxLen)) return;
     const steps = Math.max(16, Math.ceil(approxLen * 1.8));
     const p0x = p0[0], p0y = p0[1], p1x = p1[0], p1y = p1[1], p2x = p2[0], p2y = p2[1];
     for (let i = 0; i <= steps; i++) {
@@ -387,6 +394,7 @@ export class IndexSurface {
   // @section ring | 椭圆冲击波光环绘制
   /** Auto-dense elliptical shockwave ring (zero comb gaps). */
   ring(cx, cy, rx, ry, width = 3, lvCore = 6, lvMid = 4, lvEdge = 2, wobbleFn = null, zone = this.activeZone) {
+    if (!Number.isFinite(cx) || !Number.isFinite(cy) || !(rx > 0) || !(ry > 0) || !Number.isFinite(rx) || !Number.isFinite(ry) || !(width > 0) || !Number.isFinite(width)) return;
     const perim = Math.PI * (3 * (rx + ry) - Math.sqrt(Math.max(1, (3 * rx + ry) * (rx + 3 * ry))));
     const segs = Math.max(36, Math.ceil(perim * 1.6));
     const steps = Math.max(1, Math.ceil(width * 1.6));
@@ -417,6 +425,7 @@ export class IndexSurface {
     const y1 = Math.min(h - 2, b.maxY + 1);
     const x0 = Math.max(1, b.minX - 1);
     const x1 = Math.min(w - 2, b.maxX + 1);
+    if (y0 > y1 || x0 > x1) return;
     const src = this._rimSrc;
     const copyY0 = Math.max(0, y0 - 1);
     const copyY1 = Math.min(h - 1, y1 + 1);
@@ -448,6 +457,12 @@ export class IndexSurface {
     const { w, h, level } = this;
     const b = this.scanBounds();
     if (b.minX > b.maxX) {
+      if (needDist && this._wroteEdgeDist) {
+        this.edgeDist.fill(255, this._edY0 * w, (this._edY1 + 1) * w);
+        this._wroteEdgeDist = false;
+        this._edY0 = h;
+        this._edY1 = -1;
+      }
       this.edgePoints = [];
       this.hotPoints = [];
       this.count = 0;
@@ -601,7 +616,7 @@ export class IndexSurface {
       for (let x = ex0; x <= ex1; x++) {
         const i = row + x;
         const dv = d[i];
-        edgeDist[i] = dv === 0 ? 0 : (dv > maxBand ? 255 : Math.round(dv));
+        edgeDist[i] = dv === 0 ? 0 : (dv > maxBand ? 255 : Math.min(254, Math.round(dv)));
         const lv = level[i];
         if (!lv) continue;
         count++; sx += x; sy += y;

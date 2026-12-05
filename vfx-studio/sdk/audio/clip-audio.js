@@ -23,6 +23,8 @@ const PI_OVER_SR = Math.PI / SR;
 // Reusable 4096-sample ring buffers for single-pass early reflection space (16KB, L1 resident)
 const _esRingL = new Float32Array(4096);
 const _esRingR = new Float32Array(4096);
+let _composeInUse = false;
+let _customAudioInUse = false;
 
 export const MATERIALS = {
   steel: {
@@ -239,8 +241,10 @@ function addEarlySpace(L, R, wetGain = 0.11) {
 
 // @section build_dry_stem | 基于视觉遥测合成主体干声轨道（逐帧常量提纯与内联噪声）
 export function buildDryStem(render, project, registry) {
-  const fps = render.fps;
-  const clipDur = render.frameCount / fps;
+  const fps = Number.isFinite(render.fps) && render.fps > 0 ? render.fps : 24;
+  const frameCount = Number.isFinite(render.frameCount) && render.frameCount > 0 ? render.frameCount : 1;
+  const renderWidth = Number.isFinite(render.width) && render.width > 0 ? render.width : 128;
+  const clipDur = frameCount / fps;
   const durationSec = clipDur + 0.55;
   const b = createStereo(durationSec);
   const bL = b.L, bR = b.R;
@@ -284,7 +288,7 @@ export function buildDryStem(render, project, registry) {
       pts[i] = {
         t: t.frame / fps,
         adv: rawEnergy,
-        pan: clamp(((t.headX ?? render.width * 0.5) / render.width) * 2 - 1, -0.88, 0.88),
+        pan: clamp(((t.headX ?? renderWidth * 0.5) / renderWidth) * 2 - 1, -0.88, 0.88),
         erode: t.erode || 0
       };
     }
@@ -292,7 +296,8 @@ export function buildDryStem(render, project, registry) {
     const invMaxAdv = 1 / maxAdv;
     const startT = Math.max(0, pts[0].t - 0.03);
     const endT = Math.min(durationSec, pts[nPts - 1].t + 1 / fps + 0.24);
-    const s0 = Math.floor(startT * SR), s1 = Math.floor(endT * SR);
+    const s0 = Math.min(b.len, Math.max(0, Math.floor(startT * SR)));
+    const s1 = Math.min(b.len, Math.max(s0, Math.floor(endT * SR)));
     const t0Pts = pts[0].t;
 
     // Inline mulberry32 + Paul Kellet pink noise state
@@ -526,7 +531,7 @@ export function buildDryStem(render, project, registry) {
       lastImpactT = tp;
       const peakW = layer.geometry?.width?.peak || pt.maxWidth || 16;
       const strength = clamp((0.52 + peakW / 42) * clamp(pt.impact, 0.7, 1.0), 0.45, 1.0);
-      const pan = clamp(((pt.headX ?? render.width * 0.5) / render.width) * 2 - 1, -0.82, 0.82);
+      const pan = clamp(((pt.headX ?? renderWidth * 0.5) / renderWidth) * 2 - 1, -0.82, 0.82);
       fireMaterialImpact(bL, bR, mat, tp, strength, (layer.seed || 7) + pt.frame * 29, pan, durationSec);
       impacts.push({ t: tp, strength });
     }
@@ -543,87 +548,95 @@ export function composeAudio(dry, wired, elementIds) {
   const n = dry.len;
   if (!wired.length && !elementIds.length) return { L: new Float32Array(dry.L), R: new Float32Array(dry.R) };
 
-  const subL = getScratchF32(0, n), subR = getScratchF32(1, n);
-  const midL = getScratchF32(2, n), midR = getScratchF32(3, n);
-  crossoverSplit(dry.L, dry.R, 180, SR, { lowL: subL, lowR: subR, highL: midL, highR: midR });
-  const coreL = getScratchF32(4, n), coreR = getScratchF32(5, n);
-  coreL.set(midL); coreR.set(midR);
+  const reentrant = _composeInUse;
+  if (!reentrant) _composeInUse = true;
+  const alloc = (slot, zero = false) => (reentrant ? new Float32Array(n) : getScratchF32(slot, n, zero));
+  try {
+    const subL = alloc(0), subR = alloc(1);
+    const midL = alloc(2), midR = alloc(3);
+    crossoverSplit(dry.L, dry.R, 180, SR, { lowL: subL, lowR: subR, highL: midL, highR: midR });
+    const coreL = alloc(4), coreR = alloc(5);
+    coreL.set(midL); coreR.set(midR);
 
-  if (elementIds.length) {
-    const blend = clamp(0.42 / Math.sqrt(elementIds.length), 0.20, 0.44);
-    const oneMinusBlend = 1 - blend;
-    if (elementIds.length === 1) {
-      const kit = getElementKit(elementIds[0]);
-      if (kit) {
-        const c = kit.colorAudio(midL, midR, 0.82);
-        const cL = c.L, cR = c.R;
+    if (elementIds.length) {
+      const blend = clamp(0.42 / Math.sqrt(elementIds.length), 0.20, 0.44);
+      const oneMinusBlend = 1 - blend;
+      if (elementIds.length === 1) {
+        const kit = getElementKit(elementIds[0]);
+        if (kit) {
+          const c = kit.colorAudio(midL, midR, 0.82);
+          const cL = c.L, cR = c.R;
+          for (let i = 0; i < n; i++) {
+            coreL[i] = coreL[i] * oneMinusBlend + cL[i] * blend;
+            coreR[i] = coreR[i] * oneMinusBlend + cR[i] * blend;
+          }
+        }
+      } else {
+        const tL = alloc(6, true), tR = alloc(7, true);
+        const w = 1 / elementIds.length;
+        for (const id of elementIds) {
+          const kit = getElementKit(id);
+          if (!kit) continue;
+          const c = kit.colorAudio(midL, midR, 0.82);
+          const cL = c.L, cR = c.R;
+          for (let i = 0; i < n; i++) { tL[i] += cL[i] * w; tR[i] += cR[i] * w; }
+        }
         for (let i = 0; i < n; i++) {
-          coreL[i] = coreL[i] * oneMinusBlend + cL[i] * blend;
-          coreR[i] = coreR[i] * oneMinusBlend + cR[i] * blend;
+          coreL[i] = coreL[i] * oneMinusBlend + tL[i] * blend;
+          coreR[i] = coreR[i] * oneMinusBlend + tR[i] * blend;
         }
       }
-    } else {
-      const tL = getScratchF32(6, n, true), tR = getScratchF32(7, n, true);
-      const w = 1 / elementIds.length;
-      for (const id of elementIds) {
-        const kit = getElementKit(id);
+    }
+
+    const meta = { env: dry.env, impacts: dry.impacts, peakSec: dry.peakSec, durationSec: dry.durationSec, seed: 9173 };
+    const busL = alloc(8, true), busR = alloc(9, true);
+    let sends = 0;
+    for (let idx = 0; idx < wired.length; idx++) {
+      const wt = wired[idx];
+      const fx = TRAIT_AUDIO_FX[wt.traitId];
+      if (!fx) continue;
+      const ctx = {
+        midL, midR, coreL, coreR, subL, subR,
+        meta: { ...meta, seed: meta.seed + idx * 131 },
+        elemKit: wt.elementId ? getElementKit(wt.elementId) : null,
+        params: wt.params || {}
+      };
+      if (fx.kind === "insert") { fx.apply(ctx); continue; }
+      const out = fx.apply(ctx);
+      if (!out || !out.L || !out.R) continue;
+      sends++;
+      const g = out.gain ?? 0.55;
+      const oL = out.L, oR = out.R;
+      const lim = Math.min(n, oL.length, oR.length);
+      for (let i = 0; i < lim; i++) { busL[i] += oL[i] * g; busR[i] += oR[i] * g; }
+    }
+
+    if (elementIds.length) {
+      const invSq = 1 / Math.sqrt(elementIds.length);
+      const bed = 0.20 * invSq, hit = 0.34 * invSq;
+      for (let idx = 0; idx < elementIds.length; idx++) {
+        const kit = getElementKit(elementIds[idx]);
         if (!kit) continue;
-        const c = kit.colorAudio(midL, midR, 0.82);
-        const cL = c.L, cR = c.R;
-        for (let i = 0; i < n; i++) { tL[i] += cL[i] * w; tR[i] += cR[i] * w; }
-      }
-      for (let i = 0; i < n; i++) {
-        coreL[i] = coreL[i] * oneMinusBlend + tL[i] * blend;
-        coreR[i] = coreR[i] * oneMinusBlend + tR[i] * blend;
+        addEnvelopeFollowedBed(busL, busR, kit, dry.env, bed, idx * 0.37);
+        addElementImpactHits(busL, busR, kit, dry.impacts, hit, meta.seed + 777 + idx * 53);
       }
     }
-  }
 
-  const meta = { env: dry.env, impacts: dry.impacts, peakSec: dry.peakSec, durationSec: dry.durationSec, seed: 9173 };
-  const busL = getScratchF32(8, n, true), busR = getScratchF32(9, n, true);
-  let sends = 0;
-  for (let idx = 0; idx < wired.length; idx++) {
-    const wt = wired[idx];
-    const fx = TRAIT_AUDIO_FX[wt.traitId];
-    if (!fx) continue;
-    const ctx = {
-      midL, midR, coreL, coreR, subL, subR,
-      meta: { ...meta, seed: meta.seed + idx * 131 },
-      elemKit: wt.elementId ? getElementKit(wt.elementId) : null,
-      params: wt.params || {}
-    };
-    if (fx.kind === "insert") { fx.apply(ctx); continue; }
-    const out = fx.apply(ctx);
-    if (!out) continue;
-    sends++;
-    const g = out.gain ?? 0.55;
-    const oL = out.L, oR = out.R;
-    for (let i = 0; i < n; i++) { busL[i] += oL[i] * g; busR[i] += oR[i] * g; }
-  }
-
-  if (elementIds.length) {
-    const invSq = 1 / Math.sqrt(elementIds.length);
-    const bed = 0.20 * invSq, hit = 0.34 * invSq;
-    for (let idx = 0; idx < elementIds.length; idx++) {
-      const kit = getElementKit(elementIds[idx]);
-      if (!kit) continue;
-      addEnvelopeFollowedBed(busL, busR, kit, dry.env, bed, idx * 0.37);
-      addElementImpactHits(busL, busR, kit, dry.impacts, hit, meta.seed + 777 + idx * 53);
+    const comp = 1 / Math.sqrt(Math.max(1, sends * 0.72 + elementIds.length * 0.25));
+    for (let i = 0; i < dry.impacts.length; i++) {
+      const im = dry.impacts[i];
+      if (im.strength >= 0.7) duckRegion(busL, busR, im.t, Math.min(dry.durationSec, im.t + 0.032), 0.34, SR);
     }
+    const L = new Float32Array(n), R = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      L[i] = subL[i] * 1.02 + coreL[i] * 0.92 + busL[i] * comp;
+      R[i] = subR[i] * 1.02 + coreR[i] * 0.92 + busR[i] * comp;
+    }
+    masterLimit(L, R, 0.92);
+    return { L, R };
+  } finally {
+    if (!reentrant) _composeInUse = false;
   }
-
-  const comp = 1 / Math.sqrt(Math.max(1, sends * 0.72 + elementIds.length * 0.25));
-  for (let i = 0; i < dry.impacts.length; i++) {
-    const im = dry.impacts[i];
-    if (im.strength >= 0.7) duckRegion(busL, busR, im.t, Math.min(dry.durationSec, im.t + 0.032), 0.34, SR);
-  }
-  const L = new Float32Array(n), R = new Float32Array(n);
-  for (let i = 0; i < n; i++) {
-    L[i] = subL[i] * 1.02 + coreL[i] * 0.92 + busL[i] * comp;
-    R[i] = subR[i] * 1.02 + coreR[i] * 0.92 + busR[i] * comp;
-  }
-  masterLimit(L, R, 0.92);
-  return { L, R };
 }
 
 // @section bake_clip_audio | 烘焙全片干湿立体声轨道与自定义音效钩子
@@ -668,50 +681,57 @@ export function bakeClipAudio(render, project, registry) {
   // Mix any AI-generated bespoke `audioFx(L, R, ctx)` hooks safely with NaN guard & limiter
   if (customAudioHooks.length) {
     const n = dry.len;
-    const busL = getScratchF32(10, n, true), busR = getScratchF32(11, n, true);
-    let activeHooks = 0;
-    for (let idx = 0; idx < customAudioHooks.length; idx++) {
-      const h = customAudioHooks[idx];
-      const cL = getScratchF32(12, n, true), cR = getScratchF32(13, n, true);
-      const seed = 9173 + idx * 197 + h.seedOffset;
-      try {
-        h.fn(cL, cR, {
-          sr: SR,
-          durationSec: dry.durationSec,
-          impacts: dry.impacts,
-          peakSec: dry.peakSec,
-          env: dry.env,
-          seed,
-          rng: mulberry32(seed),
-          params: h.params || {}
-        });
-        let peak = 0;
-        for (let i = 0; i < n; i++) {
-          let vl = cL[i];
-          vl = (vl <= 1e38 && vl >= -1e38) ? (vl < -2 ? -2 : (vl > 2 ? 2 : vl)) : 0;
-          let vr = cR[i];
-          vr = (vr <= 1e38 && vr >= -1e38) ? (vr < -2 ? -2 : (vr > 2 ? 2 : vr)) : 0;
-          cL[i] = vl; cR[i] = vr;
-          const al = vl < 0 ? -vl : vl;
-          const ar = vr < 0 ? -vr : vr;
-          const a = al > ar ? al : ar;
-          if (a > peak) peak = a;
-        }
-        if (peak > 1e-4) {
-          masterLimit(cL, cR, 0.85);
-          for (let i = 0; i < n; i++) { busL[i] += cL[i]; busR[i] += cR[i]; }
-          activeHooks++;
-        }
-      } catch {}
-    }
-    if (activeHooks > 0) {
-      const g = 0.65 / Math.sqrt(activeHooks);
-      const wL = wet.L, wR = wet.R;
-      for (let i = 0; i < n; i++) {
-        wL[i] = wL[i] * 0.72 + busL[i] * g;
-        wR[i] = wR[i] * 0.72 + busR[i] * g;
+    const reentrant = _customAudioInUse;
+    if (!reentrant) _customAudioInUse = true;
+    const allocHook = slot => (reentrant ? new Float32Array(n) : getScratchF32(slot, n, true));
+    try {
+      const busL = allocHook(10), busR = allocHook(11);
+      let activeHooks = 0;
+      for (let idx = 0; idx < customAudioHooks.length; idx++) {
+        const h = customAudioHooks[idx];
+        const cL = allocHook(12), cR = allocHook(13);
+        const seed = 9173 + idx * 197 + h.seedOffset;
+        try {
+          h.fn(cL, cR, {
+            sr: SR,
+            durationSec: dry.durationSec,
+            impacts: dry.impacts,
+            peakSec: dry.peakSec,
+            env: dry.env,
+            seed,
+            rng: mulberry32(seed),
+            params: h.params || {}
+          });
+          let peak = 0;
+          for (let i = 0; i < n; i++) {
+            let vl = cL[i];
+            vl = (vl <= 1e38 && vl >= -1e38) ? (vl < -2 ? -2 : (vl > 2 ? 2 : vl)) : 0;
+            let vr = cR[i];
+            vr = (vr <= 1e38 && vr >= -1e38) ? (vr < -2 ? -2 : (vr > 2 ? 2 : vr)) : 0;
+            cL[i] = vl; cR[i] = vr;
+            const al = vl < 0 ? -vl : vl;
+            const ar = vr < 0 ? -vr : vr;
+            const a = al > ar ? al : ar;
+            if (a > peak) peak = a;
+          }
+          if (peak > 1e-4) {
+            masterLimit(cL, cR, 0.85);
+            for (let i = 0; i < n; i++) { busL[i] += cL[i]; busR[i] += cR[i]; }
+            activeHooks++;
+          }
+        } catch {}
       }
-      masterLimit(wL, wR, 0.92);
+      if (activeHooks > 0) {
+        const g = 0.65 / Math.sqrt(activeHooks);
+        const wL = wet.L, wR = wet.R;
+        for (let i = 0; i < n; i++) {
+          wL[i] = wL[i] * 0.72 + busL[i] * g;
+          wR[i] = wR[i] * 0.72 + busR[i] * g;
+        }
+        masterLimit(wL, wR, 0.92);
+      }
+    } finally {
+      if (!reentrant) _customAudioInUse = false;
     }
   }
 

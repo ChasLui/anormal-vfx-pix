@@ -13,8 +13,10 @@ export default {
     power: { label: "尺度", min: 0.6, max: 1.8, step: 0.1, value: 1.2 },
     rings: { label: "环数", min: 1, max: 3, step: 1, value: 2 }
   },
+  // @section apply | 峰值命中触发多层碎裂扩张冲击波与流光刺
   apply(surf, ctx, p) {
     const st = ctx.state;
+    // @section apply:spawn | 检测命中上升沿并压入延迟冲击环队列
     if (!st.rings) { st.rings = []; st.prevImp = 0; }
     if (ctx.impact >= 0.7 && st.prevImp < 0.7) {
       const cx = ctx.tele?.headX ?? surf.cx;
@@ -26,6 +28,7 @@ export default {
     }
     st.prevImp = ctx.impact;
 
+    // @section apply:render_rings | 逐环推进扩张半径、噪声碎裂与放射流光
     const next = [];
     const { w, h } = surf;
     for (const rg of st.rings) {

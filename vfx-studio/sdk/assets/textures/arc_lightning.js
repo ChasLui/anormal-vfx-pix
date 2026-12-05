@@ -12,11 +12,14 @@ export default {
   darkRim: true,
   audio: { material: "arc" },
   timeline: (life, revealFrac) => standardTimeline(life, revealFrac, { headPow: 3.4, hold: 0.08, thinOut: 0.25 }),
+  // @section sample | 采样双链锯齿高压电弧与分叉微火花
   sample({ s, v, rel, life, erode, seed }) {
+    // @section sample:snap_erode | 步进时间量化与分段熄灭剔除
     // Stepped time quantization (12Hz electric snap) for authentic anime lightning feel!
     const tSnap = Math.floor(life * 10);
     if (erode > 0.05 && hash2(Math.floor(s * 14), tSnap, seed + 3) < erode * 0.85) return 0;
 
+    // @section sample:dual_spine | 计算主副双链锯齿闪电脊距离
     // Jagged primary lightning spine (piecewise sharp zigzags)
     const seg = Math.floor(s * 18);
     const f = s * 18 - seg;
@@ -34,6 +37,7 @@ export default {
     if (d1 < 0.14 || d2 < 0.055) return 5;
     if (d1 < 0.22 || d2 < 0.11) return 3;
 
+    // @section sample:forks | 采样脊边分叉击穿微火花
     // Forked micro-sparks crackling off the spine
     const fork = fbm2(s * 34, v * 10 + tSnap * 1.7, seed + 23);
     if (fork > 0.76 && (d1 < 0.42 || rel > 0.75)) return fork > 0.83 ? 5 : 2;

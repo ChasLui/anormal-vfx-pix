@@ -31,18 +31,19 @@ export function cubicTangent(p, t) {
 // @section arc_curve | 等弧长参数化三次贝塞尔曲线
 export class ArcCurve {
   constructor(points, samples = 96) {
+    const safeSamples = Math.max(1, samples | 0);
     this.points = points;
-    this.samples = samples;
-    this.ts = new Float32Array(samples + 1);
-    this.ls = new Float32Array(samples + 1);
+    this.samples = safeSamples;
+    this.ts = new Float32Array(safeSamples + 1);
+    this.ls = new Float32Array(safeSamples + 1);
     const p0 = points[0], p1 = points[1], p2 = points[2], p3 = points[3];
     this._x0 = p0[0]; this._y0 = p0[1];
     this._x1 = p1[0]; this._y1 = p1[1];
     this._x2 = p2[0]; this._y2 = p2[1];
     this._x3 = p3[0]; this._y3 = p3[1];
     let px = p0[0], py = p0[1], acc = 0;
-    for (let i = 0; i <= samples; i++) {
-      const t = i / samples;
+    for (let i = 0; i <= safeSamples; i++) {
+      const t = i / safeSamples;
       const mt = 1 - t;
       const a = mt * mt * mt, b = 3 * mt * mt * t, c = 3 * mt * t * t, d = t * t * t;
       const x = a * this._x0 + b * this._x1 + c * this._x2 + d * this._x3;

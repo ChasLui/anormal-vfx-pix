@@ -253,6 +253,7 @@ function renderHeal(surf, cfg, phase) {
   }
 }
 
+// @section render_emitter_frame | 渲染无缝循环状态发射器单帧
 export function renderEmitterFrame(surf, layer, frame, frameCount, motionCurve = null) {
   const cfg = { ...EMITTER_DEFAULTS, ...(layer.emitter || layer) };
   cfg.seed = layer.seed || cfg.seed || 409;
@@ -261,7 +262,9 @@ export function renderEmitterFrame(surf, layer, frame, frameCount, motionCurve =
 
   // Seamless ping-pong patrol along custom motion curve when enabled
   const m = cfg.motion || layer.motion;
-  if (m?.enabled && m.points?.length === 4) {
+  const validMotionPts = Array.isArray(m?.points) && m.points.length === 4
+    && m.points.every(p => Array.isArray(p) && p.length === 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]));
+  if (m?.enabled && validMotionPts) {
     const curve = motionCurve || new ArcCurve(m.points);
     const cyc = Math.max(1, Math.round(cfg.cycles || 1));
     const u = 0.5 - 0.5 * Math.cos(phase * Math.PI * 2 * cyc);
