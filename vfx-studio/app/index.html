@@ -124,11 +124,17 @@
       <aside class="ide-right" id="stage-panel">
         <div class="sp-head">
           <span class="sp-title">游戏预览</span>
+          <div class="sp-view-seg" id="sp-view-seg" role="group" aria-label="预览维度切换">
+            <button type="button" id="sp-view-2d" class="sp-view-btn active" aria-pressed="true">2D 像素</button>
+            <button type="button" id="sp-view-3d" class="sp-view-btn" aria-pressed="false">3D MC</button>
+          </div>
           <span class="sp-meta-inline" id="sp-meta-anchor">纯特效</span>
         </div>
 
         <div class="sp-stage-box">
+          <canvas id="sp-3d-canvas" class="sp-canvas hidden" width="384" height="384"></canvas>
           <canvas id="sp-pixel-canvas" class="sp-canvas" width="320" height="320"></canvas>
+          <div id="sp-3d-hint" class="sp-3d-hint hidden">MC 3D · 拖拽旋转 · 滚轮缩放</div>
         </div>
 
         <!-- Compact Inline Transport + Wave -->
@@ -154,11 +160,49 @@
               <option value="body">循环环绕</option>
             </select>
           </div>
-          <div class="sp-row">
+
+          <!-- 3D MC Stage Controls -->
+          <div class="sp-row sp-3d-only hidden">
+            <label class="sp-lbl" for="sp-3d-cam">MC 视角</label>
+            <select id="sp-3d-cam" class="sb-select">
+              <option value="third" selected>第三人称轨道</option>
+              <option value="first">第一人称手持</option>
+              <option value="top">俯视法阵</option>
+              <option value="free">自由漫游</option>
+            </select>
+          </div>
+          <div class="sp-row sp-3d-only hidden">
+            <label class="sp-lbl" for="sp-3d-env">MC 环境</label>
+            <select id="sp-3d-env" class="sb-select">
+              <option value="day_plains">白天草地</option>
+              <option value="dusk_ruins" selected>黄昏遗迹</option>
+              <option value="night_arena">夜晚竞技场</option>
+              <option value="dark_lab">暗室校色</option>
+            </select>
+          </div>
+          <div class="sp-row sp-3d-only hidden">
+            <label class="sp-lbl" for="sp-3d-pass">渲染通道</label>
+            <select id="sp-3d-pass" class="sb-select">
+              <option value="final" selected>完整 5-Pass 合成</option>
+              <option value="mesh_only">纯 3D 网格</option>
+              <option value="bloom_extract">泛光提取层</option>
+              <option value="depth">深度图 / FP 豁免</option>
+            </select>
+          </div>
+          <div class="sp-row sp-3d-only hidden">
+            <label class="sp-lbl" for="sp-3d-postfx">后处理链</label>
+            <label class="sp-3d-toggle">
+              <input id="sp-3d-postfx" type="checkbox" checked />
+              <span>启用 5-Pass 深度后处理</span>
+            </label>
+          </div>
+
+          <!-- 2D Pixel Stage Controls -->
+          <div class="sp-row sp-2d-only">
             <label class="sp-lbl" for="sp-scene">场景</label>
             <select id="sp-scene" class="sb-select"></select>
           </div>
-          <div class="sp-row">
+          <div class="sp-row sp-2d-only">
             <label class="sp-lbl" for="sp-zoom">缩放</label>
             <select id="sp-zoom" class="sb-select">
               <option value="1">1×</option>
@@ -172,7 +216,8 @@
           </div>
         </div>
 
-        <div class="sp-footer">
+        <div class="sp-footer" style="flex-wrap:wrap;gap:6px;">
+          <button type="button" id="sp-btn-mc3d" class="tbtn sm accent sp-3d-only hidden" style="flex:1 1 100%;justify-content:center;">导出 MC 3D (RP+BP)</button>
           <button type="button" id="sp-btn-png" class="tbtn sm" style="flex:1;justify-content:center;">导出 PNG</button>
           <button type="button" id="sp-btn-wav" class="tbtn sm" style="flex:1;justify-content:center;">导出 WAV</button>
           <button type="button" id="sp-btn-mp4" class="tbtn sm" style="flex:1;justify-content:center;">导出 MP4</button>

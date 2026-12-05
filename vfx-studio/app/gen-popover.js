@@ -2,6 +2,7 @@
  * Right-Click Canvas Text-to-VFX Popover + Inline AI Channel Settings.
  * Zero-emoji, minimal neutral dark IDE aesthetic.
  */
+import { AiTracePanel } from "./ai-trace-panel.js";
 
 const PRIMARY_TABS = [
   { id: "shape", label: "形态对象", color: "#86d3b2" },
@@ -57,9 +58,41 @@ export class GenPopover {
     this.settingsOpen = false;
     this.aiConfig = null;
     this._stageTimer = null;
+    this._abortCtrl = null;
+    this._handoffAbortCtrl = null;
 
     this.el = this._buildDom();
     document.body.appendChild(this.el);
+    this.trace = new AiTracePanel({
+      container: this.el.querySelector("#gp-trace-host"),
+      onCancel: () => {
+        if (this._handoffAbortCtrl) {
+          this._handoffAbortCtrl.abort();
+          this._handoffAbortCtrl = null;
+        }
+        if (this._abortCtrl) {
+          this._abortCtrl.abort();
+          this._abortCtrl = null;
+        }
+      },
+      onHandoff: jobId => {
+        if (this._handoffAbortCtrl) this._handoffAbortCtrl.abort();
+        const ctrl = new AbortController();
+        this._handoffAbortCtrl = ctrl;
+        this.fsClient.requestGenerateHandoff(jobId, { signal: ctrl.signal }).catch(err => {
+          if (!err?.cancelled) this.onToast(`切换失败：${err.message}`);
+        }).finally(() => {
+          if (this._handoffAbortCtrl === ctrl) this._handoffAbortCtrl = null;
+        });
+      },
+      onResume: ({ thinkingText }) => {
+        this._submit({ resumeThinking: thinkingText });
+      },
+      onResize: () => {
+        this.el.classList.toggle("has-detail", Boolean(this.trace?.expanded));
+        this._clampToViewport();
+      }
+    });
     this._bindEvents();
   }
 
@@ -105,11 +138,7 @@ export class GenPopover {
         <button type="button" id="gp-submit" class="tbtn primary sm">生成</button>
       </div>
 
-      <div class="gp-status hidden" id="gp-status">
-        <span class="gp-spinner" id="gp-spinner"></span>
-        <span class="gp-status-text" id="gp-status-text"></span>
-        <button type="button" id="gp-cancel" class="gp-cancel-btn hidden">取消</button>
-      </div>
+      <div id="gp-trace-host"></div>
 
       <div class="gp-settings hidden" id="gp-settings">
         <div class="gp-set-row">
@@ -203,12 +232,6 @@ export class GenPopover {
     });
 
     this.el.querySelector("#gp-btn-revert").addEventListener("click", () => this._revertEdit());
-    this.el.querySelector("#gp-cancel").addEventListener("click", () => {
-      if (this._abortCtrl) {
-        this._abortCtrl.abort();
-        this._abortCtrl = null;
-      }
-    });
 
     this.el.querySelectorAll(".gp-seg-btn").forEach(btn => {
       btn.addEventListener("click", () => this._setProviderUi(btn.dataset.prov));
@@ -364,37 +387,37 @@ export class GenPopover {
     }
   }
 
+  _clampToViewport() {
+    if (!this.isOpen) return;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const rect = this.el.getBoundingClientRect();
+    const curLeft = parseFloat(this.el.style.left) || rect.left || 12;
+    const curTop = parseFloat(this.el.style.top) || rect.top || 48;
+    const x = Math.max(12, Math.min(curLeft, vw - rect.width - 12));
+    const y = Math.max(48, Math.min(curTop, vh - rect.height - 14));
+    this.el.style.left = `${Math.round(x)}px`;
+    this.el.style.top = `${Math.round(y)}px`;
+  }
+
   _setStatus(text, { loading = false, error = false, cancellable = false } = {}) {
-    const box = this.el.querySelector("#gp-status");
-    const spin = this.el.querySelector("#gp-spinner");
-    const lbl = this.el.querySelector("#gp-status-text");
-    const cancelBtn = this.el.querySelector("#gp-cancel");
-    if (!text) {
-      box.classList.add("hidden");
-      cancelBtn?.classList.add("hidden");
-      return;
-    }
-    box.classList.remove("hidden");
-    box.classList.toggle("error", error);
-    spin.classList.toggle("hidden", !loading);
-    cancelBtn?.classList.toggle("hidden", !(loading && cancellable));
-    lbl.textContent = text;
+    this.trace?.setStatus(text, { loading, error, cancellable });
+    this._clampToViewport();
   }
 
   open(clientX, clientY, worldPos, initialPrompt = "") {
     this.editAsset = null;
     this.worldPos = worldPos || { x: 220, y: 160 };
     this._renderTabs();
-    this._setStatus("");
+    if (!this.trace?.hasResumeDraft() || (initialPrompt && initialPrompt !== this.el.querySelector("#gp-prompt").value.trim())) {
+      this.trace?.reset();
+    }
+    this.el.classList.toggle("has-detail", Boolean(this.trace?.expanded));
     this.el.classList.remove("hidden");
 
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    const rect = this.el.getBoundingClientRect();
-    const x = Math.max(12, Math.min(clientX, vw - rect.width - 12));
-    const y = Math.max(48, Math.min(clientY, vh - rect.height - 16));
-    this.el.style.left = `${Math.round(x)}px`;
-    this.el.style.top = `${Math.round(y)}px`;
+    this.el.style.left = `${Math.round(clientX)}px`;
+    this.el.style.top = `${Math.round(clientY)}px`;
+    this._clampToViewport();
 
     const inp = this.el.querySelector("#gp-prompt");
     if (initialPrompt) inp.value = initialPrompt;
@@ -403,6 +426,7 @@ export class GenPopover {
 
   openEdit(clientX, clientY, asset) {
     if (!asset?.kind || !asset?.id) return;
+    const sameAsset = this.editAsset?.kind === asset.kind && this.editAsset?.id === asset.id;
     this.editAsset = {
       kind: asset.kind,
       id: asset.id,
@@ -410,19 +434,18 @@ export class GenPopover {
       hasBackup: Boolean(asset.hasBackup)
     };
     this._renderTabs();
-    this._setStatus("");
+    if (!sameAsset || !this.trace?.hasResumeDraft()) {
+      this.trace?.reset();
+    }
+    this.el.classList.toggle("has-detail", Boolean(this.trace?.expanded));
     this.el.classList.remove("hidden");
 
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    const rect = this.el.getBoundingClientRect();
-    const x = Math.max(12, Math.min(clientX, vw - rect.width - 12));
-    const y = Math.max(48, Math.min(clientY, vh - rect.height - 16));
-    this.el.style.left = `${Math.round(x)}px`;
-    this.el.style.top = `${Math.round(y)}px`;
+    this.el.style.left = `${Math.round(clientX)}px`;
+    this.el.style.top = `${Math.round(clientY)}px`;
+    this._clampToViewport();
 
     const inp = this.el.querySelector("#gp-prompt");
-    inp.value = "";
+    if (!sameAsset) inp.value = "";
     requestAnimationFrame(() => { if (this.isOpen) inp.focus(); });
   }
 
@@ -458,6 +481,10 @@ export class GenPopover {
 
   close() {
     if (this.busy) return;
+    if (this._handoffAbortCtrl) {
+      this._handoffAbortCtrl.abort();
+      this._handoffAbortCtrl = null;
+    }
     if (this._stageTimer) {
       clearInterval(this._stageTimer);
       this._stageTimer = null;
@@ -466,7 +493,7 @@ export class GenPopover {
     this.el.classList.add("hidden");
   }
 
-  async _submit() {
+  async _submit({ resumeThinking = "" } = {}) {
     if (this.busy) return;
     const inp = this.el.querySelector("#gp-prompt");
     const prompt = inp.value.trim();
@@ -479,13 +506,23 @@ export class GenPopover {
     const kind = this.editAsset ? this.editAsset.kind : this.targetKind;
     const isEdit = Boolean(this.editAsset);
     const modeLabel = this.mode === "deep" ? "深度模式" : "快速模式";
+    const cleanResume = String(resumeThinking || "").trim();
     this._setBusy(true, isEdit ? "修改中..." : "生成中...");
 
     const startMs = Date.now();
     this._abortCtrl = new AbortController();
-    let liveStage = isEdit
-      ? `[${modeLabel}] 正在连接模型并索引代码区块...`
-      : `[${modeLabel}] 正在加载 ${SKILL_LABEL[kind]} 规范并请求模型...`;
+    let liveStage = cleanResume
+      ? `[${modeLabel}] 已载入思考方案 (${cleanResume.length} 字符)，跳过思考直接生成代码...`
+      : (isEdit
+          ? `[${modeLabel}] 正在连接模型并索引代码区块...`
+          : `[${modeLabel}] 正在加载 ${SKILL_LABEL[kind]} 规范并请求模型...`);
+    const resumeCtx = { kind, prompt, isEdit };
+    this.trace.startRun({
+      initialText: liveStage,
+      initialThinking: cleanResume,
+      resumeContext: resumeCtx,
+      startMs
+    });
     const renderProgress = () => {
       const sec = Math.floor((Date.now() - startMs) / 1000);
       this._setStatus(`${liveStage} (${sec}s)`, { loading: true, cancellable: true });
@@ -501,8 +538,11 @@ export class GenPopover {
         mode: this.mode,
         customAudio: supportsAudio && this.customAudio,
         editAsset: isEdit ? { kind: this.editAsset.kind, id: this.editAsset.id } : null,
+        resumeThinking: cleanResume,
         signal: this._abortCtrl.signal,
+        onMeta: meta => this.trace.setMeta(meta),
         onProgress: ev => {
+          this.trace.pushProgress(ev);
           if (ev?.text) {
             liveStage = ev.text;
             renderProgress();
@@ -514,15 +554,33 @@ export class GenPopover {
       this._setStatus("验收通过，正在热更新画布与预览...", { loading: true });
       await this.onGenerated(res, this.worldPos);
       inp.value = "";
+      this.trace.finishSuccess("验收通过，已写入画布");
+      this.trace.clearDraft();
+      this.el.classList.remove("has-detail");
       ok = true;
     } catch (err) {
       if (err?.cancelled) {
-        this._setStatus("已取消生成", { loading: false, error: false });
+        this.trace.finishError({
+          text: "已取消生成",
+          cancelled: true,
+          resumeDraft: err?.resumeDraft || null,
+          resumeContext: resumeCtx
+        });
       } else {
-        this._setStatus(`${isEdit ? "修改" : "生成"}失败：${err.message}`, { error: true });
+        this.trace.finishError({
+          text: `${isEdit ? "修改" : "生成"}失败：${err.message}`,
+          cancelled: false,
+          resumeDraft: err?.resumeDraft || null,
+          resumeContext: resumeCtx
+        });
       }
+      this._clampToViewport();
     } finally {
       this._abortCtrl = null;
+      if (this._handoffAbortCtrl) {
+        this._handoffAbortCtrl.abort();
+        this._handoffAbortCtrl = null;
+      }
       if (this._stageTimer) { clearInterval(this._stageTimer); this._stageTimer = null; }
       this._setBusy(false, isEdit ? "应用修改" : "生成");
     }

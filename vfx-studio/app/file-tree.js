@@ -39,6 +39,20 @@ const NODE_GROUPS = [
     color: "#c4a7e7",
     desc: "7 阶白模自由映射色板（可连元素或主体）",
     icon: `<svg viewBox="0 0 16 16"><rect x="2.2" y="4.5" width="11.6" height="7" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M6 4.5v7M10 4.5v7" stroke="currentColor" stroke-width="1.2"/></svg>`
+  },
+  {
+    id: "mc_shaders",
+    label: "MC 3D 着色器",
+    color: "#e5b567",
+    desc: "网易 MC 3D 网格着色器（连至任意形态节点升级 3D）",
+    icon: `<svg viewBox="0 0 16 16"><polygon points="8,1.8 14,5.2 14,10.8 8,14.2 2,10.8 2,5.2" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M8 1.8v6.2M8 8l6-2.8M8 8L2 5.2" stroke="currentColor" stroke-width="1.1"/></svg>`
+  },
+  {
+    id: "mc_postfx",
+    label: "MC 后处理",
+    color: "#eb6f92",
+    desc: "5-Pass 深度泛光/地形打光/轮廓/压暗/空间扭曲/冲击帧",
+    icon: `<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="3" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M12.6 3.4l-1.4 1.4M4.8 11.2l-1.4 1.4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>`
   }
 ];
 
@@ -439,6 +453,16 @@ export class SidebarController {
           desc: a.description || "7 阶白模自由映射色板", swatch: a.colors || null, color: "#c4a7e7"
         }))
       ];
+    } else if (groupId === "mc_shaders") {
+      raw = this.registry.list("mc_shader").map(a => ({
+        kind: "mc_shader", assetId: a.id, name: a.name, tag: a.tag || "3D",
+        desc: a.description || "MC 3D 网格着色器", color: "#e5b567"
+      }));
+    } else if (groupId === "mc_postfx") {
+      raw = this.registry.list("mc_postfx").map(a => ({
+        kind: "mc_postfx", assetId: a.id, name: a.name, tag: a.tag || "后处理",
+        desc: a.description || "MC 深度后处理阶段", color: "#eb6f92"
+      }));
     }
     return raw.filter(it => !this.hiddenNodes.has(`${it.kind}:${it.assetId}`));
   }

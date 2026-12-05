@@ -247,7 +247,11 @@ function rebakeActiveFile(sync = false) {
   const store = tab.store;
   const activeKeys = new Set(["__file_stage__"]);
   const compiled = compileFile(store.file, registry);
-  bakeRuntimeKey("__file_stage__", compiled, { sync });
+  stagePanel?.refreshMc3dScene(registry, getRuntime("__file_stage__")?.render || null);
+  bakeRuntimeKey("__file_stage__", compiled, {
+    sync,
+    onDone: rt => stagePanel?.refreshMc3dScene(registry, rt?.render || null)
+  });
   for (const n of store.nodes) {
     if (n.type === "ribbon" || n.type === "curve") {
       activeKeys.add(n.id);
@@ -318,7 +322,9 @@ const tabs = new TabManager({
       if (reason === "graph" || reason === "wires") {
         canvas.rebuildNodes();
       }
-      if (reason !== "move") {
+      if (reason === "mc3d_param") {
+        stagePanel.refreshMc3dScene(registry, getRuntime("__file_stage__")?.render || null);
+      } else if (reason !== "move") {
         rebakeActiveFile(reason === "param");
         stagePanel.syncMeta();
       }
@@ -620,7 +626,7 @@ const modal = new CurveEditorModal(null, {
   onLayerChanged: (_pid, full) => {
     const tab = tabs.activeTab;
     if (!tab) return;
-    if (!full && tab.store.file.pipeline === "pixel") {
+    if (!full && (tab.store.file.pipeline === "pixel" || tab.store.file.pipeline === "mc3d")) {
       // Fast single-frame preview during handle drag
       const rt = getRuntime("__file_stage__");
       if (rt?.render && rt.render.frameCount > 0) {
@@ -663,6 +669,8 @@ const stagePanel = new StagePanel({
       else if (playing) auditionCurrentFile();
     },
     onPlayAudio: () => auditionCurrentFile(),
+    onToast: msg => showToast(msg),
+    onExportMc3d: () => exportCurrentMc3d(),
     onExportPng: () => exportCurrentPng(),
     onExportWav: () => exportCurrentWav(),
     onExportMp4: () => exportCurrentMp4()
@@ -1106,6 +1114,27 @@ function exportCurrentPng() {
   }, "image/png");
 }
 
+let mc3dExportAbortCtrl = null;
+async function exportCurrentMc3d() {
+  const tab = tabs.activeTab;
+  if (!tab || mc3dExportAbortCtrl) return;
+  const btn = document.getElementById("sp-btn-mc3d");
+  if (btn) { btn.disabled = true; btn.textContent = "导出 MC 3D 中..."; }
+  const ctrl = new AbortController();
+  mc3dExportAbortCtrl = ctrl;
+  try {
+    const res = await fsClient.exportMc3d(tab.store.file, { namespace: "pixvfx", signal: ctrl.signal });
+    const chk = res.validation?.checks || {};
+    const status = res.ok ? "校验通过" : `校验警告(${res.validation?.errors?.length || 0})`;
+    showToast(`已导出 MC 3D RP+BP → ${res.relOutDir}（${status} · ${chk.glslFilesChecked || 0} 着色器）`);
+  } catch (err) {
+    if (!err?.cancelled) showToast(`导出 MC 3D 失败：${err.message}`);
+  } finally {
+    if (mc3dExportAbortCtrl === ctrl) mc3dExportAbortCtrl = null;
+    if (btn) { btn.disabled = false; btn.textContent = "导出 MC 3D (RP+BP)"; }
+  }
+}
+
 function tidyActiveGraph() {
   const s = tabs.activeTab?.store;
   if (!s) return;
@@ -1329,6 +1358,7 @@ async function boot() {
 
 // Main Animation Loop
 let lastMs = performance.now();
+let rafId = 0;
 function loop(now) {
   const dt = Math.min(0.05, (now - lastMs) / 1000);
   lastMs = now;
@@ -1343,7 +1373,7 @@ function loop(now) {
           rt.acc %= step;
           const nextF = (rt.frame + 1) % rt.render.frameCount;
           rt.frame = nextF;
-          if (key === "__file_stage__" && nextF === 0 && rt.baked && tabs.activeTab?.store.file.pipeline === "pixel") {
+          if (key === "__file_stage__" && nextF === 0 && rt.baked && (tabs.activeTab?.store.file.pipeline === "pixel" || tabs.activeTab?.store.file.pipeline === "mc3d")) {
             playStereoBuffer(rt.baked.wetL, rt.baked.wetR);
           }
         }
@@ -1355,10 +1385,32 @@ function loop(now) {
     if (modal.isOpen) modal.tickPlayback();
   }
 
-  requestAnimationFrame(loop);
+  rafId = requestAnimationFrame(loop);
 }
 
-boot();
-requestAnimationFrame(loop);
+window.addEventListener("pagehide", () => {
+  if (rafId) {
+    cancelAnimationFrame(rafId);
+    rafId = 0;
+  }
+  if (mc3dExportAbortCtrl) {
+    mc3dExportAbortCtrl.abort();
+    mc3dExportAbortCtrl = null;
+  }
+  if (bakeWorker) {
+    try { bakeWorker.terminate(); } catch {}
+    bakeWorker = null;
+  }
+  stagePanel.destroy();
+  genPopover.trace?.destroy();
+  sketchModal.trace?.destroy();
+});
 
-window.__vfxStudio = { fsClient, tabs, sidebar, canvas, stagePanel, modal, genPopover, aiConfigModal, registry, runtimes };
+boot();
+rafId = requestAnimationFrame(loop);
+
+window.__vfxStudio = {
+  fsClient, tabs, sidebar, canvas, stagePanel,
+  get stage3d() { return stagePanel.stage3d; },
+  modal, genPopover, aiConfigModal, registry, runtimes
+};
