@@ -1002,3 +1002,88 @@ test("api.mjs validates inputs on createFile, renderFile, renderPreviewFile, ins
     /sketchPath/
   );
 });
+
+test("installed generated assets load safely across API, MCP, and CLI, and tampered files are rejected", async () => {
+  const id = `gen_e2e_${Date.now().toString(36)}`;
+  const manifestSnap = snapshotManifest();
+  const dir = tempDir();
+  const vfxPath = path.join(dir, "gen_effect.vfx.json");
+  const outDir = path.join(dir, "out");
+  try {
+    const installed = await api.installAsset({
+      kind: "body",
+      id,
+      code: BODY_CODE.replace(/__ID__/g, id),
+      name: "端到端生成主体"
+    });
+    assert.equal(installed.ok, true, JSON.stringify(installed));
+
+    const loaded = await api.loadGeneratedAssets();
+    assert.ok(loaded.some(a => a.type === "body" && a.id === id && a.aiGenerated === true));
+
+    const file = api.createFile({ preset: "impact", name: "生成主体测试" }).file;
+    file.graph.nodes.find(n => n.type === "body").data.assetId = id;
+    fs.writeFileSync(vfxPath, JSON.stringify(file, null, 2), "utf8");
+
+    // API with extraAssets
+    assert.equal(api.validateFile(file, { extraAssets: loaded }).ok, true);
+    const apiPreview = api.renderPreviewFile(file, { frameLimit: 2, scale: 1, extraAssets: loaded });
+    assert.ok(Buffer.from(apiPreview.png, "base64").length > 100);
+
+    // MCP automatically loads generated assets for catalog / validate / preview / render
+    const mcpCatalog = await handleRequest({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "vfx_catalog", arguments: { type: "body" } } });
+    assert.ok(mcpCatalog.result.structuredContent.bodies.some(b => b.id === id && b.aiGenerated === true));
+
+    const mcpVal = await handleRequest({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "vfx_validate", arguments: { file } } });
+    assert.equal(mcpVal.result.structuredContent.ok, true);
+
+    const mcpPrev = await handleRequest({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "vfx_preview", arguments: { file, frames: 2, scale: 1 } } });
+    assert.equal(mcpPrev.result.content[0].type, "image");
+
+    const mcpRender = await handleRequest({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "vfx_render", arguments: { file, outDir, prefix: "mcp_gen" } } });
+    assert.equal(mcpRender.result.structuredContent.ok, true);
+    assert.ok(fs.existsSync(mcpRender.result.structuredContent.files.front));
+
+    // CLI list / validate / render automatically resolve installed generated assets
+    const cliList = spawnSync(process.execPath, [CLI_PATH, "list"], { cwd: REPO_ROOT, encoding: "utf8" });
+    assert.equal(cliList.status, 0, cliList.stderr);
+    assert.ok(JSON.parse(cliList.stdout).bodies.some(b => b.id === id && b.aiGenerated === true));
+
+    const cliVal = spawnSync(process.execPath, [CLI_PATH, "validate", vfxPath], { cwd: REPO_ROOT, encoding: "utf8" });
+    assert.equal(cliVal.status, 0, cliVal.stdout + cliVal.stderr);
+    assert.equal(JSON.parse(cliVal.stdout).ok, true);
+
+    const cliRender = spawnSync(process.execPath, [CLI_PATH, "render", vfxPath, outDir, "--prefix=cli_gen"], { cwd: REPO_ROOT, encoding: "utf8" });
+    assert.equal(cliRender.status, 0, cliRender.stderr);
+    const cliOut = JSON.parse(cliRender.stdout);
+    assert.equal(cliOut.ok, true);
+    assert.ok(fs.statSync(cliOut.files.front).size > 100);
+    assert.ok(fs.statSync(cliOut.files.sfx).size > 44);
+
+    // Tampered file on disk must be blocked by staticSafetyCheck and never imported
+    const genFile = path.join(api.getPaths().generated, "body", `${id}.js`);
+    fs.writeFileSync(genFile, `eval("throw new Error('SHOULD_NOT_RUN')");\nexport default { id: "${id}", name: "bad", draw() {} };`, "utf8");
+    const afterTamper = await api.loadGeneratedAssets();
+    assert.ok(!afterTamper.some(a => a.id === id));
+    const mcpValTampered = await handleRequest({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "vfx_validate", arguments: { file } } });
+    assert.equal(mcpValTampered.result.structuredContent.ok, false);
+  } finally {
+    deleteGeneratedAsset("body", id);
+    restoreManifest(manifestSnap);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Studio app graph-state.compileFile stays bit-identical to SDK compileVfxFile across all templates", async () => {
+  const { compileFile } = await import("../app/graph-state.js");
+  const { compileVfxFile } = await import("../sdk/core/vfx-file.js");
+  const { createRegistry } = await import("../sdk/assets/registry.js");
+  const registry = createRegistry([]);
+  const templatesDir = api.getPaths().templates;
+  const files = fs.readdirSync(templatesDir).filter(f => f.endsWith(".vfx.json")).sort();
+  assert.ok(files.length >= 14);
+  for (const name of files) {
+    const obj = JSON.parse(fs.readFileSync(path.join(templatesDir, name), "utf8"));
+    assert.deepEqual(compileFile(obj, registry), compileVfxFile(obj, registry), `Compiler drift on ${name}`);
+  }
+});

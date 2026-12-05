@@ -6,9 +6,9 @@
  */
 import { swordsmanDefaultCurve } from "../sdk/character/swordsman.js";
 import { PIXEL_NODE_TYPES, LAYER_NODE_TYPES } from "../sdk/core/categories.js";
-import { makeDefaultMotion } from "../sdk/core/vfx-file.js";
+import { compileVfxFile, makeDefaultMotion } from "../sdk/core/vfx-file.js";
 import { PROJECTILE_DEFAULTS } from "../sdk/core/projectile.js";
-import { BEAM_DEFAULTS, beamTotalFrames } from "../sdk/core/beam.js";
+import { BEAM_DEFAULTS } from "../sdk/core/beam.js";
 import { EMITTER_DEFAULTS } from "../sdk/core/emitter.js";
 
 const MAX_HISTORY = 50;
@@ -84,151 +84,13 @@ function collectLayerInputs(graph, byId, targetId) {
   return { hasTexture, textureId, paletteId, elementId, elementPaletteId, traits };
 }
 
+// @section compile_file | 复用 SDK 权威编译器将节点图编译为渲染工程
 /**
- * Compile all active curve & body nodes in a `pixel` .vfx.json file into a single renderable clip.
+ * Compile all active layer nodes in a `pixel` .vfx.json file into a single renderable clip.
+ * Delegates directly to `compileVfxFile` so Studio App, Node CLI, Agent API, and MCP never drift.
  */
 export function compileFile(fileObj, registry) {
-  const graph = fileObj.graph || { nodes: [], wires: [] };
-  const byId = new Map(graph.nodes.map(n => [n.id, n]));
-  const layers = [];
-  const fps = fileObj.playback?.fps || 24;
-  let frameCount = fileObj.playback?.frames || 20;
-
-  for (const n of graph.nodes) {
-    if (n.bypass) continue;
-    if (n.type === "custom_shape") {
-      const inp = collectLayerInputs(graph, byId, n.id);
-      const d = n.data || {};
-      const curves = d.curves || [];
-      for (const c of curves) frameCount = Math.max(frameCount, (c.frameEnd ?? 12) + 3);
-      if (d.frameCount) frameCount = Math.max(frameCount, d.frameCount);
-      layers.push({
-        id: n.id,
-        kind: "custom_shape",
-        name: d.name || "自定义形态",
-        hidden: false,
-        seed: d.seed || 501,
-        paletteId: inp.paletteId,
-        elementId: inp.elementId,
-        elementPaletteId: inp.elementPaletteId,
-        curves,
-        traits: inp.traits
-      });
-    } else if (n.type === "ribbon" || n.type === "curve") {
-      const inp = collectLayerInputs(graph, byId, n.id);
-      const d = n.data || {};
-      const fEnd = d.frameEnd ?? 15;
-      frameCount = Math.max(frameCount, fEnd + 3);
-      layers.push({
-        id: n.id,
-        kind: "ribbon",
-        name: d.name || "条带斩击",
-        hidden: false,
-        seed: d.seed || 101,
-        textureId: inp.hasTexture ? inp.textureId : (d.brushId || inp.textureId || "crescent_blade"),
-        paletteId: inp.paletteId,
-        elementId: inp.elementId,
-        elementPaletteId: inp.elementPaletteId,
-        frameStart: d.frameStart ?? 5,
-        frameEnd: fEnd,
-        peakFrame: d.peakFrame ?? 10,
-        zSplit: d.zSplit || { enabled: false, at: 0.42, backFirst: true },
-        geometry: d.geometry || makeCurveLayerData().geometry,
-        traits: inp.traits
-      });
-    } else if (n.type === "projectile") {
-      const inp = collectLayerInputs(graph, byId, n.id);
-      const d = n.data || {};
-      const fEnd = d.frameEnd ?? PROJECTILE_DEFAULTS.frameEnd;
-      frameCount = Math.max(frameCount, fEnd + 4);
-      layers.push({
-        id: n.id,
-        kind: "projectile",
-        name: d.name || "弹道飞行",
-        hidden: false,
-        seed: d.seed || PROJECTILE_DEFAULTS.seed,
-        textureId: inp.hasTexture ? inp.textureId : null,
-        paletteId: inp.paletteId,
-        elementId: inp.elementId,
-        elementPaletteId: inp.elementPaletteId,
-        projectile: d,
-        motion: d.motion || null,
-        frameStart: d.frameStart ?? PROJECTILE_DEFAULTS.frameStart,
-        frameEnd: fEnd,
-        traits: inp.traits
-      });
-    } else if (n.type === "beam") {
-      const inp = collectLayerInputs(graph, byId, n.id);
-      const d = n.data || {};
-      const fStart = d.frameStart ?? BEAM_DEFAULTS.frameStart;
-      frameCount = Math.max(frameCount, fStart + beamTotalFrames(d) + 2);
-      layers.push({
-        id: n.id,
-        kind: "beam",
-        name: d.name || "激光射线",
-        hidden: false,
-        seed: d.seed || BEAM_DEFAULTS.seed,
-        textureId: inp.hasTexture ? inp.textureId : null,
-        paletteId: inp.paletteId,
-        elementId: inp.elementId,
-        elementPaletteId: inp.elementPaletteId,
-        beam: d,
-        frameStart: fStart,
-        chargeFrames: d.chargeFrames ?? BEAM_DEFAULTS.chargeFrames,
-        holdFrames: d.holdFrames ?? BEAM_DEFAULTS.holdFrames,
-        fadeFrames: d.fadeFrames ?? BEAM_DEFAULTS.fadeFrames,
-        traits: inp.traits
-      });
-    } else if (n.type === "emitter") {
-      const inp = collectLayerInputs(graph, byId, n.id);
-      const d = n.data || {};
-      layers.push({
-        id: n.id,
-        kind: "emitter",
-        name: d.name || "循环状态",
-        hidden: false,
-        seed: d.seed || EMITTER_DEFAULTS.seed,
-        paletteId: inp.paletteId,
-        elementId: inp.elementId,
-        elementPaletteId: inp.elementPaletteId,
-        emitter: d,
-        motion: d.motion || null,
-        traits: inp.traits
-      });
-    } else if (n.type === "body") {
-      const inp = collectLayerInputs(graph, byId, n.id);
-      const bodyId = n.data?.assetId || "hit_burst";
-      const def = registry?.get("body", bodyId);
-      const bodyFrames = Math.max(12, Math.round((def?.durationSec || 0.8) * fps));
-      const fStart = n.data?.frameStart ?? 0;
-      frameCount = Math.max(frameCount, fStart + bodyFrames);
-      layers.push({
-        id: n.id,
-        kind: "body",
-        name: def?.name || bodyId,
-        hidden: false,
-        seed: n.data?.seed || 109,
-        bodyId,
-        paletteId: inp.paletteId,
-        elementId: inp.elementId,
-        elementPaletteId: inp.elementPaletteId,
-        frameStart: fStart,
-        offsetX: n.data?.offsetX ?? 0,
-        offsetY: n.data?.offsetY ?? 0,
-        scale: n.data?.scale ?? 1,
-        motion: n.data?.motion || null,
-        traits: inp.traits
-      });
-    }
-  }
-
-  return {
-    id: fileObj.id,
-    name: fileObj.name,
-    stage: { width: 128, height: 128 },
-    clip: { frameCount: Math.max(1, Math.min(240, frameCount)), fps },
-    layers
-  };
+  return compileVfxFile(fileObj, registry);
 }
 
 export function compileStandaloneCurveNode(graph, curveNode) {

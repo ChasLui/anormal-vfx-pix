@@ -26,6 +26,7 @@ import {
   getPaths,
   installAsset,
   installPalette,
+  loadGeneratedAssets,
   renderFile,
   renderPreviewFile,
   runCode,
@@ -492,9 +493,9 @@ export function makeProgressNotifier(notify, progressToken) {
 async function callTool(name, args = {}, signal = null, onProgress = null) {
   switch (name) {
     case "vfx_catalog":
-      return jsonResult(getCatalog(args.type || "all"));
+      return jsonResult(getCatalog(args.type || "all", { extraAssets: await loadGeneratedAssets() }));
     case "vfx_validate":
-      return jsonResult(validateFile(pickFile(args)));
+      return jsonResult(validateFile(pickFile(args), { extraAssets: await loadGeneratedAssets() }));
     case "vfx_create": {
       const { writePath, ...createArgs } = args;
       if (writePath !== undefined) {
@@ -504,7 +505,7 @@ async function callTool(name, args = {}, signal = null, onProgress = null) {
         const resolved = path.resolve(writePath);
         if (!resolved.endsWith(".vfx.json")) throw new Error("writePath must end with .vfx.json");
       }
-      const created = createFile(createArgs);
+      const created = createFile({ ...createArgs, extraAssets: await loadGeneratedAssets() });
       if (created.ok && writePath) {
         const out = path.resolve(writePath);
         fs.mkdirSync(path.dirname(out), { recursive: true });
@@ -514,9 +515,18 @@ async function callTool(name, args = {}, signal = null, onProgress = null) {
       return jsonResult(created);
     }
     case "vfx_render":
-      return jsonResult(renderFile(pickFile(args), { outDir: args.outDir, prefix: args.prefix || "" }));
+      return jsonResult(renderFile(pickFile(args), {
+        outDir: args.outDir,
+        prefix: args.prefix || "",
+        extraAssets: await loadGeneratedAssets()
+      }));
     case "vfx_preview": {
-      const preview = renderPreviewFile(pickFile(args), { frameLimit: args.frames, scale: args.scale ?? 2, layer: args.layer });
+      const preview = renderPreviewFile(pickFile(args), {
+        frameLimit: args.frames,
+        scale: args.scale ?? 2,
+        layer: args.layer,
+        extraAssets: await loadGeneratedAssets()
+      });
       const { png, ...meta } = preview;
       return {
         content: [

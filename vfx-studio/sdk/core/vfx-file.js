@@ -382,7 +382,7 @@ export function compileVfxFile(fileObj, registry) {
       });
     } else {
       const bodyId = n.data?.assetId || "hit_burst";
-      const def = registry.get("body", bodyId);
+      const def = registry?.get("body", bodyId);
       const fStart = safeNum(n.data?.frameStart, 0);
       const durSec = Number.isFinite(def?.durationSec) && def.durationSec > 0 ? def.durationSec : 0.8;
       frameCount = Math.max(frameCount, Math.round(fStart) + Math.max(12, Math.round(durSec * fps)));

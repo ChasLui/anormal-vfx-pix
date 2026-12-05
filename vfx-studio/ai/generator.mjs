@@ -10,8 +10,8 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
 import { Worker } from "node:worker_threads";
-import { randomInt, randomUUID } from "node:crypto";
-import { fileURLToPath } from "node:url";
+import { createHash, randomInt, randomUUID } from "node:crypto";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { indexModuleSections, formatOutline, extractFocusedContext, parseAndApplyPatches } from "./code-indexer.mjs";
 import { withFileLock } from "../sdk/node/catalog-lock.mjs";
 
@@ -40,6 +40,10 @@ const SANDBOX_PERMISSION_FLAG = process.allowedNodeEnvironmentFlags?.has("--perm
 
 const MAX_STREAM_BUF_CHARS = 256 * 1024;
 const MAX_STREAM_CONTENT_CHARS = 512 * 1024;
+const MAX_GENERATED_ASSET_BYTES = 512 * 1024;
+const MAX_GENERATED_CACHE_ENTRIES = 256;
+const REQUIRED_ASSET_METHOD = { body: "draw", texture: "sample", trait: "apply", element: "decorate" };
+const _generatedAssetCache = new Map();
 const MAX_CLI_STDOUT_CHARS = 2 * 1024 * 1024;
 const MAX_CLI_STDERR_CHARS = 16 * 1024;
 
@@ -328,6 +332,7 @@ export function deleteGeneratedAsset(kind, id) {
     writeGeneratedManifest(manifest);
     const fp = path.join(GENERATED_DIR, kind, `${id}.js`);
     if (fs.existsSync(fp)) fs.rmSync(fp, { force: true });
+    _generatedAssetCache.delete(`${kind}:${id}`);
     const bak = backupPathFor(kind, id);
     if (fs.existsSync(bak)) fs.rmSync(bak, { force: true });
     return manifest;
@@ -344,6 +349,81 @@ export function getGeneratedModuleSource(kind, id) {
   } catch {
     return null;
   }
+}
+
+// @section rewrite_generated_imports | 将受控核心模块导入改写为 Node 文件绝对 URL
+function rewriteGeneratedImportsForNode(src) {
+  const baseUrl = pathToFileURL(SDK_CORE_DIR + path.sep).href;
+  return src.replace(
+    /(from\s+["'])(?:\/sdk\/core\/|\.\.\/\.\.\/sdk\/core\/|\.\.\/\.\.\/core\/)([a-zA-Z0-9_-]+\.js)(["'])/g,
+    (full, pre, file, post) => (ALLOWED_IMPORTS.has(file) ? `${pre}${baseUrl}${file}${post}` : full)
+  );
+}
+
+// @section load_generated_assets | 安全校验并动态加载已安装的生成资产插件
+export async function loadGeneratedAssets({ warn = false } = {}) {
+  const { assets } = readGeneratedManifest();
+  if (!assets.length || !fs.existsSync(GENERATED_DIR)) return [];
+  let realGeneratedDir;
+  try {
+    realGeneratedDir = fs.realpathSync(GENERATED_DIR);
+  } catch {
+    return [];
+  }
+  const loaded = [];
+  const seenKeys = new Set();
+  for (const entry of assets) {
+    if (!entry || typeof entry !== "object") continue;
+    const { kind, id } = entry;
+    if (!GENERATED_MODULE_KINDS.has(kind) || typeof id !== "string" || !ASSET_ID_RX.test(id)) continue;
+    const cacheKey = `${kind}:${id}`;
+    if (seenKeys.has(cacheKey)) continue;
+    seenKeys.add(cacheKey);
+    const candidate = path.join(GENERATED_DIR, kind, `${id}.js`);
+    try {
+      const lstat = fs.lstatSync(candidate);
+      if (!lstat.isFile() || lstat.isSymbolicLink() || lstat.size > MAX_GENERATED_ASSET_BYTES) continue;
+      const realFp = fs.realpathSync(candidate);
+      const rel = path.relative(realGeneratedDir, realFp);
+      if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) continue;
+      const src = fs.readFileSync(realFp, "utf8");
+      const safety = staticSafetyCheck(src);
+      if (!safety.ok) {
+        if (warn) console.warn(`[generated] skipped unsafe asset ${cacheKey}: ${safety.issues.join("; ")}`);
+        continue;
+      }
+      const rewritten = rewriteGeneratedImportsForNode(src);
+      const hash = createHash("sha256").update(rewritten).digest("hex");
+      const cached = _generatedAssetCache.get(cacheKey);
+      if (cached && cached.hash === hash) {
+        loaded.push(cached.asset);
+        continue;
+      }
+      const dataUrl = `data:text/javascript;base64,${Buffer.from(rewritten, "utf8").toString("base64")}`;
+      const mod = await import(dataUrl);
+      const asset = mod?.default;
+      const reqMethod = REQUIRED_ASSET_METHOD[kind];
+      if (!asset || typeof asset !== "object" || asset.id !== id || typeof asset[reqMethod] !== "function") {
+        if (warn) console.warn(`[generated] skipped invalid asset ${cacheKey}: contract mismatch`);
+        continue;
+      }
+      const prepared = {
+        ...asset,
+        name: (typeof asset.name === "string" && asset.name.trim()) ? asset.name : (entry.name || id),
+        type: kind,
+        aiGenerated: true
+      };
+      if (_generatedAssetCache.size >= MAX_GENERATED_CACHE_ENTRIES) {
+        const oldestKey = _generatedAssetCache.keys().next().value;
+        if (oldestKey !== undefined) _generatedAssetCache.delete(oldestKey);
+      }
+      _generatedAssetCache.set(cacheKey, { hash, asset: prepared });
+      loaded.push(prepared);
+    } catch (err) {
+      if (warn) console.warn(`[generated] failed to load ${cacheKey}: ${err?.message || err}`);
+    }
+  }
+  return loaded;
 }
 
 export function persistGeneratedAsset({ kind, id, code, name, description = "", prompt = "", mode = "manual", sketchData = null }) {

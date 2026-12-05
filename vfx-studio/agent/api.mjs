@@ -34,6 +34,7 @@ import { renderPreview, renderToDir } from "../sdk/node/render.mjs";
 import {
   generateVfxAsset,
   getGeneratedModuleSource,
+  loadGeneratedAssets,
   normalizeImportsToSdkWeb,
   persistGeneratedAsset,
   readGeneratedManifest,
@@ -187,13 +188,13 @@ function listTemplates() {
 }
 
 // @section get_catalog | 按类型聚合内置与自定义资产目录
-export function getCatalog(type = "all") {
+export function getCatalog(type = "all", { extraAssets = [] } = {}) {
   const resolvedType = type || "all";
   if (!CATALOG_TYPES.includes(resolvedType)) {
     throw new Error(`Invalid catalog type "${resolvedType}". Expected one of: ${CATALOG_TYPES.join(", ")}`);
   }
   const customPalettes = getCustomPalettes();
-  const reg = createRegistry(customPalettes);
+  const reg = createRegistry(customPalettes, Array.isArray(extraAssets) ? extraAssets : []);
   const all = resolvedType === "all";
   const pick = key => all || resolvedType === key;
   const catalog = {
@@ -214,20 +215,28 @@ export function getCatalog(type = "all") {
     }));
   }
   if (pick("texture")) {
-    catalog.textures = reg.list("texture").map(t => ({ id: t.id, name: t.name, material: t.audio?.material }));
+    catalog.textures = reg.list("texture").map(t => ({
+      id: t.id, name: t.name, material: t.audio?.material,
+      ...(t.aiGenerated ? { aiGenerated: true } : {})
+    }));
   }
   if (pick("body")) {
     catalog.bodies = reg.list("body").map(b => ({
       id: b.id, name: b.name, archetype: b.archetype,
-      durationSec: b.durationSec, description: b.description
+      durationSec: b.durationSec, description: b.description,
+      ...(b.aiGenerated ? { aiGenerated: true } : {})
     }));
   }
   if (pick("trait")) {
-    catalog.traits = reg.list("trait").map(t => ({ id: t.id, name: t.name, stage: t.stage, params: t.params }));
+    catalog.traits = reg.list("trait").map(t => ({
+      id: t.id, name: t.name, stage: t.stage, params: t.params,
+      ...(t.aiGenerated ? { aiGenerated: true } : {})
+    }));
   }
   if (pick("element")) {
     catalog.elementAssets = reg.list("element").map(e => ({
-      id: e.id, name: e.name, audioKit: e.audioKit, motion: e.motion, palette: e.palette
+      id: e.id, name: e.name, audioKit: e.audioKit, motion: e.motion, palette: e.palette,
+      ...(e.aiGenerated ? { aiGenerated: true } : {})
     }));
   }
   if (pick("palette")) {
@@ -253,10 +262,10 @@ function loadInput(input) {
 }
 
 // @section validate_file | 校验 vfx-file 结构与资产引用合法性
-export function validateFile(input) {
+export function validateFile(input, { extraAssets = [] } = {}) {
   try {
     const file = loadInput(input);
-    const result = validateVfxFile(file, createRegistry(getCustomPalettes()));
+    const result = validateVfxFile(file, createRegistry(getCustomPalettes(), Array.isArray(extraAssets) ? extraAssets : []));
     return { ok: result.ok, errors: result.errors, warnings: result.warnings };
   } catch (err) {
     return { ok: false, errors: [err.message], warnings: [] };
@@ -264,14 +273,14 @@ export function validateFile(input) {
 }
 
 // @section compile_file | 单次读取校验并编译 vfx-file 为管线工程
-export function compileFile(input) {
+export function compileFile(input, { extraAssets = [] } = {}) {
   let file;
   try {
     file = loadInput(input);
   } catch (err) {
     return { ok: false, errors: [err.message], warnings: [] };
   }
-  const registry = createRegistry(getCustomPalettes());
+  const registry = createRegistry(getCustomPalettes(), Array.isArray(extraAssets) ? extraAssets : []);
   const check = validateVfxFile(file, registry);
   if (!check.ok) return { ok: false, errors: check.errors, warnings: check.warnings };
   const project = compileVfxFile(file, registry);
@@ -299,13 +308,14 @@ export function createFile(options = {}) {
     };
   }
   const preset = opts.preset || "curve";
+  const extraAssets = Array.isArray(opts.extraAssets) ? opts.extraAssets : [];
   const file = createVfxFile(preset, { ...opts, preset, source: opts.source || "agent" });
-  const check = validateVfxFile(file, createRegistry(getCustomPalettes()));
+  const check = validateVfxFile(file, createRegistry(getCustomPalettes(), extraAssets));
   return { ok: check.ok, file, errors: check.errors, warnings: check.warnings };
 }
 
 // @section render_file | 校验输出参数并离线渲染精灵图与音频
-export function renderFile(input, { outDir, prefix = "" } = {}) {
+export function renderFile(input, { outDir, prefix = "", extraAssets = [] } = {}) {
   if (typeof outDir !== "string" || !outDir.trim() || outDir.includes("\0")) {
     throw new Error("renderFile requires a valid non-empty outDir path");
   }
@@ -315,7 +325,11 @@ export function renderFile(input, { outDir, prefix = "" } = {}) {
   if (prefix && (/[\\/\0]/.test(prefix) || prefix === "." || prefix === "..")) {
     throw new Error("renderFile prefix must not contain path separators or traversal segments");
   }
-  return renderToDir(input, outDir, { prefix, customPalettes: getCustomPalettes() });
+  return renderToDir(input, outDir, {
+    prefix,
+    customPalettes: getCustomPalettes(),
+    extraAssets: Array.isArray(extraAssets) ? extraAssets : []
+  });
 }
 
 // @section render_preview_file | 校验缩放与图层参数并渲染预览联系表
@@ -338,7 +352,8 @@ export function renderPreviewFile(input, options = {}) {
   }
   const extraPalettes = Array.isArray(opts.customPalettes) ? opts.customPalettes.filter(isValidPalette) : [];
   const customPalettes = [...getCustomPalettes(), ...extraPalettes];
-  return renderPreview(input, { ...opts, customPalettes });
+  const extraAssets = Array.isArray(opts.extraAssets) ? opts.extraAssets : [];
+  return renderPreview(input, { ...opts, customPalettes, extraAssets });
 }
 
 // @section check_asset | 执行候选插件静态扫描与隔离沙箱门禁
@@ -416,7 +431,7 @@ export async function generateAsset(options = {}) {
   return generateVfxAsset({ ...rest, sketchContext });
 }
 
-export { getGeneratedModuleSource };
+export { getGeneratedModuleSource, loadGeneratedAssets };
 
 // @section run_code | 在隔离 Worker 中受限时与取消信号执行代码
 export function runCode(code, { timeoutMs = 10000, signal = null } = {}) {

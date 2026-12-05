@@ -290,13 +290,13 @@ export function loadVfxInput(input) {
 }
 
 // @section prepare_project | 校验并编译 VFX 工程与资产注册表
-export function prepareProject(input, { registry = null, customPalettes = [] } = {}) {
+export function prepareProject(input, { registry = null, customPalettes = [], extraAssets = [] } = {}) {
   const raw = loadVfxInput(input);
   const palettes = [
     ...(Array.isArray(raw.customPalettes) ? raw.customPalettes : []),
     ...customPalettes
   ];
-  const reg = registry || createRegistry(palettes);
+  const reg = registry || createRegistry(palettes, extraAssets);
   const isVfxFile = raw.format === VFX_FILE_FORMAT;
   if (isVfxFile) {
     const check = validateVfxFile(raw);
@@ -526,10 +526,10 @@ export function encodePngSheet(frames, W, H, N) {
 }
 
 // @section render_to_dir | 离线渲染序列图、音频与元数据到输出目录
-export function renderToDir(input, outDir, { prefix = "", customPalettes = [] } = {}) {
+export function renderToDir(input, outDir, { prefix = "", customPalettes = [], extraAssets = [] } = {}) {
   if (!outDir) throw new Error("renderToDir requires an outDir");
   const absOut = path.resolve(outDir);
-  const { project, registry } = prepareProject(input, { customPalettes });
+  const { project, registry } = prepareProject(input, { customPalettes, extraAssets });
   fs.mkdirSync(absOut, { recursive: true });
 
   const res = renderClip(project, registry);
@@ -571,9 +571,9 @@ export function renderToDir(input, outDir, { prefix = "", customPalettes = [] } 
 }
 
 // @section render_preview | 生成等距抽帧预览联系表 PNG
-export function renderPreview(input, { frameLimit = 8, scale = 1, layer = "front", customPalettes = [] } = {}) {
+export function renderPreview(input, { frameLimit = 8, scale = 1, layer = "front", customPalettes = [], extraAssets = [] } = {}) {
   const targetLayer = layer === "back" ? "back" : "front";
-  const { project, registry } = prepareProject(input, { customPalettes });
+  const { project, registry } = prepareProject(input, { customPalettes, extraAssets });
   const res = renderClip(project, registry);
   const { width: W, height: H, frameCount: N, fps } = res;
   const limit = Math.max(1, Math.min(24, Math.floor(Number(frameLimit) || 8)));

@@ -223,6 +223,16 @@ async function loadStudioAgent() {
   }
 }
 
+// @section load_optional_generated_assets | 按需安全加载完整仓库内已安装的生成资产
+async function loadOptionalGeneratedAssets() {
+  try {
+    const { loadGeneratedAssets } = await import("../../ai/generator.mjs");
+    return await loadGeneratedAssets();
+  } catch {
+    return [];
+  }
+}
+
 // @section load_catalog_palettes | 严格校验并加载项目目录中的自定义七阶色板
 export function loadCatalogPalettes(sdkRoot) {
   const catalogPath = path.join(sdkRoot, "..", "projects", ".catalog.json");
@@ -396,21 +406,25 @@ async function runCli(argv) {
     const forward = cmdIdx >= 0 ? [...argv.slice(0, cmdIdx), ...argv.slice(cmdIdx + 1)] : argv;
     await runDoctor(cmd === "setup" ? ["--fix", ...forward] : forward);
   } else if (cmd === "list") {
-    const reg = createRegistry(loadCatalogPalettes(sdkRoot));
+    const extraAssets = await loadOptionalGeneratedAssets();
+    const reg = createRegistry(loadCatalogPalettes(sdkRoot), extraAssets);
     const templatesDir = path.join(sdkRoot, "templates");
     console.log(JSON.stringify({
       nodeTypes: [...PIXEL_NODE_TYPES],
-      textures: reg.list("texture").map(x => ({ id: x.id, name: x.name, material: x.audio?.material })),
-      bodies: reg.list("body").map(x => ({ id: x.id, name: x.name, archetype: x.archetype, durationSec: x.durationSec })),
-      traits: reg.list("trait").map(x => ({ id: x.id, name: x.name, stage: x.stage })),
-      elements: reg.list("element").map(x => ({ id: x.id, name: x.name, motion: x.motion })),
+      textures: reg.list("texture").map(x => ({ id: x.id, name: x.name, material: x.audio?.material, ...(x.aiGenerated ? { aiGenerated: true } : {}) })),
+      bodies: reg.list("body").map(x => ({ id: x.id, name: x.name, archetype: x.archetype, durationSec: x.durationSec, ...(x.aiGenerated ? { aiGenerated: true } : {}) })),
+      traits: reg.list("trait").map(x => ({ id: x.id, name: x.name, stage: x.stage, ...(x.aiGenerated ? { aiGenerated: true } : {}) })),
+      elements: reg.list("element").map(x => ({ id: x.id, name: x.name, motion: x.motion, ...(x.aiGenerated ? { aiGenerated: true } : {}) })),
       palettes: reg.list("palette").map(x => ({ id: x.id, name: x.name, custom: Boolean(x.custom) })),
       templates: fs.existsSync(templatesDir)
         ? fs.readdirSync(templatesDir).filter(f => f.endsWith(".vfx.json")).sort()
         : []
     }, null, 2));
   } else if (cmd === "validate") {
-    const reg = createRegistry(loadCatalogPalettes(sdkRoot));
+    const customPalettes = loadCatalogPalettes(sdkRoot);
+    const reg = createRegistry(customPalettes);
+    const extraAssets = await loadOptionalGeneratedAssets();
+    const fileReg = extraAssets.length ? createRegistry(customPalettes, extraAssets) : reg;
     const target = rest[1];
     const issues = [];
     const bodyIds = reg.list("body").map(b => b.id);
@@ -458,7 +472,7 @@ async function runCli(argv) {
         checkedFiles++;
         try {
           const obj = JSON.parse(fs.readFileSync(fp, "utf8"));
-          const res = validateVfxFile(obj, reg);
+          const res = validateVfxFile(obj, fileReg);
           if (!res.ok) issues.push(`${fp}: ${res.errors.join("; ")}`);
         } catch (e) {
           issues.push(`${fp}: JSON parse error (${e.message})`);
@@ -472,7 +486,7 @@ async function runCli(argv) {
       } else {
         try {
           const obj = JSON.parse(fs.readFileSync(targetPath, "utf8"));
-          const res = validateVfxFile(obj, reg);
+          const res = validateVfxFile(obj, fileReg);
           if (!res.ok) issues.push(`${target}: ${res.errors.join("; ")}`);
         } catch (e) {
           issues.push(`${target}: JSON parse error (${e.message})`);
@@ -533,7 +547,8 @@ async function runCli(argv) {
     try {
       const result = renderToDir(rest[1], rest[2], {
         prefix,
-        customPalettes: loadCatalogPalettes(sdkRoot)
+        customPalettes: loadCatalogPalettes(sdkRoot),
+        extraAssets: await loadOptionalGeneratedAssets()
       });
       console.log(JSON.stringify(result, null, 2));
     } catch (err) {

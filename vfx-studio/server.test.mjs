@@ -685,6 +685,16 @@ test("symbolic links cannot escape static or project roots", { skip: process.pla
       assert.match(app.headers["content-security-policy"], /script-src 'self'/);
       assert.equal(app.headers["x-content-type-options"], "nosniff");
       assert.equal(app.headers["x-frame-options"], "DENY");
+
+      const viewerHtml = await request(port, "/sdk/preview/viewer.html");
+      assert.equal(viewerHtml.status, 200);
+      assert.match(viewerHtml.headers["content-security-policy"], /script-src 'self'/);
+      assert.match(viewerHtml.body, /<script type="module" src="\.\/viewer\.js"><\/script>/);
+      assert.doesNotMatch(viewerHtml.body, /<script(?![^>]*\bsrc=)[^>]*>/i);
+
+      const viewerJs = await request(port, "/sdk/preview/viewer.js");
+      assert.equal(viewerJs.status, 200);
+      assert.match(viewerJs.headers["content-type"], /javascript/i);
     });
   } finally {
     fs.rmSync(staticLink, { force: true });
