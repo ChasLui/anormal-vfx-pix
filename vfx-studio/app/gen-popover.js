@@ -53,6 +53,7 @@ export class GenPopover {
     this.mode = "fast"; // "fast" | "deep"
     this.customAudio = false; // Load audio-design/SKILL.md & generate bespoke audioFx() DSP
     this.editAsset = null; // { kind, id, name } when editing an existing AI asset
+    this._lastEditAssetKey = null;
     this.worldPos = { x: 220, y: 160 };
     this.busy = false;
     this.settingsOpen = false;
@@ -80,6 +81,7 @@ export class GenPopover {
         const ctrl = new AbortController();
         this._handoffAbortCtrl = ctrl;
         this.fsClient.requestGenerateHandoff(jobId, { signal: ctrl.signal }).catch(err => {
+          this.trace.resetHandoff();
           if (!err?.cancelled) this.onToast(`切换失败：${err.message}`);
         }).finally(() => {
           if (this._handoffAbortCtrl === ctrl) this._handoffAbortCtrl = null;
@@ -407,6 +409,7 @@ export class GenPopover {
 
   open(clientX, clientY, worldPos, initialPrompt = "") {
     this.editAsset = null;
+    this._lastEditAssetKey = null;
     this.worldPos = worldPos || { x: 220, y: 160 };
     this._renderTabs();
     if (!this.trace?.hasResumeDraft() || (initialPrompt && initialPrompt !== this.el.querySelector("#gp-prompt").value.trim())) {
@@ -426,7 +429,9 @@ export class GenPopover {
 
   openEdit(clientX, clientY, asset) {
     if (!asset?.kind || !asset?.id) return;
-    const sameAsset = this.editAsset?.kind === asset.kind && this.editAsset?.id === asset.id;
+    const assetKey = `${asset.kind}:${asset.id}`;
+    const sameAsset = this._lastEditAssetKey === assetKey;
+    this._lastEditAssetKey = assetKey;
     this.editAsset = {
       kind: asset.kind,
       id: asset.id,

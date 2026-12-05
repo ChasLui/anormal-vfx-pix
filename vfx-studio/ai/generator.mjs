@@ -1330,7 +1330,7 @@ async function readOpenAiStreamOrJson(
     let parsed = null;
     try { parsed = JSON.parse(payload); } catch { return false; }
     if (parsed?.error?.message) {
-      throw new Error(redact(parsed.error.message));
+      throw Object.assign(new Error(redact(parsed.error.message)), { noSalvage: true });
     }
     const choice = parsed?.choices?.[0];
     if (!choice) return false;
@@ -1338,7 +1338,7 @@ async function readOpenAiStreamOrJson(
     if (typeof delta.content === "string" && delta.content.length > 0) {
       content += delta.content;
       if (content.length > MAX_STREAM_CONTENT_CHARS) {
-        throw new Error("上游流式输出超过安全长度上限");
+        throw Object.assign(new Error("上游流式输出超过安全长度上限"), { noSalvage: true });
       }
       pendingCodeDelta = appendThinkingCap(pendingCodeDelta, delta.content, MAX_RESUME_CODE_CHARS);
     } else if (!content && typeof choice.message?.content === "string" && choice.message.content.length > 0) {
@@ -1390,7 +1390,7 @@ async function readOpenAiStreamOrJson(
       const chunk = decoder.decode(value, { stream: true });
       buf += chunk;
       if (buf.length > MAX_STREAM_BUF_CHARS) {
-        throw new Error("上游 SSE 单行缓冲超过安全上限");
+        throw Object.assign(new Error("上游 SSE 单行缓冲超过安全上限"), { noSalvage: true });
       }
       if (!sawDataLine && rawAll.length < 262144) rawAll += chunk;
 
@@ -1443,7 +1443,7 @@ async function readOpenAiStreamOrJson(
     if (!sawDataLine && rawAll.trim().startsWith("{")) {
       try {
         const data = JSON.parse(rawAll);
-        if (data?.error?.message) throw new Error(redact(data.error.message));
+        if (data?.error?.message) throw Object.assign(new Error(redact(data.error.message)), { noSalvage: true });
         const choice = data?.choices?.[0];
         const fallbackThinking = appendThinkingCap("", redact(String(choice?.message?.reasoning_content || choice?.message?.reasoning || "")));
         const fallbackContent = typeof choice?.message?.content === "string"
@@ -1468,18 +1468,20 @@ async function readOpenAiStreamOrJson(
     if (manualHandoff && allowThinkingHandoff && !content.trim()) {
       return { content: "", thinkingText: redact(thinkingText), reasoningLen, finishReason: "thinking_handoff", handoffReason: "manual" };
     }
-    if (content.trim().length >= 160) {
-      return { content, thinkingText: redact(thinkingText), reasoningLen, finishReason: "length", salvagedTimeout: true };
-    }
-    if (allowThinkingHandoff && !content.trim() && thinkingText.trim().length >= 400) {
-      return {
-        content: "",
-        thinkingText: redact(thinkingText),
-        reasoningLen,
-        finishReason: "thinking_handoff",
-        handoffReason: "timeout_salvage",
-        salvagedTimeout: true
-      };
+    if (!err?.noSalvage && !err?.nonRetryable) {
+      if (content.trim().length >= 160) {
+        return { content, thinkingText: redact(thinkingText), reasoningLen, finishReason: "length", salvagedTimeout: true };
+      }
+      if (allowThinkingHandoff && !content.trim() && thinkingText.trim().length >= 400) {
+        return {
+          content: "",
+          thinkingText: redact(thinkingText),
+          reasoningLen,
+          finishReason: "thinking_handoff",
+          handoffReason: "timeout_salvage",
+          salvagedTimeout: true
+        };
+      }
     }
     if (idleTimedOut) {
       const e = new Error(`上游模型响应空闲超时 (${Math.round(idleTimeoutMs / 1000)}s 无数据回传)`);
@@ -1520,6 +1522,7 @@ async function singleOpenAiChatTurn(
     throw err;
   }
   const url = assertValidHttpUrl(normalizeChatCompletionsUrl(cfg.baseUrl), "OpenAI baseUrl");
+  const urlHost = new URL(url).hostname.toLowerCase();
   const safeUrl = sanitizeUrlForDisplay(url);
   const model = String(cfg.model || "gpt-4o-mini").trim();
   const isReasoner = isReasoningModelName(model);
@@ -1527,8 +1530,8 @@ async function singleOpenAiChatTurn(
 
   // Vendor-specific fast-mode / handoff thinking controls (~2-4x faster; auto-dropped cleanly if gateway returns HTTP 400)
   const disableThinkingObj = (mode === "fast" || forceDisableThinking) && (
-    ((/deepseek\.com/i.test(url) || /deepseek-flash|deepseek-v3/i.test(model)) && !/reasoner/i.test(model))
-    || (/bigmodel\.cn/i.test(url) && /glm-4\.[5-9]/i.test(model))
+    ((isHostInDomain(urlHost, "deepseek.com") || /deepseek-flash|deepseek-v3/i.test(model)) && !/reasoner/i.test(model))
+    || (isHostInDomain(urlHost, "bigmodel.cn") && /glm-4\.[5-9]/i.test(model))
     || /glm-4\.[5-9]|minimax-m\d/i.test(model)
     || forceDisableThinking
   );
@@ -1939,7 +1942,7 @@ async function readAnthropicStreamOrJson(
     let ev = null;
     try { ev = JSON.parse(payload); } catch { return "continue"; }
     if (ev?.type === "error" || ev?.error?.message) {
-      throw new Error(redact(ev?.error?.message || ev?.message || "Anthropic SSE stream error"));
+      throw Object.assign(new Error(redact(ev?.error?.message || ev?.message || "Anthropic SSE stream error")), { noSalvage: true });
     }
     if (ev?.type === "message_start" && ev?.message?.model) {
       respModel = ev.message.model;
@@ -1948,7 +1951,7 @@ async function readAnthropicStreamOrJson(
       if (d.type === "text_delta" && typeof d.text === "string" && d.text.length > 0) {
         content += d.text;
         if (content.length > MAX_STREAM_CONTENT_CHARS) {
-          throw new Error("Anthropic 流式输出超过安全长度上限");
+          throw Object.assign(new Error("Anthropic 流式输出超过安全长度上限"), { noSalvage: true });
         }
         pendingCodeDelta = appendThinkingCap(pendingCodeDelta, d.text, MAX_RESUME_CODE_CHARS);
       } else if (d.type === "thinking_delta" && typeof d.thinking === "string" && d.thinking.length > 0) {
@@ -1963,7 +1966,7 @@ async function readAnthropicStreamOrJson(
       if (cb?.type === "text" && cb.text) {
         content += cb.text;
         if (content.length > MAX_STREAM_CONTENT_CHARS) {
-          throw new Error("Anthropic 流式输出超过安全长度上限");
+          throw Object.assign(new Error("Anthropic 流式输出超过安全长度上限"), { noSalvage: true });
         }
         pendingCodeDelta = appendThinkingCap(pendingCodeDelta, cb.text, MAX_RESUME_CODE_CHARS);
         emitStreamProgress(false);
@@ -2016,7 +2019,7 @@ async function readAnthropicStreamOrJson(
       const chunk = decoder.decode(value, { stream: true });
       buf += chunk;
       if (buf.length > MAX_STREAM_BUF_CHARS) {
-        throw new Error("Anthropic SSE 单行缓冲超过安全上限");
+        throw Object.assign(new Error("Anthropic SSE 单行缓冲超过安全上限"), { noSalvage: true });
       }
       if (!sawDataLine && rawAll.length < 262144) rawAll += chunk;
 
@@ -2072,7 +2075,7 @@ async function readAnthropicStreamOrJson(
     if (!sawDataLine && rawAll.trim().startsWith("{")) {
       try {
         const data = JSON.parse(rawAll);
-        if (data?.error?.message) throw new Error(redact(data.error.message));
+        if (data?.error?.message) throw Object.assign(new Error(redact(data.error.message)), { noSalvage: true });
         const extracted = extractAnthropicTextBlocks(data?.content);
         const safeThinking = redact(extracted.thinkingText);
         const boundedContent = extracted.content.slice(0, MAX_STREAM_CONTENT_CHARS);
@@ -2096,20 +2099,21 @@ async function readAnthropicStreamOrJson(
     if (manualHandoff && allowThinkingHandoff && !content.trim()) {
       return { content: "", thinkingText: redact(thinkingText), reasoningLen, stopReason: "thinking_handoff", handoffReason: "manual", model: respModel };
     }
-    // Zero-waste salvage: preserve already-streamed code or thinking design notes instead of discarding!
-    if (content.trim().length >= 160) {
-      return { content, thinkingText: redact(thinkingText), reasoningLen, stopReason: "max_tokens", model: respModel, salvagedTimeout: true };
-    }
-    if (allowThinkingHandoff && !content.trim() && thinkingText.trim().length >= 400) {
-      return {
-        content: "",
-        thinkingText: redact(thinkingText),
-        reasoningLen,
-        stopReason: "thinking_handoff",
-        handoffReason: "timeout_salvage",
-        model: respModel,
-        salvagedTimeout: true
-      };
+    if (!err?.noSalvage && !err?.nonRetryable) {
+      if (content.trim().length >= 160) {
+        return { content, thinkingText: redact(thinkingText), reasoningLen, stopReason: "max_tokens", model: respModel, salvagedTimeout: true };
+      }
+      if (allowThinkingHandoff && !content.trim() && thinkingText.trim().length >= 400) {
+        return {
+          content: "",
+          thinkingText: redact(thinkingText),
+          reasoningLen,
+          stopReason: "thinking_handoff",
+          handoffReason: "timeout_salvage",
+          model: respModel,
+          salvagedTimeout: true
+        };
+      }
     }
     if (idleTimedOut) {
       const e = new Error(`Anthropic 兼容 API 响应空闲超时 (${Math.round(idleTimeoutMs / 1000)}s 无数据回传)`);
@@ -2451,6 +2455,11 @@ export async function callAnthropicCompatible(
   return accumulated;
 }
 
+function isHostInDomain(hostname, domain) {
+  const h = String(hostname || "").toLowerCase();
+  return h === domain || h.endsWith(`.${domain}`);
+}
+
 // @section read_claude_direct_channel | 解析 Claude 配置中的第三方直连流式通道
 export function readClaudeDirectChannel(cfg = {}, mode = "fast", settingsPathOverride = null) {
   try {
@@ -2466,12 +2475,12 @@ export function readClaudeDirectChannel(cfg = {}, mode = "fast", settingsPathOve
     let host = "";
     try {
       validatedBase = assertValidHttpUrl(rawBase, "Claude ANTHROPIC_BASE_URL");
-      host = new URL(validatedBase).hostname;
+      host = new URL(validatedBase).hostname.toLowerCase();
     } catch {
       return null;
     }
 
-    if (/deepseek\.com/i.test(host)) {
+    if (isHostInDomain(host, "deepseek.com")) {
       const dsModel = mode === "deep" ? "deepseek-reasoner" : "deepseek-chat";
       return {
         kind: "openai",
@@ -2483,7 +2492,7 @@ export function readClaudeDirectChannel(cfg = {}, mode = "fast", settingsPathOve
     }
 
     // Keep official Anthropic Claude endpoints on native Claude CLI (OAuth / subscription auth)
-    if (!host || /^api\.anthropic\.com$/i.test(host)) return null;
+    if (!host || host === "api.anthropic.com") return null;
 
     const cliModel = String(cfg?.cliModel || "sonnet").trim().toLowerCase();
     let rawModel = "";
@@ -2657,6 +2666,8 @@ function spawnSingleCliTurn(
     let reasoningLen = 0;
     let thinkingStartMs = 0;
     let sawStreamDelta = false;
+    let assistantThinkingCursor = 0;
+    let assistantContentCursor = 0;
     let resultFallbackText = "";
     let totalStdoutBytes = 0;
     let settled = false;
@@ -2822,17 +2833,29 @@ function spawnSingleCliTurn(
           }
         }
       } else if (ev?.type === "assistant" && Array.isArray(ev.message?.content) && !sawStreamDelta) {
-        const extracted = extractAnthropicTextBlocks(ev.message.content);
-        if (extracted.thinkingText && extracted.thinkingText.length > thinkingText.length) {
-          const diff = extracted.thinkingText.slice(thinkingText.length);
+        let rawThinking = "";
+        let rawContent = "";
+        for (const blk of ev.message.content) {
+          if (!blk || typeof blk !== "object") continue;
+          if (blk.type === "thinking" && typeof blk.thinking === "string") rawThinking += blk.thinking;
+          else if (blk.type === "text" && typeof blk.text === "string") rawContent += blk.text;
+        }
+        if (rawThinking.length > assistantThinkingCursor) {
+          const diff = rawThinking.slice(assistantThinkingCursor);
+          assistantThinkingCursor = rawThinking.length;
           if (!thinkingStartMs) thinkingStartMs = Date.now();
           thinkingText = appendThinkingCap(thinkingText, diff);
           reasoningLen += diff.length;
           pendingThinkingDelta = appendThinkingCap(pendingThinkingDelta, diff, MAX_THINKING_BUFFER_CHARS);
         }
-        if (extracted.content && extracted.content.length > content.length) {
-          const diff = extracted.content.slice(content.length);
-          content = (content + diff).slice(0, MAX_STREAM_CONTENT_CHARS);
+        if (rawContent.length > assistantContentCursor) {
+          const diff = rawContent.slice(assistantContentCursor);
+          assistantContentCursor = rawContent.length;
+          content += diff;
+          if (content.length > MAX_STREAM_CONTENT_CHARS) {
+            failOutputLimit(`本机 ${cli} CLI 输出超过安全长度上限`);
+            return;
+          }
           pendingCodeDelta = appendThinkingCap(pendingCodeDelta, diff, MAX_RESUME_CODE_CHARS);
         }
         flushCliProgress(false);
@@ -3294,6 +3317,9 @@ function makeProgressEmitter(onProgress, cfg, mode, runTrace = null, secrets = [
       ? redact(ev.reason)
       : ev.reason;
     if (runTrace) {
+      if (ev.stage === "llm_wait" && ev.attempt > 1) {
+        runTrace.partialCode = "";
+      }
       if (safeThinkingDelta) {
         runTrace.thinkingText = appendThinkingCap(runTrace.thinkingText, safeThinkingDelta, MAX_THINKING_BUFFER_CHARS);
       }

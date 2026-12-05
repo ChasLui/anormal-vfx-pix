@@ -1191,3 +1191,42 @@ test("MC3D export endpoint enforces strict path/namespace security and degrades 
     }
   });
 });
+
+test("SSE explicit API error after partial content is NOT silently salvaged as timeout truncation", async () => {
+  const mock = http.createServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8" });
+    const partial = "x".repeat(220);
+    if (req.url.includes("/messages")) {
+      res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", delta: { type: "text_delta", text: partial } })}\n\n`);
+      res.write(`event: error\ndata: ${JSON.stringify({ type: "error", error: { message: "upstream overloaded error" } })}\n\n`);
+    } else {
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: partial } }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ error: { message: "upstream stream failure" } })}\n\n`);
+    }
+    res.end();
+  });
+  await new Promise(resolve => mock.listen(0, "127.0.0.1", resolve));
+  const port = mock.address().port;
+  try {
+    await assert.rejects(
+      () => callOpenAiCompatible(
+        { baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: "sk-test-nosalvage-123456", model: "gpt-4o-mini" },
+        "sys",
+        [{ role: "user", content: "hi" }],
+        { mode: "fast", allowContinue: false }
+      ),
+      /upstream stream failure/
+    );
+    await assert.rejects(
+      () => callAnthropicCompatible(
+        { anthropicBaseUrl: `http://127.0.0.1:${port}`, anthropicApiKey: "sk-ant-test-nosalvage-123456", anthropicModel: "claude-sonnet-4-20250514" },
+        "sys",
+        [{ role: "user", content: "hi" }],
+        { mode: "fast", allowContinue: false }
+      ),
+      /upstream overloaded error/
+    );
+  } finally {
+    await new Promise(resolve => mock.close(resolve));
+  }
+});

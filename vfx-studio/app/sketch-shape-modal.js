@@ -334,6 +334,7 @@ export class SketchShapeModal {
         const ctrl = new AbortController();
         this._handoffAbortCtrl = ctrl;
         this.fsClient.requestGenerateHandoff(jobId, { signal: ctrl.signal }).catch(err => {
+          this.trace.resetHandoff();
           if (!err?.cancelled) this.onToast(`切换失败：${err.message}`);
         }).finally(() => {
           if (this._handoffAbortCtrl === ctrl) this._handoffAbortCtrl = null;
@@ -583,7 +584,6 @@ export class SketchShapeModal {
       this.previewLayer = "overlay";
       this._setBusy(false);
       this.trace.finishSuccess("验收通过，已热加载至预览");
-      this.trace.clearDraft();
       this._syncAiPanelUi();
       this._renderCanvas();
       this._renderOverlay();
@@ -684,7 +684,6 @@ export class SketchShapeModal {
       inp.value = "";
       this._setBusy(false);
       this.trace.finishSuccess("验收通过，已热更新预览");
-      this.trace.clearDraft();
       this._syncAiPanelUi();
       this._renderCanvas();
       this._renderOverlay();

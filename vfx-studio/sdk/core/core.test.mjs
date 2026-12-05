@@ -16,7 +16,7 @@ import {
   validateVfxFile
 } from "./vfx-file.js";
 import { bakeSeamlessCurlFlowmapRgba, bakeSeamlessNoiseRgba } from "./noise-baker.js";
-import { encodePngRgba, encodeWavPcm16 } from "./media-encode.js";
+import { encodePngRgba, encodeWavPcm16 } from "../node/media-encode.mjs";
 import { compileMc3dScene } from "../mc3d/compiler.js";
 import {
   buildBedrockPolyMeshGeo,
@@ -856,6 +856,7 @@ test("mc3d exporter and validator pass end-to-end on all 3 mc3d templates and re
   ].map(name => JSON.parse(fs.readFileSync(path.join(templatesDir, name), "utf8")));
 
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "vfx-mc3d-test-"));
+  const outsideRoot = fs.mkdtempSync(path.join(os.tmpdir(), "vfx-mc3d-outside-"));
   const outDir = path.join(tmpRoot, "pack_out");
   try {
     const res = exportVfxToMc3d(files, registry, { outDir, namespace: "testpack", allowedRoot: tmpRoot });
@@ -884,7 +885,7 @@ test("mc3d exporter and validator pass end-to-end on all 3 mc3d templates and re
     assert.throws(() => exportVfxToMc3d([files[0]], registry, { outDir, namespace: "../evil" }), /Invalid namespace/i);
     assert.throws(() => exportVfxToMc3d([files[0]], registry, { outDir, namespace: "bad\0ns" }), /Invalid namespace/i);
     assert.throws(() => exportVfxToMc3d([files[0]], registry, { outDir, namespace: "CON" }), /Invalid namespace/i);
-    assert.throws(() => exportVfxToMc3d([files[0]], registry, { outDir: os.tmpdir(), allowedRoot: tmpRoot }), /escapes allowedRoot/i);
+    assert.throws(() => exportVfxToMc3d([files[0]], registry, { outDir: outsideRoot, allowedRoot: tmpRoot }), /escapes allowedRoot/i);
 
     // Validator rejects invalid exportResult, path traversal, null bytes, out-of-root paths, and symlinks
     assert.equal(validateMc3dExport(null).ok, false);
@@ -927,5 +928,6 @@ test("mc3d exporter and validator pass end-to-end on all 3 mc3d templates and re
     assert.match(symCheck.errors.join("\n"), /Symlink escapes export root/);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+    fs.rmSync(outsideRoot, { recursive: true, force: true });
   }
 });

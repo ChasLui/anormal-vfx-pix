@@ -251,6 +251,16 @@ export class AiTracePanel {
     this._notifyResize();
   }
 
+  resetHandoff() {
+    this.handoffRequested = false;
+    const btn = this.el.querySelector(".ait-handoff-btn");
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "立即出代码";
+    }
+    this._syncHandoffButton();
+  }
+
   _syncDetailButton() {
     const btn = this.el.querySelector(".ait-detail-btn");
     const hasAnything = this.busy || this.thinkingText.length > 0 || this.codeText.length > 0 || this.logs.length > 0;
@@ -341,6 +351,11 @@ export class AiTracePanel {
 
   pushProgress(ev = {}) {
     if (!ev || typeof ev !== "object") return;
+
+    if (ev.stage === "llm_wait" && ev.attempt > 1 && this.codeText) {
+      this.codeText = "";
+      this._syncCodePane();
+    }
 
     if (typeof ev.thinkingDelta === "string" && ev.thinkingDelta.length > 0) {
       const next = this.thinkingText + ev.thinkingDelta;

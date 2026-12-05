@@ -19,6 +19,7 @@
  *   vfx preview [port]                                              — Built-in zero-dependency loopback live preview server
  *   vfx mcp                                                         — Start the MCP stdio server (agent tool surface)
  */
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -502,8 +503,14 @@ function mergeSoundDefinition(root, ns, name, durationSec) {
   const fp = path.join(dir, "sound_definitions.json");
   let doc = { format_version: "1.14.0", sound_definitions: {} };
   const warnings = [];
-  if (fs.existsSync(fp)) {
-    const text = fs.readFileSync(fp, "utf8").replace(/^\uFEFF/, "");
+  let existingRaw = null;
+  try {
+    existingRaw = fs.readFileSync(fp, "utf8");
+  } catch (err) {
+    if (err?.code !== "ENOENT") throw err;
+  }
+  if (existingRaw !== null) {
+    const text = existingRaw.replace(/^\uFEFF/, "");
     try {
       const cur = JSON.parse(text);
       if (cur && typeof cur === "object" && !Array.isArray(cur)) {
@@ -520,7 +527,7 @@ function mergeSoundDefinition(root, ns, name, durationSec) {
       }
     } catch (err) {
       const bak = `${fp}.bak-${Date.now()}`;
-      fs.copyFileSync(fp, bak);
+      fs.writeFileSync(bak, existingRaw, "utf8");
       warnings.push(`sound_definitions.json 解析失败（${err.message}），已备份到 ${path.basename(bak)} 后重建`);
     }
   }
@@ -529,7 +536,9 @@ function mergeSoundDefinition(root, ns, name, durationSec) {
     category: "player",
     sounds: [{ name: `sounds/${ns}/${name}`, stream: false, volume: 1.0 }]
   };
-  fs.writeFileSync(fp, JSON.stringify(doc, null, 2) + "\n", "utf8");
+  const tmp = `${fp}.tmp.${process.pid}.${randomUUID()}`;
+  fs.writeFileSync(tmp, JSON.stringify(doc, null, 2) + "\n", "utf8");
+  fs.renameSync(tmp, fp);
   return { key, path: "sounds/sound_definitions.json", durationSec, warnings };
 }
 

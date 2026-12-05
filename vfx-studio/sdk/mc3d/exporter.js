@@ -18,7 +18,7 @@ import { compileVfxFile } from "../core/vfx-file.js";
 import { renderClip } from "../core/pipeline.js";
 import { bakeClipAudio } from "../audio/clip-audio.js";
 import { bakeSeamlessNoiseRgba, bakeSeamlessCurlFlowmapRgba } from "../core/noise-baker.js";
-import { encodePngRgba, encodeWavPcm16 } from "../core/media-encode.js";
+import { encodePngRgba, encodeWavPcm16 } from "../node/media-encode.mjs";
 import { compileMc3dScene } from "./compiler.js";
 import { buildBedrockPolyMeshGeo } from "./mesh-builder.js";
 import {

@@ -2,7 +2,7 @@
  * Shared Node.js zero-dependency PNG RGBA & 16-bit PCM WAV encoders.
  */
 import zlib from "node:zlib";
-import { clamp } from "./math.js";
+import { clamp } from "../core/math.js";
 
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
