@@ -468,7 +468,7 @@ export function makeProgressNotifier(notify, progressToken) {
     if (closed) return;
     const ev = event && typeof event === "object" ? event : {};
     const now = Date.now();
-    const important = ev.stage === "retry" || ev.stage === "sandbox" || ev.stage === "safety";
+    const important = ev.stage === "retry" || ev.stage === "sandbox" || ev.stage === "safety" || ev.stage === "handoff";
     if (!important && now - lastAt < 250) return;
     lastAt = now;
     step += 1;
