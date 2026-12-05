@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 在线演练台与 SDK 验收台 (GitHub Pages)
+    url: https://chaslui.github.io/anormal-vfx-pix/
+    about: 浏览器内直接体验四层白模像素特效与程序化音效
+  - name: 安全漏洞私密报告
+    url: https://github.com/ChasLui/anormal-vfx-pix/security/advisories/new
+    about: 发现安全问题请通过 Security Advisory 私密提交，勿公开提 Issue

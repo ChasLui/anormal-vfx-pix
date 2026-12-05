@@ -3,7 +3,26 @@
   "version": "1.1.0",
   "private": true,
   "type": "module",
+  "license": "MIT",
   "description": "Zero-dependency four-layer white-box pixel VFX engine, procedural DSP audio synthesizer, and VFX Studio",
+  "homepage": "https://chaslui.github.io/anormal-vfx-pix/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ChasLui/anormal-vfx-pix.git"
+  },
+  "bugs": {
+    "url": "https://github.com/ChasLui/anormal-vfx-pix/issues"
+  },
+  "keywords": [
+    "pixel-art",
+    "vfx",
+    "game-dev",
+    "procedural-audio",
+    "dsp",
+    "mcp",
+    "esm",
+    "zero-dependency"
+  ],
   "engines": {
     "node": ">=20.0.0"
   },
@@ -18,7 +37,11 @@
     "validate:all": "node vfx-studio/sdk/cli/vfx.mjs validate --all",
     "mcp": "node vfx-studio/agent/mcp.mjs",
     "test": "node --test vfx-studio/agent/agent.test.mjs vfx-studio/server.test.mjs vfx-studio/sdk/cli/cli.test.mjs vfx-studio/sdk/core/core.test.mjs",
+    "lint:syntax": "node scripts/check-repo.mjs",
     "skill:sync": "node vfx-studio/sdk/cli/sync-skill.mjs",
-    "skill:check": "node vfx-studio/sdk/cli/sync-skill.mjs --check"
+    "skill:check": "node vfx-studio/sdk/cli/sync-skill.mjs --check",
+    "pages:build": "node scripts/build-pages.mjs",
+    "hooks:install": "git config core.hooksPath .githooks",
+    "check": "npm run skill:sync && npm run skill:check && npm run lint:syntax && npm run validate:all && npm test && npm run pages:build -- --check"
   }
 }

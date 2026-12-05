@@ -232,11 +232,15 @@ test("preview server enforces loopback Host, methods, path/symlink bounds, and c
     child.on("error", err => { clearTimeout(timer); reject(err); });
   });
   assert.match(started, /http:\/\/127\.0\.0\.1:\d+\/preview\/viewer\.html/);
-  const exitCode = await new Promise(resolve => {
-    child.once("exit", code => resolve(code));
+  const exitInfo = await new Promise(resolve => {
+    child.once("exit", (code, signal) => resolve({ code, signal }));
     child.kill("SIGTERM");
   });
-  assert.equal(exitCode, 0);
+  if (process.platform === "win32") {
+    assert.ok(exitInfo.code === 0 || exitInfo.signal === "SIGTERM", `Unexpected Windows exit: ${JSON.stringify(exitInfo)}`);
+  } else {
+    assert.equal(exitInfo.code, 0);
+  }
 });
 
 test("sync-skill rejects unknown flags, filters junk files, and detects drift accurately", () => {
@@ -330,6 +334,38 @@ test("doctor --fix protects malformed, commonjs, and standalone package.json and
     const report = JSON.parse(badPort.stdout);
     assert.equal(report.ok, false);
     assert.ok(report.checks.some(c => c.id === "port" && c.status === "FAIL"));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("build-pages produces a CSP-clean subpath-safe bundle and check-repo catches Math.random()", async () => {
+  const { buildPages } = await import("../../../scripts/build-pages.mjs");
+  const { checkRepoFiles } = await import("../../../scripts/check-repo.mjs");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vfx-pages-test-"));
+  const outDir = path.join(tmp, "pages");
+  const fakeRepo = path.join(tmp, "repo");
+  try {
+    const built = buildPages({ repoRoot: REPO_ROOT, outDir, check: true });
+    assert.equal(built.ok, true, JSON.stringify(built.issues));
+    assert.ok(built.templates >= 14);
+    assert.ok(fs.existsSync(path.join(outDir, ".nojekyll")));
+    assert.ok(fs.existsSync(path.join(outDir, "index.html")));
+    assert.ok(fs.existsSync(path.join(outDir, "site.js")));
+    assert.ok(fs.existsSync(path.join(outDir, "sdk", "preview", "viewer.html")));
+    assert.ok(fs.existsSync(path.join(outDir, "sdk", "preview", "viewer.js")));
+    assert.ok(!fs.existsSync(path.join(outDir, "sdk", "core", "core.test.mjs")));
+    const manifest = JSON.parse(fs.readFileSync(path.join(outDir, "sdk", "templates", "index.json"), "utf8"));
+    assert.equal(manifest.templates.length, built.templates);
+
+    const repoCheck = checkRepoFiles(REPO_ROOT);
+    assert.equal(repoCheck.ok, true, JSON.stringify(repoCheck.issues));
+
+    fs.mkdirSync(path.join(fakeRepo, "site"), { recursive: true });
+    fs.writeFileSync(path.join(fakeRepo, "site", "bad.js"), "export const x = Math.random();\n", "utf8");
+    const badCheck = checkRepoFiles(fakeRepo);
+    assert.equal(badCheck.ok, false);
+    assert.match(badCheck.issues[0], /Math\.random/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
