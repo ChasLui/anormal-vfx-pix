@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="零依赖纯 ES Module 四层白模程序化像素特效引擎、同步 DSP 音效合成器与可视化 VFX Studio" />
+  <title>Anormal VFX Pix — 四层白模像素特效引擎与在线演练台</title>
+  <link rel="stylesheet" href="./site.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="#playground">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-title">Anormal VFX Pix</span>
+        <span class="badge" id="version-badge">v1.1.0</span>
+      </a>
+      <nav class="nav" aria-label="主导航">
+        <a href="#playground">在线演练台</a>
+        <a href="#architecture">四层架构</a>
+        <a href="#showcase">工作室画廊</a>
+        <a href="#quickstart">快速开始</a>
+        <a class="nav-pill" href="./sdk/preview/viewer.html">SDK 验收台</a>
+        <a class="nav-pill primary" href="https://github.com/ChasLui/anormal-vfx-pix" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero" id="playground">
+      <div class="hero-copy">
+        <p class="eyebrow">ZERO-DEPENDENCY · PURE ES MODULE · PIXEL VFX + DSP AUDIO</p>
+        <h1>白模四层可组合像素特效引擎</h1>
+        <p class="lead">
+          浏览器内直接运行完整纯 ESM 渲染内核与 44.1 kHz 程序化音效引擎：自由切换 15 套内置特效模板，实时替换 7 阶色板、注入物理元素、查看 0–6 阶白模并一键导出无损 PNG 精灵图与 WAV 音效。
+        </p>
+        <div class="hero-actions">
+          <a class="btn primary" href="./sdk/preview/viewer.html">打开 SDK 完整验收台</a>
+          <a class="btn" href="#quickstart">本地启动 VFX Studio</a>
+          <span class="pill" id="status-pill" role="status" aria-live="polite">正在初始化纯 ESM 渲染引擎…</span>
+        </div>
+      </div>
+
+      <div class="playground-grid">
+        <section class="card stage-card" aria-label="实时特效舞台">
+          <div class="card-head">
+            <div class="head-meta">
+              <strong id="tpl-title">加载模板中…</strong>
+              <span class="mono muted" id="tpl-meta">128×128 · 24 fps</span>
+            </div>
+            <div class="head-controls">
+              <div class="seg" id="scale-seg" role="group" aria-label="画布缩放">
+                <button type="button" class="seg-btn" data-scale="2">2×</button>
+                <button type="button" class="seg-btn active" data-scale="3">3×</button>
+                <button type="button" class="seg-btn" data-scale="4">4×</button>
+              </div>
+              <div class="seg" id="bg-seg" role="group" aria-label="背景样式">
+                <button type="button" class="seg-btn active" data-bg="checker">棋盘</button>
+                <button type="button" class="seg-btn" data-bg="dark">深黑</button>
+                <button type="button" class="seg-btn" data-bg="gray">中灰</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="stage-viewport">
+            <div class="stage-box bg-checker" id="stage-box">
+              <canvas id="stage-canvas" width="128" height="128"></canvas>
+            </div>
+          </div>
+
+          <div class="transport">
+            <div class="transport-row">
+              <div class="btn-group">
+                <button type="button" class="btn sm primary" id="btn-play">暂停</button>
+                <button type="button" class="btn sm" id="btn-prev" title="上一帧" aria-label="上一帧">‹</button>
+                <button type="button" class="btn sm" id="btn-next" title="下一帧" aria-label="下一帧">›</button>
+                <span class="pill mono" id="frame-readout">01 / 20</span>
+              </div>
+              <div class="btn-group">
+                <button type="button" class="btn sm active" id="btn-audio">音效开</button>
+                <button type="button" class="btn sm" id="btn-dry">合成音</button>
+                <button type="button" class="btn sm" id="btn-replay">试听</button>
+                <button type="button" class="btn sm" id="btn-exp-png">导出 PNG</button>
+                <button type="button" class="btn sm" id="btn-exp-wav">导出 WAV</button>
+              </div>
+            </div>
+            <div class="scrubber-row">
+              <div class="frames-bar" id="frames-bar" aria-label="帧时间轴"></div>
+              <canvas id="wave-canvas" width="220" height="36" title="点击波形重播音画"></canvas>
+            </div>
+          </div>
+        </section>
+
+        <aside class="card mixer-card" aria-label="四层参数实时混音台">
+          <div class="mixer-sec">
+            <div class="sec-head">
+              <span class="sec-title">1. 内置特效模板</span>
+              <span class="mono muted" id="tpl-count">0 套</span>
+            </div>
+            <div class="tpl-list" id="tpl-list"></div>
+          </div>
+
+          <div class="mixer-sec">
+            <div class="sec-head">
+              <span class="sec-title">2. 7 阶色板 (Palette · 唯一着色权)</span>
+              <button type="button" class="btn xs" id="btn-whitebox">白模 0..6</button>
+            </div>
+            <div class="palette-grid" id="palette-grid"></div>
+          </div>
+
+          <div class="mixer-sec">
+            <div class="sec-head">
+              <span class="sec-title">3. 元素注入 (Element · 粒子与声学)</span>
+            </div>
+            <div class="chip-grid" id="element-grid"></div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <section class="section" id="architecture">
+      <div class="section-head">
+        <h2>正交四层白模架构</h2>
+        <p class="muted">颜色永不侵入几何与修饰层，同一白模可无损切换任意色板、元素物理粒子与遥测驱动声纹。</p>
+      </div>
+      <div class="arch-grid">
+        <article class="card arch-card">
+          <span class="step-num">01</span>
+          <h3>色板 Palette</h3>
+          <p>唯一着色权。7 阶明度单调递增像素色板，`lv=1` 暗影收边，`lv=6` 保留给刃口与命中核心。</p>
+          <span class="metric mono" id="metric-palettes">13 套色板</span>
+        </article>
+        <article class="card arch-card">
+          <span class="step-num">02</span>
+          <h3>元素 Element</h3>
+          <p>绑定物理微粒轨迹与声学材质套件（火、冰、雷、毒、虚空、圣光），与主体白模完全解耦。</p>
+          <span class="metric mono" id="metric-elements">6 种元素</span>
+        </article>
+        <article class="card arch-card">
+          <span class="step-num">03</span>
+          <h3>修饰 Trait</h3>
+          <p>后处理特效栈：拖尾残影、边缘电弧、FBM 侵蚀、星芒闪光、故障撕裂、冲击波环与顿帧。</p>
+          <span class="metric mono" id="metric-traits">7 种修饰</span>
+        </article>
+        <article class="card arch-card">
+          <span class="step-num">04</span>
+          <h3>形态 Shape / Body</h3>
+          <p>在 `128×128` 网格输出确定性 `0..6` 阶索引缓冲与 `impact / energy` 遥测，驱动实时 DSP 音频。</p>
+          <span class="metric mono" id="metric-shapes">9 主体 · 5 笔触</span>
+        </article>
+      </div>
+    </section>
+
+    <section class="section" id="showcase">
+      <div class="section-head">
+        <h2>程序化样例与 VFX Studio</h2>
+        <p class="muted">原生像素渲染结果 + 三栏可视化节点工作室、多曲线椭圆分镜画板与 AI 沙箱热加载。</p>
+      </div>
+      <div class="gallery-grid">
+        <figure class="card gallery-item">
+          <img src="./assets/dimensional_slash.gif" alt="次元斩击像素特效样例" loading="lazy" />
+          <figcaption><strong>次元斩击</strong><span class="muted">Dimensional Slash</span></figcaption>
+        </figure>
+        <figure class="card gallery-item">
+          <img src="./assets/black_hole.gif" alt="虚空黑洞像素特效样例" loading="lazy" />
+          <figcaption><strong>虚空黑洞</strong><span class="muted">Void Black Hole</span></figcaption>
+        </figure>
+        <figure class="card gallery-item">
+          <img src="./assets/xianxia_sword_array.gif" alt="仙侠万剑阵像素特效样例" loading="lazy" />
+          <figcaption><strong>仙侠万剑阵</strong><span class="muted">Xianxia Sword Array</span></figcaption>
+        </figure>
+        <figure class="card gallery-item wide">
+          <img src="./assets/studio_canvas.png" alt="VFX Studio 三栏节点编排画布" loading="lazy" />
+          <figcaption><strong>VFX Studio 节点编排</strong><span class="muted">三栏实时舞台预览与透明 MP4/PNG/WAV 导出</span></figcaption>
+        </figure>
+        <figure class="card gallery-item wide">
+          <img src="./assets/sketch_studio.png" alt="多曲线与可旋转椭圆分镜画板" loading="lazy" />
+          <figcaption><strong>多曲线 &amp; 椭圆分镜画板</strong><span class="muted">自由手绘样条纠偏 + 文生特效 / 预设笔触双模式</span></figcaption>
+        </figure>
+        <figure class="card gallery-item wide">
+          <img src="./assets/text_to_vfx.png" alt="右键文生特效与沙箱热加载弹窗" loading="lazy" />
+          <figcaption><strong>文生特效与双门禁热加载</strong><span class="muted">静态扫描 + 受限子进程 5 帧沙箱 + SEARCH/REPLACE 局改</span></figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="section" id="quickstart">
+      <div class="section-head">
+        <h2>零依赖快速开始与 Agent 入口</h2>
+        <p class="muted">仅需 Node.js &gt;= 20，无需 <code>npm install</code>；支持浏览器 Studio、CLI、MCP 与 Code Mode。</p>
+      </div>
+      <div class="code-grid">
+        <article class="card code-card">
+          <h3>本地启动 VFX Studio</h3>
+          <pre><code>git clone https://github.com/ChasLui/anormal-vfx-pix.git
+cd anormal-vfx-pix
+npm run doctor
+npm start
+# 打开 http://127.0.0.1:4180/app/</code></pre>
+        </article>
+        <article class="card code-card">
+          <h3>CLI 校验与离线渲染</h3>
+          <pre><code>npm run validate:all
+node vfx-studio/sdk/cli/vfx.mjs render \
+  vfx-studio/sdk/templates/attack_crescent.vfx.json \
+  out/crescent
+node vfx-studio/sdk/cli/vfx.mjs preview</code></pre>
+        </article>
+        <article class="card code-card">
+          <h3>MCP Server &amp; Code Mode</h3>
+          <pre><code># MCP stdio 服务（仓库根 .mcp.json 已注册）
+npm run mcp
+
+# Code Mode ESM API
+import * as vfx from "./vfx-studio/agent/api.mjs";
+const { file } = vfx.createFile({ preset: "impact" });
+const preview = vfx.renderPreviewFile(file);</code></pre>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="footer-inner">
+      <span>Anormal VFX Pix · MIT License · Zero External Dependencies</span>
+      <div class="footer-links">
+        <a href="./sdk/preview/viewer.html">SDK 验收台</a>
+        <a href="https://github.com/ChasLui/anormal-vfx-pix" target="_blank" rel="noopener noreferrer">Repository</a>
+        <a href="https://github.com/ChasLui/anormal-vfx-pix/actions" target="_blank" rel="noopener noreferrer">CI Status</a>
+      </div>
+    </div>
+  </footer>
+
+  <script type="module" src="./site.js"></script>
+</body>
+</html>

@@ -1,0 +1,45 @@
+name: Bug 报告
+description: 反馈渲染、DSP 音效、VFX Studio、CLI、MCP 或 AI 生成通道缺陷
+title: "fix: "
+labels:
+  - bug
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: 问题描述
+      description: 清晰描述触发条件、预期行为与实际表现。
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: 影响模块
+      options:
+        - SDK 渲染管线 / 资产 (vfx-studio/sdk)
+        - DSP 音频合成 (sdk/audio)
+        - VFX Studio 前端 (vfx-studio/app)
+        - 服务端 / AI 生成 / 沙箱 (server.mjs / ai)
+        - Agent API / MCP / CLI
+        - GitHub Pages / CI
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 运行命令或操作步骤...
+        2. 观察到错误或异常输出...
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: 环境信息
+      description: 请附上 OS、Node.js 版本以及 `npm run doctor` 输出摘要（注意去除任何 API Key）。
+      placeholder: |
+        - OS: macOS / Windows / Linux
+        - Node.js: v22.x
+    validations:
+      required: true

@@ -1,5 +1,13 @@
 # Anormal VFX Pix — 白模四层可组合像素特效引擎与 AI 锻造工作室
 
+[![CI](https://github.com/ChasLui/anormal-vfx-pix/actions/workflows/ci.yml/badge.svg)](https://github.com/ChasLui/anormal-vfx-pix/actions/workflows/ci.yml)
+[![Deploy GitHub Pages](https://github.com/ChasLui/anormal-vfx-pix/actions/workflows/pages.yml/badge.svg)](https://chaslui.github.io/anormal-vfx-pix/)
+[![CodeQL](https://github.com/ChasLui/anormal-vfx-pix/actions/workflows/codeql.yml/badge.svg)](https://github.com/ChasLui/anormal-vfx-pix/actions/workflows/codeql.yml)
+[![Node >= 20](https://img.shields.io/badge/node-%3E%3D20-339933)](package.json)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+> **在线演练台 (GitHub Pages)**：[https://chaslui.github.io/anormal-vfx-pix/](https://chaslui.github.io/anormal-vfx-pix/) · [SDK 完整音画验收台](https://chaslui.github.io/anormal-vfx-pix/sdk/preview/viewer.html)（纯浏览器 ESM 实时渲染 + 44.1 kHz DSP 音效）
+
 **零外部依赖、纯 ES Module** 的程序化像素游戏特效（Pixel VFX）与同步程序化音效（DSP SFX）创作系统。  
 采用**「色板 → 元素粒子 → 动态修饰 → 形态对象」**正交四层白模架构，内置可视化节点编排器 **VFX Studio**、多曲线/可旋转椭圆分镜画板、AI 文生特效管道与 Agent Skill。
 

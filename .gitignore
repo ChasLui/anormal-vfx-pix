@@ -22,6 +22,8 @@ vfx-studio/projects/
 
 # Exports, Archives & Legacy Prototypes
 out/
+dist-pages/
+.tmp/
 vfx-studio/promo/
 *.zip
 *.skill

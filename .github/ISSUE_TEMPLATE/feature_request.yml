@@ -1,0 +1,27 @@
+name: 功能提案 / 新资产需求
+description: 提议新的像素特效主体、笔触、修饰、元素、Studio 交互或工程能力
+title: "feat: "
+labels:
+  - enhancement
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景与痛点
+      description: 说明希望解决什么问题，或想创作哪类像素特效。
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望方案
+      description: 描述期望的接口、四层资产分工或交互方式。
+    validations:
+      required: true
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: 工程约束确认
+      options:
+        - label: 该方案可保持零外部 npm 依赖与纯 ESM 兼容
+        - label: 涉及视觉资产时遵循白模 0..6 层级与色板解耦契约

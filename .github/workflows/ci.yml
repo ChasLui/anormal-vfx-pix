@@ -1,0 +1,110 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+      - "fix/**"
+      - "perf/**"
+      - "chore/**"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+jobs:
+  quality-gates:
+    name: Quality & Contract Gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+
+      - name: Sync and verify Skill SDK copies
+        run: |
+          npm run skill:sync
+          npm run skill:check
+
+      - name: Syntax and determinism scan
+        run: npm run lint:syntax
+
+      - name: Validate SDK parity and all templates
+        run: npm run validate:all
+
+      - name: Verify core doctor checks
+        run: |
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            const out = execFileSync(process.execPath, ["vfx-studio/sdk/cli/vfx.mjs", "doctor", "--json"], { encoding: "utf8" });
+            const report = JSON.parse(out);
+            const required = ["node", "esm", "sdk_registry", "subskills", "skill_sdk"];
+            const bad = required.filter(id => {
+              const item = report.checks.find(c => c.id === id);
+              return !item || item.status !== "OK";
+            });
+            if (bad.length) {
+              console.error("Failed required doctor checks:", bad, report.checks);
+              process.exit(1);
+            }
+            console.log("Required doctor checks OK:", required.join(", "));
+          '
+
+      - name: Build and verify GitHub Pages bundle
+        run: npm run pages:build -- --out=dist-pages --check
+
+      - name: Lint git hook with shellcheck
+        run: shellcheck .githooks/pre-commit
+
+  test-matrix:
+    name: Test (${{ matrix.os }} · Node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            node: "20"
+          - os: ubuntu-latest
+            node: "22"
+          - os: ubuntu-latest
+            node: "24"
+          - os: macos-latest
+            node: "22"
+          - os: windows-latest
+            node: "22"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js ${{ matrix.node }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Prepare generated skill copies
+        run: npm run skill:sync
+
+      - name: Run full test suite
+        run: npm test

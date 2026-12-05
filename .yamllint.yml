@@ -1,0 +1,21 @@
+extends: default
+
+ignore: |
+  dist-pages/
+  vfx-studio/projects/
+  .claude/skills/
+  .agents/skills/craft-pixel-vfx-composable/sdk/
+
+rules:
+  document-start: disable
+  line-length:
+    max: 140
+    level: warning
+  indentation:
+    spaces: 2
+    indent-sequences: consistent
+  truthy:
+    allowed-values: ["true", "false"]
+    check-keys: false
+  comments:
+    min-spaces-from-content: 1

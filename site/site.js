@@ -1,0 +1,612 @@
+/**
+ * GitHub Pages interactive live playground for Anormal VFX Pix.
+ * Imports the pure-ESM SDK directly via relative URLs (zero backend, subpath-safe, CSP-clean).
+ */
+import { createRegistry } from "./sdk/assets/registry.js";
+import { compileVfxFile } from "./sdk/core/vfx-file.js";
+import { renderClip } from "./sdk/core/pipeline.js";
+import { bakeClipAudio } from "./sdk/audio/clip-audio.js";
+
+const registry = createRegistry([]);
+
+const stageBox = document.getElementById("stage-box");
+const canvas = document.getElementById("stage-canvas");
+const ctx = canvas.getContext("2d");
+const waveCanvas = document.getElementById("wave-canvas");
+const wctx = waveCanvas.getContext("2d");
+const framesBar = document.getElementById("frames-bar");
+const frameReadout = document.getElementById("frame-readout");
+const statusPill = document.getElementById("status-pill");
+const tplTitle = document.getElementById("tpl-title");
+const tplMeta = document.getElementById("tpl-meta");
+const tplCount = document.getElementById("tpl-count");
+const tplList = document.getElementById("tpl-list");
+const paletteGrid = document.getElementById("palette-grid");
+const elementGrid = document.getElementById("element-grid");
+
+const state = {
+  templates: [],
+  templateCache: new Map(),
+  activeTemplateFile: "",
+  activeFileObj: null,
+  paletteOverride: "",
+  elementOverride: "__keep__",
+  whitebox: false,
+  scale: 3,
+  bg: "checker",
+  playing: true,
+  audioOn: true,
+  dryAudio: false,
+  frame: 0,
+  accum: 0,
+  render: null,
+  baked: null,
+  impactFrames: new Set(),
+  audioBuffer: null,
+  peaks: null
+};
+
+const ESC_MAP = { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" };
+const esc = value => String(value ?? "").replace(/[&<>"']/g, ch => ESC_MAP[ch]);
+
+let audioCtx = null;
+let curSrc = null;
+let playSeq = 0;
+let scratchBuf = null;
+let scratchImg = null;
+let scratchW = 0;
+let scratchH = 0;
+let loadSeq = 0;
+
+// @section set_status | 更新页面顶部状态徽标与语义样式
+function setStatus(text, kind = "") {
+  statusPill.textContent = text;
+  statusPill.classList.toggle("ok", kind === "ok");
+  statusPill.classList.toggle("err", kind === "err");
+}
+
+// @section ensure_audio | 按需创建并恢复浏览器 WebAudio 上下文
+function ensureAudio() {
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 44100 });
+    if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+    return audioCtx;
+  } catch {
+    return null;
+  }
+}
+
+// @section stop_sfx | 停止当前音效源并断开音频连接
+function stopSfx() {
+  playSeq += 1;
+  if (!curSrc) return;
+  const src = curSrc;
+  curSrc = null;
+  try { src.onended = null; } catch {}
+  try { src.stop(); } catch {}
+  try { src.disconnect(); } catch {}
+}
+
+// @section play_sfx | 播放当前烘焙好的立体声程序化音效
+function playSfx() {
+  if (!state.audioOn || !state.audioBuffer) return;
+  const ac = ensureAudio();
+  if (!ac) return;
+  stopSfx();
+  const token = ++playSeq;
+  const startNow = () => {
+    if (!state.audioOn || !state.audioBuffer || token !== playSeq || ac.state !== "running") return;
+    try {
+      const src = ac.createBufferSource();
+      src.buffer = state.audioBuffer;
+      src.connect(ac.destination);
+      src.onended = () => {
+        try { src.disconnect(); } catch {}
+        if (curSrc === src) curSrc = null;
+      };
+      src.start();
+      curSrc = src;
+    } catch {}
+  };
+  if (ac.state === "running") startNow();
+  else ac.resume().then(startNow).catch(() => {});
+}
+
+// @section stereo_to_audio_buffer | 将双声道浮点采样转换为 WebAudio 缓冲区
+function stereoToAudioBuffer(L, R, sr = 44100) {
+  if (!L?.length || !R?.length) return null;
+  const ac = ensureAudio();
+  if (!ac) return null;
+  const ab = ac.createBuffer(2, L.length, sr);
+  ab.getChannelData(0).set(L);
+  ab.getChannelData(1).set(R);
+  return ab;
+}
+
+// @section sync_audio_buffer | 同步干湿音轨波形并按需触发试听
+function syncAudioBuffer(autoPlay = false) {
+  if (!state.baked) return;
+  const L = state.dryAudio ? state.baked.dryL : state.baked.wetL;
+  const R = state.dryAudio ? state.baked.dryR : state.baked.wetR;
+  state.audioBuffer = stereoToAudioBuffer(L, R, 44100);
+  state.peaks = state.dryAudio ? state.baked.dryPeaks : state.baked.wetPeaks;
+  paintWave();
+  if (autoPlay) playSfx();
+}
+
+// @section alpha_blend | 按标准 Porter-Duff Over 合成前后景像素
+function alphaBlend(dst, src) {
+  for (let i = 0; i < dst.length; i += 4) {
+    const sa = src[i + 3] / 255;
+    if (sa <= 0) continue;
+    const da = dst[i + 3] / 255;
+    const oa = sa + da * (1 - sa);
+    if (oa <= 0) continue;
+    dst[i] = (src[i] * sa + dst[i] * da * (1 - sa)) / oa;
+    dst[i + 1] = (src[i + 1] * sa + dst[i + 1] * da * (1 - sa)) / oa;
+    dst[i + 2] = (src[i + 2] * sa + dst[i + 2] * da * (1 - sa)) / oa;
+    dst[i + 3] = oa * 255;
+  }
+}
+
+// @section apply_canvas_size | 按缩放倍数同步像素画布显示尺寸
+function applyCanvasSize() {
+  if (!state.render) return;
+  const { width, height, fps, frameCount } = state.render;
+  canvas.width = width;
+  canvas.height = height;
+  canvas.style.width = `${width * state.scale}px`;
+  canvas.style.height = `${height * state.scale}px`;
+  tplMeta.textContent = `${width}×${height} · ${frameCount} 帧 · ${fps} fps`;
+}
+
+// @section paint_frame | 绘制当前帧的复合前后景像素画
+function paintFrame() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (!state.render?.frames?.length) return;
+  const { width: W, height: H, frames } = state.render;
+  const idx = Math.max(0, Math.min(state.frame, frames.length - 1));
+  if (!scratchBuf || scratchW !== W || scratchH !== H) {
+    scratchW = W;
+    scratchH = H;
+    scratchBuf = new Uint8ClampedArray(W * H * 4);
+    scratchImg = new ImageData(scratchBuf, W, H);
+  }
+  scratchBuf.fill(0);
+  if (frames[idx].back) alphaBlend(scratchBuf, frames[idx].back);
+  if (frames[idx].front) alphaBlend(scratchBuf, frames[idx].front);
+  ctx.putImageData(scratchImg, 0, 0);
+}
+
+// @section paint_wave | 绘制立体声音效包络波形与当前帧游标
+function paintWave() {
+  const ww = waveCanvas.width;
+  const wh = waveCanvas.height;
+  const mid = wh * 0.5;
+  wctx.clearRect(0, 0, ww, wh);
+  if (state.peaks) {
+    const n = state.peaks.length;
+    const bw = ww / n;
+    for (let i = 0; i < n; i++) {
+      const h = Math.max(1.2, state.peaks[i] * wh * 0.44);
+      wctx.fillStyle = state.audioOn ? "rgba(127, 212, 176, 0.85)" : "rgba(146, 153, 168, 0.35)";
+      wctx.fillRect(i * bw, mid - h, Math.max(1, bw - 1), h * 2);
+    }
+  }
+  const total = Math.max(1, state.render?.frameCount || 1);
+  const px = ((state.frame + 0.5) / total) * ww;
+  wctx.fillStyle = "#edf0f5";
+  wctx.fillRect(px, 0, 1.5, wh);
+}
+
+// @section rebuild_scrubber | 重建底部可点击帧轴并标记冲击帧
+function rebuildScrubber() {
+  framesBar.innerHTML = "";
+  const count = state.render?.frameCount || 0;
+  for (let f = 0; f < count; f++) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `fcell ${f === state.frame ? "cur" : ""} ${state.impactFrames.has(f) ? "impact" : ""}`;
+    btn.textContent = count <= 24 ? String(f).padStart(2, "0") : (f % 2 === 0 ? String(f) : "");
+    btn.addEventListener("click", () => {
+      state.frame = f;
+      paintFrame();
+      updateScrubberActive();
+    });
+    framesBar.appendChild(btn);
+  }
+}
+
+// @section update_scrubber_active | 更新当前帧高亮与顶部帧号读数
+function updateScrubberActive() {
+  const cells = framesBar.children;
+  for (let i = 0; i < cells.length; i++) {
+    cells[i].classList.toggle("cur", i === state.frame);
+  }
+  const total = state.render?.frameCount || 0;
+  frameReadout.textContent = `${String(state.frame + 1).padStart(2, "0")} / ${String(total).padStart(2, "0")}`;
+  paintWave();
+}
+
+// @section bake_current | 应用色板、元素与白模覆写后即时烘焙像素与音频
+function bakeCurrent(autoPlay = false) {
+  if (!state.activeFileObj) return;
+  try {
+    const compiled = compileVfxFile(state.activeFileObj, registry);
+    for (const layer of compiled.layers) {
+      if (state.whitebox) {
+        layer.paletteId = "mono";
+        layer.elementId = null;
+        layer.elementPaletteId = null;
+        for (const tr of layer.traits || []) {
+          tr.elementId = null;
+          tr.paletteId = null;
+        }
+      } else {
+        if (state.paletteOverride) {
+          layer.paletteId = state.paletteOverride;
+        }
+        if (state.elementOverride !== "__keep__") {
+          layer.elementId = state.elementOverride || null;
+          layer.elementPaletteId = state.paletteOverride || null;
+        }
+      }
+    }
+    const t0 = performance.now();
+    const rendered = renderClip(compiled, registry);
+    const baked = bakeClipAudio(rendered, compiled, registry);
+    const ms = Math.max(1, Math.round(performance.now() - t0));
+
+    state.render = rendered;
+    state.baked = baked;
+    state.frame = 0;
+    state.accum = 0;
+    state.impactFrames = new Set(rendered.telemetry.filter(t => t.impact >= 0.8).map(t => t.frame));
+
+    applyCanvasSize();
+    rebuildScrubber();
+    paintFrame();
+    updateScrubberActive();
+    syncAudioBuffer(autoPlay);
+    setStatus(`纯 ESM 实时烘焙 · ${ms} ms`, "ok");
+  } catch (err) {
+    console.error("[site] bake failed:", err);
+    setStatus(`渲染失败：${err?.message || err}`, "err");
+  }
+}
+
+// @section select_template | 异步加载指定模板文件并触发实时渲染
+async function selectTemplate(file, autoPlay = false) {
+  const token = ++loadSeq;
+  state.activeTemplateFile = file;
+  for (const btn of tplList.querySelectorAll(".tpl-btn")) {
+    btn.classList.toggle("active", btn.dataset.file === file);
+  }
+  const meta = state.templates.find(t => t.file === file);
+  tplTitle.textContent = meta?.name || file;
+  setStatus("正在加载模板…");
+
+  try {
+    let obj = state.templateCache.get(file);
+    if (!obj) {
+      const res = await fetch(`./sdk/templates/${encodeURIComponent(file)}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      obj = await res.json();
+      state.templateCache.set(file, obj);
+    }
+    if (token !== loadSeq) return;
+    state.activeFileObj = obj;
+    bakeCurrent(autoPlay);
+  } catch (err) {
+    if (token !== loadSeq) return;
+    setStatus(`模板加载失败：${err?.message || err}`, "err");
+  }
+}
+
+// @section download_blob | 触发浏览器本地文件下载并延迟回收 Blob URL
+function downloadBlob(blob, filename) {
+  if (!blob) return;
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
+// @section export_png | 导出当前实时烘焙的横向无损 PNG 精灵图
+function exportPng() {
+  if (!state.render) return;
+  const { width: W, height: H, frameCount: N, frames } = state.render;
+  const c = document.createElement("canvas");
+  c.width = W * N;
+  c.height = H;
+  const g = c.getContext("2d");
+  for (let f = 0; f < N; f++) {
+    const out = new Uint8ClampedArray(W * H * 4);
+    alphaBlend(out, frames[f].back);
+    alphaBlend(out, frames[f].front);
+    g.putImageData(new ImageData(out, W, H), f * W, 0);
+  }
+  const base = (state.activeFileObj?.id || "vfx").replace(/[^a-z0-9_-]+/gi, "_");
+  c.toBlob(blob => {
+    if (!blob) {
+      setStatus("导出 PNG 失败", "err");
+      return;
+    }
+    downloadBlob(blob, `${base}_sheet.png`);
+  }, "image/png");
+}
+
+// @section export_wav | 编码并导出当前烘焙的 16-bit 44.1kHz WAV 音效
+function exportWav() {
+  if (!state.baked) return;
+  const L = state.dryAudio ? state.baked.dryL : state.baked.wetL;
+  const R = state.dryAudio ? state.baked.dryR : state.baked.wetR;
+  if (!L?.length || !R?.length) return;
+  const n = L.length;
+  const bytes = n * 4;
+  const buf = new ArrayBuffer(44 + bytes);
+  const dv = new DataView(buf);
+  const writeStr = (off, str) => {
+    for (let i = 0; i < str.length; i++) dv.setUint8(off + i, str.charCodeAt(i));
+  };
+  writeStr(0, "RIFF");
+  dv.setUint32(4, 36 + bytes, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  dv.setUint32(16, 16, true);
+  dv.setUint16(20, 1, true);
+  dv.setUint16(22, 2, true);
+  dv.setUint32(24, 44100, true);
+  dv.setUint32(28, 44100 * 4, true);
+  dv.setUint16(32, 4, true);
+  dv.setUint16(34, 16, true);
+  writeStr(36, "data");
+  dv.setUint32(40, bytes, true);
+  for (let i = 0, o = 44; i < n; i++, o += 4) {
+    const sl = Math.max(-1, Math.min(1, L[i]));
+    const sr = Math.max(-1, Math.min(1, R[i]));
+    dv.setInt16(o, sl < 0 ? sl * 32768 : sl * 32767, true);
+    dv.setInt16(o + 2, sr < 0 ? sr * 32768 : sr * 32767, true);
+  }
+  const base = (state.activeFileObj?.id || "vfx").replace(/[^a-z0-9_-]+/gi, "_");
+  downloadBlob(new Blob([buf], { type: "audio/wav" }), `${base}_sfx.wav`);
+}
+
+// @section render_mixer_controls | 根据 SDK 注册表构建色板与元素实时控制面板
+function renderMixerControls() {
+  const palettes = registry.list("palette");
+  const elements = registry.list("element");
+  const traits = registry.list("trait");
+  const bodies = registry.list("body");
+  const textures = registry.list("texture");
+
+  document.getElementById("metric-palettes").textContent = `${palettes.length} 套色板`;
+  document.getElementById("metric-elements").textContent = `${elements.length} 种元素`;
+  document.getElementById("metric-traits").textContent = `${traits.length} 种修饰`;
+  document.getElementById("metric-shapes").textContent = `${bodies.length} 主体 · ${textures.length} 笔触`;
+
+  paletteGrid.innerHTML = "";
+  const defaultPalBtn = document.createElement("button");
+  defaultPalBtn.type = "button";
+  defaultPalBtn.className = "pal-btn active";
+  defaultPalBtn.dataset.pal = "";
+  defaultPalBtn.innerHTML = `<span class="pal-name">模板原配色板</span><span class="pal-ramp" style="background:linear-gradient(90deg,#1a1f2c,#4c6b9b,#86d3b2,#ffe8a3,#ffffff)"></span>`;
+  defaultPalBtn.addEventListener("click", () => {
+    state.paletteOverride = "";
+    state.whitebox = false;
+    syncMixerSelection();
+    bakeCurrent(true);
+  });
+  paletteGrid.appendChild(defaultPalBtn);
+
+  for (const pal of palettes) {
+    const colors = pal.palette || pal.colors || [];
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "pal-btn";
+    btn.dataset.pal = pal.id;
+    const swatches = colors.map(c => `<span style="background:${esc(c)}"></span>`).join("");
+    btn.innerHTML = `<span class="pal-name">${esc(pal.name)}</span><span class="pal-ramp">${swatches}</span>`;
+    btn.addEventListener("click", () => {
+      state.paletteOverride = pal.id;
+      state.whitebox = false;
+      syncMixerSelection();
+      bakeCurrent(true);
+    });
+    paletteGrid.appendChild(btn);
+  }
+
+  elementGrid.innerHTML = "";
+  const elemOptions = [
+    { id: "__keep__", name: "保持模板原配" },
+    { id: "", name: "无元素" },
+    ...elements.map(e => ({ id: e.id, name: e.name }))
+  ];
+  for (const opt of elemOptions) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = `chip ${opt.id === state.elementOverride ? "active" : ""}`;
+    chip.dataset.elem = opt.id;
+    chip.textContent = opt.name;
+    chip.addEventListener("click", () => {
+      state.elementOverride = opt.id;
+      state.whitebox = false;
+      syncMixerSelection();
+      bakeCurrent(true);
+    });
+    elementGrid.appendChild(chip);
+  }
+}
+
+// @section sync_mixer_selection | 同步色板、元素与白模按钮激活态
+function syncMixerSelection() {
+  document.getElementById("btn-whitebox").classList.toggle("active", state.whitebox);
+  for (const btn of paletteGrid.querySelectorAll(".pal-btn")) {
+    btn.classList.toggle("active", !state.whitebox && btn.dataset.pal === state.paletteOverride);
+  }
+  for (const chip of elementGrid.querySelectorAll(".chip")) {
+    chip.classList.toggle("active", !state.whitebox && chip.dataset.elem === state.elementOverride);
+  }
+}
+
+// @section bind_ui | 绑定画布缩放、背景、播放控制与键盘快捷键
+function bindUi() {
+  document.querySelectorAll("#scale-seg .seg-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      state.scale = Number(btn.dataset.scale);
+      document.querySelectorAll("#scale-seg .seg-btn").forEach(x => x.classList.toggle("active", x === btn));
+      applyCanvasSize();
+    });
+  });
+
+  document.querySelectorAll("#bg-seg .seg-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      state.bg = btn.dataset.bg;
+      document.querySelectorAll("#bg-seg .seg-btn").forEach(x => x.classList.toggle("active", x === btn));
+      stageBox.className = `stage-box bg-${state.bg}`;
+    });
+  });
+
+  document.getElementById("btn-whitebox").addEventListener("click", () => {
+    state.whitebox = !state.whitebox;
+    syncMixerSelection();
+    bakeCurrent(false);
+  });
+
+  document.getElementById("btn-play").addEventListener("click", e => {
+    state.playing = !state.playing;
+    e.target.textContent = state.playing ? "暂停" : "播放";
+    if (!state.playing) stopSfx();
+  });
+
+  document.getElementById("btn-prev").addEventListener("click", () => {
+    if (!state.render) return;
+    state.playing = false;
+    document.getElementById("btn-play").textContent = "播放";
+    state.frame = (state.frame - 1 + state.render.frameCount) % state.render.frameCount;
+    paintFrame();
+    updateScrubberActive();
+  });
+
+  document.getElementById("btn-next").addEventListener("click", () => {
+    if (!state.render) return;
+    state.playing = false;
+    document.getElementById("btn-play").textContent = "播放";
+    state.frame = (state.frame + 1) % state.render.frameCount;
+    paintFrame();
+    updateScrubberActive();
+  });
+
+  document.getElementById("btn-audio").addEventListener("click", e => {
+    state.audioOn = !state.audioOn;
+    e.target.classList.toggle("active", state.audioOn);
+    e.target.textContent = state.audioOn ? "音效开" : "静音";
+    if (!state.audioOn) stopSfx();
+    else playSfx();
+    paintWave();
+  });
+
+  document.getElementById("btn-dry").addEventListener("click", e => {
+    state.dryAudio = !state.dryAudio;
+    e.target.classList.toggle("active", state.dryAudio);
+    e.target.textContent = state.dryAudio ? "原始干声" : "合成音";
+    syncAudioBuffer(true);
+  });
+
+  const replay = () => {
+    state.frame = 0;
+    state.accum = 0;
+    paintFrame();
+    updateScrubberActive();
+    playSfx();
+  };
+  document.getElementById("btn-replay").addEventListener("click", replay);
+  waveCanvas.addEventListener("click", replay);
+  document.getElementById("btn-exp-png").addEventListener("click", exportPng);
+  document.getElementById("btn-exp-wav").addEventListener("click", exportWav);
+
+  window.addEventListener("keydown", e => {
+    const t = e.target;
+    if (t?.tagName === "INPUT" || t?.tagName === "SELECT" || t?.tagName === "TEXTAREA" || t?.isContentEditable) return;
+    if (e.code === "Space") {
+      e.preventDefault();
+      document.getElementById("btn-play").click();
+    } else if (e.code === "ArrowLeft") {
+      document.getElementById("btn-prev").click();
+    } else if (e.code === "ArrowRight") {
+      document.getElementById("btn-next").click();
+    }
+  });
+
+  window.addEventListener("pagehide", () => {
+    stopSfx();
+    if (audioCtx && audioCtx.state !== "closed") {
+      audioCtx.close().catch(() => {});
+      audioCtx = null;
+    }
+  });
+}
+
+// @section boot | 加载模板索引清单并启动首个特效实时预览
+async function boot() {
+  renderMixerControls();
+  bindUi();
+  try {
+    const res = await fetch("./sdk/templates/index.json");
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const manifest = await res.json();
+    if (manifest.version) {
+      document.getElementById("version-badge").textContent = `v${manifest.version}`;
+    }
+    state.templates = Array.isArray(manifest.templates) ? manifest.templates : [];
+    tplCount.textContent = `${state.templates.length} 套`;
+
+    tplList.innerHTML = "";
+    for (const tpl of state.templates) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "tpl-btn";
+      btn.dataset.file = tpl.file;
+      const tags = [tpl.category, ...(tpl.elements || [])].filter(Boolean).join(" · ");
+      btn.innerHTML = `<span class="tpl-name">${esc(tpl.name || tpl.file)}</span><span class="tpl-sub">${esc(tags || tpl.file)}</span>`;
+      btn.addEventListener("click", () => selectTemplate(tpl.file, true));
+      tplList.appendChild(btn);
+    }
+
+    const preferred = state.templates.find(t => t.file === "attack_crescent.vfx.json") || state.templates[0];
+    if (preferred) {
+      await selectTemplate(preferred.file, false);
+    } else {
+      setStatus("未找到内置模板", "err");
+    }
+  } catch (err) {
+    console.error("[site] bootstrap failed:", err);
+    setStatus(`初始化失败：${err?.message || err}`, "err");
+  }
+}
+
+let lastMs = performance.now();
+
+// @section tick | 驱动按模板帧率步进的脏帧渲染与循环音效触发
+function tick(now) {
+  const dt = Math.min(0.1, (now - lastMs) / 1000);
+  lastMs = now;
+  if (!document.hidden && state.playing && state.render?.frameCount > 0) {
+    const step = 1 / Math.max(1, state.render.fps || 24);
+    state.accum += dt;
+    if (state.accum >= step) {
+      state.accum %= step;
+      const prev = state.frame;
+      state.frame = (state.frame + 1) % state.render.frameCount;
+      paintFrame();
+      updateScrubberActive();
+      if (state.frame < prev) playSfx();
+    }
+  }
+  requestAnimationFrame(tick);
+}
+
+requestAnimationFrame(tick);
+boot();
