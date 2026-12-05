@@ -6,7 +6,27 @@
  *   Layer 2 (Reusable Element-Modifiable Trait DSP Processors)
  */
 
+import {
+  HAS_WASM_AUDIO,
+  bindAudioLuts,
+  encodePcm16Stereo,
+  getWasmScratchF32,
+  wasmAddChestKick,
+  wasmAddSubCannon,
+  wasmAddSweptWhoosh,
+  wasmAddTransientCrack,
+  wasmBiquadMono,
+  wasmBiquadStereo,
+  wasmCombStereo,
+  wasmCrossoverSplit,
+  wasmDuckRegion,
+  wasmMasterLimitDcScan,
+  wasmMasterLimitPass2,
+  wasmMixStamp
+} from "./wasm-audio.js";
+
 export const SR = 44100;
+const IS_LE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 const TWO_PI = Math.PI * 2;
 const INV_PI = 1 / Math.PI;
 const INV_2_32 = 1 / 4294967296;
@@ -45,6 +65,10 @@ function buildSqrtPowLut(exp) {
 export const POW072_LUT = buildSqrtPowLut(0.72);
 export const POW078_LUT = buildSqrtPowLut(0.78);
 export const POW082_LUT = buildSqrtPowLut(0.82);
+
+if (HAS_WASM_AUDIO) {
+  bindAudioLuts(TANH_LUT, SIN_LUT, HASH1_LUT, POW072_LUT, POW082_LUT);
+}
 
 // Degree-9 Chebyshev minimax odd polynomial for tanh(x) on [-1.46, 1.46] (max err 7.5e-5, zero divisions)
 const TANH_C1 = 0.9994074530514;
@@ -101,6 +125,10 @@ export function getScratchF32(slot, len, zero = false) {
   const safeLen = Number.isInteger(len) && len > 0 ? len : 0;
   if (!Number.isInteger(slot) || slot < 0 || slot >= _scratchPool.length) {
     return new Float32Array(safeLen);
+  }
+  if (HAS_WASM_AUDIO && safeLen > 0) {
+    const wView = getWasmScratchF32(slot, safeLen, zero);
+    if (wView) return wView;
   }
   let buf = _scratchPool[slot];
   if (!buf || buf.length < safeLen) {
@@ -260,6 +288,9 @@ export function biquadMono(input, type, freqHz, Q = 0.707, gainDb = 0, sr = SR, 
   const out = outBuf || new Float32Array(n);
   computeBiquadCoeffs(type, freqHz, Q, gainDb, sr, _bqCoeffs);
   const b0 = _bqCoeffs[0], b1 = _bqCoeffs[1], b2 = _bqCoeffs[2], a1 = _bqCoeffs[3], a2 = _bqCoeffs[4];
+  if (HAS_WASM_AUDIO && n >= 64 && wasmBiquadMono(input, out, n, b0, b1, b2, a1, a2)) {
+    return out;
+  }
 
   let z1 = 0, z2 = 0;
   for (let i = 0; i < n; i++) {
@@ -282,6 +313,9 @@ export function biquadStereo(L, R, type, freqHz, Q = 0.707, gainDb = 0, sr = SR,
   if (s0 >= s1) return { L: dstL, R: dstR };
   computeBiquadCoeffs(type, freqHz, Q, gainDb, sr, _bqCoeffs);
   const b0 = _bqCoeffs[0], b1 = _bqCoeffs[1], b2 = _bqCoeffs[2], a1 = _bqCoeffs[3], a2 = _bqCoeffs[4];
+  if (HAS_WASM_AUDIO && (s1 - s0) >= 64 && wasmBiquadStereo(L, R, dstL, dstR, s0, s1, b0, b1, b2, a1, a2)) {
+    return { L: dstL, R: dstR };
+  }
 
   let zL1 = 0, zL2 = 0, zR1 = 0, zR2 = 0;
   for (let i = s0; i < s1; i++) {
@@ -318,6 +352,9 @@ export function crossoverSplit(L, R, cutHz = 180, sr = SR, out = null, start = 0
   const safeCut = Number.isFinite(cutHz) && cutHz > 0 ? clamp(cutHz, 10, safeSr * 0.45) : 180;
   const b = Math.exp((-TWO_PI * safeCut) / safeSr);
   const a = 1 - b;
+  if (HAS_WASM_AUDIO && (s1 - s0) >= 64 && wasmCrossoverSplit(L, R, lowL, lowR, highL, highR, s0, s1, a, b)) {
+    return { lowL, lowR, highL, highR };
+  }
   let s1L = 0, s2L = 0;
   for (let i = s0; i < s1; i++) {
     const xL = L[i];
@@ -349,6 +386,9 @@ export function combStereo(L, R, delayMs, feedback = 0.55, wet = 0.45, sr = SR, 
   const dR = Math.max(4, Math.round(((safeDelay * 1.07) * safeSr) / 1000));
   const dstL = outL || new Float32Array(n);
   const dstR = outR || new Float32Array(n);
+  if (HAS_WASM_AUDIO && n >= 64 && wasmCombStereo(L, R, dstL, dstR, n, dL, dR, fb, wMix)) {
+    return { L: dstL, R: dstR };
+  }
   if (_combBufL.length < dL) _combBufL = new Float32Array(dL);
   if (_combBufR.length < dR) _combBufR = new Float32Array(dR);
   const bufL = _combBufL, bufR = _combBufR;
@@ -389,6 +429,10 @@ export function mixStamp(dstL, dstR, srcL, srcR, offsetSec, gain = 1, pan = 0, p
   const ang = ((p + 1) * Math.PI) * 0.25;
   const gL = gain * Math.cos(ang) * 1.414;
   const gR = gain * Math.sin(ang) * 1.414;
+
+  if (HAS_WASM_AUDIO && (sEnd - sStart) >= 64 && wasmMixStamp(dstL, dstR, srcL, srcR, dstLen, fullSrcLen, start, sStart, sEnd, gL, gR, pitch)) {
+    return;
+  }
 
   let i0 = start < 0 ? -start : 0;
   const maxDst = dstLen - start;
@@ -541,6 +585,7 @@ export function duckRegion(L, R, startSec, endSec, depth = 0.88, sr = SR) {
   const s0 = Math.max(0, Math.floor(startSec * sr));
   const s1 = Math.min(n, Math.floor(endSec * sr));
   if (s0 >= s1) return;
+  if (HAS_WASM_AUDIO && (s1 - s0) >= 64 && wasmDuckRegion(L, R, s0, s1, depth)) return;
   const span = s1 - s0;
   const step = Math.PI / span;
   const cStep = Math.cos(step), sStep = Math.sin(step);
@@ -565,6 +610,7 @@ export function addChestKick(L, R, t0, fStart = 480, fEnd = 46, dur = 0.24, gain
   const i0 = s0 < 0 ? -s0 : 0;
   const i1 = s0 + len > nBuf ? nBuf - s0 : len;
   if (i0 >= i1) return;
+  if (HAS_WASM_AUDIO && (i1 - i0) >= 64 && wasmAddChestKick(L, R, nBuf, s0, len, fStart, fEnd, gain, drive, pan, sr)) return;
   const gL = gain * (1 - Math.max(0, pan) * 0.4);
   const gR = gain * (1 + Math.min(0, pan) * 0.4);
   const fDiff = fStart - fEnd;
@@ -636,6 +682,7 @@ export function addSubCannon(L, R, t0, fStart = 64, fEnd = 28, dur = 0.85, gain 
   const i0 = s0 < 0 ? -s0 : 0;
   const i1 = s0 + len > nBuf ? nBuf - s0 : len;
   if (i0 >= i1) return;
+  if (HAS_WASM_AUDIO && (i1 - i0) >= 64 && wasmAddSubCannon(L, R, nBuf, s0, len, fStart, fEnd, gain, sr)) return;
   const fDiff = fStart - fEnd;
   const twoPiOverSr = TWO_PI / sr;
   const atkLen = sr * 0.004;
@@ -707,6 +754,7 @@ export function addTransientCrack(L, R, t0, dur = 0.032, gain = 0.78, seed = 101
   const i0 = s0 < 0 ? -s0 : 0;
   const i1 = s0 + len > nBuf ? nBuf - s0 : len;
   if (i0 >= i1) return;
+  if (HAS_WASM_AUDIO && (i1 - i0) >= 64 && wasmAddTransientCrack(L, R, nBuf, s0, len, gain, seed, pan, sr)) return;
   const gL = gain * (1 - Math.max(0, pan) * 0.45);
   const gR = gain * (1 + Math.min(0, pan) * 0.45);
   const atkLen = sr * 0.0005;
@@ -765,6 +813,7 @@ export function addSweptWhoosh(L, R, t0, dur, f0, f1, Q = 2.4, gain = 0.55, pan0
   const invLen = 1 / len;
   const safeF0 = Math.max(20, Number.isFinite(f0) ? f0 : 200);
   const safeF1 = Math.max(20, Number.isFinite(f1) ? f1 : 200);
+  if (HAS_WASM_AUDIO && (i1 - i0) >= 64 && wasmAddSweptWhoosh(L, R, nBuf, s0, len, safeF0, safeF1, Q, gain, pan0, pan1, seed, sr)) return;
   const freqMul16 = Math.pow(safeF1 / safeF0, 16 * invLen);
   let freq = safeF0 * Math.pow(safeF1 / safeF0, i0 * invLen);
   const piOverSr = Math.PI / sr;
@@ -958,6 +1007,15 @@ export function masterLimitPass2(L, R, n, peak, ceiling = 0.93, opts = null) {
 
   const act0 = opts && opts.start > 0 ? (opts.start < n ? opts.start : n) : 0;
   const act1 = opts && opts.end >= 0 && opts.end < n ? opts.end : n;
+  if (HAS_WASM_AUDIO && act0 < act1) {
+    const wEnvPeak = wasmMasterLimitPass2(L, R, n, peak, ceil, act0, act1, wantEnv, envHop, envArr, envFrames, wantPeaks, peaksBars, peaks);
+    if (wEnvPeak !== null) {
+      return {
+        env: wantEnv ? finalizeEnvelope(envArr, envFrames, wEnvPeak, envHop, opts.sr || SR) : null,
+        peaks
+      };
+    }
+  }
   let safePeak = peak;
   if (!Number.isFinite(safePeak)) {
     safePeak = 0;
@@ -1202,6 +1260,13 @@ export function masterLimitPass2(L, R, n, peak, ceiling = 0.93, opts = null) {
 export function masterLimit(L, R, ceiling = 0.93) {
   const n = Math.min(L.length, R.length);
   if (n === 0) return;
+  if (HAS_WASM_AUDIO && n >= 64) {
+    const peak = wasmMasterLimitDcScan(L, R, n);
+    if (peak >= 0) {
+      masterLimitPass2(L, R, n, peak, ceiling, null);
+      return;
+    }
+  }
   let xL1 = 0, yL1 = 0, xR1 = 0, yR1 = 0;
   let peak = 0;
   for (let i = 0; i < n; i++) {
@@ -1242,6 +1307,11 @@ export function encodeStereoWavBlob(L, R, sr = SR) {
   dv.setUint16(34, 16, true);
   writeStr(36, "data");
   dv.setUint32(40, dataBytes, true);
+
+  if (IS_LE && HAS_WASM_AUDIO && n >= 64) {
+    encodePcm16Stereo(L, R, new Int16Array(buf, 44, n * 2));
+    return new Blob([buf], { type: "audio/wav" });
+  }
 
   let off = 44;
   for (let i = 0; i < n; i++) {

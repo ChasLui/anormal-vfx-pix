@@ -9,6 +9,7 @@ import { createRegistry } from "../assets/registry.js";
 import { compileVfxFile, validateVfxFile, VFX_FILE_FORMAT } from "../core/vfx-file.js";
 import { renderClip, renderClipFrames } from "../core/pipeline.js";
 import { bakeClipAudio } from "../audio/clip-audio.js";
+import { getWasmNoisePng, ensureWasmCapacity, align16, wasmCrc32Bytes } from "../core/wasm-noise.js";
 
 const IS_LE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 const PNG_SIG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -53,13 +54,100 @@ function getZeroSlice(len) {
   return _zeroBuf.subarray(0, len);
 }
 
-// @section crc32_buf | 计算 PNG 块 CRC32 校验（优先使用原生硬件加速）
+// @section crc32_buf | 计算数据块校验值并优先硬件加速
 function crc32Buf(buf) {
   if (HAS_NATIVE_CRC32) return zlib.crc32(buf) >>> 0;
+  const wCrc = wasmCrc32Bytes(buf);
+  if (wCrc >= 0) return wCrc;
   let c = 0xffffffff;
   const tbl = CRC32_TABLE;
   for (let i = 0; i < buf.length; i++) c = tbl[(c ^ buf[i]) & 255] ^ (c >>> 8);
   return (c ^ 0xffffffff) >>> 0;
+}
+
+// @section encode_sheet_wasm | 融合索引放大与无损压缩编码
+function encodeSheetWasm(frames, W, H, N, scaleK, frameNonZero) {
+  const st = getWasmNoisePng();
+  if (!st || !IS_LE) return null;
+
+  let nzCount = 0;
+  for (let f = 0; f < N; f++) {
+    if (!frameNonZero || frameNonZero[f]) nzCount++;
+  }
+  if (nzCount === 0) return null;
+
+  const frameBytes = W * H * 4;
+  const baseW = W * N;
+  const outW = baseW * scaleK;
+  const outH = H * scaleK;
+
+  // @section wasm_sheet_layout | 计算线性内存布局并按需安全扩容
+  let idatCap;
+  let scratchSize;
+  if (scaleK === 1) {
+    const rawRgbaLen = H * (1 + baseW * 4);
+    const raw8Len = H * (baseW + 1);
+    const raw4Len = H * (((baseW + 1) >> 1) + 1);
+    idatCap = Math.max(4096, Math.ceil(rawRgbaLen * 1.15) + 64);
+    scratchSize = Math.max(rawRgbaLen, align16(H) + align16(raw8Len) + raw4Len) + 256;
+  } else {
+    const strideRgba = 1 + outW * 4;
+    const stride8 = outW + 1;
+    idatCap = Math.max(8192, Math.ceil(outH * stride8 * 1.2) + 64);
+    if (outW * 4 <= 32768) {
+      idatCap = Math.max(idatCap, Math.ceil(H * strideRgba * 1.2) + 64);
+    }
+    scratchSize = Math.max(strideRgba, align16(H) + align16(H * baseW) + stride8) + 256;
+  }
+
+  let off = st.heapBase;
+  const framesOff = off; off = align16(off + nzCount * frameBytes);
+  const slotsOff = off; off = align16(off + nzCount * 4);
+  const plteOff = off; off = align16(off + 768);
+  const trnsOff = off; off = align16(off + 256);
+  const metaOff = off; off = align16(off + 32);
+  const idatOff = off; off = align16(off + idatCap);
+  const scratchOff = off; off = align16(off + scratchSize);
+  if (!ensureWasmCapacity(st, off - st.heapBase)) return null;
+
+  // @section wasm_sheet_copy | 仅复制非空帧像素入共享内存
+  const u8 = st.u8;
+  const u32 = st.u32;
+  const slotsIdx = slotsOff >>> 2;
+  for (let f = 0, fi = 0; f < N; f++) {
+    if (frameNonZero && !frameNonZero[f]) continue;
+    const src = frames[f];
+    const view = src.length === frameBytes ? src : src.subarray(0, frameBytes);
+    u8.set(view, framesOff + fi * frameBytes);
+    u32[slotsIdx + fi] = f;
+    fi++;
+  }
+
+  // @section wasm_sheet_invoke | 执行加速内核并组装无损图像
+  if (scaleK === 1) {
+    st.exports.wasm_encode_sheet_1x(framesOff, slotsOff, nzCount, W, H, N, plteOff, trnsOff, idatOff, idatCap, scratchOff, metaOff);
+  } else {
+    st.exports.wasm_encode_sheet_scaled(framesOff, slotsOff, nzCount, W, H, N, scaleK, plteOff, trnsOff, idatOff, idatCap, scratchOff, metaOff);
+  }
+
+  const m = metaOff >>> 2;
+  const mode = u32[m];
+  const palCount = u32[m + 1];
+  const trnsLen = u32[m + 2];
+  const idatLen = u32[m + 3];
+  if (mode === 0 || idatLen === 0) return null;
+
+  const idatView = Buffer.from(st.buf, idatOff, idatLen);
+  if (mode === 4 || mode === 8) {
+    const plteLen = palCount * 3;
+    _plteScratch.set(u8.subarray(plteOff, plteOff + plteLen), 0);
+    if (trnsLen > 0) _trnsScratch.set(u8.subarray(trnsOff, trnsOff + trnsLen), 0);
+    return assembleIndexedPng(outW, outH, mode, plteLen, trnsLen, idatView);
+  }
+  if (mode === 32) {
+    return assembleRgbaPng(outW, outH, idatView);
+  }
+  return null;
 }
 
 // @section write_chunk_inplace | 在单块输出缓冲指定偏移原地写入 PNG 数据块与 CRC
@@ -188,6 +276,10 @@ export function encodePng(w, h, rgba) {
   const srcBuf = Buffer.from(rgba.buffer, rgba.byteOffset, byteLen);
   if (srcBuf.equals(getZeroSlice(byteLen))) return getEmptyPng(w, h);
 
+  // @section encode_png_wasm | 优先使用加速内核编码单帧图像
+  const wasmPng = encodeSheetWasm([rgba], w, h, 1, 1, null);
+  if (wasmPng) return wasmPng;
+
   if (IS_LE && (rgba.byteOffset & 3) === 0) {
     const u32 = new Uint32Array(rgba.buffer, rgba.byteOffset, n);
     const htKeys = _htKeys, htVals = _htVals, pal = _pal;
@@ -297,7 +389,7 @@ export function encodePng(w, h, rgba) {
           }
           if (hasOdd) raw4[pOff + pairs] = raw[sOff + w - 1] << 4;
         }
-        idat = zlib.deflateSync(raw4, { level: 1 });
+        idat = zlib.deflateSync(raw4, { level: 1, strategy: zlib.constants.Z_RLE });
       } else {
         idat = zlib.deflateSync(raw, { level: 1 });
       }
@@ -318,19 +410,37 @@ export function encodePng(w, h, rgba) {
   return assembleRgbaPng(w, h, zlib.deflateSync(raw, { level: 1 }));
 }
 
-// @section encode_wav | 编码双声道 16 位 WAV 音频
+// @section encode_wav | 编码双声道十六位无损波形音频
 export function encodeWav(L, R, sr = 44100) {
   const n = Math.min(L?.length || 0, R?.length || 0);
   const safeSr = Number.isFinite(sr) && sr > 0 ? Math.round(sr) : 44100;
   const bytes = n * 4;
-  const ab = new ArrayBuffer(44 + bytes);
-  const buf = Buffer.from(ab);
+  const buf = Buffer.allocUnsafeSlow(44 + bytes);
   buf.write("RIFF", 0); buf.writeUInt32LE(36 + bytes, 4); buf.write("WAVE", 8); buf.write("fmt ", 12);
   buf.writeUInt32LE(16, 16); buf.writeUInt16LE(1, 20); buf.writeUInt16LE(2, 22);
   buf.writeUInt32LE(safeSr, 24); buf.writeUInt32LE(safeSr * 4, 28); buf.writeUInt16LE(4, 32); buf.writeUInt16LE(16, 34);
   buf.write("data", 36); buf.writeUInt32LE(bytes, 40);
+
+  // @section encode_wav_wasm | 立体声浮点数组走加速量化交错
+  if (IS_LE && n >= 256 && L instanceof Float32Array && R instanceof Float32Array) {
+    const st = getWasmNoisePng();
+    if (st) {
+      let off = st.heapBase;
+      const lOff = off; off = align16(off + bytes);
+      const rOff = off; off = align16(off + bytes);
+      const oOff = off; off = align16(off + bytes);
+      if (ensureWasmCapacity(st, off - st.heapBase)) {
+        st.f32.set(L.length === n ? L : L.subarray(0, n), lOff >>> 2);
+        st.f32.set(R.length === n ? R : R.subarray(0, n), rOff >>> 2);
+        st.exports.wasm_encode_wav_pcm16(lOff, rOff, n, oOff, 0);
+        buf.set(st.u8.subarray(oOff, oOff + bytes), 44);
+        return buf;
+      }
+    }
+  }
+
   if (IS_LE) {
-    const pcm = new Int16Array(ab, 44, n * 2);
+    const pcm = new Int16Array(buf.buffer, buf.byteOffset + 44, n * 2);
     for (let i = 0, o = 0; i < n; i++, o += 2) {
       let sl = L[i];
       if (!(sl >= -1 && sl <= 1)) sl = sl < -1 ? -1 : sl > 1 ? 1 : 0;
@@ -477,6 +587,11 @@ function encodePngSheet1x(frames, W, H, N) {
     if (nz) anyNonZero = true;
   }
   if (!anyNonZero) return getEmptyPng(w, H);
+
+  // @section encode_sheet_1x_wasm | 优先使用加速内核编码单倍序列图
+  const wasmPng = encodeSheetWasm(frames, W, H, N, 1, frameNonZero);
+  if (wasmPng) return wasmPng;
+
   if (!aligned) return encodeRgbaSheetDirect(frames, W, H, N, frameNonZero);
 
   const htKeys = _htKeys, htVals = _htVals, pal = _pal;
@@ -589,7 +704,7 @@ function encodePngSheet1x(frames, W, H, N) {
         }
         if (hasOdd) raw4[pOff + pairs] = raw[sOff + w - 1] << 4;
       }
-      idat = zlib.deflateSync(raw4, { level: 1 });
+      idat = zlib.deflateSync(raw4, { level: 1, strategy: zlib.constants.Z_RLE });
     } else {
       idat = zlib.deflateSync(raw, { level: 1 });
     }
@@ -622,6 +737,11 @@ function encodePngSheetScaled(frames, W, H, N, scaleK) {
     if (nz) anyNonZero = true;
   }
   if (!anyNonZero) return getEmptyPng(outW, outH);
+
+  // @section encode_sheet_scaled_wasm | 优先使用加速内核放大编码预览图
+  const wasmPng = encodeSheetWasm(frames, W, H, N, scaleK, frameNonZero);
+  if (wasmPng) return wasmPng;
+
   if (!aligned) {
     const up = upscaleNearest(stitchSheet(frames, W, H, N), baseW, H, scaleK);
     return encodePng(up.width, up.height, up.rgba);
@@ -770,7 +890,7 @@ function encodePngSheetScaled(frames, W, H, N, scaleK) {
           raw4.copy(raw4, baseOut + ky * stride4, baseOut, rowEnd);
         }
       }
-      idat = zlib.deflateSync(raw4, { level: 1 });
+      idat = zlib.deflateSync(raw4, { level: 1, strategy: zlib.constants.Z_RLE });
     } else {
       const stride8 = outW + 1;
       const len8 = outH * stride8;
@@ -803,7 +923,7 @@ function encodePngSheetScaled(frames, W, H, N, scaleK) {
           raw8.copy(raw8, baseOut + ky * stride8, baseOut, rowEnd);
         }
       }
-      idat = zlib.deflateSync(raw8, { level: 1 });
+      idat = zlib.deflateSync(raw8, { level: 1, strategy: zlib.constants.Z_RLE });
     }
     return assembleIndexedPng(outW, outH, use4Bit ? 4 : 8, palCount * 3, trnsLen, idat);
   }

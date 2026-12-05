@@ -17,6 +17,19 @@ import {
 import { addElementImpactHits, addEnvelopeFollowedBed, envelopeActiveRange, getElementKit } from "./element_kits.js";
 import { TRAIT_AUDIO_FX } from "./trait_fx.js";
 import { traitParams } from "../core/pipeline.js";
+import {
+  HAS_WASM_AUDIO,
+  pinWasmArena,
+  unpinWasmArena,
+  wasmAddModalRing,
+  wasmEarlySpaceAndDcBlock,
+  wasmEarlySpaceAndMasterLimit,
+  wasmMixDrySubBoostAndLimit,
+  wasmMixSubCoreBusAndLimit,
+  wasmSynthLayerDry,
+  wasmVecAddScaledStereo,
+  wasmVecMix2Stereo
+} from "./wasm-audio.js";
 
 const TWO_PI = Math.PI * 2;
 const INV_2_32 = 1 / 4294967296;
@@ -95,6 +108,7 @@ function addModalRing(L, R, t0, hz, ratios, dur, gain, pan, decayBase = 7.5) {
   const i0 = s0 < 0 ? -s0 : 0;
   const i1 = s0 + len > L.length ? L.length - s0 : len;
   if (i0 >= i1) return;
+  if (HAS_WASM_AUDIO && (i1 - i0) >= 64 && wasmAddModalRing(L, R, L.length, s0, len, hz, ratios, gain, pan, decayBase, SR)) return;
   const panAng = ((pan + 1) * Math.PI) * 0.25;
   const gL = gain * Math.cos(panAng) * 1.41;
   const gR = gain * Math.sin(panAng) * 1.41;
@@ -309,6 +323,15 @@ function earlySpaceAndDcBlock(srcL, srcR, dstL, dstR, wetGain = 0.11, start = 0,
   const s0 = start > 0 ? (start < n ? start : n) : 0;
   const s1 = end >= 0 && end < n ? end : n;
   if (s0 >= s1) return 0;
+
+  if (HAS_WASM_AUDIO && (s1 - s0) >= 64) {
+    const wp = wasmEarlySpaceAndDcBlock(
+      srcL, srcR, dstL, dstR, s0, s1, wetGain,
+      _esTL0, _esTL1, _esTL2, _esTR0, _esTR1, _esTR2,
+      _esB0, _esB1, _esB2, _esA1, _esA2
+    );
+    if (wp >= 0) return wp;
+  }
 
   const tL0 = _esTL0, tL1 = _esTL1, tL2 = _esTL2;
   const tR0 = _esTR0, tR1 = _esTR1, tR2 = _esTR2;
@@ -665,6 +688,9 @@ export function buildDryStem(render, project, registry) {
   const outL = b.L, outR = b.R;
   const dryReentrant = _dryInUse;
   if (!dryReentrant) _dryInUse = true;
+  let pinned = false;
+  try {
+  pinned = !dryReentrant && pinWasmArena(b.len);
   const bL = dryReentrant ? new Float32Array(b.len) : getScratchF32(20, b.len, true);
   const bR = dryReentrant ? new Float32Array(b.len) : getScratchF32(21, b.len, true);
   const impacts = [];
@@ -680,7 +706,6 @@ export function buildDryStem(render, project, registry) {
   const invSr = 1 / SR;
   const twoPiOverSr = TWO_PI / SR;
   let dry0 = b.len, dry1 = 0;
-  try {
 
   for (const [layerId, list] of byLayer) {
     const layer = project.layers.find(l => l.id === layerId);
@@ -741,6 +766,21 @@ export function buildDryStem(render, project, registry) {
       const hasEmbers = Boolean(mat.embers);
       const hasTicks = Boolean(mat.ticks);
       const hasExtra = hasRoar || hasSubPulse || hasBuzz || hasEmbers || hasTicks;
+      const matFlags = (hasRoar ? 1 : 0) | (hasSubPulse ? 2 : 0) | (hasBuzz ? 4 : 0) | (hasEmbers ? 8 : 0) | (hasTicks ? 16 : 0);
+      const wRange = HAS_WASM_AUDIO && (s1 - s0) >= 64
+        ? wasmSynthLayerDry(
+            bL, bR, s0, s1,
+            ptsT, ptsAdv, ptsPan, ptsErode, nPts,
+            fps, invMaxAdv, t0Pts, rngA,
+            fLo, fSpan, f2Lo, f2Span, invQ1, invQ2, matGain141, mixType, matFlags
+          )
+        : null;
+      if (wRange) {
+        if (wRange[0] < wRange[1]) {
+          if (wRange[0] < dry0) dry0 = wRange[0];
+          if (wRange[1] > dry1) dry1 = wRange[1];
+        }
+      } else {
       const rngPerSample = (hasEmbers || hasTicks || hasBuzz) ? 2 : 1;
       const lastIdx = nPts - 1;
       const fc1Lo = clamp(2 * fastSinSmall(PI_OVER_SR * fLo), 0.008, 1.15);
@@ -816,6 +856,7 @@ export function buildDryStem(render, project, registry) {
         }
         i = blkEnd;
       }
+      }
     }
 
     // Fire ALL distinct impact peaks (debounced 110ms) with material-authentic synthesis!
@@ -848,6 +889,20 @@ export function buildDryStem(render, project, registry) {
   }
 
   const dryEnd = Math.min(b.len, dry1 + 3000);
+  if (HAS_WASM_AUDIO && (dryEnd - dry0) >= 64) {
+    const envFrames = Math.max(1, Math.ceil(b.len / 441));
+    const fused = wasmEarlySpaceAndMasterLimit(
+      bL, bR, outL, outR, b.len, dry0, dryEnd, 0.11,
+      _esTL0, _esTL1, _esTL2, _esTR0, _esTR1, _esTR2,
+      _esB0, _esB1, _esB2, _esA1, _esA2,
+      0.92, 441, envFrames, 160
+    );
+    if (fused) {
+      if (fused.peaks) _peaksCache.set(outL, fused.peaks);
+      _activeRangeCache.set(outL, [dry0, dryEnd]);
+      return { ...b, impacts, peakSec, env: finalizeEnvelope(fused.envArr, envFrames, fused.envPeak, 441, SR) };
+    }
+  }
   const peak = earlySpaceAndDcBlock(bL, bR, outL, outR, 0.11, dry0, dryEnd);
   const stats = masterLimitPass2(outL, outR, b.len, peak, 0.92, {
     start: dry0, end: dryEnd, wantEnv: true, envHop: 441, sr: SR, peaksBars: 160
@@ -856,6 +911,7 @@ export function buildDryStem(render, project, registry) {
   _activeRangeCache.set(outL, [dry0, dryEnd]);
   return { ...b, impacts, peakSec, env: stats.env };
   } finally {
+    if (pinned) unpinWasmArena();
     if (!dryReentrant) _dryInUse = false;
   }
 }
@@ -973,8 +1029,10 @@ export function composeAudio(dry, wired, elementIds) {
 
   const reentrant = _composeInUse;
   if (!reentrant) _composeInUse = true;
+  let pinned = false;
   const alloc = (slot, zero = false) => (reentrant ? new Float32Array(n) : getScratchF32(slot, n, zero));
   try {
+    pinned = !reentrant && pinWasmArena(n);
     let hasInsert = false, needsMid = elementIds.length > 0;
     for (let i = 0; i < wired.length; i++) {
       const tid = wired[i].traitId;
@@ -1035,11 +1093,15 @@ export function composeAudio(dry, wired, elementIds) {
           if (!kit) continue;
           const c = kit.colorAudio(midL, midR, 0.82, cTmpL, cTmpR, 0, n);
           const cL = c.L, cR = c.R;
-          for (let i = 0; i < n; i++) { tL[i] += cL[i] * w; tR[i] += cR[i] * w; }
+          if (!(HAS_WASM_AUDIO && n >= 256 && wasmVecAddScaledStereo(tL, tR, cL, cR, 0, n, w))) {
+            for (let i = 0; i < n; i++) { tL[i] += cL[i] * w; tR[i] += cR[i] * w; }
+          }
         }
-        for (let i = 0; i < n; i++) {
-          coreL[i] = midL[i] * oneMinusBlend + tL[i] * blend;
-          coreR[i] = midR[i] * oneMinusBlend + tR[i] * blend;
+        if (!(HAS_WASM_AUDIO && n >= 256 && wasmVecMix2Stereo(coreL, coreR, midL, midR, tL, tR, 0, n, oneMinusBlend, blend))) {
+          for (let i = 0; i < n; i++) {
+            coreL[i] = midL[i] * oneMinusBlend + tL[i] * blend;
+            coreR[i] = midR[i] * oneMinusBlend + tR[i] * blend;
+          }
         }
         core0 = 0; core1 = n;
       }
@@ -1123,7 +1185,9 @@ export function composeAudio(dry, wired, elementIds) {
         if (!busL) { busL = alloc(8, true); busR = alloc(9, true); }
         if (o0 < bus0) bus0 = o0;
         if (o1 > bus1) bus1 = o1;
-        for (let i = o0; i < o1; i++) { busL[i] += oL[i] * g; busR[i] += oR[i] * g; }
+        if (!(HAS_WASM_AUDIO && (o1 - o0) >= 256 && wasmVecAddScaledStereo(busL, busR, oL, oR, o0, o1, g))) {
+          for (let i = o0; i < o1; i++) { busL[i] += oL[i] * g; busR[i] += oR[i] * g; }
+        }
       }
     }
 
@@ -1181,6 +1245,13 @@ export function composeAudio(dry, wired, elementIds) {
     const hasBus = busL !== null && bus0 < bus1;
     let peak;
     if (skipCrossover) {
+      if (HAS_WASM_AUDIO && (wet1 - wet0) >= 64) {
+        const wPeaks = wasmMixDrySubBoostAndLimit(dry.L, dry.R, busL, busR, L, R, n, wet0, wet1, comp, hasBus, _LP180_A, _LP180_B, 0.92, 160);
+        if (wPeaks) {
+          _peaksCache.set(L, wPeaks);
+          return { L, R };
+        }
+      }
       const pL = mixDrySubBoostDcCh(dry.L, busL, L, wet0, wet1, comp, hasBus);
       const pR = mixDrySubBoostDcCh(dry.R, busR, R, wet0, wet1, comp, hasBus);
       peak = pR > pL ? pR : pL;
@@ -1194,6 +1265,13 @@ export function composeAudio(dry, wired, elementIds) {
         if (sub0 > wet0) { midL.fill(0, wet0, Math.min(sub0, wet1)); midR.fill(0, wet0, Math.min(sub0, wet1)); }
         if (sub1 < wet1) { midL.fill(0, Math.max(sub1, wet0), wet1); midR.fill(0, Math.max(sub1, wet0), wet1); }
       }
+      if (HAS_WASM_AUDIO && (wet1 - wet0) >= 64) {
+        const wPeaks = wasmMixSubCoreBusAndLimit(subL, subR, coreL, coreR, busL, busR, L, R, n, wet0, wet1, comp, hasBus, 0.92, 160);
+        if (wPeaks) {
+          _peaksCache.set(L, wPeaks);
+          return { L, R };
+        }
+      }
       const pL = mixSubCoreBusDcCh(subL, coreL, busL, L, wet0, wet1, comp, hasBus);
       const pR = mixSubCoreBusDcCh(subR, coreR, busR, R, wet0, wet1, comp, hasBus);
       peak = pR > pL ? pR : pL;
@@ -1203,6 +1281,7 @@ export function composeAudio(dry, wired, elementIds) {
     if (stats.peaks) _peaksCache.set(L, stats.peaks);
     return { L, R };
   } finally {
+    if (pinned) unpinWasmArena();
     if (!reentrant) _composeInUse = false;
   }
 }

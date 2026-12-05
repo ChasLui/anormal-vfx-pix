@@ -7,6 +7,20 @@
  */
 import { ArcCurve } from "./bezier.js";
 import { clamp, fbm2, lerp } from "./math.js";
+import { wasmRasterizeRibbon } from "./wasm-pixel.js";
+import crescentBladeTex from "../assets/textures/crescent_blade.js";
+import flameRibbonTex from "../assets/textures/flame_ribbon.js";
+import inkBrushTex from "../assets/textures/ink_brush.js";
+import arcLightningTex from "../assets/textures/arc_lightning.js";
+import shardEdgeTex from "../assets/textures/shard_edge.js";
+
+const BUILTIN_TEX_ID = new Map([
+  [crescentBladeTex.sample, 1],
+  [flameRibbonTex.sample, 2],
+  [inkBrushTex.sample, 3],
+  [arcLightningTex.sample, 4],
+  [shardEdgeTex.sample, 5]
+]);
 
 // @section envelope | 计算刀光沿弧长宽度包络曲线
 export function envelope(s, w) {
@@ -93,66 +107,76 @@ export function rasterizeRibbon(surf, rb, texture, tl, opts = {}) {
   const edge = { ox: 0, oy: 0, ix: 0, iy: 0, tx: 0, ty: 0, cx: 0, cy: 0 };
   let maxCross = 0;
 
-  const { w, h, level, tint, zone: zoneArr, flowX, flowY, ucoord, activeTint } = surf;
-  const wm1 = w - 1, hm1 = h - 1;
-  let fMinY = h, fMaxY = -1;
-  let uMinY = h, uMaxY = -1;
+  // @section rasterize_ribbon:wasm_fused | 内置纹理融合光栅化快路径与回退
+  const builtinTexId = texture && typeof texture.sample === "function" ? (BUILTIN_TEX_ID.get(texture.sample) || 0) : 0;
+  const wasmMaxCross = builtinTexId > 0
+    ? wasmRasterizeRibbon(surf, rb, builtinTexId, tl, seed, zEnabled, zBackFirst, zAt)
+    : null;
 
-  for (let s = tail; s <= headEnd; s += ds) {
-    const rel = clamp((s - tail) / span);
-    // Razor-sharp dynamic whip taper at live tail (rel -> 0) and leading tip (rel -> 1)
-    const tipTaper = Math.pow(Math.sin(Math.min(1, rel * 1.02) * Math.PI), 0.42);
-    const tailPinch = rel < 0.22 ? lerp(0.15, 1.0, rel / 0.22) : 1.0;
-    const headSharp = rel > 0.88 ? lerp(1.0, 0.22, (rel - 0.88) / 0.12) : 1.0;
-    const wob = 0.86 + 0.28 * fbm2(s * 12, life25, seed5);
-    const localThin = thin * clamp(tipTaper * 0.45 + tailPinch * headSharp * 0.65, 0.08, 1.15) * wob;
+  if (wasmMaxCross !== null) {
+    maxCross = wasmMaxCross;
+  } else {
+    const { w, h, level, tint, zone: zoneArr, flowX, flowY, ucoord, activeTint } = surf;
+    const wm1 = w - 1, hm1 = h - 1;
+    let fMinY = h, fMaxY = -1;
+    let uMinY = h, uMaxY = -1;
 
-    const e = edgesAtInto(rb, s, localThin, edge, tmpOuter, tmpInner);
-    const ix0 = e.ix, iy0 = e.iy;
-    const dx = e.ox - ix0, dy = e.oy - iy0;
-    const cross = Math.sqrt(dx * dx + dy * dy);
-    if (cross < 0.4) continue;
-    if (cross > maxCross) maxCross = cross;
-    const vs = Math.max(3, Math.ceil(cross * 2.4));
-    const back = zEnabled && (zBackFirst ? s < zAt : s > zAt);
-    const zone = back ? 1 : 0;
-    const etx = e.tx, ety = e.ty;
-    const hasFlow = Boolean(etx || ety);
-    const hasU = s >= 0;
+    for (let s = tail; s <= headEnd; s += ds) {
+      const rel = clamp((s - tail) / span);
+      // Razor-sharp dynamic whip taper at live tail (rel -> 0) and leading tip (rel -> 1)
+      const tipTaper = Math.pow(Math.sin(Math.min(1, rel * 1.02) * Math.PI), 0.42);
+      const tailPinch = rel < 0.22 ? lerp(0.15, 1.0, rel / 0.22) : 1.0;
+      const headSharp = rel > 0.88 ? lerp(1.0, 0.22, (rel - 0.88) / 0.12) : 1.0;
+      const wob = 0.86 + 0.28 * fbm2(s * 12, life25, seed5);
+      const localThin = thin * clamp(tipTaper * 0.45 + tailPinch * headSharp * 0.65, 0.08, 1.15) * wob;
 
-    for (let k = 0; k <= vs; k++) {
-      const v = k / vs;
-      let lv = texture.sample({ s, v, rel, cross, life, erode, reveal, seed });
-      if (!(lv > 0)) continue;
-      if (back) lv = lv > 1 ? lv - 1 : 1;
-      const xi = Math.round(ix0 + dx * v);
-      const yi = Math.round(iy0 + dy * v);
-      if (xi < 1 || yi < 1 || xi >= wm1 || yi >= hm1) continue;
-      const idx = yi * w + xi;
-      let ilv = lv | 0;
-      if (ilv > 6) ilv = 6;
-      if (ilv > level[idx]) {
-        level[idx] = ilv;
-        tint[idx] = activeTint;
-        zoneArr[idx] = zone;
-        if (hasFlow) {
-          flowX[idx] = etx;
-          flowY[idx] = ety;
-          if (yi < fMinY) fMinY = yi;
-          if (yi > fMaxY) fMaxY = yi;
-        }
-        if (hasU) {
-          ucoord[idx] = s;
-          if (yi < uMinY) uMinY = yi;
-          if (yi > uMaxY) uMaxY = yi;
+      const e = edgesAtInto(rb, s, localThin, edge, tmpOuter, tmpInner);
+      const ix0 = e.ix, iy0 = e.iy;
+      const dx = e.ox - ix0, dy = e.oy - iy0;
+      const cross = Math.sqrt(dx * dx + dy * dy);
+      if (cross < 0.4) continue;
+      if (cross > maxCross) maxCross = cross;
+      const vs = Math.max(3, Math.ceil(cross * 2.4));
+      const back = zEnabled && (zBackFirst ? s < zAt : s > zAt);
+      const zone = back ? 1 : 0;
+      const etx = e.tx, ety = e.ty;
+      const hasFlow = Boolean(etx || ety);
+      const hasU = s >= 0;
+
+      for (let k = 0; k <= vs; k++) {
+        const v = k / vs;
+        let lv = texture.sample({ s, v, rel, cross, life, erode, reveal, seed });
+        if (!(lv > 0)) continue;
+        if (back) lv = lv > 1 ? lv - 1 : 1;
+        const xi = Math.round(ix0 + dx * v);
+        const yi = Math.round(iy0 + dy * v);
+        if (xi < 1 || yi < 1 || xi >= wm1 || yi >= hm1) continue;
+        const idx = yi * w + xi;
+        let ilv = lv | 0;
+        if (ilv > 6) ilv = 6;
+        if (ilv > level[idx]) {
+          level[idx] = ilv;
+          tint[idx] = activeTint;
+          zoneArr[idx] = zone;
+          if (hasFlow) {
+            flowX[idx] = etx;
+            flowY[idx] = ety;
+            if (yi < fMinY) fMinY = yi;
+            if (yi > fMaxY) fMaxY = yi;
+          }
+          if (hasU) {
+            ucoord[idx] = s;
+            if (yi < uMinY) uMinY = yi;
+            if (yi > uMaxY) uMaxY = yi;
+          }
         }
       }
     }
+    if (fMinY < surf._fMinY) surf._fMinY = fMinY;
+    if (fMaxY > surf._fMaxY) surf._fMaxY = fMaxY;
+    if (uMinY < surf._uMinY) surf._uMinY = uMinY;
+    if (uMaxY > surf._uMaxY) surf._uMaxY = uMaxY;
   }
-  if (fMinY < surf._fMinY) surf._fMinY = fMinY;
-  if (fMaxY > surf._fMaxY) surf._fMaxY = fMaxY;
-  if (uMinY < surf._uMinY) surf._uMinY = uMinY;
-  if (uMaxY > surf._uMaxY) surf._uMaxY = uMaxY;
 
   // Crisp dark silhouette anchor framing the slash against any game background
   if (texture.darkRim !== false) surf.addDarkRim(3);

@@ -7,6 +7,7 @@
  *   A = Constant 255 (strictly opaque per NetEase K-114 rule)
  */
 import { clamp } from "./math.js";
+import { wasmBakeSeamlessNoiseRgba, wasmBakeSeamlessCurlFlowmapRgba } from "./wasm-noise.js";
 
 const CACHE_LIMIT = 16;
 const _noiseCache = new Map();
@@ -314,6 +315,13 @@ export function bakeSeamlessNoiseRgba(size = 256, seed = 1337) {
   const cached = lruGet(_noiseCache, cacheKey);
   if (cached) return cached.slice();
 
+  // @section wasm_noise_fastpath | 优先调用加速内核烘焙无缝噪声
+  const wasmRgba = wasmBakeSeamlessNoiseRgba(size, safeSeed);
+  if (wasmRgba) {
+    lruSet(_noiseCache, cacheKey, wasmRgba);
+    return wasmRgba.slice();
+  }
+
   const xLut4 = getAxisLut(size, 4, 1);
   const xLut6 = getAxisLut(size, 6, 1);
   const xLut8 = getAxisLut(size, 8, 1);
@@ -429,6 +437,15 @@ export function bakeSeamlessCurlFlowmapRgba(size = 256, seed = 2048) {
   const cacheKey = `${size}:${safeSeed}`;
   const cached = lruGet(_curlCache, cacheKey);
   if (cached) return cached.slice();
+
+  // @section wasm_curl_fastpath | 二的幂尺寸优先调用加速内核
+  if ((size & (size - 1)) === 0) {
+    const wasmRgba = wasmBakeSeamlessCurlFlowmapRgba(size, safeSeed);
+    if (wasmRgba) {
+      lruSet(_curlCache, cacheKey, wasmRgba);
+      return wasmRgba.slice();
+    }
+  }
 
   const rgba = new Uint8Array(size * size * 4);
   const eps = 1 / size;

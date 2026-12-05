@@ -32,6 +32,16 @@ import {
   sampleEnvelope
 } from "./dsp_core.js";
 import { addElementImpactHits, addEnvelopeFollowedBed, envelopeActiveRange } from "./element_kits.js";
+import {
+  HAS_WASM_AUDIO,
+  wasmTraitChromaticSplit,
+  wasmTraitCrossFlare,
+  wasmTraitEdgeCrackle,
+  wasmTraitFbmErosion,
+  wasmTraitLightBend,
+  wasmTraitPowerOutline,
+  wasmVecMix2Stereo
+} from "./wasm-audio.js";
 
 const TWO_PI = Math.PI * 2;
 const INV_2_32 = 1 / 4294967296;
@@ -146,23 +156,25 @@ export const TRAIT_AUDIO_FX = {
       if (src0 > 0) { midL.fill(0, Math.max(0, src0 - maxDelay - 4), src0); midR.fill(0, Math.max(0, src0 - maxDelay - 4), src0); }
       if (a1 > src1) { midL.fill(0, src1, a1); midR.fill(0, src1, a1); }
       const wStep = (TWO_PI * rateHz) / SR;
-      const cD = Math.cos(wStep), sD = Math.sin(wStep);
-      let c = Math.cos(wStep * a0), s = Math.sin(wStep * a0);
+      if (!(HAS_WASM_AUDIO && (a1 - a0) >= 64 && wasmTraitLightBend(midL, midR, outL, outR, a0, a1, midDelay, halfSpan, wStep))) {
+        const cD = Math.cos(wStep), sD = Math.sin(wStep);
+        let c = Math.cos(wStep * a0), s = Math.sin(wStep * a0);
 
-      for (let i = a0; i < a1; i++) {
-        const iL = i - (midDelay + halfSpan * s);
-        const iR = i - (midDelay + halfSpan * c);
-        if (iL >= 1) {
-          const k = iL | 0, f = iL - k;
-          outL[i] = (midL[k] + (midL[k + 1] - midL[k]) * f) * 0.65 - midL[i] * 0.35;
+        for (let i = a0; i < a1; i++) {
+          const iL = i - (midDelay + halfSpan * s);
+          const iR = i - (midDelay + halfSpan * c);
+          if (iL >= 1) {
+            const k = iL | 0, f = iL - k;
+            outL[i] = (midL[k] + (midL[k + 1] - midL[k]) * f) * 0.65 - midL[i] * 0.35;
+          }
+          if (iR >= 1) {
+            const k = iR | 0, f = iR - k;
+            outR[i] = (midR[k] + (midR[k + 1] - midR[k]) * f) * 0.65 - midR[i] * 0.35;
+          }
+          const nc = c * cD - s * sD;
+          s = s * cD + c * sD;
+          c = nc;
         }
-        if (iR >= 1) {
-          const k = iR | 0, f = iR - k;
-          outR[i] = (midR[k] + (midR[k + 1] - midR[k]) * f) * 0.65 - midR[i] * 0.35;
-        }
-        const nc = c * cD - s * sD;
-        s = s * cD + c * sD;
-        c = nc;
       }
       let res = { L: outL, R: outR, a0, a1 };
       if (elemKit) {
@@ -202,7 +214,13 @@ export const TRAIT_AUDIO_FX = {
       const sparkLen = Math.round(lerp(0.012, 0.042, (reach - 6) / 16) * SR);
       const maxPos = n - sparkLen - 10;
       let a0 = n, a1 = 0;
-      if (maxPos > 0) {
+      const wSpan = HAS_WASM_AUDIO && maxPos > 0 && sparkLen > 0 && meta.env?.data?.length
+        ? wasmTraitEdgeCrackle(outL, outR, n, meta.env.data, meta.env.data.length, meta.env.hop || 441, sparkCount, sparkLen, rngA, SR)
+        : null;
+      if (wSpan) {
+        a0 = wSpan[0];
+        a1 = wSpan[1];
+      } else if (maxPos > 0) {
         const dStep = Math.exp(-6.5 / sparkLen);
         for (let s = 0; s < sparkCount; s++) {
           const pos = Math.floor(nextRng() * maxPos);
@@ -296,9 +314,11 @@ export const TRAIT_AUDIO_FX = {
           const colR = allocTraitBuf(ctx, 19, n, false);
           const cr = colorInRange(elemKit, hiL, hiR, 0.9, colL, colR, a0, hiEnd, n);
           const mix0 = cr.a0, mix1 = cr.a1;
-          for (let i = mix0; i < mix1; i++) {
-            outL[i] = outL[i] * 0.65 + cr.L[i] * 0.65;
-            outR[i] = outR[i] * 0.65 + cr.R[i] * 0.65;
+          if (!(HAS_WASM_AUDIO && (mix1 - mix0) >= 256 && wasmVecMix2Stereo(outL, outR, outL, outR, cr.L, cr.R, mix0, mix1, 0.65, 0.65))) {
+            for (let i = mix0; i < mix1; i++) {
+              outL[i] = outL[i] * 0.65 + cr.L[i] * 0.65;
+              outR[i] = outR[i] * 0.65 + cr.R[i] * 0.65;
+            }
           }
           a0 = mix0; a1 = mix1;
         }
@@ -336,7 +356,9 @@ export const TRAIT_AUDIO_FX = {
       const envLen = envData ? envData.length : 0;
 
       let i = 0;
-      if (envLen > 0) {
+      if (HAS_WASM_AUDIO && n >= 64 && wasmTraitPowerOutline(midL, midR, outL, outR, n, envData || new Float32Array(0), envLen, hop, drive, subGain, pulse35)) {
+        i = n;
+      } else if (envLen > 0) {
         const invHop = 1 / hop;
         for (let f = 0; i < n; f++) {
           const s1 = (f + 1) * hop < n ? (f + 1) * hop : n;
@@ -399,21 +421,23 @@ export const TRAIT_AUDIO_FX = {
       const upRate = 1 + detune;
       const dnRate = 1 - detune;
 
-      for (let i = 0; i < n; i++) {
-        let pL = i * upRate;
-        if (pL > maxPos) pL = maxPos;
-        const kL = pL | 0, fL = pL - kL;
-        const sL = coreL[kL] + (coreL[kL + 1] - coreL[kL]) * fL;
-        outL[i] = coreL[i] * oneMinusMix + sL * mix;
+      if (!(HAS_WASM_AUDIO && n >= 64 && wasmTraitChromaticSplit(coreL, coreR, outL, outR, n, delaySamps, upRate, dnRate, mix))) {
+        for (let i = 0; i < n; i++) {
+          let pL = i * upRate;
+          if (pL > maxPos) pL = maxPos;
+          const kL = pL | 0, fL = pL - kL;
+          const sL = coreL[kL] + (coreL[kL + 1] - coreL[kL]) * fL;
+          outL[i] = coreL[i] * oneMinusMix + sL * mix;
 
-        if (i >= delaySamps) {
-          let pR = (i - delaySamps) * dnRate;
-          if (pR > maxPos) pR = maxPos;
-          const kR = pR | 0, fR = pR - kR;
-          const sR = coreR[kR] + (coreR[kR + 1] - coreR[kR]) * fR;
-          outR[i] = coreR[i] * oneMinusMix + sR * mix;
-        } else {
-          outR[i] = coreR[i] * oneMinusMix;
+          if (i >= delaySamps) {
+            let pR = (i - delaySamps) * dnRate;
+            if (pR > maxPos) pR = maxPos;
+            const kR = pR | 0, fR = pR - kR;
+            const sR = coreR[kR] + (coreR[kR + 1] - coreR[kR]) * fR;
+            outR[i] = coreR[i] * oneMinusMix + sR * mix;
+          } else {
+            outR[i] = coreR[i] * oneMinusMix;
+          }
         }
       }
       if (elemKit) {
@@ -556,29 +580,31 @@ export const TRAIT_AUDIO_FX = {
       const seedOff = meta.seed * 0.01;
 
       // Start at 16-aligned block boundary <= a0 so gate values match full pass exactly
-      const bStart = a0 & ~15;
-      let g0 = 1, g1 = 1;
-      if (bStart > 0) {
-        const prevNoise = fbm1(bStart * rateOverSr + seedOff);
-        g1 = prevNoise < thresh ? (0.18 + 0.37 * (prevNoise * invThresh)) : 1.12;
-      }
-      let i = bStart;
-      while (i < a1) {
-        const blkEnd = i + 16 < a1 ? i + 16 : a1;
-        g0 = g1;
-        const noise = fbm1((i + 16) * rateOverSr + seedOff);
-        g1 = noise < thresh ? (0.18 + 0.37 * (noise * invThresh)) : 1.12;
-        const dg = (g1 - g0) * 0.0625;
-        let gate = g0;
-        if (i < a0) {
-          const skip = (a0 < blkEnd ? a0 : blkEnd) - i;
-          gate += dg * skip;
-          i += skip;
+      if (!(HAS_WASM_AUDIO && (a1 - a0) >= 64 && wasmTraitFbmErosion(coreL, coreR, a0, a1, thresh, invThresh, rateOverSr, seedOff))) {
+        const bStart = a0 & ~15;
+        let g0 = 1, g1 = 1;
+        if (bStart > 0) {
+          const prevNoise = fbm1(bStart * rateOverSr + seedOff);
+          g1 = prevNoise < thresh ? (0.18 + 0.37 * (prevNoise * invThresh)) : 1.12;
         }
-        for (; i < blkEnd; i++) {
-          coreL[i] *= gate;
-          coreR[i] *= gate;
-          gate += dg;
+        let i = bStart;
+        while (i < a1) {
+          const blkEnd = i + 16 < a1 ? i + 16 : a1;
+          g0 = g1;
+          const noise = fbm1((i + 16) * rateOverSr + seedOff);
+          g1 = noise < thresh ? (0.18 + 0.37 * (noise * invThresh)) : 1.12;
+          const dg = (g1 - g0) * 0.0625;
+          let gate = g0;
+          if (i < a0) {
+            const skip = (a0 < blkEnd ? a0 : blkEnd) - i;
+            gate += dg * skip;
+            i += skip;
+          }
+          for (; i < blkEnd; i++) {
+            coreL[i] *= gate;
+            coreR[i] *= gate;
+            gate += dg;
+          }
         }
       }
       if (elemKit) {
@@ -728,6 +754,7 @@ export const TRAIT_AUDIO_FX = {
           if (s0 < 0 || iEnd <= 0) continue;
           if (s0 < a0) a0 = s0;
           if (s0 + iEnd > a1) a1 = s0 + iEnd;
+          if (HAS_WASM_AUDIO && iEnd >= 64 && wasmTraitCrossFlare(outL, outR, n, s0, iEnd, base, gL, gR, dStep, SR)) continue;
           const w1 = (TWO_PI * base) / SR, w2 = w1 * 1.5, w3 = w1 * 2.005;
           const dr1 = Math.cos(w1) * dStep, di1 = Math.sin(w1) * dStep;
           const dr2 = Math.cos(w2) * dStep, di2 = Math.sin(w2) * dStep;

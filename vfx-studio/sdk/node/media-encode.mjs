@@ -2,6 +2,7 @@
  * Shared Node.js zero-dependency PNG RGBA & 16-bit PCM WAV encoders.
  */
 import zlib from "node:zlib";
+import { getWasmNoisePng, ensureWasmCapacity, align16, wasmCrc32Bytes } from "../core/wasm-noise.js";
 
 const IS_LE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 const PNG_SIG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -22,9 +23,11 @@ let _pngRaw = Buffer.alloc(0);
 let _zeroBuf = Buffer.alloc(0);
 let _compFrame = Buffer.alloc(0);
 
-// @section crc32 | 计算 PNG 数据块 CRC32 校验值（优先原生加速）
+// @section crc32 | 计算数据块校验值并优先硬件加速
 function crc32(buf) {
   if (HAS_NATIVE_CRC32) return zlib.crc32(buf) >>> 0;
+  const wCrc = wasmCrc32Bytes(buf);
+  if (wCrc >= 0) return wCrc;
   let c = 0xffffffff;
   const tbl = CRC32_TABLE;
   for (let i = 0; i < buf.length; i++) {
@@ -75,6 +78,30 @@ export function encodePngRgba(w, h, rgba, opts = null) {
   const stride = w * 4;
   const rowStride = 1 + stride;
   const rawLen = h * rowStride;
+
+  // @section encode_png_rgba_wasm | 优先使用加速内核编码真彩图像
+  const isStoredOnly = Boolean(opts && typeof opts === "object" && opts.level === 0 && Object.keys(opts).length === 1);
+  const canUseWasm = !opts || isStoredOnly;
+  if (canUseWasm) {
+    const st = getWasmNoisePng();
+    if (st) {
+      const idatCap = isStoredOnly
+        ? (rawLen + Math.ceil(rawLen / 65535) * 5 + 16)
+        : Math.max(4096, Math.ceil(rawLen * 1.15) + 64);
+      let off = st.heapBase;
+      const inOff = off; off = align16(off + expected);
+      const idatOff = off; off = align16(off + idatCap);
+      const scratchOff = off; off = align16(off + rawLen + 64);
+      if (ensureWasmCapacity(st, off - st.heapBase)) {
+        st.u8.set(src, inOff);
+        const idatLen = st.exports.wasm_encode_rgba_idat(inOff, w, h, idatOff, idatCap, scratchOff, isStoredOnly ? 1 : 0);
+        if (idatLen > 0) {
+          return assembleRgbaPng(w, h, Buffer.from(st.buf, idatOff, idatLen));
+        }
+      }
+    }
+  }
+
   if (_pngRaw.length < rawLen) _pngRaw = Buffer.allocUnsafe(rawLen);
   const raw = _pngRaw.subarray(0, rawLen);
   for (let y = 0, sOff = 0, dOff = 0; y < h; y++, sOff += stride, dOff += rowStride) {
@@ -86,8 +113,24 @@ export function encodePngRgba(w, h, rgba, opts = null) {
   return assembleRgbaPng(w, h, idat);
 }
 
-// @section composite_frame_rgba | 快速合成单帧前后景 RGBA（32 位透明像素跳过）
+// @section composite_frame_rgba | 快速合成单帧前后景透明像素
 function compositeFrameRgba(dst, front, back, frameBytes) {
+  if (IS_LE && frameBytes >= 1024) {
+    const st = getWasmNoisePng();
+    if (st) {
+      let off = st.heapBase;
+      const dOff = off; off = align16(off + frameBytes);
+      const fOff = off; off = align16(off + frameBytes);
+      const bOff = off; off = align16(off + frameBytes);
+      if (ensureWasmCapacity(st, off - st.heapBase)) {
+        st.u8.set(front.length === frameBytes ? front : front.subarray(0, frameBytes), fOff);
+        st.u8.set(back.length === frameBytes ? back : back.subarray(0, frameBytes), bOff);
+        st.exports.wasm_composite_frame_rgba(dOff, fOff, bOff, frameBytes >>> 2);
+        dst.set(st.u8.subarray(dOff, dOff + frameBytes), 0);
+        return;
+      }
+    }
+  }
   if (IS_LE && (front.byteOffset & 3) === 0 && (back.byteOffset & 3) === 0 && (dst.byteOffset & 3) === 0) {
     const n = frameBytes >>> 2;
     const d32 = new Uint32Array(dst.buffer, dst.byteOffset, n);
@@ -220,6 +263,24 @@ export function encodePngRgbaCompositeSheet(frames, W, H, opts = null) {
     }
   }
 
+  // @section composite_sheet_wasm_deflate | 默认选项走加速内核压缩序列图
+  if (!opts) {
+    const st = getWasmNoisePng();
+    if (st) {
+      const idatCap = Math.max(4096, Math.ceil(rawLen * 1.15) + 64);
+      let off = st.heapBase;
+      const rawOff = off; off = align16(off + rawLen);
+      const idatOff = off; off = align16(off + idatCap);
+      if (ensureWasmCapacity(st, off - st.heapBase)) {
+        st.u8.set(raw, rawOff);
+        const idatLen = st.exports.wasm_deflate_fast(rawOff, rawLen, idatOff, idatCap, rowStride, 4);
+        if (idatLen > 0) {
+          return assembleRgbaPng(totalW, H, Buffer.from(st.buf, idatOff, idatLen));
+        }
+      }
+    }
+  }
+
   const deflateOpts = opts && typeof opts === "object" ? opts : { level: 1 };
   const idat = zlib.deflateSync(raw, deflateOpts);
   return assembleRgbaPng(totalW, H, idat);
@@ -233,8 +294,7 @@ export function encodeWavPcm16(L, R, sr = 44100) {
   const sampleRate = Number.isInteger(sr) && sr > 0 ? sr : 44100;
   const n = Math.min(L.length, R.length);
   const bytes = n * 4;
-  const ab = new ArrayBuffer(44 + bytes);
-  const buf = Buffer.from(ab);
+  const buf = Buffer.allocUnsafeSlow(44 + bytes);
   buf.write("RIFF", 0);
   buf.writeUInt32LE(36 + bytes, 4);
   buf.write("WAVE", 8);
@@ -248,8 +308,27 @@ export function encodeWavPcm16(L, R, sr = 44100) {
   buf.writeUInt16LE(16, 34);
   buf.write("data", 36);
   buf.writeUInt32LE(bytes, 40);
+
+  // @section encode_wav_pcm16_wasm | 立体声浮点数组走加速量化交错
+  if (IS_LE && n >= 256 && L instanceof Float32Array && R instanceof Float32Array) {
+    const st = getWasmNoisePng();
+    if (st) {
+      let off = st.heapBase;
+      const lOff = off; off = align16(off + bytes);
+      const rOff = off; off = align16(off + bytes);
+      const oOff = off; off = align16(off + bytes);
+      if (ensureWasmCapacity(st, off - st.heapBase)) {
+        st.f32.set(L.length === n ? L : L.subarray(0, n), lOff >>> 2);
+        st.f32.set(R.length === n ? R : R.subarray(0, n), rOff >>> 2);
+        st.exports.wasm_encode_wav_pcm16(lOff, rOff, n, oOff, 1);
+        buf.set(st.u8.subarray(oOff, oOff + bytes), 44);
+        return buf;
+      }
+    }
+  }
+
   if (IS_LE) {
-    const pcm = new Int16Array(ab, 44, n * 2);
+    const pcm = new Int16Array(buf.buffer, buf.byteOffset + 44, n * 2);
     for (let i = 0, o = 0; i < n; i++, o += 2) {
       const rawL = L[i];
       const rawR = R[i];
