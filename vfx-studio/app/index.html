@@ -11,8 +11,8 @@
     <!-- Single Unified 40px Top Bar (Brand + File Tabs + Compact Actions) -->
     <header class="ide-topbar">
       <div class="tb-brand-col">
-        <button id="btn-toggle-left" class="ibtn active" title="收纳 / 展开左侧边栏">
-          <svg viewBox="0 0 16 16"><rect x="2" y="2.5" width="12" height="11" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M6 2.5v11" stroke="currentColor" stroke-width="1.3"/></svg>
+        <button type="button" id="btn-toggle-left" class="ibtn active" title="收纳 / 展开左侧边栏" aria-label="收纳或展开左侧边栏">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M6 2.5v11" stroke="currentColor" stroke-width="1.3"/></svg>
         </button>
         <div class="brand">
           <svg class="brand-mark" viewBox="0 0 20 20" aria-hidden="true">
@@ -28,25 +28,25 @@
       <div id="tab-bar" class="ide-tabs"></div>
 
       <div class="tb-actions">
-        <button id="btn-undo" class="ibtn" title="撤销 (Cmd/Ctrl+Z)" disabled>
-          <svg viewBox="0 0 16 16"><path d="M4.5 6.5H10a3.2 3.2 0 1 1 0 6.4H7.5M4.5 6.5L7 4M4.5 6.5L7 9" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <button type="button" id="btn-undo" class="ibtn" title="撤销 (Cmd/Ctrl+Z)" aria-label="撤销" disabled>
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 6.5H10a3.2 3.2 0 1 1 0 6.4H7.5M4.5 6.5L7 4M4.5 6.5L7 9" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
-        <button id="btn-redo" class="ibtn" title="重做 (Cmd/Ctrl+Shift+Z)" disabled>
-          <svg viewBox="0 0 16 16"><path d="M11.5 6.5H6a3.2 3.2 0 1 0 0 6.4h2.5M11.5 6.5L9 4M11.5 6.5L9 9" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <button type="button" id="btn-redo" class="ibtn" title="重做 (Cmd/Ctrl+Shift+Z)" aria-label="重做" disabled>
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11.5 6.5H6a3.2 3.2 0 1 0 0 6.4h2.5M11.5 6.5L9 4M11.5 6.5L9 9" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
         <div class="tb-sep"></div>
-        <button id="btn-save-now" class="tbtn sm" title="保存到磁盘 (Cmd/Ctrl+S)">保存</button>
-        <button id="btn-tidy" class="tbtn sm" title="一键整理节点排版 (Shift+L)">整理</button>
-        <button id="btn-fit" class="tbtn sm" title="居中画布">居中</button>
-        <button id="btn-whitebox" class="tbtn sm" title="白模灰阶审视">白模</button>
-        <button id="btn-import-legacy" class="tbtn sm" title="导入 .vfx.json 或旧工程">导入</button>
+        <button type="button" id="btn-save-now" class="tbtn sm" title="保存到磁盘 (Cmd/Ctrl+S)">保存</button>
+        <button type="button" id="btn-tidy" class="tbtn sm" title="一键整理节点排版 (Shift+L)">整理</button>
+        <button type="button" id="btn-fit" class="tbtn sm" title="居中画布">居中</button>
+        <button type="button" id="btn-whitebox" class="tbtn sm" title="白模灰阶审视">白模</button>
+        <button type="button" id="btn-import-legacy" class="tbtn sm" title="导入 .vfx.json 或旧工程">导入</button>
         <input id="file-import-proj" type="file" accept=".json" hidden />
         <div class="tb-sep"></div>
-        <button id="btn-ai-config" class="tbtn sm ai-cfg-btn" title="统一配置 AI 通道（本机 CLI / OpenAI / Anthropic）与连通性测试">
+        <button type="button" id="btn-ai-config" class="tbtn sm ai-cfg-btn" title="统一配置 AI 通道（本机 CLI / OpenAI / Anthropic）与连通性测试">
           <span class="ai-cfg-dot" id="ai-cfg-dot"></span>
           <span id="ai-cfg-label">AI 配置</span>
         </button>
-        <button id="btn-toggle-stage" class="tbtn sm active" title="显示 / 隐藏右侧预览">预览</button>
+        <button type="button" id="btn-toggle-stage" class="tbtn sm active" title="显示 / 隐藏右侧预览">预览</button>
       </div>
     </header>
 
@@ -55,22 +55,22 @@
       <!-- Left Sidebar: Clean Segmented Switch between Project Tree & Asset Library -->
       <aside class="ide-left">
         <div class="sb-switch">
-          <button class="sb-sw-btn active" data-sb-pane="files">项目文件</button>
-          <button class="sb-sw-btn" data-sb-pane="library">节点库</button>
+          <button type="button" class="sb-sw-btn active" data-sb-pane="files">项目文件</button>
+          <button type="button" class="sb-sw-btn" data-sb-pane="library">节点库</button>
         </div>
 
         <!-- Pane 1: Freeform Project File Tree (Full Height) -->
         <div class="sb-pane" id="sb-pane-files">
           <div class="sb-toolbar">
-            <input id="ft-search" class="sb-search" type="text" placeholder="搜索项目或特效..." />
-            <button id="btn-new-file" class="ibtn" title="新建特效">
-              <svg viewBox="0 0 16 16"><path d="M8 3.2v9.6M3.2 8h9.6" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+            <input id="ft-search" class="sb-search" type="text" placeholder="搜索项目或特效..." aria-label="搜索项目或特效" />
+            <button type="button" id="btn-new-file" class="ibtn" title="新建特效" aria-label="新建特效">
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
             </button>
-            <button id="btn-new-folder" class="ibtn" title="新建目录">
-              <svg viewBox="0 0 16 16"><path d="M2 4.4A1.2 1.2 0 0 1 3.2 3.2h3l1.2 1.4h5.4A1.2 1.2 0 0 1 14 5.8v6A1.2 1.2 0 0 1 12.8 13H3.2A1.2 1.2 0 0 1 2 11.8z" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="M8 7v3.6M6.2 8.8h3.6" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg>
+            <button type="button" id="btn-new-folder" class="ibtn" title="新建目录" aria-label="新建目录">
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4.4A1.2 1.2 0 0 1 3.2 3.2h3l1.2 1.4h5.4A1.2 1.2 0 0 1 14 5.8v6A1.2 1.2 0 0 1 12.8 13H3.2A1.2 1.2 0 0 1 2 11.8z" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="M8 7v3.6M6.2 8.8h3.6" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg>
             </button>
-            <button id="btn-refresh-tree" class="ibtn" title="刷新目录">
-              <svg viewBox="0 0 16 16"><path d="M12.5 8a4.5 4.5 0 1 1-1.3-3.2L13 6.5M13 3.2v3.3H9.7" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <button type="button" id="btn-refresh-tree" class="ibtn" title="刷新目录" aria-label="刷新目录">
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M12.5 8a4.5 4.5 0 1 1-1.3-3.2L13 6.5M13 3.2v3.3H9.7" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
             </button>
           </div>
           <div id="ft-tree" class="ft-tree"></div>
@@ -79,7 +79,7 @@
         <!-- Pane 2: n8n-Style Grouped Node Catalog (Full Height) -->
         <div class="sb-pane hidden" id="sb-pane-library">
           <div class="sb-toolbar">
-            <input id="lib-search" class="sb-search" type="text" placeholder="搜索节点类型或名称..." />
+            <input id="lib-search" class="sb-search" type="text" placeholder="搜索节点类型或名称..." aria-label="搜索节点类型或名称" />
           </div>
           <div id="lib-list" class="nd-catalog"></div>
         </div>
@@ -110,13 +110,13 @@
 
         <!-- Subtle Zoom Pill -->
         <div class="canvas-hud">
-          <button id="btn-cam-out" class="hud-btn" title="缩小">−</button>
+          <button type="button" id="btn-cam-out" class="hud-btn" title="缩小" aria-label="缩小画布">−</button>
           <span id="cam-zoom-val" class="hud-zoom">100%</span>
-          <button id="btn-cam-in" class="hud-btn" title="放大">+</button>
+          <button type="button" id="btn-cam-in" class="hud-btn" title="放大" aria-label="放大画布">+</button>
         </div>
 
         <div id="graph-drop-hint" class="drop-hint hidden">
-          <span id="graph-drop-text">释放以创建节点</span>
+          <span id="graph-drop-text" class="drop-badge">释放以创建节点</span>
         </div>
       </main>
 
@@ -133,9 +133,9 @@
 
         <!-- Compact Inline Transport + Wave -->
         <div class="sp-transport">
-          <button id="sp-btn-play" class="tbtn sm">播放</button>
+          <button type="button" id="sp-btn-play" class="tbtn sm">播放</button>
           <span class="sp-readout" id="sp-frame-readout">帧 01 / 20</span>
-          <button id="sp-btn-mute" class="tbtn sm active">音效</button>
+          <button type="button" id="sp-btn-mute" class="tbtn sm active">音效</button>
         </div>
 
         <div class="sp-wave-wrap">
@@ -145,7 +145,7 @@
         <!-- Clean Hairline Settings -->
         <div class="sp-sec">
           <div class="sp-row">
-            <span class="sp-lbl">预览模式</span>
+            <label class="sp-lbl" for="sp-anchor">预览模式</label>
             <select id="sp-anchor" class="sb-select">
               <option value="weapon">纯特效</option>
               <option value="target">目标受击</option>
@@ -155,11 +155,11 @@
             </select>
           </div>
           <div class="sp-row">
-            <span class="sp-lbl">场景</span>
+            <label class="sp-lbl" for="sp-scene">场景</label>
             <select id="sp-scene" class="sb-select"></select>
           </div>
           <div class="sp-row">
-            <span class="sp-lbl">缩放</span>
+            <label class="sp-lbl" for="sp-zoom">缩放</label>
             <select id="sp-zoom" class="sb-select">
               <option value="1">1×</option>
               <option value="2" selected>2×</option>
@@ -167,15 +167,15 @@
             </select>
           </div>
           <div class="sp-row">
-            <span class="sp-lbl">触发帧 <em id="sp-trigger-val" class="sp-val">第 6 帧</em></span>
+            <label class="sp-lbl" for="sp-trigger">触发帧 <em id="sp-trigger-val" class="sp-val">第 6 帧</em></label>
             <input id="sp-trigger" type="range" min="0" max="19" step="1" value="6" />
           </div>
         </div>
 
         <div class="sp-footer">
-          <button id="sp-btn-png" class="tbtn sm" style="flex:1;justify-content:center;">导出 PNG</button>
-          <button id="sp-btn-wav" class="tbtn sm" style="flex:1;justify-content:center;">导出 WAV</button>
-          <button id="sp-btn-mp4" class="tbtn sm" style="flex:1;justify-content:center;">导出 MP4</button>
+          <button type="button" id="sp-btn-png" class="tbtn sm" style="flex:1;justify-content:center;">导出 PNG</button>
+          <button type="button" id="sp-btn-wav" class="tbtn sm" style="flex:1;justify-content:center;">导出 WAV</button>
+          <button type="button" id="sp-btn-mp4" class="tbtn sm" style="flex:1;justify-content:center;">导出 MP4</button>
         </div>
       </aside>
     </div>
@@ -186,57 +186,57 @@
 
   <!-- Curve & Body Multi-Layer Editor Modal -->
   <div id="curve-modal" class="modal-backdrop hidden">
-    <div class="modal-shell glass">
+    <div class="modal-shell glass" role="dialog" aria-modal="true" aria-labelledby="cm-tag">
       <div class="modal-topbar">
         <div class="tb-group">
           <span class="modal-tag" id="cm-tag">多图层编辑器</span>
-          <input id="cm-name" class="input-clean" style="width:170px;" />
+          <input id="cm-name" type="text" class="input-clean" style="width:170px;" aria-label="图层名称" />
         </div>
         <div class="tb-group">
           <div class="seg" id="cm-tool-seg">
-            <button class="seg-btn active" data-tool="select">路径编辑</button>
-            <button class="seg-btn" data-tool="pen">钢笔重绘</button>
-            <button class="seg-btn" data-tool="zsplit">前后穿插</button>
+            <button type="button" class="seg-btn active" data-tool="select">路径编辑</button>
+            <button type="button" class="seg-btn" data-tool="pen">钢笔重绘</button>
+            <button type="button" class="seg-btn" data-tool="zsplit">前后穿插</button>
           </div>
           <div class="seg" id="cm-view-seg">
-            <button class="seg-btn active" data-view="char">角色</button>
-            <button class="seg-btn" data-view="onion">洋葱皮</button>
-            <button class="seg-btn active" data-view="guides">辅助线</button>
+            <button type="button" class="seg-btn active" data-view="char">角色</button>
+            <button type="button" class="seg-btn" data-view="onion">洋葱皮</button>
+            <button type="button" class="seg-btn active" data-view="guides">辅助线</button>
           </div>
         </div>
         <div class="tb-group">
-          <button id="cm-btn-close" class="tbtn primary">完成并返回画布</button>
+          <button type="button" id="cm-btn-close" class="tbtn primary">完成并返回画布</button>
         </div>
       </div>
 
       <div class="modal-body">
-        <div class="modal-stage-col">
+        <div class="modal-stage-col cm-stage-wrap">
           <div class="cm-stage-frame" id="cm-stage-frame">
             <canvas id="cm-canvas" width="128" height="128"></canvas>
             <svg id="cm-svg" viewBox="0 0 128 128" preserveAspectRatio="none"></svg>
           </div>
           <div class="cm-stage-hint" id="cm-stage-hint">拖动端点与控制柄实时塑形</div>
         </div>
-        <div class="modal-inspector-col">
-          <div class="sec">
+        <div class="modal-inspector-col cm-right-col">
+          <div class="sec cm-layer-sec">
             <div class="sec-title">当前文件图层（点击切换）</div>
             <div id="cm-layer-bar" class="cm-layer-bar"></div>
           </div>
-          <div id="cm-inspector"></div>
+          <div id="cm-inspector" class="cm-inspector scroll-y"></div>
         </div>
       </div>
 
       <div class="modal-timeline">
         <div class="tl-controls">
           <div class="tb-group">
-            <button id="cm-play" class="tbtn sm primary">暂停</button>
-            <button id="cm-prev" class="tbtn sm">上一帧</button>
-            <button id="cm-next" class="tbtn sm">下一帧</button>
+            <button type="button" id="cm-play" class="tbtn sm primary">暂停</button>
+            <button type="button" id="cm-prev" class="tbtn sm">上一帧</button>
+            <button type="button" id="cm-next" class="tbtn sm">下一帧</button>
             <span id="cm-frame-readout" class="tl-readout">帧 01 / 20</span>
           </div>
           <div class="tb-group">
-            <button id="cm-audition" class="tbtn sm">试听音效</button>
-            <select id="cm-fps" class="tbtn sm">
+            <button type="button" id="cm-audition" class="tbtn sm">试听音效</button>
+            <select id="cm-fps" class="tbtn sm" aria-label="帧率">
               <option value="12">12 fps</option>
               <option value="18">18 fps</option>
               <option value="24" selected>24 fps</option>
@@ -245,12 +245,12 @@
           </div>
         </div>
         <div class="tl-ruler" id="cm-ruler"></div>
-        <div class="tl-tracks" id="cm-layer-tracks"></div>
+        <div class="tl-tracks scroll-y" id="cm-layer-tracks"></div>
       </div>
     </div>
   </div>
 
-  <div id="toast" class="toast hidden"></div>
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   <script type="module" src="./main.js"></script>
 </body>
 </html>

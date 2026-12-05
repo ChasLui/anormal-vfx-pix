@@ -7,7 +7,7 @@ import { renderTexturePreview } from "../sdk/core/preview.js";
 import { clamp } from "../sdk/core/math.js";
 import { PIXEL_NODE_TYPES } from "../sdk/core/categories.js";
 import { makeDefaultMotion } from "../sdk/core/vfx-file.js";
-import { esc, safeHex } from "./html.js";
+import { esc, safeHex, cssEsc } from "./html.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const PORT_COLORS = {
@@ -17,17 +17,24 @@ const PORT_COLORS = {
   trait: "#6ca6f8"
 };
 const STAGE_LABELS = { trail: "轨迹", surface: "表面", deform: "形变", overlay: "叠加" };
-const texPreviewCache = new Map();
+// Keyed by texture object reference so hot-reloaded AI textures invalidate automatically without leaks
+const texPreviewCache = new WeakMap();
+
+const numVal = (v, fallback) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+};
 
 function getTexPreview(tex, monoRgb) {
-  if (texPreviewCache.has(tex.id)) return texPreviewCache.get(tex.id);
+  if (!tex || !monoRgb) return "";
+  if (texPreviewCache.has(tex)) return texPreviewCache.get(tex);
   const w = 84, h = 34;
   const rgba = renderTexturePreview(tex, w, h, monoRgb);
   const c = document.createElement("canvas");
   c.width = w; c.height = h;
   c.getContext("2d").putImageData(new ImageData(rgba, w, h), 0, 0);
   const url = c.toDataURL("image/png");
-  texPreviewCache.set(tex.id, url);
+  texPreviewCache.set(tex, url);
   return url;
 }
 
@@ -62,6 +69,7 @@ export class GraphCanvas {
     this.cam = { x: 48, y: 48, scale: 0.92 };
     this.nodeEls = new Map();
     this.miniCanvases = new Map();
+    this._activeDragCleanup = null;
 
     // Marquee selection box element
     this.marqueeEl = document.createElement("div");
@@ -71,7 +79,36 @@ export class GraphCanvas {
     this._bindViewport();
   }
 
+  _cancelActiveDrag() {
+    if (this._activeDragCleanup) {
+      const fn = this._activeDragCleanup;
+      this._activeDragCleanup = null;
+      fn();
+    }
+  }
+
+  _registerWindowDrag(onMove, onEnd) {
+    this._cancelActiveDrag();
+    let done = false;
+    const finish = ev => {
+      if (done) return;
+      done = true;
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+      window.removeEventListener("blur", finish);
+      if (this._activeDragCleanup === finish) this._activeDragCleanup = null;
+      onEnd(ev);
+    };
+    this._activeDragCleanup = finish;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+    window.addEventListener("blur", finish);
+  }
+
   setStore(store) {
+    this._cancelActiveDrag();
     this.store = store;
     this.rebuildNodes();
     requestAnimationFrame(() => this.fitCamera());
@@ -92,13 +129,9 @@ export class GraphCanvas {
           this.cam.y = cy + (ev.clientY - sy);
           this.applyCamera();
         };
-        const onUp = () => {
+        this._registerWindowDrag(onMove, () => {
           this.viewport.classList.remove("panning", "interacting");
-          window.removeEventListener("pointermove", onMove);
-          window.removeEventListener("pointerup", onUp);
-        };
-        window.addEventListener("pointermove", onMove);
-        window.addEventListener("pointerup", onUp);
+        });
         return;
       }
 
@@ -116,6 +149,7 @@ export class GraphCanvas {
       }
 
       const onMove = ev => {
+        if (!this.store) return;
         const x1 = ev.clientX - vpRect.left;
         const y1 = ev.clientY - vpRect.top;
         if (!dragged && Math.hypot(x1 - x0, y1 - y0) > 4) {
@@ -143,13 +177,9 @@ export class GraphCanvas {
         this._updateSelectionClasses();
       };
 
-      const onUp = () => {
+      this._registerWindowDrag(onMove, () => {
         this.marqueeEl.classList.add("hidden");
-        window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
-      };
-      window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", onUp);
+      });
     });
 
     // Right-click empty canvas -> Text-to-VFX Popover
@@ -260,6 +290,7 @@ export class GraphCanvas {
   }
 
   rebuildNodes() {
+    this._cancelActiveDrag();
     this.nodesLayer.innerHTML = "";
     this.nodeEls.clear();
     this.miniCanvases.clear();
@@ -288,14 +319,14 @@ export class GraphCanvas {
     const dupSvg = `<svg viewBox="0 0 14 14" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="4.5" y="4.5" width="7" height="7" rx="1.4"/><path d="M9.5 4.5V3a1.2 1.2 0 0 0-1.2-1.2H3A1.2 1.2 0 0 0 1.8 3v5.3A1.2 1.2 0 0 0 3 9.5h1.5"/></svg>`;
     const aiSvg = `<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.35"><path d="M8 2l1.4 3.6L13 7l-3.6 1.4L8 12l-1.4-3.6L3 7l3.6-1.4z" stroke-linejoin="round"/></svg>`;
     const aiAsset = this._resolveAiEditableAsset(node);
-    const aiBtn = aiAsset ? `<button class="gn-btn ai-edit" data-act="ai-edit" title="AI 编辑此特效">${aiSvg}</button>` : "";
-    const bypassBtn = `<button class="gn-btn ${node.bypass ? "on" : ""}" data-act="bypass" title="旁路 / 屏蔽此节点 (B)">B</button>`;
+    const aiBtn = aiAsset ? `<button type="button" class="gn-btn ai-edit" data-act="ai-edit" title="AI 编辑此特效" aria-label="AI 编辑此特效">${aiSvg}</button>` : "";
+    const bypassBtn = `<button type="button" class="gn-btn ${node.bypass ? "on" : ""}" data-act="bypass" title="旁路 / 屏蔽此节点 (B)" aria-label="旁路屏蔽">B</button>`;
     return `
       <div class="gn-actions">
         ${aiBtn}
         ${bypassBtn}
-        <button class="gn-btn" data-act="dup" title="复制节点 (Cmd/Ctrl+D)">${dupSvg}</button>
-        <button class="gn-btn del" data-act="del" title="删除">×</button>
+        <button type="button" class="gn-btn" data-act="dup" title="复制节点 (Cmd/Ctrl+D)" aria-label="复制节点">${dupSvg}</button>
+        <button type="button" class="gn-btn del" data-act="del" title="删除" aria-label="删除节点">×</button>
       </div>
     `;
   }
@@ -304,12 +335,14 @@ export class GraphCanvas {
     const reg = this.cb.getRegistry();
     const isIncompatible = !PIXEL_NODE_TYPES.has(node.type);
 
+    const safeTypeClass = /^[a-z0-9_-]+$/i.test(String(node.type || "")) ? node.type : "unknown";
     const el = document.createElement("div");
-    el.className = `gnode gnode-${node.type} ${this.store.selectedNodeId === node.id ? "selected" : ""} ${node.bypass ? "bypassed" : ""} ${isIncompatible ? "incompatible" : ""}`;
-    el.style.left = `${node.x}px`;
-    el.style.top = `${node.y}px`;
+    el.className = `gnode gnode-${safeTypeClass} ${this.store.selectedNodeIds.has(node.id) ? "selected" : ""} ${node.bypass ? "bypassed" : ""} ${isIncompatible ? "incompatible" : ""}`;
+    el.style.left = `${numVal(node.x, 0)}px`;
+    el.style.top = `${numVal(node.y, 0)}px`;
     el.dataset.nodeId = node.id;
 
+    node.data = node.data || {};
     const incoming = this.store.wires.filter(w => w.to === node.id);
     const hasPort = p => incoming.some(w => w.port === p);
     const acts = this._headerActionsHtml(node);
@@ -317,14 +350,15 @@ export class GraphCanvas {
 
     if (node.type === "texture") {
       const tex = reg.get("texture", assetId);
-      const monoRgb = reg.get("palette", "mono").rgb;
+      const monoRgb = reg.get("palette", "mono")?.rgb;
+      const previewUrl = tex && monoRgb ? getTexPreview(tex, monoRgb) : "";
       el.innerHTML = `
         <div class="gn-head">
           <div class="gn-title"><span>${esc(tex?.name || assetId)}</span><span class="gn-kind">笔触形态</span></div>
           ${acts}
         </div>
         <div class="gn-body">
-          ${tex ? `<img class="ac-preview" src="${getTexPreview(tex, monoRgb)}" alt="${esc(tex.name)}" />` : ""}
+          ${previewUrl ? `<img class="ac-preview" src="${previewUrl}" alt="${esc(tex.name)}" />` : ""}
           <div class="gn-ports-row">
             <span>材质：${esc(tex?.audio?.material || "steel")}</span>
             <span>输出形态</span>
@@ -334,13 +368,14 @@ export class GraphCanvas {
       `;
     } else if (node.type === "palette") {
       const pal = reg.get("palette", assetId) || reg.get("palette", "mono");
+      const palColors = Array.isArray(pal?.colors) ? pal.colors : [];
       el.innerHTML = `
         <div class="gn-head">
-          <div class="gn-title"><span>${esc(pal.name)}</span><span class="gn-kind">色板</span></div>
+          <div class="gn-title"><span>${esc(pal?.name || assetId || "色板")}</span><span class="gn-kind">色板</span></div>
           ${acts}
         </div>
         <div class="gn-body">
-          <div class="ramp-strip">${pal.colors.map(c => `<span style="background:${safeHex(c)}"></span>`).join("")}</div>
+          <div class="ramp-strip">${palColors.map(c => `<span style="background:${safeHex(c)}"></span>`).join("")}</div>
           <div class="gn-ports-row">
             <span>7 阶白模映射</span><span>输出色板</span>
             <div class="port-dot right" data-port="palette" data-dir="out" style="color:${PORT_COLORS.palette}"></div>
@@ -351,7 +386,9 @@ export class GraphCanvas {
       const elem = reg.get("element", assetId);
       const pw = incoming.find(w => w.port === "palette");
       const boundPal = pw ? reg.get("palette", this.store.getNode(pw.from)?.data?.assetId) : null;
-      const riseTxt = elem?.motion.rise < 0 ? "上升" : (elem?.motion.rise > 0 ? "下坠" : "凝滞");
+      const boundColors = Array.isArray(boundPal?.colors) ? boundPal.colors : [];
+      const rise = numVal(elem?.motion?.rise, 0);
+      const riseTxt = rise < 0 ? "上升" : (rise > 0 ? "下坠" : "凝滞");
       el.innerHTML = `
         <div class="gn-head">
           <div class="gn-title"><span>${esc(elem?.name || assetId)}粒子</span><span class="gn-kind">元素粒子</span></div>
@@ -359,7 +396,7 @@ export class GraphCanvas {
         </div>
         <div class="gn-body">
           ${boundPal
-            ? `<div class="ramp-strip">${boundPal.colors.map(c => `<span style="background:${safeHex(c)}"></span>`).join("")}</div>`
+            ? `<div class="ramp-strip">${boundColors.map(c => `<span style="background:${safeHex(c)}"></span>`).join("")}</div>`
             : `<div class="gn-hint-line" style="margin-bottom:6px;">未接色板（继承主体配色）</div>`}
           <div class="gn-ports-row">
             <div class="port-dot left ${boundPal ? "wired" : ""}" data-port="palette" data-dir="in" style="color:${PORT_COLORS.palette}"></div>
@@ -407,13 +444,14 @@ export class GraphCanvas {
           const k = e.target.dataset.param, v = parseFloat(e.target.value);
           node.data.params = node.data.params || {};
           node.data.params[k] = v;
-          el.querySelector(`[data-pval="${k}"]`).textContent = v;
+          const pv = el.querySelector(`[data-pval="${cssEsc(k)}"]`);
+          if (pv) pv.textContent = String(v);
           this.store.emit("param", node.id);
         });
         inp.addEventListener("change", () => this.store.emit("wires", node.id));
       });
     } else if (node.type === "custom_shape") {
-      const d = node.data || {};
+      const d = node.data;
       const trCount = incoming.filter(w => w.port === "trait").length;
       const cCount = d.curves?.length || 0;
       const dotsHtml = (d.curves || []).slice(0, 6).map(c => {
@@ -445,7 +483,7 @@ export class GraphCanvas {
           </div>
           <div class="sk-mini-dots">${dotsHtml || `<span class="mono-sm" style="color:var(--text-dim)">尚未绘制曲线</span>`}</div>
           <div class="curve-actions" style="margin-top:6px;">
-            <button class="tbtn sm primary" data-act="edit-sketch" style="flex:1;justify-content:center;">打开多曲线画板</button>
+            <button type="button" class="tbtn sm primary" data-act="edit-sketch" style="flex:1;justify-content:center;">打开多曲线画板</button>
           </div>
         </div>
       `;
@@ -461,6 +499,8 @@ export class GraphCanvas {
       const brushOpts = reg.list("texture").map(t =>
         `<option value="${esc(t.id)}" ${(d.brushId || "crescent_blade") === t.id ? "selected" : ""}>${esc(t.name)}</option>`
       ).join("");
+      const fStart = numVal(d.frameStart, 5);
+      const fEnd = numVal(d.frameEnd, 15);
       el.innerHTML = `
         <div class="gn-head">
           <div class="gn-title"><span>${esc(d.name || "条带斩击")}</span><span class="gn-kind">条带斩击</span></div>
@@ -471,7 +511,7 @@ export class GraphCanvas {
             <div class="gn-ports-row">
               <div class="port-dot left ${hasPort("palette") ? "wired" : ""}" data-port="palette" data-dir="in" style="color:${PORT_COLORS.palette}"></div>
               <span>色板</span>
-              <span class="mono-sm" style="color:var(--text-dim)">${d.frameStart ?? 5}-${d.frameEnd ?? 15} 帧</span>
+              <span class="mono-sm" style="color:var(--text-dim)">${fStart}-${fEnd} 帧</span>
             </div>
             <div class="gn-ports-row">
               <div class="port-dot diamond left ${hasPort("element") ? "wired" : ""}" data-port="element" data-dir="in" style="color:${PORT_COLORS.element}"></div>
@@ -490,7 +530,7 @@ export class GraphCanvas {
           </div>
           <canvas class="mini-body-canvas" width="128" height="128" title="点击编辑内置运动曲线"></canvas>
           <div class="curve-actions">
-            <button class="tbtn sm primary" data-act="edit-curve" style="flex:1;justify-content:center;">编辑运动曲线</button>
+            <button type="button" class="tbtn sm primary" data-act="edit-curve" style="flex:1;justify-content:center;">编辑运动曲线</button>
           </div>
         </div>
       `;
@@ -509,8 +549,8 @@ export class GraphCanvas {
     } else if (node.type === "body") {
       const def = reg.get("body", assetId);
       const trCount = incoming.filter(w => w.port === "trait").length;
-      const bd = node.data || {};
-      const ox = bd.offsetX ?? 0, oy = bd.offsetY ?? 0, sc = Math.round((bd.scale ?? 1) * 100);
+      const bd = node.data;
+      const ox = numVal(bd.offsetX, 0), oy = numVal(bd.offsetY, 0), sc = Math.round(numVal(bd.scale, 1) * 100);
       const mOn = Boolean(bd.motion?.enabled);
       el.innerHTML = `
         <div class="gn-head">
@@ -539,8 +579,8 @@ export class GraphCanvas {
           <div class="motion-row">
             <label class="motion-chk"><input type="checkbox" data-act="toggle-motion" ${mOn ? "checked" : ""} /><span>启用运动曲线</span></label>
             <div style="display:flex;gap:4px;">
-              ${def?.sketchData ? `<button class="tbtn sm" data-act="edit-sketch-body" title="重新打开多曲线画板编辑蓝图与 AI 修改">曲线画板</button>` : ""}
-              <button class="tbtn sm ${mOn ? "primary" : ""}" data-act="edit-body">编辑曲线 / 定位</button>
+              ${def?.sketchData ? `<button type="button" class="tbtn sm" data-act="edit-sketch-body" title="重新打开多曲线画板编辑蓝图与 AI 修改">曲线画板</button>` : ""}
+              <button type="button" class="tbtn sm ${mOn ? "primary" : ""}" data-act="edit-body">编辑曲线 / 定位</button>
             </div>
           </div>
         </div>
@@ -553,8 +593,8 @@ export class GraphCanvas {
       el.querySelector("[data-act='edit-sketch-body']")?.addEventListener("click", () => {
         this.cb.onOpenSketchModal?.({
           workMode: "ai",
-          linkedAsset: { kind: "body", id: assetId, name: def.name, hasBackup: Boolean(def.hasBackup) },
-          sketchData: def.sketchData
+          linkedAsset: { kind: "body", id: assetId, name: def?.name || assetId, hasBackup: Boolean(def?.hasBackup) },
+          sketchData: def?.sketchData
         });
       });
       const mChk = el.querySelector("[data-act='toggle-motion']");
@@ -566,7 +606,7 @@ export class GraphCanvas {
         this.store.emit("graph");
       });
     } else if (node.type === "projectile") {
-      const d = node.data || {};
+      const d = node.data;
       const trCount = incoming.filter(w => w.port === "trait").length;
       const shapeOpts = [
         ["orb", "能量法球"], ["arrow", "穿刺箭矢"], ["bolt", "能量脉冲弹"], ["shard", "棱刺晶镖"]
@@ -575,6 +615,10 @@ export class GraphCanvas {
       const pathOpts = [
         ["arc", "抛物线"], ["linear", "直线"], ["wave", "正弦波动"], ["curve", "自定义运动曲线"]
       ].map(([v, l]) => `<option value="${v}" ${activePath === v ? "selected" : ""}>${l}</option>`).join("");
+      const fStart = numVal(d.frameStart, 1);
+      const fEnd = numVal(d.frameEnd, 15);
+      const headRadius = numVal(d.headRadius, 6);
+      const trailLen = numVal(d.trailLen, 0.42);
       el.innerHTML = `
         <div class="gn-head">
           <div class="gn-title"><span>${esc(d.name || "弹道飞行")}</span><span class="gn-kind">弹道飞行</span></div>
@@ -585,7 +629,7 @@ export class GraphCanvas {
             <div class="gn-ports-row">
               <div class="port-dot left ${hasPort("texture") ? "wired" : ""}" data-port="texture" data-dir="in" style="color:${PORT_COLORS.texture}"></div>
               <span>拖尾笔触</span>
-              <span class="mono-sm" style="color:var(--text-dim)">${d.frameStart ?? 1}-${d.frameEnd ?? 15} 帧</span>
+              <span class="mono-sm" style="color:var(--text-dim)">${fStart}-${fEnd} 帧</span>
             </div>
             <div class="gn-ports-row">
               <div class="port-dot left ${hasPort("palette") ? "wired" : ""}" data-port="palette" data-dir="in" style="color:${PORT_COLORS.palette}"></div>
@@ -611,19 +655,19 @@ export class GraphCanvas {
             <select class="gn-select" data-pk="path">${pathOpts}</select>
           </div>
           <div class="field-row">
-            <div class="field-top"><span>弹头半径</span><span data-pval="headRadius">${(d.headRadius ?? 6).toFixed(1)}px</span></div>
-            <input type="range" data-pk="headRadius" min="3" max="14" step="0.5" value="${d.headRadius ?? 6}" />
+            <div class="field-top"><span>弹头半径</span><span data-pval="headRadius">${headRadius.toFixed(1)}px</span></div>
+            <input type="range" data-pk="headRadius" min="3" max="14" step="0.5" value="${headRadius}" />
           </div>
           <div class="field-row">
-            <div class="field-top"><span>拖尾长度</span><span data-pval="trailLen">${Math.round((d.trailLen ?? 0.42) * 100)}%</span></div>
-            <input type="range" data-pk="trailLen" min="0.08" max="0.85" step="0.02" value="${d.trailLen ?? 0.42}" />
+            <div class="field-top"><span>拖尾长度</span><span data-pval="trailLen">${Math.round(trailLen * 100)}%</span></div>
+            <input type="range" data-pk="trailLen" min="0.08" max="0.85" step="0.02" value="${trailLen}" />
           </div>
           <div class="field-row">
-            <div class="field-top"><span>命中帧</span><span data-pval="frameEnd">第 ${d.frameEnd ?? 15} 帧</span></div>
-            <input type="range" data-pk="frameEnd" min="6" max="36" step="1" value="${d.frameEnd ?? 15}" />
+            <div class="field-top"><span>命中帧</span><span data-pval="frameEnd">第 ${Math.round(fEnd)} 帧</span></div>
+            <input type="range" data-pk="frameEnd" min="6" max="36" step="1" value="${Math.round(fEnd)}" />
           </div>
           <div class="curve-actions" style="margin-top:6px;">
-            <button class="tbtn sm ${activePath === "curve" ? "primary" : ""}" data-act="edit-proj-curve" style="flex:1;justify-content:center;">编辑运动曲线</button>
+            <button type="button" class="tbtn sm ${activePath === "curve" ? "primary" : ""}" data-act="edit-proj-curve" style="flex:1;justify-content:center;">编辑运动曲线</button>
           </div>
         </div>
       `;
@@ -655,7 +699,7 @@ export class GraphCanvas {
           const k = e.target.dataset.pk;
           const v = parseFloat(e.target.value);
           d[k] = v;
-          const pv = el.querySelector(`[data-pval="${k}"]`);
+          const pv = el.querySelector(`[data-pval="${cssEsc(k)}"]`);
           if (pv) {
             if (k === "headRadius") pv.textContent = `${v.toFixed(1)}px`;
             else if (k === "trailLen") pv.textContent = `${Math.round(v * 100)}%`;
@@ -665,8 +709,13 @@ export class GraphCanvas {
         });
       });
     } else if (node.type === "beam") {
-      const d = node.data || {};
+      const d = node.data;
       const trCount = incoming.filter(w => w.port === "trait").length;
+      const width = numVal(d.width, 14);
+      const chargeFrames = numVal(d.chargeFrames, 4);
+      const holdFrames = numVal(d.holdFrames, 8);
+      const fadeFrames = numVal(d.fadeFrames, 5);
+      const jagged = numVal(d.jagged, 0.15);
       el.innerHTML = `
         <div class="gn-head">
           <div class="gn-title"><span>${esc(d.name || "激光射线")}</span><span class="gn-kind">激光射线</span></div>
@@ -677,7 +726,7 @@ export class GraphCanvas {
             <div class="gn-ports-row">
               <div class="port-dot left ${hasPort("texture") ? "wired" : ""}" data-port="texture" data-dir="in" style="color:${PORT_COLORS.texture}"></div>
               <span>光束纹理</span>
-              <span class="mono-sm" style="color:var(--text-dim)">${d.chargeFrames ?? 4}+${d.holdFrames ?? 8}+${d.fadeFrames ?? 5} 帧</span>
+              <span class="mono-sm" style="color:var(--text-dim)">${chargeFrames}+${holdFrames}+${fadeFrames} 帧</span>
             </div>
             <div class="gn-ports-row">
               <div class="port-dot left ${hasPort("palette") ? "wired" : ""}" data-port="palette" data-dir="in" style="color:${PORT_COLORS.palette}"></div>
@@ -695,20 +744,20 @@ export class GraphCanvas {
             </div>
           </div>
           <div class="field-row">
-            <div class="field-top"><span>光束宽度</span><span data-pval="width">${Math.round(d.width ?? 14)}px</span></div>
-            <input type="range" data-bk="width" min="4" max="26" step="1" value="${d.width ?? 14}" />
+            <div class="field-top"><span>光束宽度</span><span data-pval="width">${Math.round(width)}px</span></div>
+            <input type="range" data-bk="width" min="4" max="26" step="1" value="${width}" />
           </div>
           <div class="field-row">
-            <div class="field-top"><span>蓄力前摇</span><span data-pval="chargeFrames">${d.chargeFrames ?? 4} 帧</span></div>
-            <input type="range" data-bk="chargeFrames" min="0" max="12" step="1" value="${d.chargeFrames ?? 4}" />
+            <div class="field-top"><span>蓄力前摇</span><span data-pval="chargeFrames">${Math.round(chargeFrames)} 帧</span></div>
+            <input type="range" data-bk="chargeFrames" min="0" max="12" step="1" value="${chargeFrames}" />
           </div>
           <div class="field-row">
-            <div class="field-top"><span>爆发持续</span><span data-pval="holdFrames">${d.holdFrames ?? 8} 帧</span></div>
-            <input type="range" data-bk="holdFrames" min="2" max="20" step="1" value="${d.holdFrames ?? 8}" />
+            <div class="field-top"><span>爆发持续</span><span data-pval="holdFrames">${Math.round(holdFrames)} 帧</span></div>
+            <input type="range" data-bk="holdFrames" min="2" max="20" step="1" value="${holdFrames}" />
           </div>
           <div class="field-row">
-            <div class="field-top"><span>电弧抖动</span><span data-pval="jagged">${Math.round((d.jagged ?? 0.15) * 100)}%</span></div>
-            <input type="range" data-bk="jagged" min="0" max="1" step="0.05" value="${d.jagged ?? 0.15}" />
+            <div class="field-top"><span>电弧抖动</span><span data-pval="jagged">${Math.round(jagged * 100)}%</span></div>
+            <input type="range" data-bk="jagged" min="0" max="1" step="0.05" value="${jagged}" />
           </div>
         </div>
       `;
@@ -718,7 +767,7 @@ export class GraphCanvas {
           const k = e.target.dataset.bk;
           const v = parseFloat(e.target.value);
           d[k] = v;
-          const pv = el.querySelector(`[data-pval="${k}"]`);
+          const pv = el.querySelector(`[data-pval="${cssEsc(k)}"]`);
           if (pv) {
             if (k === "width") pv.textContent = `${Math.round(v)}px`;
             else if (k === "jagged") pv.textContent = `${Math.round(v * 100)}%`;
@@ -728,11 +777,15 @@ export class GraphCanvas {
         });
       });
     } else if (node.type === "emitter") {
-      const d = node.data || {};
+      const d = node.data;
       const trCount = incoming.filter(w => w.port === "trait").length;
       const patOpts = [
         ["shield", "球形护盾"], ["orbit", "环绕光环"], ["rise", "上升灼烧/毒雾"], ["frost", "寒霜冰晶"], ["heal", "治疗星尘"]
       ].map(([v, l]) => `<option value="${v}" ${(d.pattern || "orbit") === v ? "selected" : ""}>${l}</option>`).join("");
+      const radius = numVal(d.radius, 26);
+      const squash = numVal(d.squash, 0.42);
+      const count = numVal(d.count, 14);
+      const cycles = numVal(d.cycles, 1);
       el.innerHTML = `
         <div class="gn-head">
           <div class="gn-title"><span>${esc(d.name || "循环状态")}</span><span class="gn-kind">无缝循环</span></div>
@@ -760,24 +813,24 @@ export class GraphCanvas {
             <select class="gn-select" data-ek="pattern">${patOpts}</select>
           </div>
           <div class="field-row">
-            <div class="field-top"><span>分布半径</span><span data-pval="radius">${Math.round(d.radius ?? 26)}px</span></div>
-            <input type="range" data-ek="radius" min="10" max="48" step="1" value="${d.radius ?? 26}" />
+            <div class="field-top"><span>分布半径</span><span data-pval="radius">${Math.round(radius)}px</span></div>
+            <input type="range" data-ek="radius" min="10" max="48" step="1" value="${radius}" />
           </div>
           <div class="field-row">
-            <div class="field-top"><span>纵横扁率</span><span data-pval="squash">${(d.squash ?? 0.42).toFixed(2)}</span></div>
-            <input type="range" data-ek="squash" min="0.2" max="1.05" step="0.02" value="${d.squash ?? 0.42}" />
+            <div class="field-top"><span>纵横扁率</span><span data-pval="squash">${squash.toFixed(2)}</span></div>
+            <input type="range" data-ek="squash" min="0.2" max="1.05" step="0.02" value="${squash}" />
           </div>
           <div class="field-row">
-            <div class="field-top"><span>粒子数量</span><span data-pval="count">${Math.round(d.count ?? 14)}</span></div>
-            <input type="range" data-ek="count" min="4" max="36" step="1" value="${d.count ?? 14}" />
+            <div class="field-top"><span>粒子数量</span><span data-pval="count">${Math.round(count)}</span></div>
+            <input type="range" data-ek="count" min="4" max="36" step="1" value="${count}" />
           </div>
           <div class="field-row">
-            <div class="field-top"><span>周期圈数</span><span data-pval="cycles">${Math.round(d.cycles ?? 1)} 圈</span></div>
-            <input type="range" data-ek="cycles" min="1" max="3" step="1" value="${d.cycles ?? 1}" />
+            <div class="field-top"><span>周期圈数</span><span data-pval="cycles">${Math.round(cycles)} 圈</span></div>
+            <input type="range" data-ek="cycles" min="1" max="3" step="1" value="${cycles}" />
           </div>
           <div class="motion-row">
             <label class="motion-chk"><input type="checkbox" data-act="toggle-emit-motion" ${d.motion?.enabled ? "checked" : ""} /><span>启用运动曲线</span></label>
-            <button class="tbtn sm ${d.motion?.enabled ? "primary" : ""}" data-act="edit-emit-curve">编辑曲线</button>
+            <button type="button" class="tbtn sm ${d.motion?.enabled ? "primary" : ""}" data-act="edit-emit-curve">编辑曲线</button>
           </div>
         </div>
       `;
@@ -807,7 +860,7 @@ export class GraphCanvas {
           const k = e.target.dataset.ek;
           const v = parseFloat(e.target.value);
           d[k] = v;
-          const pv = el.querySelector(`[data-pval="${k}"]`);
+          const pv = el.querySelector(`[data-pval="${cssEsc(k)}"]`);
           if (pv) {
             if (k === "radius") pv.textContent = `${Math.round(v)}px`;
             else if (k === "squash") pv.textContent = v.toFixed(2);
@@ -817,6 +870,16 @@ export class GraphCanvas {
           this.store.emit("param", node.id);
         });
       });
+    } else {
+      el.innerHTML = `
+        <div class="gn-head">
+          <div class="gn-title"><span>${esc(node.data?.name || assetId || node.type || "未知节点")}</span><span class="gn-kind">不兼容</span></div>
+          ${acts}
+        </div>
+        <div class="gn-body">
+          <div class="gn-hint-line">不支持的节点类型：${esc(node.type || "unknown")}</div>
+        </div>
+      `;
     }
 
     // Header actions
@@ -839,8 +902,8 @@ export class GraphCanvas {
 
     // Node dragging (supports multi-selected group drag & Shift+Click toggle)
     const head = el.querySelector(".gn-head");
-    head.addEventListener("pointerdown", e => {
-      if (e.target.closest("button") || e.ctrlKey || e.metaKey || e.button === 1) return;
+    head?.addEventListener("pointerdown", e => {
+      if (!this.store || e.target.closest("button") || e.ctrlKey || e.metaKey || e.button === 1) return;
       e.stopPropagation();
       if (e.shiftKey) {
         const next = new Set(this.store.selectedNodeIds);
@@ -859,6 +922,7 @@ export class GraphCanvas {
         .map(n => ({ node: n, el: this.nodeEls.get(n.id), ox: n.x, oy: n.y }));
       let moved = false;
       const onMove = ev => {
+        if (!this.store) return;
         const cur = this.screenToWorld(ev.clientX, ev.clientY);
         const dx = Math.round(cur.x - startW.x);
         const dy = Math.round(cur.y - startW.y);
@@ -873,13 +937,9 @@ export class GraphCanvas {
         }
         this.renderWires();
       };
-      const onUp = () => {
-        window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
-        if (moved) this.store.emit("move");
-      };
-      window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", onUp);
+      this._registerWindowDrag(onMove, () => {
+        if (moved && this.store) this.store.emit("move");
+      });
     });
 
     el.querySelectorAll(".port-dot").forEach(port => {
@@ -904,7 +964,7 @@ export class GraphCanvas {
   _portWorldPos(nodeId, portType, dir) {
     const el = this.nodeEls.get(nodeId);
     if (!el) return null;
-    const dot = el.querySelector(`.port-dot[data-port="${portType}"][data-dir="${dir}"]`);
+    const dot = el.querySelector(`.port-dot[data-port="${cssEsc(portType)}"][data-dir="${cssEsc(dir)}"]`);
     if (!dot) return null;
     const wr = this.world.getBoundingClientRect();
     const dr = dot.getBoundingClientRect();
@@ -927,23 +987,20 @@ export class GraphCanvas {
     const onMove = ev => {
       this.wireDraft.setAttribute("d", this._bezier(p0, this.screenToWorld(ev.clientX, ev.clientY)));
     };
-    const onUp = ev => {
+    this._registerWindowDrag(onMove, ev => {
       this.wireDraft.classList.add("hidden");
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
+      if (!this.store || !ev || ev.type !== "pointerup") return;
       const hits = document.elementsFromPoint(ev.clientX, ev.clientY);
       const tp = hits.find(h => h.classList?.contains("port-dot") && h.dataset.dir === "in" && h.dataset.port === portType);
       let tNode = tp?.closest(".gnode");
       if (!tNode) {
         const anyN = hits.find(h => h.classList?.contains("gnode"));
-        if (anyN && anyN.querySelector(`.port-dot[data-port="${portType}"][data-dir="in"]`)) tNode = anyN;
+        if (anyN && anyN.querySelector(`.port-dot[data-port="${cssEsc(portType)}"][data-dir="in"]`)) tNode = anyN;
       }
       if (tNode && this.store.connect(fromNode.id, portType, tNode.dataset.nodeId)) {
         this.cb.onToast("已连接节点");
       }
-    };
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
+    });
     onMove(startEvt);
   }
 
@@ -986,17 +1043,23 @@ export class GraphCanvas {
     for (const [nodeId, refs] of this.miniCanvases) {
       const rt = this.cb.getRuntime(nodeId);
       const node = this.store.getNode(nodeId);
-      if (!rt?.render || !node) continue;
+      if (!rt?.render || !rt.render.frameCount || !node) continue;
       if (!force && !this._isNodeVisible(node)) continue;
       const { width: W, height: H, frameCount: N } = rt.render;
       const f = clamp(rt.frame, 0, N - 1);
+      const frame = rt.render.frames?.[f];
+      if (!frame) continue;
       if (!force && refs.lastFrame === f && refs.lastVer === rt.version) continue;
+      if (refs.vfxCanvas.width !== W || refs.vfxCanvas.height !== H) {
+        refs.vfxCanvas.width = W;
+        refs.vfxCanvas.height = H;
+      }
       const cacheKey = `m|${f}`;
       let imgData = rt.frameCache?.get(cacheKey);
       if (!imgData) {
         const out = new Uint8ClampedArray(W * H * 4);
-        alphaBlend(out, rt.render.frames[f].back, 1);
-        alphaBlend(out, rt.render.frames[f].front, 1);
+        if (frame.back) alphaBlend(out, frame.back, 1);
+        if (frame.front) alphaBlend(out, frame.front, 1);
         imgData = new ImageData(out, W, H);
         if (rt.frameCache) rt.frameCache.set(cacheKey, imgData);
       }

@@ -76,6 +76,8 @@ export class GenPopover {
     const el = document.createElement("div");
     el.id = "gen-popover";
     el.className = "gen-popover hidden";
+    el.setAttribute("role", "dialog");
+    el.setAttribute("aria-label", "文生特效节点");
     el.innerHTML = `
       <div class="gp-head">
         <div class="gp-title-wrap">
@@ -216,12 +218,19 @@ export class GenPopover {
 
     window.addEventListener("pointerdown", e => {
       if (!this.isOpen || this.busy) return;
+      if (e.target.closest?.(".aic-backdrop")) return;
       if (!this.el.contains(e.target) && !e.target.closest?.(".tg-float")) {
         this.close();
       }
     });
     window.addEventListener("keydown", e => {
-      if (e.key === "Escape" && this.isOpen && !this.busy) this.close();
+      if (e.defaultPrevented || !this.isOpen || this.busy) return;
+      if (document.querySelector(".aic-backdrop:not(.hidden)")) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        this.close();
+      }
     });
   }
 
@@ -325,12 +334,13 @@ export class GenPopover {
   }
 
   _setProviderUi(prov) {
-    this._selectedProvider = prov;
+    const normalized = prov === "cli" ? "cli" : "openai";
+    this._selectedProvider = normalized;
     this.el.querySelectorAll(".gp-seg-btn").forEach(b => {
-      b.classList.toggle("active", b.dataset.prov === prov);
+      b.classList.toggle("active", b.dataset.prov === normalized);
     });
-    this.el.querySelector("#gp-set-cli").classList.toggle("hidden", prov !== "cli");
-    this.el.querySelector("#gp-set-api").classList.toggle("hidden", prov !== "openai");
+    this.el.querySelector("#gp-set-cli").classList.toggle("hidden", normalized !== "cli");
+    this.el.querySelector("#gp-set-api").classList.toggle("hidden", normalized !== "openai");
   }
 
   async _saveAiConfig() {
@@ -388,7 +398,7 @@ export class GenPopover {
 
     const inp = this.el.querySelector("#gp-prompt");
     if (initialPrompt) inp.value = initialPrompt;
-    requestAnimationFrame(() => inp.focus());
+    requestAnimationFrame(() => { if (this.isOpen) inp.focus(); });
   }
 
   openEdit(clientX, clientY, asset) {
@@ -413,27 +423,45 @@ export class GenPopover {
 
     const inp = this.el.querySelector("#gp-prompt");
     inp.value = "";
-    requestAnimationFrame(() => inp.focus());
+    requestAnimationFrame(() => { if (this.isOpen) inp.focus(); });
+  }
+
+  _setBusy(flag, submitLabel = null) {
+    this.busy = flag;
+    const submitBtn = this.el.querySelector("#gp-submit");
+    const revertBtn = this.el.querySelector("#gp-btn-revert");
+    const promptInp = this.el.querySelector("#gp-prompt");
+    if (submitBtn) {
+      submitBtn.disabled = flag;
+      if (submitLabel !== null) submitBtn.textContent = submitLabel;
+    }
+    if (revertBtn) revertBtn.disabled = flag;
+    if (promptInp) promptInp.disabled = flag;
   }
 
   async _revertEdit() {
     if (this.busy || !this.editAsset) return;
-    this.busy = true;
+    this._setBusy(true, "回退中...");
     this._setStatus("正在回退至上一版本并热刷新...", { loading: true });
+    let ok = false;
     try {
       const res = await this.fsClient.revertGeneratedAsset(this.editAsset.kind, this.editAsset.id);
       await this.onGenerated({ ok: true, isJson: false, edited: true, reverted: true, entry: res.entry }, this.worldPos);
-      this.busy = false;
-      this.close();
+      ok = true;
     } catch (err) {
-      this.busy = false;
       this._setStatus(`回退失败：${err.message}`, { error: true });
+    } finally {
+      this._setBusy(false, this.editAsset ? "应用修改" : "生成");
     }
+    if (ok) this.close();
   }
 
   close() {
     if (this.busy) return;
-    clearInterval(this._stageTimer);
+    if (this._stageTimer) {
+      clearInterval(this._stageTimer);
+      this._stageTimer = null;
+    }
     this.editAsset = null;
     this.el.classList.add("hidden");
   }
@@ -451,10 +479,7 @@ export class GenPopover {
     const kind = this.editAsset ? this.editAsset.kind : this.targetKind;
     const isEdit = Boolean(this.editAsset);
     const modeLabel = this.mode === "deep" ? "深度模式" : "快速模式";
-    this.busy = true;
-    const btn = this.el.querySelector("#gp-submit");
-    btn.disabled = true;
-    btn.textContent = isEdit ? "修改中..." : "生成中...";
+    this._setBusy(true, isEdit ? "修改中..." : "生成中...");
 
     const startMs = Date.now();
     this._abortCtrl = new AbortController();
@@ -466,9 +491,10 @@ export class GenPopover {
       this._setStatus(`${liveStage} (${sec}s)`, { loading: true, cancellable: true });
     };
     renderProgress();
-    clearInterval(this._stageTimer);
+    if (this._stageTimer) clearInterval(this._stageTimer);
     this._stageTimer = setInterval(renderProgress, 1000);
 
+    let ok = false;
     try {
       const supportsAudio = ["body", "texture", "trait", "element"].includes(kind);
       const res = await this.fsClient.generateAsset(kind, prompt, {
@@ -484,25 +510,22 @@ export class GenPopover {
         }
       });
       this._abortCtrl = null;
-      clearInterval(this._stageTimer);
+      if (this._stageTimer) { clearInterval(this._stageTimer); this._stageTimer = null; }
       this._setStatus("验收通过，正在热更新画布与预览...", { loading: true });
       await this.onGenerated(res, this.worldPos);
       inp.value = "";
-      this.busy = false;
-      btn.disabled = false;
-      btn.textContent = isEdit ? "应用修改" : "生成";
-      this.close();
+      ok = true;
     } catch (err) {
-      this._abortCtrl = null;
-      clearInterval(this._stageTimer);
-      this.busy = false;
-      btn.disabled = false;
-      btn.textContent = isEdit ? "应用修改" : "生成";
       if (err?.cancelled) {
         this._setStatus("已取消生成", { loading: false, error: false });
       } else {
         this._setStatus(`${isEdit ? "修改" : "生成"}失败：${err.message}`, { error: true });
       }
+    } finally {
+      this._abortCtrl = null;
+      if (this._stageTimer) { clearInterval(this._stageTimer); this._stageTimer = null; }
+      this._setBusy(false, isEdit ? "应用修改" : "生成");
     }
+    if (ok) this.close();
   }
 }

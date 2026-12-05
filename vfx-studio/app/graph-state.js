@@ -52,6 +52,7 @@ function resolveElementPalette(graph, byId, elemNodeId) {
 
 function collectLayerInputs(graph, byId, targetId) {
   const incoming = graph.wires.filter(w => w.to === targetId);
+  let hasTexture = false;
   let textureId = "crescent_blade";
   let paletteId = null;
   let elementId = null;
@@ -60,8 +61,10 @@ function collectLayerInputs(graph, byId, targetId) {
   for (const w of incoming) {
     const src = byId.get(w.from);
     if (!src || src.bypass) continue;
-    if (w.port === "texture" && src.type === "texture") textureId = src.data?.assetId || "crescent_blade";
-    else if (w.port === "palette" && src.type === "palette") paletteId = src.data?.assetId || null;
+    if (w.port === "texture" && src.type === "texture") {
+      hasTexture = true;
+      textureId = src.data?.assetId || "crescent_blade";
+    } else if (w.port === "palette" && src.type === "palette") paletteId = src.data?.assetId || null;
     else if (w.port === "element" && src.type === "element") {
       elementId = src.data?.assetId || null;
       elementPaletteId = resolveElementPalette(graph, byId, src.id);
@@ -78,7 +81,7 @@ function collectLayerInputs(graph, byId, targetId) {
       });
     }
   }
-  return { textureId, paletteId, elementId, elementPaletteId, traits };
+  return { hasTexture, textureId, paletteId, elementId, elementPaletteId, traits };
 }
 
 /**
@@ -113,7 +116,6 @@ export function compileFile(fileObj, registry) {
       });
     } else if (n.type === "ribbon" || n.type === "curve") {
       const inp = collectLayerInputs(graph, byId, n.id);
-      const hasTexWire = graph.wires.some(w => w.to === n.id && w.port === "texture");
       const d = n.data || {};
       const fEnd = d.frameEnd ?? 15;
       frameCount = Math.max(frameCount, fEnd + 3);
@@ -123,7 +125,7 @@ export function compileFile(fileObj, registry) {
         name: d.name || "条带斩击",
         hidden: false,
         seed: d.seed || 101,
-        textureId: hasTexWire ? inp.textureId : (d.brushId || inp.textureId || "crescent_blade"),
+        textureId: inp.hasTexture ? inp.textureId : (d.brushId || inp.textureId || "crescent_blade"),
         paletteId: inp.paletteId,
         elementId: inp.elementId,
         elementPaletteId: inp.elementPaletteId,
@@ -136,7 +138,6 @@ export function compileFile(fileObj, registry) {
       });
     } else if (n.type === "projectile") {
       const inp = collectLayerInputs(graph, byId, n.id);
-      const hasTex = graph.wires.some(w => w.to === n.id && w.port === "texture");
       const d = n.data || {};
       const fEnd = d.frameEnd ?? PROJECTILE_DEFAULTS.frameEnd;
       frameCount = Math.max(frameCount, fEnd + 4);
@@ -146,7 +147,7 @@ export function compileFile(fileObj, registry) {
         name: d.name || "弹道飞行",
         hidden: false,
         seed: d.seed || PROJECTILE_DEFAULTS.seed,
-        textureId: hasTex ? inp.textureId : null,
+        textureId: inp.hasTexture ? inp.textureId : null,
         paletteId: inp.paletteId,
         elementId: inp.elementId,
         elementPaletteId: inp.elementPaletteId,
@@ -158,7 +159,6 @@ export function compileFile(fileObj, registry) {
       });
     } else if (n.type === "beam") {
       const inp = collectLayerInputs(graph, byId, n.id);
-      const hasTex = graph.wires.some(w => w.to === n.id && w.port === "texture");
       const d = n.data || {};
       const fStart = d.frameStart ?? BEAM_DEFAULTS.frameStart;
       frameCount = Math.max(frameCount, fStart + beamTotalFrames(d) + 2);
@@ -168,7 +168,7 @@ export function compileFile(fileObj, registry) {
         name: d.name || "激光射线",
         hidden: false,
         seed: d.seed || BEAM_DEFAULTS.seed,
-        textureId: hasTex ? inp.textureId : null,
+        textureId: inp.hasTexture ? inp.textureId : null,
         paletteId: inp.paletteId,
         elementId: inp.elementId,
         elementPaletteId: inp.elementPaletteId,
@@ -226,7 +226,7 @@ export function compileFile(fileObj, registry) {
     id: fileObj.id,
     name: fileObj.name,
     stage: { width: 128, height: 128 },
-    clip: { frameCount: Math.min(96, frameCount), fps },
+    clip: { frameCount: Math.max(1, Math.min(240, frameCount)), fps },
     layers
   };
 }
@@ -241,16 +241,17 @@ export function compileStandaloneCurveNode(graph, curveNode) {
     id: curveNode.id,
     name: d.name || "运动曲线",
     stage: { width: 128, height: 128 },
-    clip: { frameCount, fps },
+    clip: { frameCount: Math.min(240, frameCount), fps },
     layers: [{
       id: curveNode.id,
       kind: "curve",
       name: d.name || "运动曲线",
       hidden: false,
       seed: d.seed || 101,
-      textureId: inp.textureId,
+      textureId: inp.hasTexture ? inp.textureId : (d.brushId || inp.textureId || "crescent_blade"),
       paletteId: inp.paletteId,
       elementId: inp.elementId,
+      elementPaletteId: inp.elementPaletteId,
       frameStart: d.frameStart ?? 5,
       frameEnd: d.frameEnd ?? 15,
       peakFrame: d.peakFrame ?? 10,
@@ -272,7 +273,7 @@ export function compileStandaloneBodyNode(graph, bodyNode, registry) {
     id: bodyNode.id,
     name: def?.name || bodyId,
     stage: { width: 128, height: 128 },
-    clip: { frameCount, fps },
+    clip: { frameCount: Math.min(240, frameCount), fps },
     layers: [{
       id: bodyNode.id,
       kind: "body",
@@ -282,10 +283,12 @@ export function compileStandaloneBodyNode(graph, bodyNode, registry) {
       bodyId,
       paletteId: inp.paletteId,
       elementId: inp.elementId,
+      elementPaletteId: inp.elementPaletteId,
       frameStart: 0,
       offsetX: bodyNode.data?.offsetX ?? 0,
       offsetY: bodyNode.data?.offsetY ?? 0,
       scale: bodyNode.data?.scale ?? 1,
+      motion: bodyNode.data?.motion || null,
       traits: inp.traits
     }]
   };
@@ -294,8 +297,13 @@ export function compileStandaloneBodyNode(graph, bodyNode, registry) {
 export class GraphStore {
   constructor(fileObj, onMutate = () => {}) {
     this.file = fileObj;
+    if (!this.file.graph || typeof this.file.graph !== "object") {
+      this.file.graph = { nodes: [], wires: [] };
+    }
+    if (!Array.isArray(this.file.graph.nodes)) this.file.graph.nodes = [];
+    if (!Array.isArray(this.file.graph.wires)) this.file.graph.wires = [];
     this.onMutate = onMutate;
-    this.selectedNodeId = fileObj?.graph?.nodes?.[0]?.id || null;
+    this.selectedNodeId = this.file.graph.nodes[0]?.id || null;
     this.selectedNodeIds = new Set(this.selectedNodeId ? [this.selectedNodeId] : []);
     this.editingLayerNodeId = null;
     this.audioNodeId = null;
@@ -330,8 +338,23 @@ export class GraphStore {
     return JSON.stringify({
       graph: this.file.graph,
       stage: this.file.stage,
-      playback: this.file.playback
+      playback: this.file.playback,
+      anchor: this.file.anchor
     });
+  }
+
+  _pruneTransientRefs() {
+    const valid = new Set(this.nodes.map(n => n.id));
+    for (const id of [...this.selectedNodeIds]) {
+      if (!valid.has(id)) this.selectedNodeIds.delete(id);
+    }
+    this.selectedNodeId = [...this.selectedNodeIds][0] || null;
+    if (this.editingLayerNodeId && !valid.has(this.editingLayerNodeId)) {
+      this.editingLayerNodeId = null;
+    }
+    if (this.audioNodeId && !valid.has(this.audioNodeId)) {
+      this.audioNodeId = null;
+    }
   }
 
   pushHistory() {
@@ -352,6 +375,8 @@ export class GraphStore {
     this.file.graph = prev.graph;
     this.file.stage = prev.stage;
     this.file.playback = prev.playback;
+    if (prev.anchor !== undefined) this.file.anchor = prev.anchor;
+    this._pruneTransientRefs();
     this.emit("graph");
     return true;
   }
@@ -363,6 +388,8 @@ export class GraphStore {
     this.file.graph = next.graph;
     this.file.stage = next.stage;
     this.file.playback = next.playback;
+    if (next.anchor !== undefined) this.file.anchor = next.anchor;
+    this._pruneTransientRefs();
     this.emit("graph");
     return true;
   }

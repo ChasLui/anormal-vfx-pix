@@ -9,6 +9,7 @@ export class ProjectFS {
     this.onError = onError;
     this._timers = new Map();
     this._inFlight = new Map();
+    this._saveSeq = new Map();
   }
 
   async _json(url, opts = {}) {
@@ -90,18 +91,26 @@ export class ProjectFS {
     return res.config;
   }
 
-  async testAiConnection(draft = {}) {
+  async testAiConnection(draft = {}, { signal = null } = {}) {
     let res;
     try {
       res = await fetch("/api/ai/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(draft)
+        body: JSON.stringify(draft),
+        signal
       });
     } catch (err) {
+      if (err?.name === "AbortError" || signal?.aborted) {
+        return { ok: false, cancelled: true, error: "已取消连通性测试" };
+      }
       return { ok: false, error: `无法连接本地 VFX Studio 服务（${err?.message || "Failed to fetch"}）` };
     }
-    return res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+    const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+    if (!res.ok) {
+      return { ...data, ok: false, error: data.error || `HTTP ${res.status}` };
+    }
+    return data;
   }
 
   async fetchGeneratedManifest() {
@@ -181,7 +190,9 @@ export class ProjectFS {
           }
         }
       }
+      buf += decoder.decode();
     } catch (err) {
+      reader.cancel().catch(() => {});
       if (err?.name === "AbortError" || signal?.aborted) {
         const ce = new Error("已取消生成");
         ce.cancelled = true;
@@ -197,7 +208,7 @@ export class ProjectFS {
     }
 
     if (!finalResult) {
-      throw new Error("生成流提前结束，未收到最终结果，请重试");
+      throw new Error(res.ok ? "生成流提前结束，未收到最终结果，请重试" : `生成失败（HTTP ${res.status}）`);
     }
     if (finalResult.cancelled) {
       const ce = new Error("已取消生成");
@@ -238,8 +249,15 @@ export class ProjectFS {
 
   async remove(relPath) {
     this.cancelSave(relPath);
+    this.cancelSavesUnder(relPath);
     const pending = this._inFlight.get(relPath);
     if (pending) await pending.catch(() => {});
+    const prefix = `${relPath}/`;
+    const childPending = [];
+    for (const [k, p] of this._inFlight) {
+      if (k.startsWith(prefix)) childPending.push(p.catch(() => {}));
+    }
+    if (childPending.length) await Promise.all(childPending);
     return this._json(`/api/fs/entry?path=${encodeURIComponent(relPath)}`, {
       method: "DELETE"
     });
@@ -254,7 +272,8 @@ export class ProjectFS {
       relPath,
       setTimeout(() => {
         this._timers.delete(relPath);
-        this.saveNow(relPath, getLatestObj(), onSaved);
+        const latest = getLatestObj();
+        if (latest) this.saveNow(relPath, latest, onSaved);
       }, 1000)
     );
   }
@@ -266,23 +285,48 @@ export class ProjectFS {
     }
   }
 
+  cancelSavesUnder(folderPath) {
+    const prefix = `${folderPath}/`;
+    for (const [k, timer] of this._timers) {
+      if (k === folderPath || k.startsWith(prefix)) {
+        clearTimeout(timer);
+        this._timers.delete(k);
+      }
+    }
+  }
+
   async saveNow(relPath, fileObj, onSaved) {
     this.cancelSave(relPath);
+    const seq = (this._saveSeq.get(relPath) || 0) + 1;
+    this._saveSeq.set(relPath, seq);
     this.onStatus(relPath, "saving");
+
+    const prev = this._inFlight.get(relPath);
+    const run = (async () => {
+      if (prev) await prev.catch(() => {});
+      return this.writeFile(relPath, fileObj);
+    })();
+    this._inFlight.set(relPath, run);
+
     try {
-      const p = this.writeFile(relPath, fileObj);
-      this._inFlight.set(relPath, p);
-      const res = await p;
-      this.onStatus(relPath, "saved");
+      const res = await run;
+      const isLatest = this._saveSeq.get(relPath) === seq && !this._timers.has(relPath);
+      if (isLatest) {
+        this.onStatus(relPath, "saved");
+      }
       if (onSaved) onSaved(null, res);
       return true;
     } catch (err) {
-      this.onStatus(relPath, "error", err.message);
+      if (this._saveSeq.get(relPath) === seq) {
+        this.onStatus(relPath, "error", err.message);
+      }
       this.onError(err.message);
       if (onSaved) onSaved(err);
       return false;
     } finally {
-      this._inFlight.delete(relPath);
+      if (this._inFlight.get(relPath) === run) {
+        this._inFlight.delete(relPath);
+      }
     }
   }
 }

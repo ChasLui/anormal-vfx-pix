@@ -106,9 +106,17 @@ export class SidebarController {
   }
 
   _bindGlobalCloseMenu() {
-    window.addEventListener("click", () => this.hideContextMenu());
+    window.addEventListener("pointerdown", e => {
+      if (!this.ctxMenuEl.classList.contains("hidden") && !this.ctxMenuEl.contains(e.target)) {
+        this.hideContextMenu();
+      }
+    });
+    window.addEventListener("blur", () => this.hideContextMenu());
     window.addEventListener("keydown", e => {
-      if (e.key === "Escape") this.hideContextMenu();
+      if (e.key === "Escape" && !this.ctxMenuEl.classList.contains("hidden")) {
+        e.preventDefault();
+        this.hideContextMenu();
+      }
     });
   }
 
@@ -188,7 +196,7 @@ export class SidebarController {
           ${SVG_FOLDER}
           <span class="ft-label" title="${esc(item.path)}">${esc(item.name)}</span>
           ${count > 0 ? `<span class="ft-count">${count}</span>` : ""}
-          <button class="ft-add-btn" title="在此目录新建">+</button>
+          <button type="button" class="ft-add-btn" title="在此目录新建" aria-label="在此目录新建">+</button>
         `;
         row.querySelector(".ft-add-btn").addEventListener("click", e => {
           e.stopPropagation();
@@ -208,6 +216,7 @@ export class SidebarController {
           this.draggedPath = item.path;
           e.dataTransfer.setData("text/vfx-path", item.path);
         });
+        row.addEventListener("dragend", () => { this.draggedPath = null; });
         this._bindDropTarget(row, item.path);
         container.appendChild(row);
 
@@ -222,7 +231,7 @@ export class SidebarController {
         const active = item.path === this.activeFilePath;
         const dots = (item.elements || []).slice(0, 3).map(eid => {
           const def = ELEMENTS.find(x => x.id === eid);
-          return def ? `<span class="el-dot" style="background:${def.color}" title="${def.name}"></span>` : "";
+          return def ? `<span class="el-dot" style="background:${safeHex(def.color)}" title="${esc(def.name)}"></span>` : "";
         }).join("");
 
         const row = document.createElement("div");
@@ -243,6 +252,7 @@ export class SidebarController {
           this.draggedPath = item.path;
           e.dataTransfer.setData("text/vfx-path", item.path);
         });
+        row.addEventListener("dragend", () => { this.draggedPath = null; });
         container.appendChild(row);
       }
     }
@@ -271,6 +281,7 @@ export class SidebarController {
     m.innerHTML = "";
     const addBtn = (label, fn) => {
       const b = document.createElement("button");
+      b.type = "button";
       b.className = "ctx-item";
       b.textContent = label;
       b.addEventListener("click", e => { e.stopPropagation(); this.hideContextMenu(); fn(); });
@@ -311,6 +322,7 @@ export class SidebarController {
 
     const addBtn = (label, fn, danger = false) => {
       const b = document.createElement("button");
+      b.type = "button";
       b.className = `ctx-item ${danger ? "danger" : ""}`;
       b.textContent = label;
       b.addEventListener("click", e => { e.stopPropagation(); this.hideContextMenu(); fn(); });
@@ -473,12 +485,14 @@ export class SidebarController {
 
         if (grp.id === "shapes" && !q) {
           const act = document.createElement("button");
+          act.type = "button";
           act.className = "nd-create-btn";
           act.textContent = "+ 自定义形态（打开多曲线画板）";
           act.addEventListener("click", () => this.callbacks.onOpenSketchModal?.());
           list.appendChild(act);
         } else if (grp.id === "palettes" && !q) {
           const act = document.createElement("button");
+          act.type = "button";
           act.className = "nd-create-btn";
           act.textContent = "+ 新建 7 阶色板";
           act.addEventListener("click", () => this.callbacks.onOpenPaletteModal?.());
@@ -494,7 +508,7 @@ export class SidebarController {
             ? `<div class="nd-swatch">${it.swatch.slice(1).map(c => `<i style="background:${safeHex(c)}"></i>`).join("")}</div>`
             : "";
           const editBtnHtml = (it.customShape || it.customPalette || it.aiKind)
-            ? `<button class="nd-edit" title="${it.aiKind ? "AI 编辑此特效" : "编辑"}"><svg viewBox="0 0 14 14" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M9.6 2.4l2 2-6.8 6.8H2.8v-2z"/></svg></button>`
+            ? `<button type="button" class="nd-edit" title="${it.aiKind ? "AI 编辑此特效" : "编辑"}" aria-label="${it.aiKind ? "AI 编辑此特效" : "编辑"}"><svg viewBox="0 0 14 14" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M9.6 2.4l2 2-6.8 6.8H2.8v-2z"/></svg></button>`
             : "";
           row.innerHTML = `
             <span class="nd-dot" style="background:${safeHex(it.color || grp.color)}"></span>
@@ -507,8 +521,8 @@ export class SidebarController {
             </div>
             <div class="nd-row-acts">
               ${editBtnHtml}
-              <button class="nd-add" title="添加到画布">+</button>
-              <button class="nd-del" title="删除">×</button>
+              <button type="button" class="nd-add" title="添加到画布" aria-label="添加到画布">+</button>
+              <button type="button" class="nd-del" title="删除" aria-label="删除">×</button>
             </div>
           `;
           row.addEventListener("dragstart", e => {
@@ -550,6 +564,7 @@ export class SidebarController {
 
     if (this.hiddenNodes.size > 0) {
       const rest = document.createElement("button");
+      rest.type = "button";
       rest.className = "nd-restore-btn";
       rest.textContent = `恢复已删除节点 (${this.hiddenNodes.size})`;
       rest.addEventListener("click", () => this.callbacks.onRestoreCatalogNodes?.());

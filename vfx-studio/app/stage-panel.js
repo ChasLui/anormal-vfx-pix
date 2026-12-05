@@ -11,6 +11,7 @@ import { clamp } from "../sdk/core/math.js";
 import { ANCHOR_LABELS } from "../sdk/core/categories.js";
 import { STAGE_SCENES, drawStageBackdrop } from "../sdk/stage/scenes.js";
 import { drawTrainingDummy } from "../sdk/character/dummy.js";
+import { esc } from "./html.js";
 
 export class StagePanel {
   constructor(opts) {
@@ -41,7 +42,7 @@ export class StagePanel {
   }
 
   _initControls() {
-    this.sceneSel.innerHTML = STAGE_SCENES.map(s => `<option value="${s.id}">${s.name}</option>`).join("");
+    this.sceneSel.innerHTML = STAGE_SCENES.map(s => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join("");
     this.anchorSel?.addEventListener("change", () => {
       const store = this.cb.getStore();
       if (!store) return;
@@ -113,13 +114,30 @@ export class StagePanel {
     ctx.fillRect(clamp(progress, 0, 1) * ww, 0, 1.5, wh);
   }
 
+  _ensureScratchSize(W, H) {
+    if (this._vfxScratch.width !== W || this._vfxScratch.height !== H) {
+      this._vfxScratch.width = W;
+      this._vfxScratch.height = H;
+      this._vfxScratchCtx = this._vfxScratch.getContext("2d");
+    }
+  }
+
+  _clearPreview() {
+    this.pixelCtx.clearRect(0, 0, this.pixelCanvas.width, this.pixelCanvas.height);
+    this.waveCtx.clearRect(0, 0, this.waveCanvas.width, this.waveCanvas.height);
+    if (this.frameReadoutEl) this.frameReadoutEl.textContent = "帧 -- / --";
+  }
+
   renderFrameToCanvas(ctx, cw, ch, frameIndex, nowSec = 0) {
     const store = this.cb.getStore();
     const rt = this.cb.getFileRuntime();
-    if (!store || !rt?.render) return false;
+    if (!store || !rt?.render || !rt.render.frameCount) return false;
     const f = store.file;
     const { width: W, height: H, frameCount: N } = rt.render;
     const curF = clamp(frameIndex, 0, N - 1);
+    const frameData = rt.render.frames?.[curF];
+    if (!frameData) return false;
+    this._ensureScratchSize(W, H);
     const anchor = f.anchor?.type || "weapon";
     const sceneId = f.stage?.scene || "cathedral";
     const triggerFrame = f.stage?.triggerFrame ?? 6;
@@ -153,7 +171,7 @@ export class StagePanel {
       if (hitPt) hitTrigger = hitPt.frame;
     }
 
-    const backPixels = rt.render.frames[curF].back;
+    const backPixels = frameData.back;
     if (backPixels) {
       this._vfxScratchCtx.putImageData(new ImageData(backPixels, W, H), 0, 0);
       ctx.drawImage(this._vfxScratch, Math.round(vfxDrawX), Math.round(vfxDrawY), Math.round(W * zoom), Math.round(H * zoom));
@@ -184,7 +202,7 @@ export class StagePanel {
       ctx.restore();
     }
 
-    const frontPixels = rt.render.frames[curF].front;
+    const frontPixels = frameData.front;
     if (frontPixels) {
       this._vfxScratchCtx.putImageData(new ImageData(frontPixels, W, H), 0, 0);
       ctx.drawImage(this._vfxScratch, Math.round(vfxDrawX), Math.round(vfxDrawY), Math.round(W * zoom), Math.round(H * zoom));
@@ -195,18 +213,33 @@ export class StagePanel {
 
   tick(dt, nowSec) {
     const store = this.cb.getStore();
-    if (!store) return;
-
     const rt = this.cb.getFileRuntime();
-    if (!rt?.render) return;
+    if (!store || !rt?.render || !rt.render.frameCount) {
+      if (this._hadRender) {
+        this._clearPreview();
+        this._hadRender = false;
+      }
+      return;
+    }
+    this._hadRender = true;
+
+    // Skip expensive pixel redraws when stage drawer is collapsed
+    if (this.el.closest(".stage-collapsed")) return;
+
     const { frameCount: N } = rt.render;
+    const maxTrig = String(Math.max(1, N - 1));
+    if (this.triggerInp && this.triggerInp.max !== maxTrig) {
+      this.triggerInp.max = maxTrig;
+    }
     const curF = clamp(rt.frame, 0, N - 1);
 
     this.renderFrameToCanvas(this.pixelCtx, this.pixelCanvas.width, this.pixelCanvas.height, curF, nowSec);
 
     if (rt.baked) {
-      const prog = ((curF + 0.5) / rt.render.fps) / Math.max(0.01, rt.baked.durationSec);
+      const prog = ((curF + 0.5) / (rt.render.fps || 24)) / Math.max(0.01, rt.baked.durationSec);
       this._paintWave(rt.baked.wetPeaks, prog, this.cb.isPlaying());
+    } else {
+      this._paintWave(null, 0, false);
     }
     this.frameReadoutEl.textContent = `帧 ${String(curF + 1).padStart(2, "0")} / ${N} · ${rt.render.fps} fps`;
   }

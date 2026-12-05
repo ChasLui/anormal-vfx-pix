@@ -17,9 +17,23 @@ export class PaletteModal {
     this.onToast = onToast;
 
     this.editingId = null;
+    this.saving = false;
     this.colors = generateMonotonicPalette("#3b82f6");
     this.el = this._buildDom();
     document.body.appendChild(this.el);
+
+    window.addEventListener("keydown", e => {
+      if (e.defaultPrevented || !this.isOpen || this.saving) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        this.close();
+      }
+    });
+  }
+
+  get isOpen() {
+    return !this.el.classList.contains("hidden");
   }
 
   _buildDom() {
@@ -27,21 +41,21 @@ export class PaletteModal {
     wrap.id = "palette-modal";
     wrap.className = "pm-backdrop hidden";
     wrap.innerHTML = `
-      <div class="pm-dialog">
+      <div class="pm-dialog" role="dialog" aria-modal="true" aria-labelledby="pm-title">
         <div class="pm-head">
           <span class="pm-title" id="pm-title">新建 7 阶色板</span>
-          <button class="ibtn" id="pm-close" title="关闭">×</button>
+          <button type="button" class="ibtn" id="pm-close" title="关闭 (Esc)" aria-label="关闭">×</button>
         </div>
         <div class="pm-body">
           <div class="pm-row">
-            <label class="pm-lbl">色板名称</label>
+            <label class="pm-lbl" for="pm-name">色板名称</label>
             <input id="pm-name" class="sb-search" type="text" placeholder="例如：霓虹青焰" value="自定义色板" />
           </div>
           <div class="pm-row">
-            <label class="pm-lbl">主色快选</label>
+            <label class="pm-lbl" for="pm-base-color">主色快选</label>
             <div class="pm-base-pick">
               <input id="pm-base-color" type="color" value="#3b82f6" />
-              <button id="pm-btn-gen" class="tbtn sm">按主色生成 7 阶</button>
+              <button type="button" id="pm-btn-gen" class="tbtn sm">按主色生成 7 阶</button>
             </div>
           </div>
           <div class="pm-ramp" id="pm-ramp"></div>
@@ -50,8 +64,8 @@ export class PaletteModal {
           </div>
         </div>
         <div class="pm-foot">
-          <button id="pm-cancel" class="tbtn sm">取消</button>
-          <button id="pm-save" class="tbtn sm primary">保存色板</button>
+          <button type="button" id="pm-cancel" class="tbtn sm">取消</button>
+          <button type="button" id="pm-save" class="tbtn sm primary">保存色板</button>
         </div>
       </div>
     `;
@@ -62,25 +76,40 @@ export class PaletteModal {
 
     const baseInp = wrap.querySelector("#pm-base-color");
     const regen = () => {
-      this.colors = generateMonotonicPalette(baseInp.value);
+      this.colors = generateMonotonicPalette(safeHex(baseInp.value));
       this._renderRamp();
       this._renderPreview();
     };
     baseInp.addEventListener("input", regen);
     wrap.querySelector("#pm-btn-gen").addEventListener("click", regen);
 
-    wrap.querySelector("#pm-save").addEventListener("click", async () => {
-      const name = wrap.querySelector("#pm-name").value.trim() || "自定义色板";
-      const id = this.editingId || `cpal_${Date.now().toString(36)}`;
-      await this.onSave({
-        id,
-        type: "palette",
-        custom: true,
-        name,
-        description: "自定义 7 阶像素色板",
-        colors: [...this.colors]
-      });
-      this.close();
+    const saveBtn = wrap.querySelector("#pm-save");
+    saveBtn.addEventListener("click", async () => {
+      if (this.saving) return;
+      this.saving = true;
+      saveBtn.disabled = true;
+      saveBtn.textContent = "保存中...";
+      let ok = false;
+      try {
+        const name = wrap.querySelector("#pm-name").value.trim() || "自定义色板";
+        const id = this.editingId || `cpal_${Date.now().toString(36)}`;
+        await this.onSave({
+          id,
+          type: "palette",
+          custom: true,
+          name,
+          description: "自定义 7 阶像素色板",
+          colors: this.colors.map(c => safeHex(c))
+        });
+        ok = true;
+      } catch (err) {
+        this.onToast?.(`保存色板失败：${err?.message || err}`);
+      } finally {
+        this.saving = false;
+        saveBtn.disabled = false;
+        saveBtn.textContent = "保存色板";
+      }
+      if (ok) this.close();
     });
 
     return wrap;
@@ -91,15 +120,16 @@ export class PaletteModal {
     this.el.querySelector("#pm-title").textContent = existingPalette ? "编辑自定义色板" : "新建 7 阶色板";
     this.el.querySelector("#pm-name").value = existingPalette?.name || "自定义色板";
     this.colors = existingPalette?.colors?.length === 7
-      ? [...existingPalette.colors]
+      ? existingPalette.colors.map(c => safeHex(c))
       : generateMonotonicPalette("#3b82f6");
-    this.el.querySelector("#pm-base-color").value = this.colors[3] || "#3b82f6";
+    this.el.querySelector("#pm-base-color").value = safeHex(this.colors[3] || "#3b82f6");
     this._renderRamp();
     this._renderPreview();
     this.el.classList.remove("hidden");
   }
 
   close() {
+    if (this.saving) return;
     this.el.classList.add("hidden");
   }
 
@@ -107,19 +137,21 @@ export class PaletteModal {
     const box = this.el.querySelector("#pm-ramp");
     box.innerHTML = "";
     this.colors.forEach((hex, idx) => {
+      const cleanHex = safeHex(hex);
       const cell = document.createElement("label");
       cell.className = "pm-cell";
       cell.innerHTML = `
-        <span class="pm-swatch" style="background:${safeHex(hex)}"></span>
-        <input type="color" value="${safeHex(hex)}" />
+        <span class="pm-swatch" style="background:${cleanHex}"></span>
+        <input type="color" value="${cleanHex}" />
         <span class="pm-lv">${LEVEL_NAMES[idx]}</span>
-        <span class="pm-hex">${safeHex(hex).toUpperCase()}</span>
+        <span class="pm-hex">${cleanHex.toUpperCase()}</span>
       `;
       const inp = cell.querySelector("input");
       inp.addEventListener("input", e => {
-        this.colors[idx] = e.target.value;
-        cell.querySelector(".pm-swatch").style.background = e.target.value;
-        cell.querySelector(".pm-hex").textContent = e.target.value.toUpperCase();
+        const val = safeHex(e.target.value);
+        this.colors[idx] = val;
+        cell.querySelector(".pm-swatch").style.background = val;
+        cell.querySelector(".pm-hex").textContent = val.toUpperCase();
         this._renderPreview();
       });
       box.appendChild(cell);

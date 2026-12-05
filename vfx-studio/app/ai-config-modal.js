@@ -7,6 +7,8 @@
  * Includes one-click live connectivity testing for unsaved form drafts.
  */
 
+import { esc } from "./html.js";
+
 const OPENAI_PRESETS = [
   { id: "openai", label: "OpenAI", baseUrl: "https://api.openai.com/v1", model: "gpt-4o-mini" },
   { id: "deepseek", label: "DeepSeek", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat" },
@@ -77,6 +79,8 @@ export class AiConfigModal {
     this.config = null;
     this.testing = false;
     this.saving = false;
+    this._refreshSeq = 0;
+    this._testAbortCtrl = null;
 
     this.el = this._buildDom();
     document.body.appendChild(this.el);
@@ -98,7 +102,7 @@ export class AiConfigModal {
             <span class="aic-title" id="aic-title">AI 通道配置</span>
             <span class="aic-subtitle" id="aic-active-tag">未配置</span>
           </div>
-          <button type="button" class="ibtn" id="aic-close" title="关闭 (Esc)">×</button>
+          <button type="button" class="ibtn" id="aic-close" title="关闭 (Esc)" aria-label="关闭">×</button>
         </div>
 
         <div class="aic-tabs" id="aic-provider-tabs">
@@ -144,7 +148,7 @@ export class AiConfigModal {
               <label class="aic-lbl" for="aic-oai-key">API Key</label>
               <div class="aic-key-wrap">
                 <input id="aic-oai-key" class="aic-inp" type="password" placeholder="sk-..." autocomplete="off" />
-                <button type="button" class="ibtn aic-eye-btn" data-target="aic-oai-key" title="显示 / 隐藏 Key">${SVG_EYE}</button>
+                <button type="button" class="ibtn aic-eye-btn" data-target="aic-oai-key" title="显示 / 隐藏 Key" aria-label="显示或隐藏 API Key" aria-pressed="false">${SVG_EYE}</button>
               </div>
             </div>
             <div class="aic-field">
@@ -170,7 +174,7 @@ export class AiConfigModal {
               <label class="aic-lbl" for="aic-ant-key">API Key</label>
               <div class="aic-key-wrap">
                 <input id="aic-ant-key" class="aic-inp" type="password" placeholder="sk-ant-..." autocomplete="off" />
-                <button type="button" class="ibtn aic-eye-btn" data-target="aic-ant-key" title="显示 / 隐藏 Key">${SVG_EYE}</button>
+                <button type="button" class="ibtn aic-eye-btn" data-target="aic-ant-key" title="显示 / 隐藏 Key" aria-label="显示或隐藏 API Key" aria-pressed="false">${SVG_EYE}</button>
               </div>
             </div>
             <div class="aic-field-row">
@@ -258,8 +262,10 @@ export class AiConfigModal {
       btn.addEventListener("click", () => {
         const inp = this.el.querySelector(`#${btn.dataset.target}`);
         if (!inp) return;
-        inp.type = inp.type === "password" ? "text" : "password";
-        btn.classList.toggle("active", inp.type === "text");
+        const shown = inp.type === "password";
+        inp.type = shown ? "text" : "password";
+        btn.classList.toggle("active", shown);
+        btn.setAttribute("aria-pressed", String(shown));
       });
     });
 
@@ -268,10 +274,12 @@ export class AiConfigModal {
     this.el.querySelector("#aic-btn-save").addEventListener("click", () => this._save());
 
     window.addEventListener("keydown", e => {
-      if (e.key === "Escape" && this.isOpen && !this.testing && !this.saving) {
-        this.close();
+      if (e.key === "Escape" && this.isOpen) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (!this.testing && !this.saving) this.close();
       }
-    });
+    }, true);
   }
 
   _setProviderTab(prov) {
@@ -300,10 +308,10 @@ export class AiConfigModal {
       card.innerHTML = `
         <div class="aic-cli-top">
           <span class="aic-cli-dot"></span>
-          <span class="aic-cli-name">${item.cmd}</span>
+          <span class="aic-cli-name">${esc(item.cmd)}</span>
           <span class="aic-cli-state">${available ? "可用" : "未安装"}</span>
         </div>
-        <div class="aic-cli-path">${available ? binPath : `npm run setup -- --install-cli=${item.cmd}`}</div>
+        <div class="aic-cli-path">${available ? esc(binPath) : esc(`npm run setup -- --install-cli=${item.cmd}`)}</div>
       `;
       card.addEventListener("click", () => {
         this.cliTool = item.id;
@@ -383,11 +391,24 @@ export class AiConfigModal {
     mEl.classList.toggle("hidden", !meta);
   }
 
+  _resetPasswordVisibility() {
+    for (const id of ["#aic-oai-key", "#aic-ant-key"]) {
+      const inp = this.el.querySelector(id);
+      if (inp) inp.type = "password";
+    }
+    this.el.querySelectorAll(".aic-eye-btn").forEach(btn => {
+      btn.classList.remove("active");
+      btn.setAttribute("aria-pressed", "false");
+    });
+  }
+
   async refreshConfig(notify = false) {
+    const reqId = ++this._refreshSeq;
     const btn = this.el.querySelector("#aic-btn-rescan");
     if (btn) btn.disabled = true;
     try {
       const cfg = await this.fsClient.fetchAiConfig();
+      if (reqId !== this._refreshSeq) return null;
       this._applyConfigToForm(cfg);
       this.onConfigChanged(cfg);
       if (notify) {
@@ -396,14 +417,17 @@ export class AiConfigModal {
       }
       return cfg;
     } catch (err) {
-      this.onToast(`读取 AI 配置失败：${err.message}`);
+      if (reqId === this._refreshSeq) {
+        this.onToast(`读取 AI 配置失败：${err.message}`);
+      }
       return null;
     } finally {
-      if (btn) btn.disabled = false;
+      if (reqId === this._refreshSeq && btn) btn.disabled = false;
     }
   }
 
   async open() {
+    this._resetPasswordVisibility();
     this._clearProbe();
     this.el.classList.remove("hidden");
     await this.refreshConfig(false);
@@ -411,11 +435,16 @@ export class AiConfigModal {
 
   close() {
     if (this.testing || this.saving) return;
+    if (this._testAbortCtrl) {
+      this._testAbortCtrl.abort();
+      this._testAbortCtrl = null;
+    }
+    this._resetPasswordVisibility();
     this.el.classList.add("hidden");
   }
 
   async _runConnectivityTest() {
-    if (this.testing) return;
+    if (this.testing || this.saving) return;
     this.testing = true;
     const testBtn = this.el.querySelector("#aic-btn-test");
     const saveBtn = this.el.querySelector("#aic-btn-save");
@@ -434,8 +463,11 @@ export class AiConfigModal {
       meta: "发送极简探针请求并等待模型真实回复"
     });
 
+    const ctrl = new AbortController();
+    this._testAbortCtrl = ctrl;
     try {
-      const res = await this.fsClient.testAiConnection(draft);
+      const res = await this.fsClient.testAiConnection(draft, { signal: ctrl.signal });
+      if (this._testAbortCtrl !== ctrl) return;
       const ms = typeof res.latencyMs === "number" ? `${res.latencyMs}ms` : "";
       if (res.ok) {
         this._setProbeState({
@@ -460,6 +492,7 @@ export class AiConfigModal {
         meta: err?.message || String(err)
       });
     } finally {
+      if (this._testAbortCtrl === ctrl) this._testAbortCtrl = null;
       this.testing = false;
       testBtn.disabled = false;
       saveBtn.disabled = false;
@@ -471,23 +504,29 @@ export class AiConfigModal {
     if (this.saving || this.testing) return;
     this.saving = true;
     const saveBtn = this.el.querySelector("#aic-btn-save");
+    const testBtn = this.el.querySelector("#aic-btn-test");
+    const cancelBtn = this.el.querySelector("#aic-btn-cancel");
     saveBtn.disabled = true;
+    testBtn.disabled = true;
+    cancelBtn.disabled = true;
     saveBtn.textContent = "保存中...";
+    let ok = false;
     try {
       const patch = this._collectDraftPayload();
       const saved = await this.fsClient.saveAiConfig(patch);
       this._applyConfigToForm(saved);
       this.onConfigChanged(saved);
       this.onToast(`AI 通道已切换为 ${formatAiButtonBadge(saved).text.replace(/^AI · /, "")}`);
-      this.saving = false;
-      saveBtn.disabled = false;
-      saveBtn.textContent = "保存并启用";
-      this.close();
+      ok = true;
     } catch (err) {
+      this.onToast(`保存配置失败：${err.message}`);
+    } finally {
       this.saving = false;
       saveBtn.disabled = false;
+      testBtn.disabled = false;
+      cancelBtn.disabled = false;
       saveBtn.textContent = "保存并启用";
-      this.onToast(`保存配置失败：${err.message}`);
     }
+    if (ok) this.close();
   }
 }
