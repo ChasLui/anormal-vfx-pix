@@ -96,7 +96,7 @@ Step 6 离线渲染 / 内置预览器交付（严禁自写 HTML）
 - **视觉遥测驱动音效引擎**：`sdk/audio/dsp_core.js` · `sdk/audio/element_kits.js` · `sdk/audio/trait_fx.js` · `sdk/audio/clip-audio.js`
 - **可执行命令行工具**：
   ```bash
-  # 1. 列出框架内已注册的全部节点类型与资产（5 笔触 / 4 主体 / 7 修饰 / 6 元素 / 13 色板）
+  # 1. 列出框架内已注册的全部节点类型与资产（5 笔触 / 9 主体 / 7 修饰 / 6 元素 / 13 色板）
   node sdk/cli/vfx.mjs list
 
   # 2. 自动化架构解耦、色阶单调性、音画齐备性与全部 .vfx.json 校验
