@@ -637,7 +637,8 @@ EXPORT int32_t wasm_compute_fields(
   if (b[0] > b[1]) {
     if (needDist) {
       if (edgeDist == NULL) return 0;
-      if (wroteEdgeDist && prevEdY1 >= prevEdY0 && prevEdY0 >= 0 && prevEdY1 < h) {
+      if (wroteEdgeDist) {
+        if (prevEdY0 < 0 || prevEdY1 < prevEdY0 || prevEdY1 >= h) return 0;
         mem_fill_u8(edgeDist + prevEdY0 * w, 255, (size_t)(prevEdY1 - prevEdY0 + 1) * (size_t)w);
         statsOut[9] = 0;
         statsOut[10] = h;
@@ -663,7 +664,8 @@ EXPORT int32_t wasm_compute_fields(
     int32_t by0 = b[2] - pad; if (by0 < 0) by0 = 0;
     int32_t by1 = b[3] + pad; if (by1 > h - 1) by1 = h - 1;
 
-    if (wroteEdgeDist && prevEdY1 >= prevEdY0 && prevEdY0 >= 0 && prevEdY1 < h) {
+    if (wroteEdgeDist) {
+      if (prevEdY0 < 0 || prevEdY1 < prevEdY0 || prevEdY1 >= h) return 0;
       mem_fill_u8(edgeDist + prevEdY0 * w, 255, (size_t)(prevEdY1 - prevEdY0 + 1) * (size_t)w);
     }
     statsOut[9] = 1;

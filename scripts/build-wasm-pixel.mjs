@@ -460,7 +460,7 @@ export function wasmComputeFields(surf, maxBand, needDist, mask) {
   const { w, h, level, edgeDist } = surf;
   if (w > 65535 || h > 65535) return false;
   if (needDist && (!Number.isInteger(maxBand) || maxBand < 0 || maxBand > 1e6)) return false;
-  if (needDist && surf._wroteEdgeDist && (!Number.isInteger(surf._edY0) || !Number.isInteger(surf._edY1))) return false;
+  if (needDist && surf._wroteEdgeDist && (!Number.isInteger(surf._edY0) || !Number.isInteger(surf._edY1) || surf._edY0 < 0 || surf._edY1 < surf._edY0 || surf._edY1 >= h)) return false;
   const mb = needDist ? maxBand : 0;
   const n = w * h;
   const m = surf._wasm;
@@ -481,9 +481,11 @@ export function wasmComputeFields(surf, maxBand, needDist, mask) {
     const count = s[base + 4];
     const edgeCount = s[base + 7];
     const hotCount = s[base + 8];
-    surf._wroteEdgeDist = s[base + 9] !== 0;
-    surf._edY0 = s[base + 10];
-    surf._edY1 = s[base + 11];
+    if (needDist) {
+      surf._wroteEdgeDist = s[base + 9] !== 0;
+      surf._edY0 = s[base + 10];
+      surf._edY1 = s[base + 11];
+    }
     if (b.minX > b.maxX) {
       surf.edgePoints = [];
       surf.hotPoints = [];
@@ -541,9 +543,11 @@ export function wasmComputeFields(surf, maxBand, needDist, mask) {
   const count = s[base + 4];
   const edgeCount = s[base + 7];
   const hotCount = s[base + 8];
-  surf._wroteEdgeDist = s[base + 9] !== 0;
-  surf._edY0 = s[base + 10];
-  surf._edY1 = s[base + 11];
+  if (needDist) {
+    surf._wroteEdgeDist = s[base + 9] !== 0;
+    surf._edY0 = s[base + 10];
+    surf._edY1 = s[base + 11];
+  }
   if (b.minX > b.maxX) {
     surf.edgePoints = [];
     surf.hotPoints = [];
