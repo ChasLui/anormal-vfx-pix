@@ -5,9 +5,10 @@ import path from "node:path";
 import http from "node:http";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { PassThrough } from "node:stream";
 import test, { after, before } from "node:test";
 import * as api from "./api.mjs";
-import { handleRequest, makeProgressNotifier } from "./mcp.mjs";
+import { handleRequest, makeProgressNotifier, startMcpServer } from "./mcp.mjs";
 import { deleteGeneratedAsset } from "../ai/generator.mjs";
 import { withFileLock } from "../sdk/node/catalog-lock.mjs";
 
@@ -740,4 +741,264 @@ test("sandbox child denies worker creation", { skip: !hasPermissionModel }, asyn
   assert.equal(result.ok, false);
   assert.doesNotMatch(String(result.error), /WORKER_ACCESS_CONFIRMED/);
   assert.match(String(result.error), /worker|restricted|ERR_ACCESS_DENIED|permissions/i);
+});
+
+function parseContentLengthFrames(buf) {
+  const frames = [];
+  let rest = buf;
+  const sep = Buffer.from("\r\n\r\n");
+  while (rest.length > 0) {
+    const idx = rest.indexOf(sep);
+    if (idx < 0) break;
+    const header = rest.subarray(0, idx).toString("utf8");
+    const match = header.match(/content-length:\s*(\d+)/i);
+    if (!match) break;
+    const len = Number.parseInt(match[1], 10);
+    const bodyStart = idx + 4;
+    if (rest.length < bodyStart + len) break;
+    frames.push(JSON.parse(rest.subarray(bodyStart, bodyStart + len).toString("utf8")));
+    rest = rest.subarray(bodyStart + len);
+  }
+  return { frames, rest };
+}
+
+test("MCP Content-Length framing handles multi-byte UTF-8 split across partial chunks", async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const srv = startMcpServer({ input, output });
+  let outBuf = Buffer.alloc(0);
+  const frames = [];
+  output.on("data", chunk => {
+    outBuf = Buffer.concat([outBuf, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
+    const parsed = parseContentLengthFrames(outBuf);
+    outBuf = parsed.rest;
+    frames.push(...parsed.frames);
+  });
+  try {
+    const name = "雷霆斩击⚡🔥";
+    const req1 = JSON.stringify({
+      jsonrpc: "2.0",
+      id: "utf8-1",
+      method: "tools/call",
+      params: { name: "vfx_create", arguments: { preset: "impact", name } }
+    });
+    const req2 = JSON.stringify({ jsonrpc: "2.0", id: "utf8-2", method: "ping", params: {} });
+    const frame1 = Buffer.from(`Content-Length: ${Buffer.byteLength(req1, "utf8")}\r\n\r\n${req1}`, "utf8");
+    const frame2 = Buffer.from(`Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(req2, "utf8")}\r\n\r\n${req2}`, "utf8");
+    const combined = Buffer.concat([frame1, frame2]);
+
+    // Split inside header and right inside a multi-byte UTF-8 sequence
+    const split1 = 10;
+    const chinesePos = frame1.indexOf(Buffer.from("雷", "utf8")) + 1;
+    input.write(combined.subarray(0, split1));
+    input.write(combined.subarray(split1, chinesePos));
+    input.write(combined.subarray(chinesePos, frame1.length + 5));
+    input.write(combined.subarray(frame1.length + 5));
+
+    for (let i = 0; i < 100 && frames.length < 2; i++) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal(frames.length, 2);
+    const res1 = frames.find(f => f.id === "utf8-1");
+    const res2 = frames.find(f => f.id === "utf8-2");
+    assert.equal(res1.result.structuredContent.ok, true);
+    assert.equal(res1.result.structuredContent.file.name, name);
+    assert.deepEqual(res2.result, {});
+  } finally {
+    srv.close();
+    input.end();
+  }
+});
+
+test("MCP framing recovers from malformed headers and oversized messages", async () => {
+  // 1. Content-Length malformed header + oversized body recovery
+  {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const srv = startMcpServer({ input, output, maxMessageBytes: 512 });
+    let rawOut = Buffer.alloc(0);
+    output.on("data", chunk => {
+      rawOut = Buffer.concat([rawOut, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
+    });
+    try {
+      input.write("Content-Length: nope\r\n\r\n");
+      input.write("Content-Type: application/json\r\n\r\n");
+      const oversizedBody = "x".repeat(700);
+      input.write(`Content-Length: ${oversizedBody.length}\r\n\r\n`);
+      input.write(oversizedBody.slice(0, 300));
+      input.write(oversizedBody.slice(300));
+      const ping = JSON.stringify({ jsonrpc: "2.0", id: "after-big", method: "ping" });
+      input.write(`Content-Length: ${Buffer.byteLength(ping, "utf8")}\r\n\r\n${ping}`);
+
+      await new Promise(resolve => setTimeout(resolve, 80));
+      const text = rawOut.toString("utf8");
+      assert.match(text, /Invalid Content-Length value/);
+      assert.match(text, /Missing Content-Length header/);
+      assert.match(text, /exceeds maximum of 512 bytes/);
+      assert.match(text, /"id":"after-big"/);
+    } finally {
+      srv.close();
+      input.end();
+    }
+  }
+
+  // 2. NDJSON oversized line recovery
+  {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const srv = startMcpServer({ input, output, maxMessageBytes: 512 });
+    const lines = [];
+    let buf = "";
+    output.on("data", chunk => {
+      buf += chunk.toString("utf8");
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (line) lines.push(JSON.parse(line));
+      }
+    });
+    try {
+      input.write("a".repeat(300));
+      input.write("b".repeat(300) + "\n");
+      input.write(JSON.stringify({ jsonrpc: "2.0", id: "ndjson-ok", method: "ping" }) + "\n");
+      for (let i = 0; i < 50 && lines.length < 2; i++) {
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      assert.equal(lines.length, 2);
+      assert.equal(lines[0].error.code, -32700);
+      assert.equal(lines[1].id, "ndjson-ok");
+    } finally {
+      srv.close();
+      input.end();
+    }
+  }
+});
+
+test("MCP validates params, tool schemas, unknown args, and resource URIs", async () => {
+  const badParams = await handleRequest({ jsonrpc: "2.0", id: 1, method: "ping", params: [1, 2] });
+  assert.equal(badParams.error.code, -32602);
+
+  const missingUri = await handleRequest({ jsonrpc: "2.0", id: 2, method: "resources/read", params: { uri: "" } });
+  assert.equal(missingUri.error.code, -32602);
+
+  const unknownArg = await handleRequest({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "tools/call",
+    params: { name: "vfx_create", arguments: { preset: "impact", bogus: true } }
+  });
+  assert.equal(unknownArg.result.isError, true);
+  assert.match(unknownArg.result.content[0].text, /Unknown argument "bogus"/);
+
+  const missingPromptBg = await handleRequest({
+    jsonrpc: "2.0",
+    id: 4,
+    method: "tools/call",
+    params: { name: "vfx_generate", arguments: { background: true } }
+  });
+  assert.equal(missingPromptBg.result.isError, true);
+  assert.match(missingPromptBg.result.content[0].text, /Missing required argument "prompt"/);
+
+  const hugeScale = await handleRequest({
+    jsonrpc: "2.0",
+    id: 5,
+    method: "tools/call",
+    params: { name: "vfx_preview", arguments: { file: api.createFile({ preset: "impact" }).file, scale: 99 } }
+  });
+  assert.equal(hugeScale.result.isError, true);
+  assert.match(hugeScale.result.content[0].text, /<= 4/);
+
+  const badCatalog = await handleRequest({
+    jsonrpc: "2.0",
+    id: 6,
+    method: "tools/call",
+    params: { name: "vfx_catalog", arguments: { type: "nope" } }
+  });
+  assert.equal(badCatalog.result.isError, true);
+});
+
+test("notifications/cancelled aborts vfx_run and progress notifier halts on close", async () => {
+  const started = Date.now();
+  const pending = handleRequest({
+    jsonrpc: "2.0",
+    id: "run-cancel-1",
+    method: "tools/call",
+    params: {
+      name: "vfx_run",
+      arguments: { code: "await new Promise(r => setTimeout(r, 5000)); return 1;", timeoutMs: 10000 }
+    }
+  });
+  await new Promise(resolve => setTimeout(resolve, 60));
+  await handleRequest({
+    jsonrpc: "2.0",
+    method: "notifications/cancelled",
+    params: { requestId: "run-cancel-1" }
+  });
+  const res = await pending;
+  const elapsed = Date.now() - started;
+  assert.equal(res.result.structuredContent.ok, false);
+  assert.equal(res.result.structuredContent.cancelled, true);
+  assert.ok(elapsed < 2500, `Expected fast cancellation, took ${elapsed}ms`);
+
+  const events = [];
+  const emit = makeProgressNotifier(e => events.push(e), "tok-close");
+  emit({ stage: "sandbox", text: "running" });
+  emit.close();
+  emit({ stage: "retry", attempt: 2 });
+  assert.equal(events.length, 1);
+});
+
+test("codemode-worker handles non-JSON results, null-proto errors, nested runCode, timeout, and AbortSignal", async () => {
+  const fnRes = await api.runCode("return () => 1;");
+  assert.equal(fnRes.ok, false);
+  assert.match(fnRes.error, /not JSON-serializable/i);
+
+  const circRes = await api.runCode("const a = {}; a.self = a; return a;");
+  assert.equal(circRes.ok, false);
+  assert.match(circRes.error, /circular/i);
+
+  const nullProtoRes = await api.runCode("throw Object.create(null);");
+  assert.equal(nullProtoRes.ok, false);
+  assert.ok(nullProtoRes.error);
+
+  const nestedRes = await api.runCode("return vfx.runCode('return 1');");
+  assert.equal(nestedRes.ok, false);
+  assert.match(nestedRes.error, /Nested runCode/);
+
+  const timeoutRes = await api.runCode("while (true) {}", { timeoutMs: 1000 });
+  assert.equal(timeoutRes.ok, false);
+  assert.match(timeoutRes.error, /timed out/i);
+
+  const ac = new AbortController();
+  const p = api.runCode("await new Promise(r => setTimeout(r, 5000)); return 1;", { timeoutMs: 10000, signal: ac.signal });
+  setTimeout(() => ac.abort(), 50);
+  const abortedRes = await p;
+  assert.equal(abortedRes.ok, false);
+  assert.equal(abortedRes.cancelled, true);
+});
+
+test("api.mjs validates inputs on createFile, renderFile, renderPreviewFile, installPalette, checkAsset, and generateAsset", async () => {
+  const badPreset = api.createFile({ preset: "nonexistent" });
+  assert.equal(badPreset.ok, false);
+  assert.equal(badPreset.file, null);
+
+  const valid = api.createFile({ preset: "impact", name: "Input Check" }).file;
+  assert.throws(() => api.renderPreviewFile(valid, { scale: 16 }), /scale/i);
+  assert.throws(() => api.renderPreviewFile(valid, { layer: "side" }), /layer/i);
+  assert.throws(() => api.renderFile(valid, { outDir: "   " }), /outDir/i);
+  assert.throws(() => api.renderFile(valid, { outDir: tempDir(), prefix: "../escape" }), /prefix/i);
+  assert.throws(() => api.getCatalog("bogus"), /Invalid catalog type/);
+
+  const badPal = api.installPalette({ id: 123, name: "x", colors: [] });
+  assert.equal(badPal.ok, false);
+
+  const emptyCheck = await api.checkAsset({ kind: "body", code: "   " });
+  assert.equal(emptyCheck.ok, false);
+  assert.equal(emptyCheck.stage, "input");
+
+  await assert.rejects(
+    () => api.generateAsset({ prompt: "x", sketchPath: path.join(tempDir(), "missing-sketch.json") }),
+    /sketchPath/
+  );
 });

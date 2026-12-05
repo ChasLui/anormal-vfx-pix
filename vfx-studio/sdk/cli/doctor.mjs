@@ -1,10 +1,11 @@
 /**
  * Cross-platform Environment Doctor & Auto-Setup CLI (Zero Dependencies · Windows / macOS / Linux)
  * Usage:
- *   node vfx-studio/sdk/cli/vfx.mjs doctor [--fix] [--install-cli=claude|codex|gemini] [--json]
+ *   node vfx-studio/sdk/cli/vfx.mjs doctor [--fix] [--install-cli=claude|codex|gemini] [--port=4180] [--json]
  *   npm run doctor
  *   npm run setup
  */
+import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -12,23 +13,27 @@ import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createRegistry } from "../assets/registry.js";
-import { skillSyncState } from "./sync-skill.mjs";
+import { skillSyncState, syncSkill } from "./sync-skill.mjs";
 
 const IS_WIN = process.platform === "win32";
 const IS_MAC = process.platform === "darwin";
+const CMD_NAME_RE = /^[a-z0-9._-]+$/i;
 
-const CLI_NPM_PACKAGES = {
+const CLI_NPM_PACKAGES = Object.freeze({
   claude: "@anthropic-ai/claude-code",
   codex: "@openai/codex",
   gemini: "@google/gemini-cli"
-};
+});
 
+// @section find_command_path | 跨平台查询可执行命令绝对路径
 export function findCommandPath(cmd) {
+  if (typeof cmd !== "string" || !CMD_NAME_RE.test(cmd)) return "";
   const locator = IS_WIN ? "where" : "which";
   try {
     const raw = execFileSync(locator, [cmd], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
+      timeout: 5000,
       windowsHide: true
     });
     const lines = raw.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
@@ -44,6 +49,7 @@ export function findCommandPath(cmd) {
   }
 }
 
+// @section find_ffmpeg | 定位本机 ffmpeg 可执行文件（含环境变量与常见安装路径）
 export function findFfmpegExecutable() {
   if (process.env.FFMPEG_PATH && fs.existsSync(process.env.FFMPEG_PATH)) {
     return process.env.FFMPEG_PATH;
@@ -66,6 +72,7 @@ export function findFfmpegExecutable() {
   return "";
 }
 
+// @section probe_ffmpeg | 探测 ffmpeg 版本与视频编码器支持能力
 function probeFfmpeg(binPath) {
   try {
     const verOut = execFileSync(binPath, ["-version"], {
@@ -93,6 +100,7 @@ function probeFfmpeg(binPath) {
   }
 }
 
+// @section run_installer | 跨平台执行系统包管理器或 npm 安装命令
 function runInstaller(bin, args, { quiet = false } = {}) {
   const needsShell = IS_WIN && !/\.(exe|com)$/i.test(bin);
   const res = spawnSync(needsShell ? path.basename(bin) : bin, args, {
@@ -107,6 +115,7 @@ function runInstaller(bin, args, { quiet = false } = {}) {
   };
 }
 
+// @section auto_install_ffmpeg | 根据操作系统自动调用包管理器安装 ffmpeg
 function tryAutoInstallFfmpeg({ quiet = false } = {}) {
   if (IS_WIN) {
     if (findCommandPath("winget")) {
@@ -156,9 +165,12 @@ function tryAutoInstallFfmpeg({ quiet = false } = {}) {
   return { manager: "none", ok: false, error: "请使用系统包管理器安装 ffmpeg" };
 }
 
-function tryInstallLocalCli(cliId, { quiet = false } = {}) {
+// @section install_local_cli | 安全校验白名单并通过 npm 全局安装本机 AI CLI
+export function tryInstallLocalCli(cliId, { quiet = false } = {}) {
+  if (typeof cliId !== "string" || !Object.prototype.hasOwnProperty.call(CLI_NPM_PACKAGES, cliId)) {
+    return { ok: false, error: `不支持的 CLI 名称 "${cliId}"，可选: claude | codex | gemini` };
+  }
   const pkg = CLI_NPM_PACKAGES[cliId];
-  if (!pkg) return { ok: false, error: `不支持的 CLI 名称 "${cliId}"，可选: claude | codex | gemini` };
   const npmBin = findCommandPath("npm");
   if (!npmBin) return { ok: false, error: "未检测到 npm，无法自动安装 CLI" };
   if (!quiet) console.log(`  -> 正在全局安装 ${cliId} (${pkg})...`);
@@ -166,23 +178,132 @@ function tryInstallLocalCli(cliId, { quiet = false } = {}) {
   return { ...res, pkg };
 }
 
+// @section parse_valid_port | 校验 TCP 端口号范围并返回合法整数或 null
+function parseValidPort(raw) {
+  if (raw === undefined || raw === null || raw === "") return null;
+  const text = String(raw).trim();
+  if (!/^\d+$/.test(text)) return null;
+  const num = Number.parseInt(text, 10);
+  if (!Number.isInteger(num) || num < 1 || num > 65535) return null;
+  return num;
+}
+
+// @section check_port_available | 探测本机回环地址端口是否空闲可用
 function checkPortAvailable(port) {
   return new Promise(resolve => {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      resolve({ free: false, code: "ERR_SOCKET_BAD_PORT" });
+      return;
+    }
     const srv = net.createServer();
     srv.unref();
     srv.once("error", err => resolve({ free: false, code: err?.code || "ERR" }));
     srv.once("listening", () => {
       srv.close(() => resolve({ free: true, code: "" }));
     });
-    srv.listen(port, "127.0.0.1");
+    try {
+      srv.listen(port, "127.0.0.1");
+    } catch (err) {
+      resolve({ free: false, code: err?.code || "ERR" });
+    }
   });
 }
 
-function parseDoctorArgs(argv) {
+// @section write_json_atomic | 临时文件原子写入 JSON 并在异常时清理残留
+function writeJsonAtomic(filePath, data) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.tmp.${process.pid}.${crypto.randomUUID()}`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", "utf8");
+    try {
+      fs.renameSync(tmp, filePath);
+    } catch (err) {
+      if (IS_WIN && (err?.code === "EPERM" || err?.code === "EACCES" || err?.code === "EEXIST")) {
+        fs.copyFileSync(tmp, filePath);
+      } else {
+        throw err;
+      }
+    }
+  } finally {
+    try {
+      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+    } catch {}
+  }
+}
+
+// @section ensure_package_esm | 安全检查与修复仓库 package.json 的 ESM 声明，不覆盖无关或损坏配置
+export function ensurePackageJsonEsm({ pkgPath, hasStudioServer, fix = false }) {
+  const exists = fs.existsSync(pkgPath);
+  let parsed = null;
+  let parseError = "";
+
+  if (exists) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+        parsed = raw;
+      } else {
+        parseError = "package.json 顶层必须为 JSON 对象";
+      }
+    } catch (err) {
+      parseError = err?.message || "JSON parse error";
+    }
+  }
+
+  if (parseError) {
+    return {
+      status: "FAIL",
+      detail: `package.json 解析失败 (${parseError})，已跳过自动修复以防覆盖用户配置`,
+      hint: "请手动修正 package.json 语法错误后重试"
+    };
+  }
+
+  if (parsed?.type === "module") {
+    return { status: "OK", detail: 'package.json 已声明 "type": "module"' };
+  }
+
+  if (parsed && typeof parsed.type === "string" && parsed.type !== "module") {
+    return {
+      status: "WARN",
+      detail: `package.json 已显式声明 "type": "${parsed.type}"，已跳过自动覆盖`,
+      hint: '如需直接以 ESM 运行本工具，请手动确认或切换 "type": "module"'
+    };
+  }
+
+  if (!hasStudioServer) {
+    return {
+      status: "WARN",
+      detail: '独立 SDK 模式下不自动修改外部目录 package.json（当前未声明 "type": "module"）',
+      hint: '如需在外部项目中直接导入 ESM，请手动为该项目 package.json 添加 "type": "module"'
+    };
+  }
+
+  if (fix) {
+    try {
+      const next = parsed
+        ? { ...parsed, type: "module" }
+        : { name: "anormal-vfx-pix", private: true, type: "module" };
+      writeJsonAtomic(pkgPath, next);
+      return { status: "FIXED", detail: '已安全写入 package.json ("type": "module")' };
+    } catch (err) {
+      return { status: "FAIL", detail: `写入 package.json 失败: ${err.message}` };
+    }
+  }
+
+  return {
+    status: "WARN",
+    detail: '缺少 package.json 的 "type": "module"（Node 20 LTS 下会报错）',
+    hint: "运行 npm run setup 自动修复"
+  };
+}
+
+// @section parse_doctor_args | 解析 doctor 子命令参数并校验端口值合法性
+export function parseDoctorArgs(argv) {
   let fix = false;
   let json = false;
   let installCli = "";
-  let port = Number(process.env.PORT || 4180);
+  let port = parseValidPort(process.env.PORT) ?? 4180;
+  let portError = "";
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -190,12 +311,22 @@ function parseDoctorArgs(argv) {
     else if (a === "--json") json = true;
     else if (a.startsWith("--install-cli=")) installCli = a.slice("--install-cli=".length).trim().toLowerCase();
     else if (a === "--install-cli" && argv[i + 1]) installCli = String(argv[++i]).trim().toLowerCase();
-    else if (a.startsWith("--port=")) port = Number(a.slice("--port=".length)) || port;
-    else if (a === "--port" && argv[i + 1] && !argv[i + 1].startsWith("--")) port = Number(argv[++i]) || port;
+    else if (a.startsWith("--port=")) {
+      const rawPort = a.slice("--port=".length);
+      const parsedPort = parseValidPort(rawPort);
+      if (parsedPort === null) portError = `无效端口号 "${rawPort}"，必须为 1-65535 整数`;
+      else port = parsedPort;
+    } else if (a === "--port" && argv[i + 1] && !argv[i + 1].startsWith("--")) {
+      const rawPort = argv[++i];
+      const parsedPort = parseValidPort(rawPort);
+      if (parsedPort === null) portError = `无效端口号 "${rawPort}"，必须为 1-65535 整数`;
+      else port = parsedPort;
+    }
   }
-  return { fix, json, installCli, port };
+  return { fix, json, installCli, port, portError };
 }
 
+// @section run_doctor | 执行跨平台运行环境诊断与安全自动修复流程
 export async function runDoctor(argv = []) {
   const opts = parseDoctorArgs(argv);
   const cliDir = path.dirname(fileURLToPath(import.meta.url));
@@ -221,45 +352,22 @@ export async function runDoctor(argv = []) {
     add("node", "Node.js 运行时", "FAIL", `当前 v${nodeVer}，需要 >= 20.0.0`, `升级命令: ${hint}`);
   }
 
-  // 2. Root package.json ESM module type
+  // 2. Root package.json ESM module type (safe non-destructive fix)
   const pkgPath = path.join(repoRoot, "package.json");
-  let pkgOk = false;
-  if (fs.existsSync(pkgPath)) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
-      pkgOk = parsed?.type === "module";
-    } catch {}
-  }
-  if (pkgOk) {
-    add("esm", "ESM 模块声明", "OK", `package.json 已声明 "type": "module"`);
-  } else if (opts.fix) {
-    try {
-      let existing = {};
-      if (fs.existsSync(pkgPath)) {
-        try { existing = JSON.parse(fs.readFileSync(pkgPath, "utf8")); } catch {}
-      }
-      const next = {
-        name: existing.name || "anormal-vfx-pix",
-        private: true,
-        ...existing,
-        type: "module"
-      };
-      fs.writeFileSync(pkgPath, JSON.stringify(next, null, 2) + "\n", "utf8");
-      add("esm", "ESM 模块声明", "FIXED", `已自动写入 package.json ("type": "module")`);
-    } catch (err) {
-      add("esm", "ESM 模块声明", "FAIL", `写入 package.json 失败: ${err.message}`);
-    }
-  } else {
-    add("esm", "ESM 模块声明", "WARN", "缺少 package.json 的 \"type\": \"module\"（Node 20 LTS 下会报错）", "运行 npm run setup 自动修复");
-  }
+  const pkgCheck = ensurePackageJsonEsm({ pkgPath, hasStudioServer, fix: opts.fix });
+  add("esm", "ESM 模块声明", pkgCheck.status, pkgCheck.detail, pkgCheck.hint || "");
 
   // 3. Projects runtime directory & write permission
   if (hasStudioServer) {
     const projectsDir = path.join(studioDir, "projects");
     if (!fs.existsSync(projectsDir)) {
       if (opts.fix) {
-        fs.mkdirSync(projectsDir, { recursive: true });
-        add("projects_dir", "工程数据目录", "FIXED", `已创建 ${path.relative(repoRoot, projectsDir)}`);
+        try {
+          fs.mkdirSync(projectsDir, { recursive: true });
+          add("projects_dir", "工程数据目录", "FIXED", `已创建 ${path.relative(repoRoot, projectsDir)}`);
+        } catch (err) {
+          add("projects_dir", "工程数据目录", "FAIL", `创建 ${projectsDir} 失败: ${err.message}`);
+        }
       } else {
         add("projects_dir", "工程数据目录", "WARN", "vfx-studio/projects 尚未初始化（启动服务时会自动创建）");
       }
@@ -302,17 +410,31 @@ export async function runDoctor(argv = []) {
     add("subskills", "AI Sub-Skills 规范", "WARN", `缺少子规范: ${missingSkills.join(", ")}`, "请确认仓库已完整克隆 (.agents/skills/)");
   }
 
-  const skillSdk = skillSyncState();
+  const skillSdk = skillSyncState({ includeClaude: true });
   if (!skillSdk.exists) {
     add("skill_sdk", "Skill 内置 SDK", "OK", "独立 SDK 部署模式（未发现 .agents Skill 副本）");
   } else if (skillSdk.ok) {
-    add("skill_sdk", "Skill 内置 SDK", "OK", `已与 vfx-studio/sdk 同步 (${skillSdk.files} 个文件)`);
+    add("skill_sdk", "Skill 内置 SDK", "OK", `已与 vfx-studio/sdk 同步 (${skillSdk.files} 个文件，含 .claude 副本)`);
+  } else if (opts.fix && hasStudioServer) {
+    try {
+      const synced = syncSkill({ includeClaude: true });
+      if (synced.ok) {
+        add("skill_sdk", "Skill 内置 SDK", "FIXED", `已重新同步 Skill 与 .claude 运行时副本 (${synced.files} 个文件)`);
+      } else {
+        add("skill_sdk", "Skill 内置 SDK", "WARN", "同步完成后校验仍未通过", "请手动执行 npm run skill:sync && npm run skill:check");
+      }
+    } catch (err) {
+      add("skill_sdk", "Skill 内置 SDK", "WARN", `自动同步失败: ${err.message}`, "运行 npm run skill:sync 重新生成 Skill 运行时副本");
+    }
   } else {
+    const claudeDetail = skillSdk.claude && !skillSdk.claude.ok
+      ? `；.claude 副本缺失 ${skillSdk.claude.missing.length} / 变更 ${skillSdk.claude.stale.length} / 多余 ${skillSdk.claude.extra.length}`
+      : "";
     add(
       "skill_sdk",
       "Skill 内置 SDK",
       "WARN",
-      `Skill 内 SDK 副本过期（缺失 ${skillSdk.missing.length} / 变更 ${skillSdk.stale.length}）`,
+      `Skill 内 SDK 副本过期（缺失 ${skillSdk.missing.length} / 变更 ${skillSdk.stale.length} / 多余 ${skillSdk.extra.length}${claudeDetail}）`,
       "运行 npm run skill:sync 重新生成 Skill 运行时副本"
     );
   }
@@ -357,7 +479,7 @@ export async function runDoctor(argv = []) {
     );
   }
 
-  // 6. AI Generation Channel (Local CLI + OpenAI-compatible HTTP API)
+  // 6. AI Generation Channel (Local CLI + OpenAI/Anthropic-compatible HTTP API)
   if (opts.installCli) {
     const res = tryInstallLocalCli(opts.installCli, { quiet: opts.json });
     if (!res.ok) {
@@ -376,6 +498,7 @@ export async function runDoctor(argv = []) {
   let aiProvider = "";
   let aiModel = "";
   let anthropicModel = "";
+  let aiConfigError = "";
   const aiCfgPath = path.join(studioDir, "projects", ".ai-config.json");
   if (fs.existsSync(aiCfgPath)) {
     try {
@@ -385,10 +508,20 @@ export async function runDoctor(argv = []) {
       aiProvider = cfg?.provider || "";
       aiModel = cfg?.model || "";
       anthropicModel = cfg?.anthropicModel || "";
-    } catch {}
+    } catch (err) {
+      aiConfigError = err?.message || "JSON parse error";
+    }
   }
 
-  if (foundClis.length || hasOpenAiKey || hasAnthropicKey) {
+  if (aiConfigError) {
+    add(
+      "ai_channel",
+      "AI 文生特效通道",
+      "WARN",
+      `vfx-studio/projects/.ai-config.json 解析失败 (${aiConfigError})${foundClis.length ? ` | 本机 CLI: ${foundClis.map(c => c.id).join(", ")}` : ""}`,
+      "请修正或重新在工作室「AI 配置」中保存配置"
+    );
+  } else if (foundClis.length || hasOpenAiKey || hasAnthropicKey) {
     const parts = [];
     if (foundClis.length) parts.push(`本机 CLI: ${foundClis.map(c => c.id).join(", ")}`);
     if (hasOpenAiKey) parts.push(`OpenAI 兼容 API: 已配置 (${aiModel || "custom"}${aiProvider === "openai" ? ", 当前启用" : ""})`);
@@ -405,29 +538,34 @@ export async function runDoctor(argv = []) {
   }
 
   // 7. Local Studio Port Check
-  const portCheck = await checkPortAvailable(opts.port);
-  if (portCheck.free) {
-    add("port", `工作室端口 (${opts.port})`, "OK", `127.0.0.1:${opts.port} 空闲可用`);
-  } else if (portCheck.code === "EADDRINUSE") {
-    add(
-      "port",
-      `工作室端口 (${opts.port})`,
-      "OK",
-      `127.0.0.1:${opts.port} 已有服务监听（若已是 VFX Studio 可直接访问 http://127.0.0.1:${opts.port}/app/）`
-    );
+  if (opts.portError) {
+    add("port", "工作室端口", "FAIL", opts.portError, "请使用 1-65535 范围内的端口号，例如 --port=4180");
   } else {
-    add("port", `工作室端口 (${opts.port})`, "WARN", `端口探测返回 ${portCheck.code}，可通过 PORT=4181 指定其他端口`);
+    const portCheck = await checkPortAvailable(opts.port);
+    if (portCheck.free) {
+      add("port", `工作室端口 (${opts.port})`, "OK", `127.0.0.1:${opts.port} 空闲可用`);
+    } else if (portCheck.code === "EADDRINUSE") {
+      add(
+        "port",
+        `工作室端口 (${opts.port})`,
+        "OK",
+        `127.0.0.1:${opts.port} 已有服务监听（若已是 VFX Studio 可直接访问 http://127.0.0.1:${opts.port}/app/）`
+      );
+    } else {
+      add("port", `工作室端口 (${opts.port})`, "WARN", `端口探测返回 ${portCheck.code}，可通过 PORT=4181 指定其他端口`);
+    }
   }
 
   const failed = checks.filter(c => c.status === "FAIL").length;
   const warned = checks.filter(c => c.status === "WARN").length;
   const fixed = checks.filter(c => c.status === "FIXED").length;
   const ok = failed === 0;
+  const report = { ok, platform: process.platform, node: nodeVer, fixed, warned, failed, checks };
 
   if (opts.json) {
-    console.log(JSON.stringify({ ok, platform: process.platform, node: nodeVer, fixed, warned, failed, checks }, null, 2));
-    if (!ok) process.exit(1);
-    return;
+    console.log(JSON.stringify(report, null, 2));
+    if (!ok) process.exitCode = 1;
+    return report;
   }
 
   console.log("");
@@ -441,7 +579,7 @@ export async function runDoctor(argv = []) {
   console.log("------------------------------------------------------------------------");
   if (failed > 0) {
     console.log(`结果: 存在 ${failed} 项阻塞问题，请先按上方提示修复。`);
-    process.exit(1);
+    process.exitCode = 1;
   } else if (warned > 0) {
     console.log(`结果: 核心环境就绪（${fixed ? `已自动修复 ${fixed} 项，` : ""}${warned} 项可选建议）。`);
     console.log(`下一步: 运行 npm start 启动工作室，或运行 npm run setup 自动补全可选依赖。`);
@@ -449,4 +587,5 @@ export async function runDoctor(argv = []) {
     console.log(`结果: 全部检查通过${fixed ? `（已自动适配 ${fixed} 项）` : ""}，运行 npm start 即可启动 http://127.0.0.1:${opts.port}/app/`);
   }
   console.log("");
+  return report;
 }

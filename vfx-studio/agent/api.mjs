@@ -7,14 +7,15 @@
  * Example:
  *   import * as vfx from "./vfx-studio/agent/api.mjs";
  *   const { file } = vfx.createFile({ preset: "impact", name: "雷霆坠击" });
- *   const preview = vfx.renderPreview(file);
+ *   const preview = vfx.renderPreviewFile(file);
  *   const out = vfx.renderFile(file, { outDir: "out/thunder" });
  */
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
-import { createRegistry, ASSET_TYPES } from "../sdk/assets/registry.js";
+import { createRegistry } from "../sdk/assets/registry.js";
 import {
   ASSET_ROLE_LABELS,
   ELEMENTS,
@@ -48,9 +49,15 @@ const SDK_DIR = path.join(STUDIO_DIR, "sdk");
 const SKILL_DIR = path.join(REPO_ROOT, ".agents", "skills", "craft-pixel-vfx-composable");
 const CATALOG_PATH = path.join(STUDIO_DIR, "projects", ".catalog.json");
 
+const MAX_ID_LEN = 64;
+const MAX_CODE_MODE_BYTES = 256 * 1024;
+const VALID_ID_RE = /^[a-z0-9_-]{1,64}$/i;
+
 export const GENERATED_ASSET_KINDS = ["texture", "body", "trait", "element"];
 export const PRESETS = ["curve", "blank", "projectile", "beam", "emitter", "status", "body", "impact", "aoe"];
+export const CATALOG_TYPES = ["all", "node", "texture", "body", "trait", "element", "palette", "template", "generated"];
 
+// @section get_paths | 返回仓库与 SDK 核心路径配置
 export function getPaths() {
   return {
     repoRoot: REPO_ROOT,
@@ -63,27 +70,35 @@ export function getPaths() {
   };
 }
 
+// @section get_schema | 读取并解析 vfx-file JSON Schema
 export function getSchema() {
   return JSON.parse(fs.readFileSync(getPaths().schema, "utf8"));
 }
 
+// @section is_hex_color | 校验六位十六进制颜色字符串
 function isHexColor(value) {
   return typeof value === "string" && /^#[0-9a-f]{6}$/i.test(value);
 }
 
+// @section is_valid_id | 校验资产与色板标识符格式
+function isValidId(value) {
+  return typeof value === "string" && value.length <= MAX_ID_LEN && VALID_ID_RE.test(value);
+}
+
+// @section is_valid_palette | 校验自定义七阶色板对象结构
 function isValidPalette(palette) {
   return Boolean(
     palette
-    && typeof palette.id === "string"
-    && palette.id
+    && isValidId(palette.id)
     && typeof palette.name === "string"
-    && palette.name
+    && palette.name.trim().length > 0
     && Array.isArray(palette.colors)
     && palette.colors.length === 7
     && palette.colors.every(isHexColor)
   );
 }
 
+// @section read_catalog | 安全读取项目目录中的自定义目录配置
 function readCatalog() {
   if (!fs.existsSync(CATALOG_PATH)) return { hidden: [], customPalettes: [] };
   try {
@@ -97,25 +112,37 @@ function readCatalog() {
   }
 }
 
+// @section get_custom_palettes | 获取已安装的自定义七阶色板列表
 export function getCustomPalettes() {
   return readCatalog().customPalettes;
 }
 
+// @section write_catalog | 原子写入目录文件并清理临时文件
 function writeCatalog(catalog) {
   fs.mkdirSync(path.dirname(CATALOG_PATH), { recursive: true });
-  const tmp = `${CATALOG_PATH}.tmp.${Date.now()}`;
-  fs.writeFileSync(tmp, JSON.stringify(catalog, null, 2) + "\n", "utf8");
+  const tmp = `${CATALOG_PATH}.tmp.${process.pid}.${crypto.randomUUID()}`;
   try {
-    fs.renameSync(tmp, CATALOG_PATH);
-  } catch {
-    fs.copyFileSync(tmp, CATALOG_PATH);
-    fs.unlinkSync(tmp);
+    fs.writeFileSync(tmp, JSON.stringify(catalog, null, 2) + "\n", "utf8");
+    try {
+      fs.renameSync(tmp, CATALOG_PATH);
+    } catch (err) {
+      if (process.platform === "win32" && (err?.code === "EPERM" || err?.code === "EACCES" || err?.code === "EEXIST")) {
+        fs.copyFileSync(tmp, CATALOG_PATH);
+      } else {
+        throw err;
+      }
+    }
+  } finally {
+    try {
+      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+    } catch {}
   }
 }
 
+// @section install_palette | 加锁校验并持久化自定义七阶色板
 export function installPalette({ id, name, colors } = {}) {
-  if (!/^[a-z0-9_-]+$/i.test(id || "")) {
-    return { ok: false, error: "id must match /^[a-z0-9_-]+$/i" };
+  if (!isValidId(id)) {
+    return { ok: false, error: "id must be a 1-64 char string matching /^[a-z0-9_-]+$/i" };
   }
   if (typeof name !== "string" || !name.trim()) {
     return { ok: false, error: "name must be a non-empty string" };
@@ -133,6 +160,7 @@ export function installPalette({ id, name, colors } = {}) {
   return { ok: true, palette, catalog };
 }
 
+// @section list_templates | 枚举内置模板文件及摘要信息
 function listTemplates() {
   const dir = getPaths().templates;
   if (!fs.existsSync(dir)) return [];
@@ -158,16 +186,22 @@ function listTemplates() {
     });
 }
 
+// @section get_catalog | 按类型聚合内置与自定义资产目录
 export function getCatalog(type = "all") {
-  const reg = createRegistry(getCustomPalettes());
-  const all = type === "all" || !type;
-  const pick = key => all || type === key;
+  const resolvedType = type || "all";
+  if (!CATALOG_TYPES.includes(resolvedType)) {
+    throw new Error(`Invalid catalog type "${resolvedType}". Expected one of: ${CATALOG_TYPES.join(", ")}`);
+  }
+  const customPalettes = getCustomPalettes();
+  const reg = createRegistry(customPalettes);
+  const all = resolvedType === "all";
+  const pick = key => all || resolvedType === key;
   const catalog = {
     format: VFX_FILE_FORMAT,
     pipeline: "pixel",
     presets: PRESETS,
     paths: getPaths(),
-    customPalettes: getCustomPalettes(),
+    customPalettes,
     traitStages: TRAIT_STAGES,
     audioMaterials: Object.keys(MATERIALS),
     elements: ELEMENTS
@@ -204,14 +238,21 @@ export function getCatalog(type = "all") {
   return catalog;
 }
 
+// @section load_input | 加载并基础校验 vfx 文件或路径输入
 function loadInput(input) {
-  if (typeof input === "string") return JSON.parse(fs.readFileSync(path.resolve(input), "utf8"));
-  if (!input || typeof input !== "object") {
+  if (typeof input === "string") {
+    if (!input.trim() || input.includes("\0")) {
+      throw new Error("Invalid file path");
+    }
+    return JSON.parse(fs.readFileSync(path.resolve(input), "utf8"));
+  }
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
     throw new Error("Expected a vfx-file object or a path to a .vfx.json file");
   }
   return input;
 }
 
+// @section validate_file | 校验 vfx-file 结构与资产引用合法性
 export function validateFile(input) {
   try {
     const file = loadInput(input);
@@ -222,11 +263,18 @@ export function validateFile(input) {
   }
 }
 
+// @section compile_file | 单次读取校验并编译 vfx-file 为管线工程
 export function compileFile(input) {
-  const check = validateFile(input);
+  let file;
+  try {
+    file = loadInput(input);
+  } catch (err) {
+    return { ok: false, errors: [err.message], warnings: [] };
+  }
+  const registry = createRegistry(getCustomPalettes());
+  const check = validateVfxFile(file, registry);
   if (!check.ok) return { ok: false, errors: check.errors, warnings: check.warnings };
-  const file = loadInput(input);
-  const project = compileVfxFile(file, createRegistry(getCustomPalettes()));
+  const project = compileVfxFile(file, registry);
   return {
     ok: true,
     project,
@@ -239,44 +287,101 @@ export function compileFile(input) {
   };
 }
 
+// @section create_file | 按预设创建并校验 vfx-file 图谱对象
 export function createFile(options = {}) {
-  const preset = PRESETS.includes(options.preset) ? options.preset : "curve";
-  const file = createVfxFile(preset, { ...options, preset, source: options.source || "agent" });
+  const opts = options && typeof options === "object" && !Array.isArray(options) ? options : {};
+  if (opts.preset !== undefined && !PRESETS.includes(opts.preset)) {
+    return {
+      ok: false,
+      file: null,
+      errors: [`Invalid preset "${opts.preset}". Expected one of: ${PRESETS.join(", ")}`],
+      warnings: []
+    };
+  }
+  const preset = opts.preset || "curve";
+  const file = createVfxFile(preset, { ...opts, preset, source: opts.source || "agent" });
   const check = validateVfxFile(file, createRegistry(getCustomPalettes()));
   return { ok: check.ok, file, errors: check.errors, warnings: check.warnings };
 }
 
+// @section render_file | 校验输出参数并离线渲染精灵图与音频
 export function renderFile(input, { outDir, prefix = "" } = {}) {
-  if (!outDir) throw new Error("renderFile requires an outDir");
+  if (typeof outDir !== "string" || !outDir.trim() || outDir.includes("\0")) {
+    throw new Error("renderFile requires a valid non-empty outDir path");
+  }
+  if (typeof prefix !== "string") {
+    throw new Error("renderFile prefix must be a string");
+  }
+  if (prefix && (/[\\/\0]/.test(prefix) || prefix === "." || prefix === "..")) {
+    throw new Error("renderFile prefix must not contain path separators or traversal segments");
+  }
   return renderToDir(input, outDir, { prefix, customPalettes: getCustomPalettes() });
 }
 
+// @section render_preview_file | 校验缩放与图层参数并渲染预览联系表
 export function renderPreviewFile(input, options = {}) {
-  const customPalettes = [...getCustomPalettes(), ...(Array.isArray(options.customPalettes) ? options.customPalettes : [])];
-  return renderPreview(input, { ...options, customPalettes });
+  const opts = options && typeof options === "object" ? options : {};
+  if (opts.layer !== undefined && opts.layer !== "front" && opts.layer !== "back") {
+    throw new Error(`Invalid preview layer "${opts.layer}". Expected "front" or "back"`);
+  }
+  if (opts.scale !== undefined) {
+    const scaleNum = Number(opts.scale);
+    if (!Number.isFinite(scaleNum) || scaleNum < 1 || scaleNum > 4) {
+      throw new Error("Preview scale must be a number between 1 and 4");
+    }
+  }
+  if (opts.frameLimit !== undefined) {
+    const limitNum = Number(opts.frameLimit);
+    if (!Number.isFinite(limitNum) || limitNum < 1 || limitNum > 24) {
+      throw new Error("Preview frameLimit must be a number between 1 and 24");
+    }
+  }
+  const extraPalettes = Array.isArray(opts.customPalettes) ? opts.customPalettes.filter(isValidPalette) : [];
+  const customPalettes = [...getCustomPalettes(), ...extraPalettes];
+  return renderPreview(input, { ...opts, customPalettes });
 }
 
-export async function checkAsset({ kind, code, customAudio = false, timeoutMs = 2500 } = {}) {
+// @section check_asset | 执行候选插件静态扫描与隔离沙箱门禁
+export async function checkAsset({ kind, code, customAudio = false, timeoutMs = 2500, signal = null } = {}) {
   if (!GENERATED_ASSET_KINDS.includes(kind)) {
     return { ok: false, stage: "input", error: `kind must be one of: ${GENERATED_ASSET_KINDS.join(", ")}` };
   }
-  const normalized = normalizeImportsToSdkWeb(String(code || ""));
+  if (typeof code !== "string" || !code.trim()) {
+    return { ok: false, kind, stage: "input", error: "code must be a non-empty string" };
+  }
+  const numTimeout = Number(timeoutMs);
+  const limit = Math.min(Math.max(500, Number.isFinite(numTimeout) ? numTimeout : 2500), 10000);
+  const normalized = normalizeImportsToSdkWeb(code);
   const safety = staticSafetyCheck(normalized);
   if (!safety.ok) return { ok: false, kind, stage: "static", issues: safety.issues };
-  const sandbox = await runSandboxTest(normalized, kind, timeoutMs, Boolean(customAudio));
-  if (sandbox.cancelled) return { ok: false, kind, stage: "sandbox", error: "cancelled" };
+  const sandbox = await runSandboxTest(normalized, kind, limit, Boolean(customAudio), signal);
+  if (sandbox.cancelled) return { ok: false, kind, stage: "sandbox", cancelled: true, error: "cancelled" };
   if (!sandbox.ok) return { ok: false, kind, stage: "sandbox", error: sandbox.error };
   return { ok: true, kind, stage: "sandbox", meta: sandbox.meta };
 }
 
-export async function installAsset({ kind, id, code, name = "", description = "", prompt = "", customAudio = false, timeoutMs = 2500 } = {}) {
+// @section install_asset | 门禁验收后持久化资产插件供热加载
+export async function installAsset({
+  kind,
+  id,
+  code,
+  name = "",
+  description = "",
+  prompt = "",
+  customAudio = false,
+  timeoutMs = 2500,
+  signal = null
+} = {}) {
   if (!GENERATED_ASSET_KINDS.includes(kind)) {
     return { ok: false, error: `kind must be one of: ${GENERATED_ASSET_KINDS.join(", ")}` };
   }
-  if (!/^[a-z0-9_-]+$/i.test(id || "")) {
-    return { ok: false, error: "id must match /^[a-z0-9_-]+$/i" };
+  if (!isValidId(id)) {
+    return { ok: false, error: "id must be a 1-64 char string matching /^[a-z0-9_-]+$/i" };
   }
-  const checked = await checkAsset({ kind, code, customAudio, timeoutMs });
+  if (typeof code !== "string" || !code.trim()) {
+    return { ok: false, error: "code must be a non-empty string" };
+  }
+  const checked = await checkAsset({ kind, code, customAudio, timeoutMs, signal });
   if (!checked.ok) return checked;
   if (checked.meta.id !== id) {
     return { ok: false, stage: "contract", error: `Exported asset id "${checked.meta.id}" must equal install id "${id}"` };
@@ -284,30 +389,54 @@ export async function installAsset({ kind, id, code, name = "", description = ""
   const entry = persistGeneratedAsset({
     kind,
     id,
-    code: normalizeImportsToSdkWeb(String(code || "")),
-    name: name || checked.meta.name,
-    description: description || checked.meta.description,
-    prompt,
+    code: normalizeImportsToSdkWeb(code),
+    name: (typeof name === "string" && name.trim()) ? name.trim() : checked.meta.name,
+    description: (typeof description === "string" && description.trim()) ? description.trim() : checked.meta.description,
+    prompt: typeof prompt === "string" ? prompt : "",
     mode: "manual"
   });
   return { ok: true, kind, id, entry, meta: checked.meta };
 }
 
-export function generateAsset(options = {}) {
-  const { sketchPath, ...rest } = options;
-  const sketchContext = sketchPath
-    ? JSON.parse(fs.readFileSync(path.resolve(sketchPath), "utf8"))
-    : rest.sketchContext;
+// @section generate_asset | 读取分镜上下文并调用双通道文生特效
+export async function generateAsset(options = {}) {
+  const opts = options && typeof options === "object" ? options : {};
+  const { sketchPath, ...rest } = opts;
+  let sketchContext = rest.sketchContext;
+  if (sketchPath !== undefined && sketchPath !== null && sketchPath !== "") {
+    if (typeof sketchPath !== "string" || sketchPath.includes("\0")) {
+      throw new Error("sketchPath must be a valid file path string");
+    }
+    try {
+      sketchContext = JSON.parse(fs.readFileSync(path.resolve(sketchPath), "utf8"));
+    } catch (err) {
+      throw new Error(`Failed to load sketchPath "${sketchPath}": ${err.message}`);
+    }
+  }
   return generateVfxAsset({ ...rest, sketchContext });
 }
 
 export { getGeneratedModuleSource };
 
-export function runCode(code, { timeoutMs = 10000 } = {}) {
-  const limit = Math.min(Math.max(1000, Number(timeoutMs) || 10000), 60000);
+// @section run_code | 在隔离 Worker 中受限时与取消信号执行代码
+export function runCode(code, { timeoutMs = 10000, signal = null } = {}) {
+  if (typeof code !== "string" || !code.trim()) {
+    return Promise.resolve({ ok: false, error: "code must be a non-empty string" });
+  }
+  if (Buffer.byteLength(code, "utf8") > MAX_CODE_MODE_BYTES) {
+    return Promise.resolve({ ok: false, error: `code exceeds ${MAX_CODE_MODE_BYTES} bytes limit` });
+  }
+  const numTimeout = Number(timeoutMs);
+  if (timeoutMs !== undefined && !Number.isFinite(numTimeout)) {
+    return Promise.resolve({ ok: false, error: "timeoutMs must be a finite number" });
+  }
+  const limit = Math.min(Math.max(1000, Number.isFinite(numTimeout) ? numTimeout : 10000), 60000);
+  if (signal?.aborted) {
+    return Promise.resolve({ ok: false, cancelled: true, error: "Code execution cancelled" });
+  }
   return new Promise(resolve => {
     const worker = new Worker(new URL("./codemode-worker.mjs", import.meta.url), {
-      workerData: { code: String(code || "") },
+      workerData: { code },
       resourceLimits: { maxOldGenerationSizeMb: 512 },
       execArgv: [],
       stdout: true,
@@ -316,13 +445,16 @@ export function runCode(code, { timeoutMs = 10000 } = {}) {
     worker.stdout?.resume();
     worker.stderr?.resume();
     let settled = false;
+    const onAbort = () => finish({ ok: false, cancelled: true, error: "Code execution cancelled" });
     const finish = result => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      worker.terminate();
+      signal?.removeEventListener?.("abort", onAbort);
+      worker.terminate().catch(() => {});
       resolve(result);
     };
+    signal?.addEventListener?.("abort", onAbort, { once: true });
     const timer = setTimeout(() => {
       finish({ ok: false, error: `Code timed out after ${limit}ms` });
     }, limit);

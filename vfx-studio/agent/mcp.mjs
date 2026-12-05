@@ -2,17 +2,21 @@
 /**
  * Zero-dependency MCP (Model Context Protocol) stdio server for VFX Studio.
  *
- * Tools:  catalog / validate / create / render / preview / check_asset /
- *         install_asset / generate / run (code mode)
- * Resources: skill SOP, subskills, vfx-file schema, postfx principles.
+ * Tools:  vfx_catalog / vfx_validate / vfx_create / vfx_render / vfx_preview /
+ *         vfx_check_asset / vfx_install_asset / vfx_install_palette /
+ *         vfx_generate / vfx_job / vfx_run (code mode)
+ * Resources: skill SOP, subskills, vfx-file schema, postfx principles,
+ *            agent-api README, AGENTS.md contract.
  *
- * Transport: newline-delimited JSON-RPC 2.0 on stdin/stdout.
- * stdout is protocol-only; logs go to stderr.
+ * Transport: JSON-RPC 2.0 on stdin/stdout supporting both newline-delimited
+ * JSON (NDJSON) and Content-Length header framing. stdout is protocol-only;
+ * logs go to stderr.
  */
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  CATALOG_TYPES,
   GENERATED_ASSET_KINDS,
   PRESETS,
   checkAsset,
@@ -27,9 +31,16 @@ import {
   runCode,
   validateFile
 } from "./api.mjs";
+
 const SERVER_NAME = "vfx-studio";
 const SERVER_VERSION = "1.1.0";
 const SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"];
+const DEFAULT_MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
+const MAX_HEADER_BYTES = 16 * 1024;
+const CRLF2 = Buffer.from("\r\n\r\n");
+const LF2 = Buffer.from("\n\n");
+const HEADER_LINE_RE = /^(?:content-length|content-type)\s*:/i;
+const CANCELLABLE_TOOLS = new Set(["vfx_generate", "vfx_check_asset", "vfx_install_asset", "vfx_run"]);
 
 const FILE_INPUT_PROPS = {
   file: { type: "object", description: "A vfx-file/1 object." },
@@ -45,7 +56,7 @@ const TOOLS = [
       properties: {
         type: {
           type: "string",
-          enum: ["all", "node", "texture", "body", "trait", "element", "palette", "template", "generated"],
+          enum: CATALOG_TYPES,
           default: "all"
         }
       },
@@ -66,7 +77,7 @@ const TOOLS = [
   },
   {
     name: "vfx_create",
-    description: "Create a valid vfx-file/1 graph from a preset (curve/projectile/beam/emitter/body/impact/aoe/blank). Optionally write it to a .vfx.json path.",
+    description: "Create a valid vfx-file/1 graph from a preset (curve/projectile/beam/emitter/status/body/impact/aoe/blank). Optionally write it to a .vfx.json path.",
     inputSchema: {
       type: "object",
       properties: {
@@ -143,7 +154,8 @@ const TOOLS = [
         name: { type: "string" },
         description: { type: "string" },
         prompt: { type: "string" },
-        customAudio: { type: "boolean", default: false }
+        customAudio: { type: "boolean", default: false },
+        timeoutMs: { type: "number", minimum: 500, maximum: 10000, default: 2500 }
       },
       required: ["kind", "id", "code"],
       additionalProperties: false
@@ -216,22 +228,26 @@ const TOOLS = [
   }
 ];
 
+const TOOL_MAP = new Map(TOOLS.map(t => [t.name, t]));
+
+// @section resource_defs | 枚举可读取的 Skill、Schema 与契约文档资源
 function resourceDefs() {
-  const { skill } = getPaths();
+  const { skill, repoRoot, schema } = getPaths();
   return [
     { uri: "vfx://skill", name: "craft-pixel-vfx-composable SKILL", description: "Authoritative four-layer VFX forging SOP.", mimeType: "text/markdown", file: path.join(skill, "SKILL.md") },
-    { uri: "vfx://skill/body-design", name: "body-design subskill", mimeType: "text/markdown", file: path.join(skill, "subskills/body-design/SKILL.md") },
-    { uri: "vfx://skill/texture-design", name: "texture-design subskill", mimeType: "text/markdown", file: path.join(skill, "subskills/texture-design/SKILL.md") },
-    { uri: "vfx://skill/trait-design", name: "trait-design subskill", mimeType: "text/markdown", file: path.join(skill, "subskills/trait-design/SKILL.md") },
-    { uri: "vfx://skill/element-design", name: "element-design subskill", mimeType: "text/markdown", file: path.join(skill, "subskills/element-design/SKILL.md") },
-    { uri: "vfx://skill/audio-design", name: "audio-design subskill", mimeType: "text/markdown", file: path.join(skill, "subskills/audio-design/SKILL.md") },
-    { uri: "vfx://schema/vfx-file", name: "vfx-file/1 JSON Schema", mimeType: "application/json", file: getPaths().schema },
-    { uri: "vfx://docs/postfx", name: "Fullscreen post-FX principles", mimeType: "text/markdown", file: path.join(getPaths().repoRoot, "vfx-studio/docs/fullscreen_postfx_principles.md") },
-    { uri: "vfx://agent-api", name: "Agent API (code mode)", mimeType: "text/markdown", file: path.join(getPaths().repoRoot, "vfx-studio/agent/README.md") },
-    { uri: "vfx://agents", name: "AGENTS.md project contract", mimeType: "text/markdown", file: path.join(getPaths().repoRoot, "AGENTS.md") }
+    { uri: "vfx://skill/body-design", name: "body-design subskill", mimeType: "text/markdown", file: path.join(skill, "subskills", "body-design", "SKILL.md") },
+    { uri: "vfx://skill/texture-design", name: "texture-design subskill", mimeType: "text/markdown", file: path.join(skill, "subskills", "texture-design", "SKILL.md") },
+    { uri: "vfx://skill/trait-design", name: "trait-design subskill", mimeType: "text/markdown", file: path.join(skill, "subskills", "trait-design", "SKILL.md") },
+    { uri: "vfx://skill/element-design", name: "element-design subskill", mimeType: "text/markdown", file: path.join(skill, "subskills", "element-design", "SKILL.md") },
+    { uri: "vfx://skill/audio-design", name: "audio-design subskill", mimeType: "text/markdown", file: path.join(skill, "subskills", "audio-design", "SKILL.md") },
+    { uri: "vfx://schema/vfx-file", name: "vfx-file/1 JSON Schema", mimeType: "application/json", file: schema },
+    { uri: "vfx://docs/postfx", name: "Fullscreen post-FX principles", mimeType: "text/markdown", file: path.join(repoRoot, "vfx-studio", "docs", "fullscreen_postfx_principles.md") },
+    { uri: "vfx://agent-api", name: "Agent API (code mode)", mimeType: "text/markdown", file: path.join(repoRoot, "vfx-studio", "agent", "README.md") },
+    { uri: "vfx://agents", name: "AGENTS.md project contract", mimeType: "text/markdown", file: path.join(repoRoot, "AGENTS.md") }
   ].filter(r => fs.existsSync(r.file));
 }
 
+// @section json_result | 包装工具结构化 JSON 响应内容
 function jsonResult(payload) {
   return {
     content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
@@ -239,13 +255,87 @@ function jsonResult(payload) {
   };
 }
 
+// @section tool_error | 包装 MCP 工具级错误响应
 function toolError(message) {
   return { content: [{ type: "text", text: `Error: ${message}` }], isError: true };
 }
 
+// @section is_plain_object | 校验值是否为非数组普通对象
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+// @section validate_tool_args | 按工具 JSON Schema 严格校验调用参数
+function validateToolArgs(toolDef, args) {
+  const schema = toolDef.inputSchema;
+  if (!isPlainObject(args)) {
+    return "Tool arguments must be a JSON object";
+  }
+  const props = schema.properties || {};
+  if (schema.additionalProperties === false) {
+    for (const key of Object.keys(args)) {
+      if (!Object.prototype.hasOwnProperty.call(props, key)) {
+        return `Unknown argument "${key}" for tool ${toolDef.name}`;
+      }
+    }
+  }
+  if (Array.isArray(schema.required)) {
+    for (const req of schema.required) {
+      if (args[req] === undefined) {
+        return `Missing required argument "${req}" for tool ${toolDef.name}`;
+      }
+    }
+  }
+  if (Array.isArray(schema.anyOf) && schema.anyOf.length) {
+    const matched = schema.anyOf.some(branch =>
+      Array.isArray(branch.required) && branch.required.every(req => args[req] !== undefined)
+    );
+    if (!matched) {
+      const options = schema.anyOf.map(b => (b.required || []).join("+")).join(" or ");
+      return `Provide at least one of: ${options}`;
+    }
+  }
+  for (const [key, spec] of Object.entries(props)) {
+    const val = args[key];
+    if (val === undefined) continue;
+    if (spec.type === "string") {
+      if (typeof val !== "string") return `Argument "${key}" must be a string`;
+    } else if (spec.type === "number") {
+      if (typeof val !== "number" || !Number.isFinite(val)) return `Argument "${key}" must be a finite number`;
+      if (spec.minimum !== undefined && val < spec.minimum) return `Argument "${key}" must be >= ${spec.minimum}`;
+      if (spec.maximum !== undefined && val > spec.maximum) return `Argument "${key}" must be <= ${spec.maximum}`;
+    } else if (spec.type === "boolean") {
+      if (typeof val !== "boolean") return `Argument "${key}" must be a boolean`;
+    } else if (spec.type === "object") {
+      if (!isPlainObject(val)) return `Argument "${key}" must be an object`;
+    } else if (spec.type === "array") {
+      if (!Array.isArray(val)) return `Argument "${key}" must be an array`;
+      if (spec.minItems !== undefined && val.length < spec.minItems) return `Argument "${key}" must have at least ${spec.minItems} items`;
+      if (spec.maxItems !== undefined && val.length > spec.maxItems) return `Argument "${key}" must have at most ${spec.maxItems} items`;
+      if (spec.items?.type === "string" && !val.every(item => typeof item === "string")) {
+        return `Argument "${key}" items must be strings`;
+      }
+    }
+    if (Array.isArray(spec.enum) && !spec.enum.includes(val)) {
+      return `Argument "${key}" must be one of: ${spec.enum.join(", ")}`;
+    }
+  }
+  if (toolDef.name === "vfx_generate" && !args.prompt.trim()) {
+    return 'Argument "prompt" must be a non-empty string';
+  }
+  if (toolDef.name === "vfx_job" && !args.jobId.trim()) {
+    return 'Argument "jobId" must be a non-empty string';
+  }
+  if (toolDef.name === "vfx_run" && !args.code.trim()) {
+    return 'Argument "code" must be a non-empty string';
+  }
+  return "";
+}
+
+// @section pick_file | 提取工具参数中的 vfx 文件对象或路径
 function pickFile(args) {
-  if (args?.file && typeof args.file === "object") return args.file;
-  if (args?.path) return args.path;
+  if (isPlainObject(args?.file)) return args.file;
+  if (typeof args?.path === "string" && args.path.trim()) return args.path;
   throw new Error("Provide either `file` (vfx-file object) or `path` (.vfx.json path)");
 }
 
@@ -253,22 +343,44 @@ const inFlight = new Map();
 
 const jobs = new Map();
 let jobSeq = 0;
+let pruneTimer = null;
 const JOB_TTL_MS = 10 * 60 * 1000;
+const JOB_PRUNE_INTERVAL_MS = 60 * 1000;
 const MAX_JOBS = 32;
 const MAX_RUNNING_JOBS = 4;
 
-function pruneJobs() {
-  const now = Date.now();
+// @section stop_prune_timer | 停止后台任务定期清理定时器
+function stopPruneTimer() {
+  if (pruneTimer) {
+    clearInterval(pruneTimer);
+    pruneTimer = null;
+  }
+}
+
+// @section ensure_prune_timer | 按需启动非阻塞后台任务 TTL 清理定时器
+function ensurePruneTimer() {
+  if (pruneTimer || jobs.size === 0) return;
+  pruneTimer = setInterval(() => {
+    pruneJobs();
+  }, JOB_PRUNE_INTERVAL_MS);
+  pruneTimer.unref?.();
+}
+
+// @section prune_jobs | 清理过期及超出容量上限的已完成后台任务
+function pruneJobs(now = Date.now()) {
   for (const [id, job] of jobs) {
     if (job.finishedAt && now - job.finishedAt > JOB_TTL_MS) jobs.delete(id);
   }
-  if (jobs.size <= MAX_JOBS) return;
-  const finished = [...jobs.values()]
-    .filter(job => job.finishedAt)
-    .sort((a, b) => a.finishedAt - b.finishedAt);
-  while (jobs.size > MAX_JOBS && finished.length) jobs.delete(finished.shift().id);
+  if (jobs.size > MAX_JOBS) {
+    const finished = [...jobs.values()]
+      .filter(job => job.finishedAt)
+      .sort((a, b) => a.finishedAt - b.finishedAt);
+    while (jobs.size > MAX_JOBS && finished.length) jobs.delete(finished.shift().id);
+  }
+  if (jobs.size === 0) stopPruneTimer();
 }
 
+// @section start_generate_job | 启动带并发上限与取消支持的后台生成任务
 function startGenerateJob(args = {}) {
   pruneJobs();
   const running = [...jobs.values()].filter(job => job.status === "running").length;
@@ -283,42 +395,54 @@ function startGenerateJob(args = {}) {
     status: "running",
     createdAt: Date.now(),
     finishedAt: null,
+    cancelRequested: false,
     progress: { step: 0, message: "queued" },
     result: null,
     error: null,
     controller
   };
   jobs.set(jobId, job);
+  ensurePruneTimer();
   const run = async () => generateAsset({
     ...generateArgs,
     signal: controller.signal,
     onProgress: event => {
+      if (job.finishedAt) return;
+      const ev = event && typeof event === "object" ? event : {};
       job.progress = {
         step: job.progress.step + 1,
-        message: event.text || `${event.stage || "progress"}${event.attempt ? ` #${event.attempt}` : ""}`
+        message: ev.text || `${ev.stage || "progress"}${ev.attempt ? ` #${ev.attempt}` : ""}`
       };
     }
   });
   run().then(result => {
+    const cancelled = Boolean(result?.cancelled || (controller.signal.aborted && result?.ok === false));
     job.result = result;
-    job.status = result?.cancelled ? "cancelled" : (result?.ok ? "done" : "failed");
+    job.status = cancelled ? "cancelled" : (result?.ok ? "done" : "failed");
     job.error = result?.ok === false ? (result.error || "generation failed") : null;
     job.finishedAt = Date.now();
     job.controller = null;
   }).catch(err => {
-    job.status = "failed";
+    const cancelled = Boolean(controller.signal.aborted || err?.code === "CANCELLED" || err?.name === "AbortError");
+    job.status = cancelled ? "cancelled" : "failed";
     job.error = err?.message || String(err);
+    job.result = { ok: false, ...(cancelled ? { cancelled: true } : {}), error: job.error };
     job.finishedAt = Date.now();
     job.controller = null;
   });
   return { ok: true, jobId, status: "running" };
 }
 
+// @section get_job | 查询或取消指定后台生成任务状态
 function getJob(jobId, cancel = false) {
   pruneJobs();
   const job = jobs.get(jobId);
   if (!job) return { ok: false, error: `Unknown jobId: ${jobId}` };
-  if (cancel && job.status === "running") job.controller?.abort();
+  const wasRunning = job.status === "running";
+  if (cancel && wasRunning) {
+    job.cancelRequested = true;
+    job.controller?.abort();
+  }
   return {
     ok: true,
     jobId: job.id,
@@ -329,16 +453,20 @@ function getJob(jobId, cancel = false) {
     ...(job.status === "done" ? { result: job.result } : {}),
     ...(job.status === "failed" ? { error: job.error, result: job.result } : {}),
     ...(job.status === "cancelled" ? { result: job.result } : {}),
-    ...(cancel ? { cancelRequested: job.status === "running" } : {})
+    ...(cancel ? { cancelRequested: wasRunning } : {})
   };
 }
 
+// @section make_progress_notifier | 创建带节流与关闭保护的 MCP 进度通知器
 export function makeProgressNotifier(notify, progressToken) {
   let step = 0;
   let lastAt = 0;
-  return event => {
+  let closed = false;
+  const emit = event => {
+    if (closed) return;
+    const ev = event && typeof event === "object" ? event : {};
     const now = Date.now();
-    const important = event.stage === "retry" || event.stage === "sandbox" || event.stage === "safety";
+    const important = ev.stage === "retry" || ev.stage === "sandbox" || ev.stage === "safety";
     if (!important && now - lastAt < 250) return;
     lastAt = now;
     step += 1;
@@ -349,12 +477,18 @@ export function makeProgressNotifier(notify, progressToken) {
         params: {
           progressToken,
           progress: step,
-          message: event.text || `${event.stage || "progress"}${event.attempt ? ` #${event.attempt}` : ""}`
+          message: ev.text || `${ev.stage || "progress"}${ev.attempt ? ` #${ev.attempt}` : ""}`
         }
       });
     } catch {}
   };
+  emit.close = () => {
+    closed = true;
+  };
+  return emit;
 }
+
+// @section call_tool | 分发已校验的 MCP 工具调用到 Agent API
 async function callTool(name, args = {}, signal = null, onProgress = null) {
   switch (name) {
     case "vfx_catalog":
@@ -363,10 +497,16 @@ async function callTool(name, args = {}, signal = null, onProgress = null) {
       return jsonResult(validateFile(pickFile(args)));
     case "vfx_create": {
       const { writePath, ...createArgs } = args;
+      if (writePath !== undefined) {
+        if (typeof writePath !== "string" || !writePath.trim() || writePath.includes("\0")) {
+          throw new Error("writePath must be a valid .vfx.json path");
+        }
+        const resolved = path.resolve(writePath);
+        if (!resolved.endsWith(".vfx.json")) throw new Error("writePath must end with .vfx.json");
+      }
       const created = createFile(createArgs);
       if (created.ok && writePath) {
         const out = path.resolve(writePath);
-        if (!out.endsWith(".vfx.json")) throw new Error("writePath must end with .vfx.json");
         fs.mkdirSync(path.dirname(out), { recursive: true });
         fs.writeFileSync(out, JSON.stringify(created.file, null, 2) + "\n", "utf8");
         created.writtenTo = out;
@@ -386,9 +526,9 @@ async function callTool(name, args = {}, signal = null, onProgress = null) {
       };
     }
     case "vfx_check_asset":
-      return jsonResult(await checkAsset(args));
+      return jsonResult(await checkAsset({ ...args, signal }));
     case "vfx_install_asset":
-      return jsonResult(await installAsset(args));
+      return jsonResult(await installAsset({ ...args, signal }));
     case "vfx_install_palette":
       return jsonResult(installPalette(args));
     case "vfx_generate":
@@ -405,7 +545,7 @@ async function callTool(name, args = {}, signal = null, onProgress = null) {
         onProgress
       }));
     case "vfx_run":
-      return jsonResult(await runCode(args.code, { timeoutMs: args.timeoutMs }));
+      return jsonResult(await runCode(args.code, { timeoutMs: args.timeoutMs, signal }));
     case "vfx_job":
       return jsonResult(getJob(args.jobId, Boolean(args.cancel)));
     default:
@@ -422,26 +562,41 @@ const SERVER_INSTRUCTIONS = [
   "Hard rules: white-box levels 1..6 only, color comes from palettes, deterministic PRNG, // @section anchors."
 ].join("\n");
 
+// @section is_valid_id | 校验 JSON-RPC 2.0 标量请求 ID
+function isValidRpcId(id) {
+  return id === null || typeof id === "string" || (typeof id === "number" && Number.isFinite(id));
+}
+
+// @section handle_request | 处理单条 JSON-RPC 2.0 MCP 请求或通知
 export async function handleRequest(message, { notify = null } = {}) {
-  if (!message || typeof message !== "object" || typeof message.method !== "string") {
-    return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } };
+  if (!isPlainObject(message) || typeof message.method !== "string" || !message.method) {
+    const id = isPlainObject(message) && Object.prototype.hasOwnProperty.call(message, "id") && isValidRpcId(message.id)
+      ? message.id
+      : null;
+    return { jsonrpc: "2.0", id, error: { code: -32600, message: "Invalid Request" } };
   }
   if (message.jsonrpc !== "2.0") {
-    const id = Object.prototype.hasOwnProperty.call(message, "id") ? message.id : null;
+    const id = Object.prototype.hasOwnProperty.call(message, "id") && isValidRpcId(message.id) ? message.id : null;
     return { jsonrpc: "2.0", id, error: { code: -32600, message: 'Invalid Request: jsonrpc must be "2.0"' } };
+  }
+  const hasId = Object.prototype.hasOwnProperty.call(message, "id");
+  const id = hasId ? message.id : undefined;
+  if (hasId && !isValidRpcId(id)) {
+    return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request: id must be a string, finite number, or null" } };
+  }
+  if (message.params !== undefined && !isPlainObject(message.params)) {
+    if (!hasId) return null;
+    return { jsonrpc: "2.0", id, error: { code: -32602, message: "Invalid params: expected an object" } };
   }
   const params = message.params || {};
   if (message.method === "notifications/cancelled") {
-    const controller = inFlight.get(params.requestId);
-    if (controller) controller.abort();
+    if (params.requestId !== undefined) {
+      const controller = inFlight.get(params.requestId);
+      if (controller) controller.abort();
+    }
     return null;
   }
-  const hasId = Object.prototype.hasOwnProperty.call(message, "id");
   if (!hasId) return null;
-  const id = message.id;
-  if (id !== null && typeof id !== "string" && typeof id !== "number") {
-    return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request: id must be a string, number, or null" } };
-  }
 
   try {
     switch (message.method) {
@@ -463,20 +618,34 @@ export async function handleRequest(message, { notify = null } = {}) {
       case "tools/list":
         return { jsonrpc: "2.0", id, result: { tools: TOOLS } };
       case "tools/call": {
-        if (params.name === "vfx_generate" && params.arguments?.background === true) {
-          return { jsonrpc: "2.0", id, result: jsonResult(startGenerateJob(params.arguments)) };
+        if (typeof params.name !== "string" || !params.name) {
+          return { jsonrpc: "2.0", id, error: { code: -32602, message: "Invalid params: tool name must be a non-empty string" } };
         }
-        const controller = params.name === "vfx_generate" ? new AbortController() : null;
+        const toolDef = TOOL_MAP.get(params.name);
+        if (!toolDef) {
+          return { jsonrpc: "2.0", id, result: toolError(`Unknown tool: ${params.name}`) };
+        }
+        const toolArgs = params.arguments === undefined ? {} : params.arguments;
+        const validationError = validateToolArgs(toolDef, toolArgs);
+        if (validationError) {
+          return { jsonrpc: "2.0", id, result: toolError(validationError) };
+        }
+        if (params.name === "vfx_generate" && toolArgs.background === true) {
+          return { jsonrpc: "2.0", id, result: jsonResult(startGenerateJob(toolArgs)) };
+        }
+        const controller = CANCELLABLE_TOOLS.has(params.name) ? new AbortController() : null;
         if (controller) inFlight.set(id, controller);
         const progressToken = params._meta?.progressToken;
-        const onProgress = notify && progressToken !== undefined ? makeProgressNotifier(notify, progressToken) : null;
+        const validToken = typeof progressToken === "string" || (typeof progressToken === "number" && Number.isFinite(progressToken));
+        const onProgress = notify && validToken ? makeProgressNotifier(notify, progressToken) : null;
         try {
-          const result = await callTool(params.name, params.arguments || {}, controller?.signal || null, onProgress);
+          const result = await callTool(params.name, toolArgs, controller?.signal || null, onProgress);
           return { jsonrpc: "2.0", id, result };
         } catch (err) {
           return { jsonrpc: "2.0", id, result: toolError(err?.message || String(err)) };
         } finally {
-          if (controller) inFlight.delete(id);
+          onProgress?.close();
+          if (controller && inFlight.get(id) === controller) inFlight.delete(id);
         }
       }
       case "resources/list":
@@ -487,6 +656,9 @@ export async function handleRequest(message, { notify = null } = {}) {
         };
       case "resources/read": {
         const uri = params.uri;
+        if (typeof uri !== "string" || !uri.trim()) {
+          return { jsonrpc: "2.0", id, error: { code: -32602, message: "Invalid params: uri must be a non-empty string" } };
+        }
         const def = resourceDefs().find(r => r.uri === uri);
         if (!def) {
           return { jsonrpc: "2.0", id, error: { code: -32002, message: `Resource not found: ${uri}` } };
@@ -505,47 +677,225 @@ export async function handleRequest(message, { notify = null } = {}) {
   }
 }
 
-async function handleLine(line, output) {
-  let message;
-  try {
-    message = JSON.parse(line);
-  } catch {
-    output.write(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }) + "\n");
-    return;
-  }
-  const response = await handleRequest(message, {
-    notify: event => {
-      if (!output.destroyed && !output.writableEnded) output.write(JSON.stringify(event) + "\n");
+// @section parse_headers | 解析 Content-Length 帧头并校验字节长度
+function parseContentLengthHeaders(headerText) {
+  let contentLength = null;
+  const lines = headerText.split(/\r?\n/);
+  for (const rawLine of lines) {
+    if (!rawLine) continue;
+    const colon = rawLine.indexOf(":");
+    if (colon <= 0) return { ok: false, error: "Malformed header line" };
+    const name = rawLine.slice(0, colon).trim().toLowerCase();
+    const value = rawLine.slice(colon + 1).trim();
+    if (name === "content-length") {
+      if (!/^\d+$/.test(value)) return { ok: false, error: "Invalid Content-Length value" };
+      const parsed = Number.parseInt(value, 10);
+      if (!Number.isSafeInteger(parsed) || parsed < 0) return { ok: false, error: "Invalid Content-Length range" };
+      if (contentLength !== null && contentLength !== parsed) {
+        return { ok: false, error: "Conflicting Content-Length headers" };
+      }
+      contentLength = parsed;
     }
-  });
-  if (response) output.write(JSON.stringify(response) + "\n");
+  }
+  if (contentLength === null) return { ok: false, error: "Missing Content-Length header" };
+  return { ok: true, contentLength };
 }
 
-export function startMcpServer({ input = process.stdin, output = process.stdout } = {}) {
-  input.setEncoding?.("utf8");
-  const abortInFlight = () => {
+// @section start_mcp_server | 启动支持双帧格式的 MCP stdio 服务
+export function startMcpServer({
+  input = process.stdin,
+  output = process.stdout,
+  maxMessageBytes = DEFAULT_MAX_MESSAGE_BYTES
+} = {}) {
+  const limitBytes = Math.max(256, Number(maxMessageBytes) || DEFAULT_MAX_MESSAGE_BYTES);
+  let framing = "ndjson";
+  let closed = false;
+  let buffer = Buffer.alloc(0);
+  let discardBytes = 0;
+  let discardLine = false;
+
+  const writePayload = payload => {
+    if (closed || output.destroyed || output.writableEnded) return;
+    try {
+      const json = JSON.stringify(payload);
+      if (framing === "content-length") {
+        const bytes = Buffer.byteLength(json, "utf8");
+        output.write(`Content-Length: ${bytes}\r\n\r\n${json}`);
+      } else {
+        output.write(json + "\n");
+      }
+    } catch {}
+  };
+
+  const emitError = (code, message, id = null) => {
+    writePayload({ jsonrpc: "2.0", id, error: { code, message } });
+  };
+
+  const dispatchRaw = rawText => {
+    let message;
+    try {
+      message = JSON.parse(rawText);
+    } catch {
+      emitError(-32700, "Parse error");
+      return;
+    }
+    handleRequest(message, { notify: writePayload })
+      .then(response => {
+        if (response) writePayload(response);
+      })
+      .catch(err => {
+        emitError(-32603, err?.message || "Internal error");
+      });
+  };
+
+  const abortAll = () => {
     for (const controller of inFlight.values()) controller.abort();
     for (const job of jobs.values()) job.controller?.abort();
   };
-  input.on("end", abortInFlight);
-  input.on("close", abortInFlight);
-  let buffer = "";
-  input.on("data", chunk => {
-    buffer += chunk;
-    let newline;
-    while ((newline = buffer.indexOf("\n")) >= 0) {
-      const line = buffer.slice(0, newline).trim();
-      buffer = buffer.slice(newline + 1);
-      if (line) handleLine(line, output).catch(err => {
-        output.write(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32603, message: err?.message || "Internal error" } }) + "\n");
-      });
+
+  const onData = chunk => {
+    if (closed) return;
+    const chunkBuf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+    buffer = buffer.length ? Buffer.concat([buffer, chunkBuf]) : chunkBuf;
+
+    while (buffer.length > 0 && !closed) {
+      if (discardBytes > 0) {
+        const drop = Math.min(discardBytes, buffer.length);
+        buffer = buffer.subarray(drop);
+        discardBytes -= drop;
+        continue;
+      }
+      if (discardLine) {
+        const nl = buffer.indexOf(0x0a);
+        if (nl < 0) {
+          buffer = Buffer.alloc(0);
+          break;
+        }
+        buffer = buffer.subarray(nl + 1);
+        discardLine = false;
+        continue;
+      }
+
+      let lead = 0;
+      while (lead < buffer.length && (buffer[lead] === 0x0d || buffer[lead] === 0x0a)) lead++;
+      if (lead > 0) buffer = buffer.subarray(lead);
+      if (buffer.length === 0) break;
+
+      const nl = buffer.indexOf(0x0a);
+      if (nl < 0) {
+        if (buffer.length > limitBytes) {
+          emitError(-32700, `Message exceeds maximum size of ${limitBytes} bytes`);
+          buffer = Buffer.alloc(0);
+          discardLine = true;
+        }
+        break;
+      }
+
+      const firstLine = buffer.subarray(0, nl).toString("utf8").replace(/\r$/, "");
+      if (HEADER_LINE_RE.test(firstLine)) {
+        const crlfIdx = buffer.indexOf(CRLF2);
+        const lfIdx = buffer.indexOf(LF2);
+        let sepIdx = -1;
+        let sepLen = 0;
+        if (crlfIdx >= 0 && (lfIdx < 0 || crlfIdx <= lfIdx)) {
+          sepIdx = crlfIdx;
+          sepLen = 4;
+        } else if (lfIdx >= 0) {
+          sepIdx = lfIdx;
+          sepLen = 2;
+        }
+        if (sepIdx < 0) {
+          if (buffer.length > MAX_HEADER_BYTES) {
+            emitError(-32700, `Header exceeds maximum size of ${MAX_HEADER_BYTES} bytes`);
+            buffer = Buffer.alloc(0);
+          }
+          break;
+        }
+        if (sepIdx > MAX_HEADER_BYTES) {
+          emitError(-32700, `Header exceeds maximum size of ${MAX_HEADER_BYTES} bytes`);
+          buffer = buffer.subarray(sepIdx + sepLen);
+          continue;
+        }
+        const headerText = buffer.subarray(0, sepIdx).toString("utf8");
+        const parsed = parseContentLengthHeaders(headerText);
+        if (!parsed.ok) {
+          emitError(-32700, parsed.error);
+          buffer = buffer.subarray(sepIdx + sepLen);
+          continue;
+        }
+        framing = "content-length";
+        const bodyStart = sepIdx + sepLen;
+        if (parsed.contentLength > limitBytes) {
+          emitError(-32700, `Message size ${parsed.contentLength} exceeds maximum of ${limitBytes} bytes`);
+          buffer = buffer.subarray(bodyStart);
+          discardBytes = parsed.contentLength;
+          continue;
+        }
+        if (buffer.length < bodyStart + parsed.contentLength) {
+          break;
+        }
+        const body = buffer.subarray(bodyStart, bodyStart + parsed.contentLength).toString("utf8");
+        buffer = buffer.subarray(bodyStart + parsed.contentLength);
+        dispatchRaw(body);
+        continue;
+      }
+
+      if (nl > limitBytes) {
+        emitError(-32700, `Message exceeds maximum size of ${limitBytes} bytes`);
+        buffer = buffer.subarray(nl + 1);
+        continue;
+      }
+      const line = firstLine.trim();
+      buffer = buffer.subarray(nl + 1);
+      if (line) dispatchRaw(line);
     }
-  });
+  };
+
+  const onEnd = () => {
+    abortAll();
+  };
+
+  const onOutputError = () => {
+    abortAll();
+  };
+
+  input.on("data", onData);
+  input.on("end", onEnd);
+  input.on("close", onEnd);
+  output.on("error", onOutputError);
+
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    abortAll();
+    stopPruneTimer();
+    input.off?.("data", onData);
+    input.off?.("end", onEnd);
+    input.off?.("close", onEnd);
+    output.off?.("error", onOutputError);
+  };
+
+  return { close };
 }
 
-const entryPath = process.argv[1] ? path.resolve(process.argv[1]) : "";
-const selfPath = fileURLToPath(import.meta.url);
-const isMain = Boolean(entryPath) && (process.platform === "win32" ? entryPath.toLowerCase() === selfPath.toLowerCase() : entryPath === selfPath);
-if (isMain) {
-  startMcpServer();
+// @section is_main_module | 兼容符号链接与大小写路径判断是否为直接入口执行
+function isMainEntry() {
+  if (!process.argv[1]) return false;
+  const resolveReal = p => {
+    try { return fs.realpathSync(p); } catch { return path.resolve(p); }
+  };
+  const entry = resolveReal(process.argv[1]);
+  const self = resolveReal(fileURLToPath(import.meta.url));
+  return process.platform === "win32" ? entry.toLowerCase() === self.toLowerCase() : entry === self;
+}
+
+if (isMainEntry()) {
+  const srv = startMcpServer();
+  const shutdown = () => {
+    srv.close();
+    process.stdin.pause();
+    process.exit(0);
+  };
+  process.once("SIGTERM", shutdown);
+  process.once("SIGINT", shutdown);
 }
