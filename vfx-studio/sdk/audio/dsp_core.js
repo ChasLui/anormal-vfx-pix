@@ -958,14 +958,25 @@ export function masterLimitPass2(L, R, n, peak, ceiling = 0.93, opts = null) {
 
   const act0 = opts && opts.start > 0 ? (opts.start < n ? opts.start : n) : 0;
   const act1 = opts && opts.end >= 0 && opts.end < n ? opts.end : n;
-  if (n === 0 || peak === 0 || act0 >= act1) {
+  let safePeak = peak;
+  if (!Number.isFinite(safePeak)) {
+    safePeak = 0;
+    for (let i = act0; i < act1; i++) {
+      let l = L[i]; if (!Number.isFinite(l)) { l = 0; L[i] = 0; }
+      let r = R[i]; if (!Number.isFinite(r)) { r = 0; R[i] = 0; }
+      const al = l < 0 ? -l : l, ar = r < 0 ? -r : r;
+      if (al > safePeak) safePeak = al;
+      if (ar > safePeak) safePeak = ar;
+    }
+  }
+  if (n === 0 || safePeak <= 0 || act0 >= act1) {
     return {
       env: wantEnv ? finalizeEnvelope(envArr, envFrames, 1e-6, envHop, opts.sr || SR) : null,
       peaks
     };
   }
 
-  const normGain = peak > 1.35 ? (1.35 / peak) : (peak > 0.05 && peak < 0.55 ? Math.min(1.6, 0.72 / peak) : 1.0);
+  const normGain = safePeak > 1.35 ? (1.35 / safePeak) : (safePeak > 0.05 && safePeak < 0.55 ? Math.min(1.6, 0.72 / safePeak) : 1.0);
   const drive = normGain * 1.08;
   const xLim = 1.4 / drive;
   const xLimSq = xLim * xLim;

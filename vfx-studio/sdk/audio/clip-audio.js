@@ -984,8 +984,8 @@ export function composeAudio(dry, wired, elementIds) {
       else if (!_NO_MID_TRAITS.has(tid)) needsMid = true;
     }
 
-    const sub0 = d0;
-    const sub1 = d0 < d1 ? Math.min(n, d1 + 1024) : d0;
+    let sub0 = d0;
+    let sub1 = d0 < d1 ? Math.min(n, d1 + 1024) : d0;
     // UKL Deep Shortcut: when no element/insert/mid-reading trait is wired, skip crossoverSplit entirely
     // and fuse the 180Hz sub-boost (dry*0.92 + sub*0.10) directly into final mix!
     const skipCrossover = !needsMid;
@@ -1060,6 +1060,7 @@ export function composeAudio(dry, wired, elementIds) {
       if (sub0 > 0) { subL.fill(0, 0, sub0); subR.fill(0, 0, sub0); }
       if (sub1 < n) { subL.fill(0, sub1, n); subR.fill(0, sub1, n); }
       core0 = 0; core1 = n;
+      sub0 = 0; sub1 = n;
     };
 
     const meta = { env: dry.env, impacts: dry.impacts, peakSec: dry.peakSec, durationSec: dry.durationSec, seed: 9173 };
