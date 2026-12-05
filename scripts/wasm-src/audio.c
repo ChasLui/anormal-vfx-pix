@@ -361,7 +361,7 @@ static __attribute__((noinline)) double early_space_guarded_f64(
   double zL1 = 0, zL2 = 0, zR1 = 0, zR2 = 0;
   double xL1 = 0, yL1 = 0, xR1 = 0, yR1 = 0;
   double peak = 0;
-  int preEnd = s0 + tR2 < s1 ? s0 + tR2 : s1;
+  int preEnd = (tR2 < s1 - s0) ? (s0 + tR2) : s1;
   for (int i = s0; i < preEnd; i++) {
     int rel = i - s0;
     double inL = (double)srcL[i], inR = (double)srcR[i];
@@ -428,7 +428,7 @@ double early_space_dc_block_f32(
   float xL1 = 0.0f, yL1 = 0.0f, xR1 = 0.0f, yR1 = 0.0f;
   float peak = 0.0f;
 
-  int preEnd = s0 + tR2 < s1 ? s0 + tR2 : s1;
+  int preEnd = (tR2 < s1 - s0) ? (s0 + tR2) : s1;
   for (int i = s0; i < preEnd; i++) {
     int rel = i - s0;
     float sL = 0.0f, sR = 0.0f;
@@ -819,11 +819,12 @@ double master_limit_pass2_f32(
   int wantEnv, int envHop, float *envArr, int envFrames,
   int wantPeaks, int peaksBars, float *peaks
 ) {
-  if (n <= 0 || act0 < 0 || act1 < act0 || act1 > n) return 1e-6;
-  if (wantEnv && (envHop <= 0 || envFrames <= 0 || !envArr)) wantEnv = 0;
+  if (wantEnv && (envFrames <= 0 || !envArr)) wantEnv = 0;
   if (wantPeaks && (peaksBars < 1 || peaksBars > 1024 || !peaks)) wantPeaks = 0;
   if (wantEnv) { for (int f = 0; f < envFrames; f++) envArr[f] = 0.0f; }
   if (wantPeaks) { for (int b = 0; b < peaksBars; b++) peaks[b] = 0.0f; }
+  if (n <= 0 || act0 < 0 || act1 < act0 || act1 > n) return 1e-6;
+  if (wantEnv && envHop <= 0) wantEnv = 0;
   double safePeak = peak;
   if (!is_finite_f64(safePeak)) {
     safePeak = 0.0;
@@ -2338,15 +2339,18 @@ void add_chest_kick_f32(
   double fStart, double fEnd, double gain, double driveD, double pan, double sr
 ) {
   if (nBuf <= 0 || len <= 0 || !(sr > 0.0)) return;
-  int i0 = s0 < 0 ? -s0 : 0;
-  int i1 = s0 + len > nBuf ? nBuf - s0 : len;
-  if (i0 >= i1) return;
+  int64_t s64 = (int64_t)s0, n64 = (int64_t)nBuf, l64 = (int64_t)len;
+  int64_t i0_64 = s64 < 0 ? -s64 : 0;
+  int64_t rem64 = n64 - s64;
+  int64_t i1_64 = l64 < rem64 ? l64 : rem64;
+  if (i0_64 >= i1_64) return;
+  int i0 = (int)i0_64, i1 = (int)i1_64;
   float gL = (float)(gain * (1.0 - (pan > 0.0 ? pan : 0.0) * 0.4));
   float gR = (float)(gain * (1.0 + (pan < 0.0 ? pan : 0.0) * 0.4));
   float drive = (float)driveD;
   double fDiff = fStart - fEnd, twoPiOverSr = TWO_PI_D / sr, atkLen = sr * 0.0018;
   float invAtk = (float)(1.0 / atkLen);
-  int atkEnd = (int)w_ceil(atkLen); if (atkEnd > i1) atkEnd = i1;
+  int atkEnd = atkLen >= (double)i1 ? i1 : (int)w_ceil(atkLen);
   double freqMul16 = w_exp((-34.0 * 16.0) / sr);
   float envMul = (float)w_exp(-5.2 / (double)len);
   float envMul2 = envMul * envMul, envMul3 = envMul2 * envMul, envMul4 = envMul2 * envMul2;
@@ -2364,8 +2368,8 @@ void add_chest_kick_f32(
 
   int i = i0;
   while (i < i1) {
-    int blkEnd = i + 16 < i1 ? i + 16 : i1;
-    int cnt = blkEnd - i;
+    int cnt = i1 - i; if (cnt > 16) cnt = 16;
+    int blkEnd = i + cnt;
     double w = twoPiOverSr * (fEnd + fDiff * freqDecay);
     double sd, cd;
     w_sincos(phase, &sd, &cd);
@@ -2381,7 +2385,7 @@ void add_chest_kick_f32(
         int idx = s0 + i; L[idx] += sig * gL; R[idx] += sig * gR;
       }
     }
-    if (i + 4 <= blkEnd) {
+    if (blkEnd - i >= 4) {
       float sa[4], ca[4];
       for (int lane = 0; lane < 4; lane++) {
         float ns = s * cw + c * sw; c = c * cw - s * sw; s = ns; sa[lane] = s; ca[lane] = c;
@@ -2390,7 +2394,7 @@ void add_chest_kick_f32(
       v128_t vs = wasm_f32x4_make(sa[0], sa[1], sa[2], sa[3]);
       v128_t vc = wasm_f32x4_make(ca[0], ca[1], ca[2], ca[3]);
       v128_t vsw4 = wasm_f32x4_splat((float)fast_sin_small(w4)), vcw4 = wasm_f32x4_splat((float)fast_cos_small(w4));
-      for (; i + 4 <= blkEnd; i += 4) {
+      for (; blkEnd - i >= 4; i += 4) {
         v128_t vx = wasm_f32x4_mul(wasm_f32x4_mul(vs, wasm_f32x4_add(vone, wasm_f32x4_mul(vhalf, vc))), vdrive);
         v128_t vsig = wasm_f32x4_mul(fast_tanh_f32x4(vx), wasm_f32x4_mul(wasm_f32x4_splat(envDecay), venvPow));
         envDecay *= envMul4;
@@ -2424,12 +2428,15 @@ void add_sub_cannon_f32(
   double fStart, double fEnd, double gain, double sr
 ) {
   if (nBuf <= 0 || len <= 0 || !(sr > 0.0)) return;
-  int i0 = s0 < 0 ? -s0 : 0;
-  int i1 = s0 + len > nBuf ? nBuf - s0 : len;
-  if (i0 >= i1) return;
+  int64_t s64 = (int64_t)s0, n64 = (int64_t)nBuf, l64 = (int64_t)len;
+  int64_t i0_64 = s64 < 0 ? -s64 : 0;
+  int64_t rem64 = n64 - s64;
+  int64_t i1_64 = l64 < rem64 ? l64 : rem64;
+  if (i0_64 >= i1_64) return;
+  int i0 = (int)i0_64, i1 = (int)i1_64;
   double fDiff = fStart - fEnd, twoPiOverSr = TWO_PI_D / sr, atkLen = sr * 0.004;
   float invAtk = (float)(1.0 / atkLen);
-  int atkEnd = (int)w_ceil(atkLen); if (atkEnd > i1) atkEnd = i1;
+  int atkEnd = atkLen >= (double)i1 ? i1 : (int)w_ceil(atkLen);
   double invLen = 1.0 / (double)len, freqMul16 = w_exp(-6.5 * 16.0 * invLen);
   double phase = 0.0;
   if (i0 > 0) {
@@ -2443,8 +2450,8 @@ void add_sub_cannon_f32(
 
   int i = i0;
   while (i < i1) {
-    int blkEnd = i + 16 < i1 ? i + 16 : i1;
-    int cnt = blkEnd - i;
+    int cnt = i1 - i; if (cnt > 16) cnt = 16;
+    int blkEnd = i + cnt;
     double remNext = 1.0 - (double)blkEnd * invLen; if (remNext < 0.0) remNext = 0.0;
     float envNext = (float)(w_pow(remNext, 1.85) * gain);
     float dEnv = (envNext - envCur) / (float)cnt;
@@ -2463,7 +2470,7 @@ void add_sub_cannon_f32(
         envCur += dEnv; int idx = s0 + i; L[idx] += sig; R[idx] += sig;
       }
     }
-    if (i + 4 <= blkEnd) {
+    if (blkEnd - i >= 4) {
       float sa[4], ca[4];
       for (int lane = 0; lane < 4; lane++) {
         float ns = s * cw + c * sw; c = c * cw - s * sw; s = ns; sa[lane] = s; ca[lane] = c;
@@ -2474,7 +2481,7 @@ void add_sub_cannon_f32(
       v128_t vsw4 = wasm_f32x4_splat((float)fast_sin_small(w4)), vcw4 = wasm_f32x4_splat((float)fast_cos_small(w4));
       v128_t venv = wasm_f32x4_make(envCur, envCur + dEnv, envCur + dEnv * 2.0f, envCur + dEnv * 3.0f);
       v128_t vde4 = wasm_f32x4_splat(dEnv * 4.0f);
-      for (; i + 4 <= blkEnd; i += 4) {
+      for (; blkEnd - i >= 4; i += 4) {
         v128_t vsig = wasm_f32x4_mul(fast_tanh_f32x4(wasm_f32x4_mul(vs, v19)), venv);
         int idx = s0 + i;
         wasm_v128_store(L + idx, wasm_f32x4_add(wasm_v128_load(L + idx), vsig));
@@ -2509,14 +2516,17 @@ void add_transient_crack_f32(
 ) {
   if (nBuf <= 0 || len <= 0 || !(sr > 0.0)) return;
   uint32_t a = seed;
-  int i0 = s0 < 0 ? -s0 : 0;
-  int i1 = s0 + len > nBuf ? nBuf - s0 : len;
-  if (i0 >= i1) return;
+  int64_t s64 = (int64_t)s0, n64 = (int64_t)nBuf, l64 = (int64_t)len;
+  int64_t i0_64 = s64 < 0 ? -s64 : 0;
+  int64_t rem64 = n64 - s64;
+  int64_t i1_64 = l64 < rem64 ? l64 : rem64;
+  if (i0_64 >= i1_64) return;
+  int i0 = (int)i0_64, i1 = (int)i1_64;
   float gL = (float)(gain * (1.0 - (pan > 0.0 ? pan : 0.0) * 0.45));
   float gR = (float)(gain * (1.0 + (pan < 0.0 ? pan : 0.0) * 0.45));
   double atkLen = sr * 0.0005;
   float invAtk = (float)(1.0 / atkLen);
-  int atkEnd = (int)w_ceil(atkLen); if (atkEnd > i1) atkEnd = i1;
+  int atkEnd = atkLen >= (double)i1 ? i1 : (int)w_ceil(atkLen);
   float envMul = (float)w_exp(-9.5 / (double)len);
   float envDecay = (float)w_exp((-9.5 * (double)i0) / (double)len);
   float prev = 0.0f;
@@ -2553,9 +2563,12 @@ void add_swept_whoosh_f32(
 ) {
   if (nBuf <= 0 || len <= 0 || !(sr > 0.0) || !(safeF0 > 0.0) || !(safeF1 > 0.0)) return;
   uint32_t a = seed;
-  int i0 = s0 < 0 ? -s0 : 0;
-  int i1 = s0 + len > nBuf ? nBuf - s0 : len;
-  if (i0 >= i1) return;
+  int64_t s64 = (int64_t)s0, n64 = (int64_t)nBuf, l64 = (int64_t)len;
+  int64_t i0_64 = s64 < 0 ? -s64 : 0;
+  int64_t rem64 = n64 - s64;
+  int64_t i1_64 = l64 < rem64 ? l64 : rem64;
+  if (i0_64 >= i1_64) return;
+  int i0 = (int)i0_64, i1 = (int)i1_64;
   float damp = (float)(1.0 / (Q > 0.7 ? Q : 0.7));
   float lpL = 0.0f, bpL = 0.0f, lpR = 0.0f, bpR = 0.0f;
 
@@ -2661,8 +2674,8 @@ void add_swept_whoosh_f32(
       a = (uint32_t)wasm_i32x4_extract_lane(vrng, 3);
       gL = gLB; gR = gRB; freq = freqB;
       while (i < i1) {
-        int blkEnd = i + 16 < i1 ? i + 16 : i1;
-        int cnt = blkEnd - i;
+        int cnt = i1 - i; if (cnt > 16) cnt = 16;
+        int blkEnd = i + cnt;
         float fc = (float)clamp_d(2.0 * fast_sin_small(piOverSr * clamp_d(freq, 40.0, maxFreq)), 0.005, 1.4);
         freq *= freqMul16;
         double uN = (double)blkEnd * invLen, geN = whoosh_env(uN, gain14);
@@ -2688,8 +2701,8 @@ void add_swept_whoosh_f32(
 
   int i = i0;
   while (i < i1) {
-    int blkEnd = i + 16 < i1 ? i + 16 : i1;
-    int cnt = blkEnd - i;
+    int cnt = i1 - i; if (cnt > 16) cnt = 16;
+    int blkEnd = i + cnt;
     double fClamped = clamp_d(freq, 40.0, maxFreq);
     float fc = (float)clamp_d(2.0 * fast_sin_small(piOverSr * fClamped), 0.005, 1.4);
     freq *= freqMul16;
@@ -2722,9 +2735,12 @@ void add_modal_ring_f32(
   double gain, double pan, double decayBase, double sr
 ) {
   if (nBuf <= 0 || len <= 0 || !(sr > 0.0)) return;
-  int i0 = s0 < 0 ? -s0 : 0;
-  int i1 = s0 + len > nBuf ? nBuf - s0 : len;
-  if (i0 >= i1 || nModes <= 0 || nModes > 8) return;
+  int64_t s64 = (int64_t)s0, n64 = (int64_t)nBuf, l64 = (int64_t)len;
+  int64_t i0_64 = s64 < 0 ? -s64 : 0;
+  int64_t rem64 = n64 - s64;
+  int64_t i1_64 = l64 < rem64 ? l64 : rem64;
+  if (i0_64 >= i1_64 || nModes <= 0 || nModes > 8) return;
+  int i0 = (int)i0_64, i1 = (int)i1_64;
   double panAng = ((pan + 1.0) * PI_D) * 0.25, sP, cP;
   w_sincos(panAng, &sP, &cP);
   float gL = (float)(gain * cP * 1.41), gR = (float)(gain * sP * 1.41);
@@ -2755,7 +2771,7 @@ void add_modal_ring_f32(
     int idx = s0 + i; L[idx] += sm * gL; R[idx] += sm * gR;
   }
 
-  if (bodyStart + 4 <= i1) {
+  if (i1 - bodyStart >= 4) {
     for (int k = 0; k < nModes; k++) {
       double r = re[k], m = im[k], r1 = dr[k], i1k = di[k];
       float rv[4], mv[4];
@@ -2777,7 +2793,7 @@ void add_modal_ring_f32(
       v128_t r1 = vre[1], m1 = vim[1], dr1 = vdr4[1], di1 = vdi4[1];
       v128_t r2 = vre[2], m2 = vim[2], dr2 = vdr4[2], di2 = vdi4[2];
       v128_t r3 = vre[3], m3 = vim[3], dr3 = vdr4[3], di3 = vdi4[3];
-      for (; i + 4 <= i1; i += 4) {
+      for (; i1 - i >= 4; i += 4) {
         v128_t vsum = wasm_f32x4_add(wasm_f32x4_add(m0, m1), wasm_f32x4_add(m2, m3));
         int idx = s0 + i;
         wasm_v128_store(L + idx, wasm_f32x4_add(wasm_v128_load(L + idx), wasm_f32x4_mul(vsum, vgL)));
@@ -2795,7 +2811,7 @@ void add_modal_ring_f32(
       v128_t r2 = vre[2], m2 = vim[2], dr2 = vdr4[2], di2 = vdi4[2];
       v128_t r3 = vre[3], m3 = vim[3], dr3 = vdr4[3], di3 = vdi4[3];
       v128_t r4 = vre[4], m4 = vim[4], dr4 = vdr4[4], di4 = vdi4[4];
-      for (; i + 4 <= i1; i += 4) {
+      for (; i1 - i >= 4; i += 4) {
         v128_t vsum = wasm_f32x4_add(wasm_f32x4_add(wasm_f32x4_add(m0, m1), wasm_f32x4_add(m2, m3)), m4);
         int idx = s0 + i;
         wasm_v128_store(L + idx, wasm_f32x4_add(wasm_v128_load(L + idx), wasm_f32x4_mul(vsum, vgL)));
@@ -2812,7 +2828,7 @@ void add_modal_ring_f32(
       v128_t r0 = vre[0], m0 = vim[0], dr0 = vdr4[0], di0 = vdi4[0];
       v128_t r1 = vre[1], m1 = vim[1], dr1 = vdr4[1], di1 = vdi4[1];
       v128_t r2 = vre[2], m2 = vim[2], dr2 = vdr4[2], di2 = vdi4[2];
-      for (; i + 4 <= i1; i += 4) {
+      for (; i1 - i >= 4; i += 4) {
         v128_t vsum = wasm_f32x4_add(wasm_f32x4_add(m0, m1), m2);
         int idx = s0 + i;
         wasm_v128_store(L + idx, wasm_f32x4_add(wasm_v128_load(L + idx), wasm_f32x4_mul(vsum, vgL)));
@@ -2824,7 +2840,7 @@ void add_modal_ring_f32(
       }
       vre[0] = r0; vim[0] = m0; vre[1] = r1; vim[1] = m1; vre[2] = r2; vim[2] = m2;
     } else {
-      for (; i + 4 <= i1; i += 4) {
+      for (; i1 - i >= 4; i += 4) {
         v128_t vsum = wasm_f32x4_splat(0.0f);
         for (int k = 0; k < nModes; k++) {
           vsum = wasm_f32x4_add(vsum, vim[k]);

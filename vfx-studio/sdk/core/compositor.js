@@ -145,7 +145,7 @@ function composeCore(surf, palettes, front, back, glow, blendOverMode) {
               const clv = lv > 6 ? 6 : lv;
               const li = light[i];
               if (zone[i] === 0) {
-                if (clv < 2 || li <= 0.4) {
+                if (clv < 2 || !(li > 0.4)) {
                   front32[i] = pF[clv];
                 } else {
                   const lBoost = Math.min(0.22, (li - 0.4) * 0.18);
@@ -158,7 +158,7 @@ function composeCore(surf, palettes, front, back, glow, blendOverMode) {
                 }
               } else if (back32) {
                 wroteBack = true;
-                if (clv < 2 || li <= 0.4) {
+                if (clv < 2 || !(li > 0.4)) {
                   back32[i] = pB[clv];
                 } else {
                   const lBoost = Math.min(0.22, (li - 0.4) * 0.18);
@@ -212,7 +212,7 @@ function composeCore(surf, palettes, front, back, glow, blendOverMode) {
               const clv = lv > 6 ? 6 : lv;
               const li = light[i];
               if (zone[i] === 0) {
-                if (clv < 2 || li <= 0.4) {
+                if (clv < 2 || !(li > 0.4)) {
                   front32[i] = pF[clv];
                 } else {
                   const lBoost = Math.min(0.22, (li - 0.4) * 0.18);
@@ -225,7 +225,7 @@ function composeCore(surf, palettes, front, back, glow, blendOverMode) {
                 }
               } else if (back32) {
                 wroteBack = true;
-                if (clv < 2 || li <= 0.4) {
+                if (clv < 2 || !(li > 0.4)) {
                   back32[i] = pB[clv];
                 } else {
                   const lBoost = Math.min(0.22, (li - 0.4) * 0.18);

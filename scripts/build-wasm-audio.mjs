@@ -63,8 +63,14 @@ const WASM_B64 = "${b64}";
 export const WASM_BYTE_LENGTH = ${wasmBytes.length};
 
 const ALIGN = 64;
+const ARENA_SLOTS = 24;
 const SLOT_COUNT = 30;
 const MIN_SLOT_STRIDE = 131072; // 2.97s @ 44100 Hz (512KB/slot)
+const MAX_ARENA_LEN = 0x01000000;
+const MAX_WASM_BYTES = 0x7FFF0000;
+const INT32_MIN = -2147483648;
+const INT32_MAX = 2147483647;
+const MAX_EARLY_TAP = 0x3FFFFFFF;
 const PTS_MAX = 4096;
 
 // Fixed LUT & control layout sizes (in bytes, 64-byte aligned)
@@ -106,7 +112,7 @@ let _cachedLoopLen = 0;
 
 // @section align_up | 按字节边界向上对齐内存偏移量
 function alignUp(v, align = ALIGN) {
-  return (v + align - 1) & ~(align - 1);
+  return Math.ceil(v / align) * align;
 }
 
 // @section decode_base64_bytes | 跨平台解码内嵌音频字节码数组
@@ -131,6 +137,7 @@ function refreshViews() {
 
 // @section grow_memory_to | 按需安全扩展线性内存并刷新视图
 function growMemoryTo(minBytes) {
+  if (!Number.isSafeInteger(minBytes) || minBytes < 0 || minBytes > MAX_WASM_BYTES) return false;
   const curBytes = _memory.buffer.byteLength;
   if (minBytes <= curBytes) return true;
   const needPages = Math.ceil((minBytes - curBytes) / 65536);
@@ -200,6 +207,7 @@ export function bindAudioLuts(tanhLut, sinLut, hash1Lut, pow072Lut, pow082Lut) {
 // @section pin_wasm_arena | 锁定内存槽位防止重入扩容失效
 export function pinWasmArena(len) {
   if (!HAS_WASM_AUDIO) return false;
+  if (!Number.isSafeInteger(len) || len < 0 || len > MAX_ARENA_LEN) return false;
   if (_arenaPinCount === 0) {
     if (!ensureWasmArena(len)) return false;
   } else if (len > _slotStride) {
@@ -217,10 +225,12 @@ export function unpinWasmArena() {
 // @section ensure_wasm_arena | 确保线性内存槽位容量覆盖目标长度
 export function ensureWasmArena(minLen) {
   if (!HAS_WASM_AUDIO) return false;
+  if (!Number.isSafeInteger(minLen) || minLen < 0 || minLen > MAX_ARENA_LEN) return false;
   const need = minLen > MIN_SLOT_STRIDE ? alignUp(minLen, 64) : MIN_SLOT_STRIDE;
   if (need <= _slotStride) return true;
   if (_arenaPinCount > 0) return false;
   const totalBytes = _arenaOff + SLOT_COUNT * need * 4;
+  if (!Number.isSafeInteger(totalBytes) || totalBytes > MAX_WASM_BYTES) return false;
   if (!growMemoryTo(totalBytes)) return false;
   _slotStride = need;
   _cachedLoopRef = null;
@@ -230,10 +240,9 @@ export function ensureWasmArena(minLen) {
 
 // @section get_wasm_scratch_f32 | 获取线性内存零拷贝临时浮点槽位
 export function getWasmScratchF32(slot, len, zero = false) {
-  if (!HAS_WASM_AUDIO || slot < 0 || slot >= 24) return null;
-  if (len > _slotStride) {
-    if (!ensureWasmArena(len)) return null;
-  }
+  if (!HAS_WASM_AUDIO) return null;
+  if (!Number.isInteger(slot) || slot < 0 || slot >= ARENA_SLOTS) return null;
+  if (!Number.isInteger(len) || len < 0 || !ensureWasmArena(len) || len > _slotStride) return null;
   const f32Start = (_arenaOff >>> 2) + slot * _slotStride;
   const view = _f32.subarray(f32Start, f32Start + len);
   if (zero) view.fill(0);
@@ -268,6 +277,23 @@ function validRange(s0, s1, len) {
   return Number.isInteger(s0) && Number.isInteger(s1) && s0 >= 0 && s0 <= s1 && s1 <= len;
 }
 
+// @section is_int32 | 校验数值在有符号三十二位整数范围内
+function isInt32(v) {
+  return Number.isInteger(v) && v >= INT32_MIN && v <= INT32_MAX;
+}
+
+// @section valid_early_taps | 校验早期反射六路抽头延迟参数合法性
+function validEarlyTaps(tL0, tL1, tL2, tR0, tR1, tR2) {
+  return (
+    Number.isInteger(tL0) && tL0 >= 0 && tL0 <= MAX_EARLY_TAP &&
+    Number.isInteger(tL1) && tL1 >= tL0 && tL1 <= MAX_EARLY_TAP &&
+    Number.isInteger(tL2) && tL2 >= tL1 && tL2 <= MAX_EARLY_TAP &&
+    Number.isInteger(tR0) && tR0 >= 0 && tR0 <= MAX_EARLY_TAP &&
+    Number.isInteger(tR1) && tR1 >= tR0 && tR1 <= MAX_EARLY_TAP &&
+    Number.isInteger(tR2) && tR2 >= tR1 && tR2 >= tL2 && tR2 <= MAX_EARLY_TAP
+  );
+}
+
 // @section views_overlap | 检测两个类型化数组视图是否存在重叠
 function viewsOverlap(a, b) {
   if (a === b) return true;
@@ -287,7 +313,7 @@ function forceStage(arr, stageSlot, s0, s1) {
 export function wasmEarlySpaceAndDcBlock(srcL, srcR, dstL, dstR, s0, s1, wetGain, tL0, tL1, tL2, tR0, tR1, tR2, b0, b1, b2, a1, a2) {
   const minLen = Math.min(srcL.length, srcR.length, dstL.length, dstR.length);
   if (!HAS_WASM_AUDIO || !_lutsBound || !validRange(s0, s1, minLen)) return -1;
-  if (tL0 < 0 || tL1 < tL0 || tL2 < tL1 || tR0 < 0 || tR1 < tR0 || tR2 < tR1 || tR2 < tL2) return -1;
+  if (!validEarlyTaps(tL0, tL1, tL2, tR0, tR1, tR2)) return -1;
   if (s0 === s1) return 0;
   if (!ensureWasmArena(s1)) return -1;
   const alias = viewsOverlap(srcL, dstL) || viewsOverlap(srcR, dstR) || viewsOverlap(srcL, dstR) || viewsOverlap(srcR, dstL);
@@ -312,9 +338,16 @@ export function wasmEarlySpaceAndMasterLimit(
 ) {
   const minLen = Math.min(srcL.length, srcR.length, dstL.length, dstR.length);
   if (!HAS_WASM_AUDIO || !_lutsBound || !Number.isInteger(n) || n < 0 || n > minLen || !validRange(dry0, dryEnd, n)) return null;
-  if (tL0 < 0 || tL1 < tL0 || tL2 < tL1 || tR0 < 0 || tR1 < tR0 || tR2 < tR1 || tR2 < tL2) return null;
+  if (!validEarlyTaps(tL0, tL1, tL2, tR0, tR1, tR2)) return null;
   if (!Number.isInteger(envHop) || envHop <= 0 || !Number.isInteger(envFrames) || envFrames < 1) return null;
   if (!Number.isInteger(peaksBars) || peaksBars < 0 || peaksBars > 1024) return null;
+  if (n === 0) {
+    return {
+      envArr: new Float32Array(envFrames),
+      envPeak: 1e-6,
+      peaks: peaksBars > 0 ? new Float32Array(peaksBars) : null
+    };
+  }
   if (!ensureWasmArena(n) || envFrames > _slotStride) return null;
   const pSrcL = ptrOrStage(srcL, 24, dry0, dryEnd, true);
   const pSrcR = ptrOrStage(srcR, 25, dry0, dryEnd, true);
@@ -364,6 +397,11 @@ export function wasmMasterLimitPass2(L, R, n, peak, ceil, act0, act1, wantEnv, e
   if (!HAS_WASM_AUDIO || !_lutsBound || !Number.isInteger(n) || n < 0 || n > L.length || n > R.length || !validRange(act0, act1, n)) return null;
   if (wantEnv && (!Number.isInteger(envHop) || envHop <= 0 || !Number.isInteger(envFrames) || envFrames < 1 || (envArr && envArr.length < envFrames))) return null;
   if (wantPeaks && (!Number.isInteger(peaksBars) || peaksBars < 1 || peaksBars > 1024 || (peaks && peaks.length < peaksBars))) return null;
+  if (n === 0) {
+    if (wantEnv && envArr) envArr.fill(0, 0, envFrames);
+    if (wantPeaks && peaks) peaks.fill(0, 0, peaksBars);
+    return 1e-6;
+  }
   if (!ensureWasmArena(n)) return null;
   if (wantEnv && envFrames > _slotStride) return null;
   const pL = ptrOrStage(L, 24, act0, act1, true);
@@ -393,7 +431,9 @@ export function wasmMixDrySubBoostAndLimit(dryL, dryR, busL, busR, outL, outR, n
   if (!HAS_WASM_AUDIO || !_lutsBound || !Number.isInteger(n) || n < 0 || !validRange(wet0, wet1, n)) return null;
   if (wet1 > dryL.length || wet1 > dryR.length || wet1 > outL.length || wet1 > outR.length) return null;
   if (hasBus && (!busL || !busR || wet1 > busL.length || wet1 > busR.length)) return null;
-  if (!Number.isInteger(peaksBars) || peaksBars < 0 || peaksBars > 1024 || !ensureWasmArena(n)) return null;
+  if (!Number.isInteger(peaksBars) || peaksBars < 0 || peaksBars > 1024) return null;
+  if (n === 0) return peaksBars > 0 ? new Float32Array(peaksBars) : null;
+  if (!ensureWasmArena(n)) return null;
   const pDryL = ptrOrStage(dryL, 24, wet0, wet1, true);
   const pDryR = ptrOrStage(dryR, 25, wet0, wet1, true);
   const pBusL = hasBus ? ptrOrStage(busL, 26, wet0, wet1, true) : 0;
@@ -426,7 +466,9 @@ export function wasmMixSubCoreBusAndLimit(subL, subR, coreL, coreR, busL, busR, 
   if (!HAS_WASM_AUDIO || !_lutsBound || !Number.isInteger(n) || n < 0 || !validRange(wet0, wet1, n)) return null;
   if (wet1 > subL.length || wet1 > subR.length || wet1 > coreL.length || wet1 > coreR.length || wet1 > outL.length || wet1 > outR.length) return null;
   if (hasBus && (!busL || !busR || wet1 > busL.length || wet1 > busR.length)) return null;
-  if (!Number.isInteger(peaksBars) || peaksBars < 0 || peaksBars > 1024 || !ensureWasmArena(n)) return null;
+  if (!Number.isInteger(peaksBars) || peaksBars < 0 || peaksBars > 1024) return null;
+  if (n === 0) return peaksBars > 0 ? new Float32Array(peaksBars) : null;
+  if (!ensureWasmArena(n)) return null;
   const pSubL = ptrOrStage(subL, 24, wet0, wet1, true);
   const pSubR = ptrOrStage(subR, 25, wet0, wet1, true);
   let pCoreL, pCoreR;
@@ -533,14 +575,13 @@ export function wasmCombStereo(L, R, dstL, dstR, n, dL, dR, fb, wMix) {
 
 // @section wasm_mix_stamp | 向量化立体声贴片混音与变调重采样
 export function wasmMixStamp(dstL, dstR, srcL, srcR, dstLen, fullSrcLen, start, sStart, sEnd, gL, gR, pitch) {
-  if (!HAS_WASM_AUDIO || !_lutsBound || !(pitch > 0) || !Number.isFinite(pitch) || !Number.isFinite(start)) return false;
+  if (!HAS_WASM_AUDIO || !_lutsBound || !(pitch > 0) || !Number.isFinite(pitch) || !isInt32(start)) return false;
   if (!Number.isInteger(dstLen) || dstLen < 0 || dstLen > dstL.length || dstLen > dstR.length) return false;
   if (!Number.isInteger(fullSrcLen) || fullSrcLen < 0 || fullSrcLen > srcL.length || fullSrcLen > srcR.length) return false;
   if (!validRange(sStart, sEnd, fullSrcLen)) return false;
   if (sStart === sEnd || dstLen === 0 || fullSrcLen === 0) return true;
+  if (viewsOverlap(dstL, srcL) || viewsOverlap(dstL, srcR) || viewsOverlap(dstR, srcL) || viewsOverlap(dstR, srcR)) return false;
   if (!ensureWasmArena(Math.max(dstLen, fullSrcLen))) return false;
-  const sameBuf = dstL === srcL || dstR === srcR;
-  if (sameBuf) return false;
   const d0 = Math.max(0, start + (pitch === 1 ? sStart : Math.floor((sStart > 0 ? sStart - 1 : 0) / pitch)));
   const d1 = Math.min(dstLen, start + (pitch === 1 ? sEnd : Math.ceil(sEnd / pitch) + 2));
   if (d0 >= d1) return true;
@@ -601,7 +642,7 @@ export function wasmDuckRegion(L, R, s0, s1, depth) {
 // @section wasm_add_chest_kick | 调用 WASM 重击胸腔低频瞬态合成
 export function wasmAddChestKick(L, R, nBuf, s0, len, fStart, fEnd, gain, drive, pan, sr) {
   if (!HAS_WASM_AUDIO || !_lutsBound || !Number.isInteger(nBuf) || nBuf < 0 || nBuf > L.length || nBuf > R.length) return false;
-  if (!Number.isInteger(s0) || !Number.isInteger(len) || len <= 0 || !Number.isFinite(sr) || sr <= 0) return false;
+  if (!isInt32(s0) || !isInt32(len) || len <= 0 || !Number.isFinite(sr) || sr <= 0) return false;
   const r0 = Math.max(0, s0), r1 = Math.min(nBuf, s0 + len);
   if (r0 >= r1) return true;
   if (!ensureWasmArena(nBuf)) return false;
@@ -616,7 +657,7 @@ export function wasmAddChestKick(L, R, nBuf, s0, len, fStart, fEnd, gain, drive,
 // @section wasm_add_sub_cannon | 调用 WASM 超低音冲击炮合成
 export function wasmAddSubCannon(L, R, nBuf, s0, len, fStart, fEnd, gain, sr) {
   if (!HAS_WASM_AUDIO || !_lutsBound || !Number.isInteger(nBuf) || nBuf < 0 || nBuf > L.length || nBuf > R.length) return false;
-  if (!Number.isInteger(s0) || !Number.isInteger(len) || len <= 0 || !Number.isFinite(sr) || sr <= 0) return false;
+  if (!isInt32(s0) || !isInt32(len) || len <= 0 || !Number.isFinite(sr) || sr <= 0) return false;
   const r0 = Math.max(0, s0), r1 = Math.min(nBuf, s0 + len);
   if (r0 >= r1) return true;
   if (!ensureWasmArena(nBuf)) return false;
@@ -631,7 +672,7 @@ export function wasmAddSubCannon(L, R, nBuf, s0, len, fStart, fEnd, gain, sr) {
 // @section wasm_add_transient_crack | 调用 WASM 高频裂空瞬态合成
 export function wasmAddTransientCrack(L, R, nBuf, s0, len, gain, seed, pan, sr) {
   if (!HAS_WASM_AUDIO || !_lutsBound || !Number.isInteger(nBuf) || nBuf < 0 || nBuf > L.length || nBuf > R.length) return false;
-  if (!Number.isInteger(s0) || !Number.isInteger(len) || len <= 0 || !Number.isFinite(sr) || sr <= 0) return false;
+  if (!isInt32(s0) || !isInt32(len) || len <= 0 || !Number.isFinite(sr) || sr <= 0) return false;
   const r0 = Math.max(0, s0), r1 = Math.min(nBuf, s0 + len);
   if (r0 >= r1) return true;
   if (!ensureWasmArena(nBuf)) return false;
@@ -646,7 +687,7 @@ export function wasmAddTransientCrack(L, R, nBuf, s0, len, gain, seed, pan, sr) 
 // @section wasm_add_swept_whoosh | 调用 WASM 扫频带通破风声合成
 export function wasmAddSweptWhoosh(L, R, nBuf, s0, len, safeF0, safeF1, Q, gain, pan0, pan1, seed, sr) {
   if (!HAS_WASM_AUDIO || !_lutsBound || !Number.isInteger(nBuf) || nBuf < 0 || nBuf > L.length || nBuf > R.length) return false;
-  if (!Number.isInteger(s0) || !Number.isInteger(len) || len <= 0 || !Number.isFinite(sr) || sr <= 0 || !(safeF0 > 0) || !(safeF1 > 0)) return false;
+  if (!isInt32(s0) || !isInt32(len) || len <= 0 || !Number.isFinite(sr) || sr <= 0 || !(safeF0 > 0) || !(safeF1 > 0)) return false;
   const r0 = Math.max(0, s0), r1 = Math.min(nBuf, s0 + len);
   if (r0 >= r1) return true;
   if (!ensureWasmArena(nBuf)) return false;
@@ -661,7 +702,7 @@ export function wasmAddSweptWhoosh(L, R, nBuf, s0, len, safeF0, safeF1, Q, gain,
 // @section wasm_add_modal_ring | 多模态金属与晶体阻尼共振合成器
 export function wasmAddModalRing(L, R, nBuf, s0, len, hz, ratios, gain, pan, decayBase, sr) {
   if (!HAS_WASM_AUDIO || !_lutsBound || !ratios || ratios.length > 8 || !Number.isInteger(nBuf) || nBuf < 0 || nBuf > L.length || nBuf > R.length) return false;
-  if (!Number.isInteger(s0) || !Number.isInteger(len) || len <= 0 || !Number.isFinite(sr) || sr <= 0) return false;
+  if (!isInt32(s0) || !isInt32(len) || len <= 0 || !Number.isFinite(sr) || sr <= 0) return false;
   const r0 = Math.max(0, s0), r1 = Math.min(nBuf, s0 + len);
   if (r0 >= r1 || ratios.length === 0) return true;
   if (!ensureWasmArena(nBuf)) return false;
@@ -751,8 +792,9 @@ export function wasmColorVoid(srcL, srcR, dstL, dstR, s0, s1, b0, b1, b2, a1, a2
   if (!HAS_WASM_AUDIO || !_lutsBound || !validRange(s0, s1, n) || !Number.isFinite(sr) || sr <= 0) return false;
   if (s0 === s1) return true;
   if (!ensureWasmArena(s1)) return false;
-  const pSrcL = ptrOrStage(srcL, 24, s0, s1, true);
-  const pSrcR = ptrOrStage(srcR, 25, s0, s1, true);
+  const alias = viewsOverlap(srcL, dstL) || viewsOverlap(srcL, dstR) || viewsOverlap(srcR, dstL) || viewsOverlap(srcR, dstR);
+  const pSrcL = alias ? forceStage(srcL, 24, s0, s1) : ptrOrStage(srcL, 24, s0, s1, true);
+  const pSrcR = alias ? forceStage(srcR, 25, s0, s1) : ptrOrStage(srcR, 25, s0, s1, true);
   const pDstL = ptrOrStage(dstL, 28, s0, s1, false);
   const pDstR = ptrOrStage(dstR, 29, s0, s1, false);
   _exports.color_void_f32(pSrcL, pSrcR, pDstL, pDstR, s0, s1, b0, b1, b2, a1, a2, dryBase, rmScale, downScale, outBlend, sr);
@@ -767,8 +809,9 @@ export function wasmColorHoly(srcL, srcR, dstL, dstR, n, fb, wMix, dry, dL, dR, 
   if (!Number.isInteger(dL) || dL < 1 || dL > 2048 || !Number.isInteger(dR) || dR < 1 || dR > 2048) return false;
   if (n === 0) return true;
   if (!ensureWasmArena(n)) return false;
-  const pSrcL = ptrOrStage(srcL, 24, 0, n, true);
-  const pSrcR = ptrOrStage(srcR, 25, 0, n, true);
+  const alias = viewsOverlap(srcL, dstL) || viewsOverlap(srcL, dstR) || viewsOverlap(srcR, dstL) || viewsOverlap(srcR, dstR);
+  const pSrcL = alias ? forceStage(srcL, 24, 0, n) : ptrOrStage(srcL, 24, 0, n, true);
+  const pSrcR = alias ? forceStage(srcR, 25, 0, n) : ptrOrStage(srcR, 25, 0, n, true);
   const pDstL = ptrOrStage(dstL, 28, 0, n, false);
   const pDstR = ptrOrStage(dstR, 29, 0, n, false);
   _exports.color_holy_f32(pSrcL, pSrcR, pDstL, pDstR, n, fb, wMix, dry, dL, dR, b0, b1, b2, a1, a2, g5, g8, outBlend);
@@ -857,8 +900,9 @@ export function wasmTraitLightBend(midL, midR, outL, outR, a0, a1, midDelay, hal
   if (!HAS_WASM_AUDIO || !_lutsBound || !validRange(a0, a1, n)) return false;
   if (a0 === a1) return true;
   if (!ensureWasmArena(a1)) return false;
-  const pMidL = ptrOrStage(midL, 24, 0, a1, true);
-  const pMidR = ptrOrStage(midR, 25, 0, a1, true);
+  const alias = viewsOverlap(midL, outL) || viewsOverlap(midL, outR) || viewsOverlap(midR, outL) || viewsOverlap(midR, outR);
+  const pMidL = alias ? forceStage(midL, 24, 0, a1) : ptrOrStage(midL, 24, 0, a1, true);
+  const pMidR = alias ? forceStage(midR, 25, 0, a1) : ptrOrStage(midR, 25, 0, a1, true);
   const pOutL = ptrOrStage(outL, 28, a0, a1, false);
   const pOutR = ptrOrStage(outR, 29, a0, a1, false);
   _exports.trait_light_bend_f32(pMidL, pMidR, pOutL, pOutR, a0, a1, midDelay, halfSpan, wStep);
@@ -874,8 +918,9 @@ export function wasmTraitPowerOutline(midL, midR, outL, outR, n, envData, envLen
   if (envLen > 0 && (!Number.isInteger(hop) || hop <= 0 || !envData || envLen > envData.length)) return false;
   if (n === 0) return true;
   if (!ensureWasmArena(Math.max(n, envLen))) return false;
-  const pMidL = ptrOrStage(midL, 24, 0, n, true);
-  const pMidR = ptrOrStage(midR, 25, 0, n, true);
+  const alias = viewsOverlap(midL, outL) || viewsOverlap(midL, outR) || viewsOverlap(midR, outL) || viewsOverlap(midR, outR);
+  const pMidL = alias ? forceStage(midL, 24, 0, n) : ptrOrStage(midL, 24, 0, n, true);
+  const pMidR = alias ? forceStage(midR, 25, 0, n) : ptrOrStage(midR, 25, 0, n, true);
   const pOutL = ptrOrStage(outL, 28, 0, n, false);
   const pOutR = ptrOrStage(outR, 29, 0, n, false);
   const pEnv = slotByteOff(26);
@@ -894,8 +939,9 @@ export function wasmTraitChromaticSplit(coreL, coreR, outL, outR, n, delaySamps,
   if (!HAS_WASM_AUDIO || !_lutsBound || !Number.isInteger(n) || n < 2 || n > coreL.length || n > coreR.length || n > outL.length || n > outR.length) return false;
   if (!Number.isFinite(upRate) || upRate < 0 || !Number.isFinite(dnRate) || dnRate < 0) return false;
   if (!ensureWasmArena(n)) return false;
-  const pCoreL = ptrOrStage(coreL, 24, 0, n, true);
-  const pCoreR = ptrOrStage(coreR, 25, 0, n, true);
+  const alias = viewsOverlap(coreL, outL) || viewsOverlap(coreL, outR) || viewsOverlap(coreR, outL) || viewsOverlap(coreR, outR);
+  const pCoreL = alias ? forceStage(coreL, 24, 0, n) : ptrOrStage(coreL, 24, 0, n, true);
+  const pCoreR = alias ? forceStage(coreR, 25, 0, n) : ptrOrStage(coreR, 25, 0, n, true);
   const pOutL = ptrOrStage(outL, 28, 0, n, false);
   const pOutR = ptrOrStage(outR, 29, 0, n, false);
   _exports.trait_chromatic_split_f32(pCoreL, pCoreR, pOutL, pOutR, n, delaySamps | 0, upRate, dnRate, mix);

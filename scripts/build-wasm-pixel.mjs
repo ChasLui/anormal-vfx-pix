@@ -247,12 +247,17 @@ const MAX_SCRATCH_PAGES = 8192;
 // @section ensure_scratch_inst | 按需初始化或扩容临时 WASM 实例
 function ensureScratch(minBytes) {
   if (!_ready || !_module) return null;
-  if (minBytes + 131072 > MAX_SCRATCH_PAGES * PAGE_SIZE) return null;
+  if (!Number.isFinite(minBytes) || minBytes < 0 || minBytes + 131072 > MAX_SCRATCH_PAGES * PAGE_SIZE) return null;
   if (!_scratch) {
     const initPages = Math.max(32, Math.ceil((minBytes + 131072) / PAGE_SIZE));
     if (initPages > MAX_SCRATCH_PAGES) return null;
-    const mem = new WebAssembly.Memory({ initial: initPages, maximum: MAX_SCRATCH_PAGES });
-    const inst = new WebAssembly.Instance(_module, { env: { memory: mem } });
+    let mem, inst;
+    try {
+      mem = new WebAssembly.Memory({ initial: initPages, maximum: MAX_SCRATCH_PAGES });
+      inst = new WebAssembly.Instance(_module, { env: { memory: mem } });
+    } catch {
+      return null;
+    }
     const base = ALIGN16(Math.max(131072, inst.exports.get_heap_base()));
     _scratch = {
       mem,
@@ -454,17 +459,21 @@ export function wasmComputeFields(surf, maxBand, needDist, mask) {
   if (!_ready) return false;
   const { w, h, level, edgeDist } = surf;
   if (w > 65535 || h > 65535) return false;
+  if (needDist && (!Number.isInteger(maxBand) || maxBand < 0 || maxBand > 1e6)) return false;
+  if (needDist && surf._wroteEdgeDist && (!Number.isInteger(surf._edY0) || !Number.isInteger(surf._edY1))) return false;
+  const mb = needDist ? maxBand : 0;
   const n = w * h;
   const m = surf._wasm;
 
-  if (m && n <= 65536 && (!needDist || maxBand <= 20)) {
+  if (m && n <= 65536 && (!needDist || mb <= 20)) {
     const sumOff = _mStatsOff + 48;
-    _main.exp.wasm_compute_fields(
+    const ok = _main.exp.wasm_compute_fields(
       m.levelOff, m.edgeDistOff, m.dist16Off, 0,
-      w, h, maxBand | 0, needDist ? 1 : 0, mask | 0,
-      surf._wroteEdgeDist ? 1 : 0, surf._edY0, surf._edY1,
+      w, h, mb, needDist ? 1 : 0, mask | 0,
+      surf._wroteEdgeDist ? 1 : 0, surf._edY0 | 0, surf._edY1 | 0,
       _mEdgeOff, _mHotOff, 65536, _mStatsOff, sumOff
     );
+    if (!ok) return false;
     const s = _main.v.i32;
     const base = _mStatsOff >> 2;
     const b = surf._bounds;
@@ -494,7 +503,7 @@ export function wasmComputeFields(surf, maxBand, needDist, mask) {
 
   /* Growable scratch instance for oversized canvases or maxBand > 20 */
   const n16 = ALIGN16(n);
-  const needF32 = needDist && maxBand > 20;
+  const needF32 = needDist && mb > 20;
   const wantEdge = (mask & 1) !== 0;
   const wantHot = (mask & 2) !== 0;
   const edBytes = needDist ? n16 : 0;
@@ -517,12 +526,13 @@ export function wasmComputeFields(surf, maxBand, needDist, mask) {
 
   sc.v.u8.set(level, lvOff);
   if (needDist) sc.v.u8.set(edgeDist, edOff);
-  sc.exp.wasm_compute_fields(
+  const ok = sc.exp.wasm_compute_fields(
     lvOff, edOff, d16Off, df32Off,
-    w, h, maxBand | 0, needDist ? 1 : 0, mask | 0,
-    surf._wroteEdgeDist ? 1 : 0, surf._edY0, surf._edY1,
+    w, h, mb, needDist ? 1 : 0, mask | 0,
+    surf._wroteEdgeDist ? 1 : 0, surf._edY0 | 0, surf._edY1 | 0,
     edgeOff, hotOff, n, stOff, sumOff
   );
+  if (!ok) return false;
   if (needDist) edgeDist.set(sc.v.u8.subarray(edOff, edOff + n));
   const s = sc.v.i32;
   const base = stOff >> 2;

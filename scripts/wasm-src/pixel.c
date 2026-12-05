@@ -618,7 +618,7 @@ static const uint8_t BIT_INDEX_SUM[256] = {
   18,18,19,19,20,20,21,21,21,21,22,22,23,23,24,24,22,22,23,23,24,24,25,25,25,25,26,26,27,27,28,28
 };
 
-EXPORT void wasm_compute_fields(
+EXPORT int32_t wasm_compute_fields(
   const uint8_t *level, uint8_t *edgeDist, uint16_t *dist16, float *distF32,
   int32_t w, int32_t h,
   int32_t maxBand, int32_t needDist, int32_t mask,
@@ -635,25 +635,35 @@ EXPORT void wasm_compute_fields(
   sumOut[0] = 0.0; sumOut[1] = 0.0;
 
   if (b[0] > b[1]) {
-    if (needDist && wroteEdgeDist && prevEdY1 >= prevEdY0) {
-      mem_fill_u8(edgeDist + prevEdY0 * w, 255, (size_t)(prevEdY1 - prevEdY0 + 1) * (size_t)w);
-      statsOut[9] = 0;
-      statsOut[10] = h;
-      statsOut[11] = -1;
+    if (needDist) {
+      if (edgeDist == NULL) return 0;
+      if (wroteEdgeDist && prevEdY1 >= prevEdY0 && prevEdY0 >= 0 && prevEdY1 < h) {
+        mem_fill_u8(edgeDist + prevEdY0 * w, 255, (size_t)(prevEdY1 - prevEdY0 + 1) * (size_t)w);
+        statsOut[9] = 0;
+        statsOut[10] = h;
+        statsOut[11] = -1;
+      }
     }
-    return;
+    return 1;
   }
 
   v128_t v_zero = wasm_i8x16_splat(0);
 
   if (needDist) {
+    if (edgeDist == NULL || maxBand < 0 || maxBand > 1000000) return 0;
+    if (maxBand <= 20) {
+      if (dist16 == NULL) return 0;
+    } else {
+      if (distF32 == NULL) return 0;
+    }
+
     int32_t pad = maxBand + 1;
     int32_t bx0 = b[0] - pad; if (bx0 < 0) bx0 = 0;
     int32_t bx1 = b[1] + pad; if (bx1 > w - 1) bx1 = w - 1;
     int32_t by0 = b[2] - pad; if (by0 < 0) by0 = 0;
     int32_t by1 = b[3] + pad; if (by1 > h - 1) by1 = h - 1;
 
-    if (wroteEdgeDist && prevEdY1 >= prevEdY0) {
+    if (wroteEdgeDist && prevEdY1 >= prevEdY0 && prevEdY0 >= 0 && prevEdY1 < h) {
       mem_fill_u8(edgeDist + prevEdY0 * w, 255, (size_t)(prevEdY1 - prevEdY0 + 1) * (size_t)w);
     }
     statsOut[9] = 1;
@@ -665,7 +675,7 @@ EXPORT void wasm_compute_fields(
     int32_t ex0 = bx0 < 1 ? 1 : bx0;
     int32_t ex1 = bx1 > w - 2 ? w - 2 : bx1;
 
-    if (maxBand <= 20) {
+    if (maxBand <= 20 && dist16 != NULL) {
       uint16_t *d = dist16;
       const uint32_t maxBand1000 = (uint32_t)(maxBand * 1000);
       const uint32_t INF = 60000u;
@@ -911,6 +921,8 @@ EXPORT void wasm_compute_fields(
           }
         }
       }
+    } else {
+      return 0;
     }
   }
 
@@ -995,6 +1007,7 @@ EXPORT void wasm_compute_fields(
   statsOut[8] = hotCount;
   sumOut[0] = (double)sx;
   sumOut[1] = (double)sy;
+  return 1;
 }
 
 /* ============================================================================
@@ -1258,7 +1271,7 @@ EXPORT int32_t wasm_compose_core(
               uint8_t clv = lv > 6 ? 6 : lv;
               double li = (double)light[i];
               if (zone[i] == 0) {
-                if (clv < 2 || li <= 0.4) {
+                if (clv < 2 || !(li > 0.4)) {
                   front32[i] = palFront32[clv];
                 } else {
                   double lBoost = d_min(0.22, (li - 0.4) * 0.18);
@@ -1271,7 +1284,7 @@ EXPORT int32_t wasm_compose_core(
                 }
               } else if (back32) {
                 wroteBack = 1;
-                if (clv < 2 || li <= 0.4) {
+                if (clv < 2 || !(li > 0.4)) {
                   back32[i] = palBack32[clv];
                 } else {
                   double lBoost = d_min(0.22, (li - 0.4) * 0.18);
@@ -1306,7 +1319,7 @@ EXPORT int32_t wasm_compose_core(
           uint8_t clv = lv > 6 ? 6 : lv;
           double li = (double)light[i];
           if (zone[i] == 0) {
-            if (clv < 2 || li <= 0.4) front32[i] = palFront32[clv];
+            if (clv < 2 || !(li > 0.4)) front32[i] = palFront32[clv];
             else {
               double lBoost = d_min(0.22, (li - 0.4) * 0.18);
               const double *c = palRawF64 + clv * 3;
@@ -1318,7 +1331,7 @@ EXPORT int32_t wasm_compose_core(
             }
           } else if (back32) {
             wroteBack = 1;
-            if (clv < 2 || li <= 0.4) back32[i] = palBack32[clv];
+            if (clv < 2 || !(li > 0.4)) back32[i] = palBack32[clv];
             else {
               double lBoost = d_min(0.22, (li - 0.4) * 0.18);
               const double *c = palRawF64 + clv * 3;
@@ -1405,7 +1418,7 @@ EXPORT int32_t wasm_compose_core(
           if (pid >= palCount) pid = 0;
           double li = (double)light[i];
           if (zone[i] == 0) {
-            if (clv < 2 || li <= 0.4) front32[i] = palFront32[pid * 7 + clv];
+            if (clv < 2 || !(li > 0.4)) front32[i] = palFront32[pid * 7 + clv];
             else {
               int32_t gpid = lightTint[i];
               if (gpid >= palCount) gpid = pid;
@@ -1420,7 +1433,7 @@ EXPORT int32_t wasm_compose_core(
             }
           } else if (back32) {
             wroteBack = 1;
-            if (clv < 2 || li <= 0.4) back32[i] = palBack32[pid * 7 + clv];
+            if (clv < 2 || !(li > 0.4)) back32[i] = palBack32[pid * 7 + clv];
             else {
               int32_t gpid = lightTint[i];
               if (gpid >= palCount) gpid = pid;
@@ -1461,7 +1474,7 @@ EXPORT int32_t wasm_compose_core(
         if (pid >= palCount) pid = 0;
         double li = (double)light[i];
         if (zone[i] == 0) {
-          if (clv < 2 || li <= 0.4) front32[i] = palFront32[pid * 7 + clv];
+          if (clv < 2 || !(li > 0.4)) front32[i] = palFront32[pid * 7 + clv];
           else {
             int32_t gpid = lightTint[i];
             if (gpid >= palCount) gpid = pid;
@@ -1476,7 +1489,7 @@ EXPORT int32_t wasm_compose_core(
           }
         } else if (back32) {
           wroteBack = 1;
-          if (clv < 2 || li <= 0.4) back32[i] = palBack32[pid * 7 + clv];
+          if (clv < 2 || !(li > 0.4)) back32[i] = palBack32[pid * 7 + clv];
           else {
             int32_t gpid = lightTint[i];
             if (gpid >= palCount) gpid = pid;
