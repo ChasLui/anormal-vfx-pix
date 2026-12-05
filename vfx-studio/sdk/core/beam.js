@@ -21,10 +21,12 @@ export const BEAM_DEFAULTS = {
   seed: 307
 };
 
+// @section beam_total_frames | 计算激光三阶段总帧数
 export function beamTotalFrames(cfg) {
   return Math.max(4, (cfg.chargeFrames ?? 4) + (cfg.holdFrames ?? 8) + (cfg.fadeFrames ?? 5));
 }
 
+// @section render_beam_frame | 渲染激光蓄力、持续与消散三阶段单帧
 export function renderBeamFrame(surf, layer, tex, frame) {
   const cfg = { ...BEAM_DEFAULTS, ...(layer.beam || layer) };
   const fStart = cfg.frameStart ?? 1;
@@ -98,6 +100,12 @@ export function renderBeamFrame(surf, layer, tex, frame) {
 
   const halfW = (maxW * 0.5) * widthFrac;
   const steps = Math.max(20, Math.ceil(len * 1.15));
+  const hasTex = Boolean(tex && typeof tex.sample === "function");
+  const isPositionalTex = hasTex && tex.sample.length >= 2;
+  const texErode = phase === "fade" ? clamp(1 - widthFrac) : 0;
+  const texCtx = hasTex
+    ? { s: 0, v: 0, rel: 0, cross: 0, life: localF / totalF, erode: texErode, reveal: 1, seed, frame, u: 0, dist: 0 }
+    : null;
 
   for (let i = 0; i <= steps; i++) {
     const u = i / steps;
@@ -116,34 +124,40 @@ export function renderBeamFrame(surf, layer, tex, frame) {
     const localHalfW = Math.max(1, halfW * endTaper);
     const wSteps = Math.max(1, Math.ceil(localHalfW * 1.4));
 
+    const coreCut = 0.32 * coreBoost;
+    const uStreak = u * 10 - frame * 1.1;
+    if (texCtx) {
+      texCtx.s = (u * 2 + frame * 0.15) % 1;
+      texCtx.rel = u;
+      texCtx.cross = localHalfW * 2;
+      texCtx.u = u;
+    }
+
     for (let j = -wSteps; j <= wSteps; j++) {
       const vNorm = j / Math.max(1, wSteps);
       const dist = Math.abs(vNorm);
       const px = cx + nx * localHalfW * vNorm;
       const py = cy + ny * localHalfW * vNorm;
 
-      // Fast traveling energy streaks along beam
-      const streak = fbm2(u * 10 - frame * 1.1, vNorm * 2.2, seed + 19, 2);
+      // Fast traveling energy streaks along beam (skip fbm2 inside solid hot core)
       let lv = 0;
-      if (dist < 0.32 * coreBoost) {
+      if (dist < coreCut) {
         lv = 6;
-      } else if (dist < 0.62) {
-        lv = streak > 0.55 ? 6 : 5;
-      } else if (dist < 0.88) {
-        lv = streak > 0.45 ? 4 : 3;
-      } else if (streak > 0.38) {
-        lv = 2;
+      } else {
+        const streak = fbm2(uStreak, vNorm * 2.2, seed + 19, 2);
+        if (dist < 0.62) {
+          lv = streak > 0.55 ? 6 : 5;
+        } else if (dist < 0.88) {
+          lv = streak > 0.45 ? 4 : 3;
+        } else if (streak > 0.38) {
+          lv = 2;
+        }
       }
 
-      if (tex && typeof tex.sample === "function" && dist > 0.3) {
-        const ts = tex.sample((u * 2 + frame * 0.15) % 1, (vNorm + 1) * 0.5, {
-          life: localF / totalF,
-          frame,
-          seed,
-          u,
-          v: (vNorm + 1) * 0.5,
-          dist
-        });
+      if (hasTex && dist > 0.3) {
+        texCtx.v = (vNorm + 1) * 0.5;
+        texCtx.dist = dist;
+        const ts = isPositionalTex ? tex.sample(texCtx.s, texCtx.v, texCtx) : tex.sample(texCtx);
         if (ts > 0) lv = Math.max(lv, Math.min(5, Math.round(ts)));
       }
 

@@ -23,6 +23,11 @@
       --mono: "SF Mono", ui-monospace, Menlo, monospace;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+    input[type="text"], input[type="number"], textarea { user-select: text; }
+    button:focus-visible, select:focus-visible, input:focus-visible {
+      outline: 1.5px solid var(--accent);
+      outline-offset: 1px;
+    }
     html, body {
       width: 100%; height: 100%; overflow: hidden;
       background: var(--bg); color: var(--text);
@@ -79,6 +84,7 @@
       background: rgba(10, 11, 15, 0.64); border: 1px solid var(--border);
     }
     .pill.ok { color: var(--ok); border-color: rgba(134, 211, 178, 0.38); }
+    .pill.err { color: #f6b3b6; border-color: rgba(229, 107, 111, 0.45); background: rgba(229, 107, 111, 0.12); }
 
     .workspace {
       display: grid; grid-template-columns: 1fr 296px; gap: 8px; min-height: 0;
@@ -179,28 +185,28 @@
           <span>VFX SDK 音画预览器</span>
         </div>
         <div class="seg" id="mode-seg">
-          <button class="seg-btn" data-mode="sdk" id="tab-sdk">SDK 实时验收台</button>
-          <button class="seg-btn active" data-mode="drop" id="tab-drop">拖放成品查看器</button>
+          <button type="button" class="seg-btn" data-mode="sdk" id="tab-sdk">SDK 实时验收台</button>
+          <button type="button" class="seg-btn active" data-mode="drop" id="tab-drop">拖放成品查看器</button>
         </div>
       </div>
 
       <div class="tb-group">
         <div class="seg" id="scale-seg">
-          <button class="seg-btn" data-scale="1">1×</button>
-          <button class="seg-btn" data-scale="2">2×</button>
-          <button class="seg-btn active" data-scale="3">3×</button>
-          <button class="seg-btn" data-scale="4">4×</button>
+          <button type="button" class="seg-btn" data-scale="1">1×</button>
+          <button type="button" class="seg-btn" data-scale="2">2×</button>
+          <button type="button" class="seg-btn active" data-scale="3">3×</button>
+          <button type="button" class="seg-btn" data-scale="4">4×</button>
         </div>
         <div class="seg" id="bg-seg">
-          <button class="seg-btn active" data-bg="checker">棋盘</button>
-          <button class="seg-btn" data-bg="dark">深黑</button>
-          <button class="seg-btn" data-bg="gray">中灰</button>
+          <button type="button" class="seg-btn active" data-bg="checker">棋盘</button>
+          <button type="button" class="seg-btn" data-bg="dark">深黑</button>
+          <button type="button" class="seg-btn" data-bg="gray">中灰</button>
         </div>
       </div>
 
       <div class="tb-group">
-        <span id="status-pill" class="pill">离线模式 · 拖入文件即可查看</span>
-        <button id="btn-audio-toggle" class="btn active">音效开</button>
+        <span id="status-pill" class="pill" role="status" aria-live="polite">离线模式 · 拖入文件即可查看</span>
+        <button type="button" id="btn-audio-toggle" class="btn active">音效开</button>
       </div>
     </header>
 
@@ -215,7 +221,7 @@
             支持一次性全选拖入 <code>vfx.mjs render</code> 产出的 <code>*_front.png</code>、<code>*_back.png</code>、<code>*_sfx.wav</code>、<code>*_meta.json</code>，<br/>
             也支持单独拖入任意精灵图 PNG 与 WAV 音效文件（无需本地服务器，双击即可运行）。
           </div>
-          <button class="btn primary" id="btn-pick-files">选择本地文件</button>
+          <button type="button" class="btn primary" id="btn-pick-files">选择本地文件</button>
           <input id="file-picker" type="file" multiple accept=".png,.wav,.json" hidden />
         </div>
       </main>
@@ -228,23 +234,23 @@
             <div id="file-list" class="file-list">
               <div class="file-item"><span>等待拖入文件</span><span>-</span></div>
             </div>
-            <button class="btn sm" id="btn-pick-more" style="margin-top:4px;">添加 / 替换文件</button>
+            <button type="button" class="btn sm" id="btn-pick-more" style="margin-top:4px;">添加 / 替换文件</button>
           </div>
           <div class="sec">
             <div class="sec-title">序列帧参数</div>
             <div class="field-row">
-              <label>总帧数</label>
+              <label for="drop-frames">总帧数</label>
               <input id="drop-frames" type="number" min="1" max="120" value="20" style="width:78px;" />
             </div>
             <div class="field-row">
-              <label>帧率 (fps)</label>
+              <label for="drop-fps">帧率 (fps)</label>
               <input id="drop-fps" type="number" min="1" max="60" value="24" style="width:78px;" />
             </div>
             <div class="field-row">
               <label>图层显示</label>
               <div class="tb-group">
-                <button class="btn sm active" id="btn-show-front">前景</button>
-                <button class="btn sm active" id="btn-show-back">后景</button>
+                <button type="button" class="btn sm active" id="btn-show-front">前景</button>
+                <button type="button" class="btn sm active" id="btn-show-back">后景</button>
               </div>
             </div>
           </div>
@@ -255,15 +261,15 @@
           <div class="sec">
             <div class="sec-title">特效类型</div>
             <div class="seg" id="sdk-kind-seg" style="width:100%;">
-              <button class="seg-btn active" data-kind="curve" style="flex:1;">曲线纹理</button>
-              <button class="seg-btn" data-kind="body" style="flex:1;">离体 / 受击</button>
+              <button type="button" class="seg-btn active" data-kind="curve" style="flex:1;">曲线纹理</button>
+              <button type="button" class="seg-btn" data-kind="body" style="flex:1;">离体 / 受击</button>
             </div>
             <div class="field" id="sdk-tex-field">
-              <label>白模纹理 (Texture)</label>
+              <label for="sdk-tex">白模纹理 (Texture)</label>
               <select id="sdk-tex"></select>
             </div>
             <div class="field hidden" id="sdk-body-field">
-              <label>白模主体 (Body)</label>
+              <label for="sdk-body">白模主体 (Body)</label>
               <select id="sdk-body"></select>
             </div>
           </div>
@@ -271,18 +277,18 @@
           <div class="sec">
             <div class="sec-title">自由换色与元素注入</div>
             <div class="field">
-              <label>7 阶色板 (Palette)</label>
+              <label for="sdk-pal">7 阶色板 (Palette)</label>
               <select id="sdk-pal"></select>
             </div>
             <div class="field">
-              <label>元素原子 (Element)</label>
+              <label for="sdk-elem">元素原子 (Element)</label>
               <select id="sdk-elem"></select>
             </div>
             <div class="field-row">
               <label>视图与音轨对比</label>
               <div class="tb-group">
-                <button class="btn sm" id="sdk-whitebox">白模</button>
-                <button class="btn sm" id="sdk-dry">合成音</button>
+                <button type="button" class="btn sm" id="sdk-whitebox">白模</button>
+                <button type="button" class="btn sm" id="sdk-dry">合成音</button>
               </div>
             </div>
           </div>
@@ -295,8 +301,8 @@
           <div class="sec">
             <div class="sec-title">快速导出当前组合</div>
             <div class="tb-group">
-              <button class="btn sm primary" id="sdk-exp-png" style="flex:1;">导出 PNG</button>
-              <button class="btn sm" id="sdk-exp-wav" style="flex:1;">导出 WAV</button>
+              <button type="button" class="btn sm primary" id="sdk-exp-png" style="flex:1;">导出 PNG</button>
+              <button type="button" class="btn sm" id="sdk-exp-wav" style="flex:1;">导出 WAV</button>
             </div>
           </div>
         </div>
@@ -306,14 +312,14 @@
     <footer class="bottom-bar glass">
       <div class="transport">
         <div class="tb-group">
-          <button id="btn-play" class="btn primary">暂停</button>
-          <button id="btn-prev" class="btn sm" title="上一帧">&lt;</button>
-          <button id="btn-next" class="btn sm" title="下一帧">&gt;</button>
+          <button type="button" id="btn-play" class="btn primary">暂停</button>
+          <button type="button" id="btn-prev" class="btn sm" title="上一帧" aria-label="上一帧">&lt;</button>
+          <button type="button" id="btn-next" class="btn sm" title="下一帧" aria-label="下一帧">&gt;</button>
           <span id="frame-readout" class="pill">帧 01 / 20</span>
         </div>
         <div class="tb-group">
           <span id="meta-readout" class="pill">128×128 · 24 fps</span>
-          <button id="btn-replay-sfx" class="btn sm">重播音效</button>
+          <button type="button" id="btn-replay-sfx" class="btn sm">重播音效</button>
         </div>
       </div>
       <div class="scrubber-row">
@@ -323,536 +329,6 @@
     </footer>
   </div>
 
-  <script type="module">
-    const stageBox = document.getElementById("stage-box");
-    const canvas = document.getElementById("stage-canvas");
-    const ctx = canvas.getContext("2d");
-    const waveCanvas = document.getElementById("wave-canvas");
-    const wctx = waveCanvas.getContext("2d");
-    const dropZone = document.getElementById("drop-zone");
-    const dropEmpty = document.getElementById("drop-empty");
-    const framesBar = document.getElementById("frames-bar");
-    const frameReadout = document.getElementById("frame-readout");
-    const metaReadout = document.getElementById("meta-readout");
-    const statusPill = document.getElementById("status-pill");
-    const fileListEl = document.getElementById("file-list");
-    const filePicker = document.getElementById("file-picker");
-
-    const state = {
-      mode: "drop", // "drop" | "sdk"
-      playing: true,
-      audioOn: true,
-      scale: 3,
-      bg: "checker",
-      frame: 0,
-      accum: 0,
-      width: 128,
-      height: 128,
-      frameCount: 20,
-      fps: 24,
-      showFront: true,
-      showBack: true,
-      // Dropped assets
-      frontImg: null,
-      backImg: null,
-      frontName: "",
-      backName: "",
-      wavName: "",
-      metaName: "",
-      impactFrames: new Set(),
-      // SDK live state
-      sdk: null,
-      sdkRender: null,
-      sdkBaked: null,
-      sdkKind: "curve",
-      sdkWhitebox: false,
-      sdkDry: false,
-      sdkTraits: new Set(["afterimage"]),
-      // Decoded WebAudio buffer & peaks
-      audioBuffer: null,
-      peaks: null
-    };
-
-    // WebAudio Engine
-    let audioCtx = null, curSrc = null;
-    function ensureAudio() {
-      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 44100 });
-      if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
-      return audioCtx;
-    }
-    function stopSfx() {
-      if (curSrc) { try { curSrc.stop(); } catch {} curSrc = null; }
-    }
-    function playSfx() {
-      if (!state.audioOn || !state.audioBuffer) return;
-      const ac = ensureAudio();
-      stopSfx();
-      const src = ac.createBufferSource();
-      src.buffer = state.audioBuffer;
-      src.connect(ac.destination);
-      src.start();
-      curSrc = src;
-    }
-    function buildPeaksFromBuffer(ab, bars = 72) {
-      const ch = ab.getChannelData(0);
-      const step = Math.max(1, Math.floor(ch.length / bars));
-      const out = new Float32Array(bars);
-      for (let i = 0; i < bars; i++) {
-        let m = 0;
-        for (let k = 0; k < step; k++) {
-          const v = Math.abs(ch[i * step + k] || 0);
-          if (v > m) m = v;
-        }
-        out[i] = m;
-      }
-      return out;
-    }
-    function stereoToAudioBuffer(L, R, sr = 44100) {
-      const ac = ensureAudio();
-      const ab = ac.createBuffer(2, L.length, sr);
-      ab.getChannelData(0).set(L);
-      ab.getChannelData(1).set(R);
-      return ab;
-    }
-
-    function applyCanvasSize() {
-      canvas.width = state.width;
-      canvas.height = state.height;
-      canvas.style.width = `${state.width * state.scale}px`;
-      canvas.style.height = `${state.height * state.scale}px`;
-      metaReadout.textContent = `${state.width}×${state.height} · ${state.fps} fps`;
-    }
-
-    function rebuildScrubber() {
-      framesBar.innerHTML = "";
-      for (let f = 0; f < state.frameCount; f++) {
-        const b = document.createElement("button");
-        b.className = `fcell ${f === state.frame ? "cur" : ""} ${state.impactFrames.has(f) ? "impact" : ""}`;
-        b.textContent = state.frameCount <= 24 ? String(f).padStart(2, "0") : (f % 2 === 0 ? f : "");
-        b.addEventListener("click", () => { state.frame = f; paintFrame(); updateScrubberActive(); });
-        framesBar.appendChild(b);
-      }
-    }
-
-    function updateScrubberActive() {
-      const cells = framesBar.children;
-      for (let i = 0; i < cells.length; i++) cells[i].classList.toggle("cur", i === state.frame);
-      frameReadout.textContent = `帧 ${String(state.frame + 1).padStart(2, "0")} / ${String(state.frameCount).padStart(2, "0")}`;
-      paintWave();
-    }
-
-    function paintWave() {
-      const ww = waveCanvas.width, wh = waveCanvas.height, mid = wh * 0.5;
-      wctx.clearRect(0, 0, ww, wh);
-      if (state.peaks) {
-        const n = state.peaks.length, bw = ww / n;
-        for (let i = 0; i < n; i++) {
-          const h = Math.max(1.2, state.peaks[i] * wh * 0.44);
-          wctx.fillStyle = state.audioOn ? "rgba(134, 211, 178, 0.82)" : "rgba(139, 146, 161, 0.35)";
-          wctx.fillRect(i * bw, mid - h, Math.max(1, bw - 1), h * 2);
-        }
-      }
-      const px = ((state.frame + 0.5) / Math.max(1, state.frameCount)) * ww;
-      wctx.fillStyle = "#eceef2";
-      wctx.fillRect(px, 0, 1.5, wh);
-    }
-
-    function alphaBlend(dst, src) {
-      for (let i = 0; i < dst.length; i += 4) {
-        const sa = src[i + 3] / 255;
-        if (sa <= 0) continue;
-        const da = dst[i + 3] / 255;
-        const oa = sa + da * (1 - sa);
-        if (oa <= 0) continue;
-        dst[i] = (src[i] * sa + dst[i] * da * (1 - sa)) / oa;
-        dst[i + 1] = (src[i + 1] * sa + dst[i + 1] * da * (1 - sa)) / oa;
-        dst[i + 2] = (src[i + 2] * sa + dst[i + 2] * da * (1 - sa)) / oa;
-        dst[i + 3] = oa * 255;
-      }
-    }
-
-    function paintFrame() {
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      if (state.mode === "sdk" && state.sdkRender) {
-        const { width: W, height: H, frames } = state.sdkRender;
-        const f = Math.min(state.frame, frames.length - 1);
-        const out = new Uint8ClampedArray(W * H * 4);
-        if (state.showBack) alphaBlend(out, frames[f].back);
-        if (state.showFront) alphaBlend(out, frames[f].front);
-        ctx.putImageData(new ImageData(out, W, H), 0, 0);
-        return;
-      }
-      if (state.mode === "drop" && (state.frontImg || state.backImg)) {
-        const fw = state.width, fh = state.height, sx = state.frame * fw;
-        ctx.imageSmoothingEnabled = false;
-        if (state.showBack && state.backImg) ctx.drawImage(state.backImg, sx, 0, fw, fh, 0, 0, fw, fh);
-        if (state.showFront && state.frontImg) ctx.drawImage(state.frontImg, sx, 0, fw, fh, 0, 0, fw, fh);
-      }
-    }
-
-    // =========================================================================
-    // MODE A: OFFLINE DRAG-AND-DROP BUNDLE LOADER (file:// compatible!)
-    // =========================================================================
-    function renderFileList() {
-      const items = [];
-      if (state.frontName) items.push(["前景序列图", state.frontName]);
-      if (state.backName) items.push(["后景序列图", state.backName]);
-      if (state.wavName) items.push(["同步音效 WAV", state.wavName]);
-      if (state.metaName) items.push(["元数据 JSON", state.metaName]);
-      fileListEl.innerHTML = items.length
-        ? items.map(([k, v]) => `<div class="file-item"><span>${k}</span><span>${v}</span></div>`).join("")
-        : `<div class="file-item"><span>等待拖入文件</span><span>-</span></div>`;
-    }
-
-    async function loadDroppedFiles(fileList) {
-      const files = [...fileList];
-      if (!files.length) return;
-      let loadedMeta = null;
-      for (const f of files) {
-        const low = f.name.toLowerCase();
-        if (low.endsWith(".json")) {
-          try {
-            loadedMeta = JSON.parse(await f.text());
-            state.metaName = f.name;
-          } catch {}
-        }
-      }
-      for (const f of files) {
-        const low = f.name.toLowerCase();
-        if (low.endsWith(".png")) {
-          const url = URL.createObjectURL(f);
-          const img = await new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = rej; im.src = url; });
-          if (low.includes("_back")) { state.backImg = img; state.backName = f.name; }
-          else { state.frontImg = img; state.frontName = f.name; }
-        } else if (low.endsWith(".wav")) {
-          const ab = await f.arrayBuffer();
-          const decoded = await ensureAudio().decodeAudioData(ab.slice(0));
-          state.audioBuffer = decoded;
-          state.peaks = buildPeaksFromBuffer(decoded);
-          state.wavName = f.name;
-        }
-      }
-
-      if (loadedMeta) {
-        state.width = loadedMeta.frameWidth || state.width;
-        state.height = loadedMeta.frameHeight || state.height;
-        state.frameCount = loadedMeta.frameCount || state.frameCount;
-        state.fps = loadedMeta.fps || state.fps;
-        state.impactFrames = new Set((loadedMeta.telemetry || []).filter(t => t.impact >= 0.8).map(t => t.frame));
-      } else {
-        const refImg = state.frontImg || state.backImg;
-        if (refImg) {
-          state.height = refImg.height;
-          const guessFrames = Math.max(1, Math.round(refImg.width / Math.max(1, refImg.height)));
-          state.frameCount = guessFrames;
-          state.width = Math.max(1, Math.round(refImg.width / guessFrames));
-        }
-      }
-      document.getElementById("drop-frames").value = state.frameCount;
-      document.getElementById("drop-fps").value = state.fps;
-      state.frame = 0; state.accum = 0;
-      setMode("drop");
-      stageBox.classList.remove("hidden");
-      dropEmpty.classList.add("hidden");
-      statusPill.textContent = "已载入成品 · 音画同步预览";
-      statusPill.classList.add("ok");
-      renderFileList();
-      applyCanvasSize();
-      rebuildScrubber();
-      paintFrame();
-      updateScrubberActive();
-      playSfx();
-    }
-
-    // =========================================================================
-    // MODE B: LIVE SDK ASSET TESTER (auto-enabled over HTTP via vfx.mjs preview)
-    // =========================================================================
-    async function tryBootSdk() {
-      if (location.protocol === "file:") {
-        document.getElementById("tab-sdk").disabled = true;
-        document.getElementById("tab-sdk").title = "运行 node sdk/cli/vfx.mjs preview 开启实时验收台";
-        return;
-      }
-      try {
-        const [{ createRegistry }, { renderClip }, { bakeClipAudio }] = await Promise.all([
-          import("../assets/registry.js"),
-          import("../core/pipeline.js"),
-          import("../audio/clip-audio.js")
-        ]);
-        const registry = createRegistry([]);
-        state.sdk = { registry, renderClip, bakeClipAudio };
-
-        const fillSel = (id, list, withNone = false) => {
-          const el = document.getElementById(id);
-          el.innerHTML = (withNone ? `<option value="">无（白模 / 中性）</option>` : "") +
-            list.map(a => `<option value="${a.id}">${a.name} (${a.id})</option>`).join("");
-        };
-        fillSel("sdk-tex", registry.list("texture"));
-        fillSel("sdk-body", registry.list("body"));
-        fillSel("sdk-pal", registry.list("palette"));
-        document.getElementById("sdk-pal").value = "azure";
-        fillSel("sdk-elem", registry.list("element"), true);
-        document.getElementById("sdk-elem").value = "fire";
-
-        const trWrap = document.getElementById("sdk-traits");
-        trWrap.innerHTML = "";
-        for (const tr of registry.list("trait")) {
-          const b = document.createElement("button");
-          b.className = `chip ${state.sdkTraits.has(tr.id) ? "active" : ""}`;
-          b.textContent = tr.name;
-          b.addEventListener("click", () => {
-            if (state.sdkTraits.has(tr.id)) state.sdkTraits.delete(tr.id);
-            else state.sdkTraits.add(tr.id);
-            b.classList.toggle("active", state.sdkTraits.has(tr.id));
-            runSdkBake(true);
-          });
-          trWrap.appendChild(b);
-        }
-
-        ["sdk-tex", "sdk-body", "sdk-pal", "sdk-elem"].forEach(id => {
-          document.getElementById(id).addEventListener("change", () => runSdkBake(true));
-        });
-        document.querySelectorAll("#sdk-kind-seg .seg-btn").forEach(b => b.addEventListener("click", () => {
-          state.sdkKind = b.dataset.kind;
-          document.querySelectorAll("#sdk-kind-seg .seg-btn").forEach(x => x.classList.toggle("active", x === b));
-          document.getElementById("sdk-tex-field").classList.toggle("hidden", state.sdkKind !== "curve");
-          document.getElementById("sdk-body-field").classList.toggle("hidden", state.sdkKind !== "body");
-          runSdkBake(true);
-        }));
-        document.getElementById("sdk-whitebox").addEventListener("click", e => {
-          state.sdkWhitebox = !state.sdkWhitebox;
-          e.target.classList.toggle("active", state.sdkWhitebox);
-          runSdkBake(false);
-        });
-        document.getElementById("sdk-dry").addEventListener("click", e => {
-          state.sdkDry = !state.sdkDry;
-          e.target.classList.toggle("active", state.sdkDry);
-          e.target.textContent = state.sdkDry ? "原始干声" : "合成音";
-          syncSdkAudioBuffer(true);
-        });
-        document.getElementById("sdk-exp-png").addEventListener("click", exportSdkPng);
-        document.getElementById("sdk-exp-wav").addEventListener("click", exportSdkWav);
-
-        setMode("sdk");
-        runSdkBake(false);
-      } catch (err) {
-        console.warn("SDK preview unavailable:", err);
-      }
-    }
-
-    function syncSdkAudioBuffer(autoPlay = false) {
-      if (!state.sdkBaked) return;
-      const L = state.sdkDry ? state.sdkBaked.dryL : state.sdkBaked.wetL;
-      const R = state.sdkDry ? state.sdkBaked.dryR : state.sdkBaked.wetR;
-      state.audioBuffer = stereoToAudioBuffer(L, R, 44100);
-      state.peaks = state.sdkDry ? state.sdkBaked.dryPeaks : state.sdkBaked.wetPeaks;
-      paintWave();
-      if (autoPlay) playSfx();
-    }
-
-    function runSdkBake(autoPlay = false) {
-      if (!state.sdk) return;
-      const { registry, renderClip, bakeClipAudio } = state.sdk;
-      const palId = state.sdkWhitebox ? "mono" : document.getElementById("sdk-pal").value;
-      const elemId = state.sdkWhitebox ? null : (document.getElementById("sdk-elem").value || null);
-      const traits = [...state.sdkTraits].map((tid, idx) => ({
-        instanceId: `t_${idx}`, traitId: tid, elementId: elemId, params: {}
-      }));
-
-      let proj;
-      if (state.sdkKind === "curve") {
-        const texId = document.getElementById("sdk-tex").value;
-        proj = {
-          id: "sdk_preview", name: texId,
-          stage: { width: 128, height: 128 },
-          clip: { frameCount: 20, fps: 24 },
-          layers: [{
-            id: "l1", kind: "curve", name: texId, hidden: false, seed: 101,
-            textureId: texId, paletteId: palId, elementId: elemId,
-            frameStart: 4, frameEnd: 15, peakFrame: 9,
-            geometry: {
-              mode: "center",
-              center: [[22, 42], [46, 10], [100, 20], [108, 92]],
-              inner: [[32, 48], [50, 26], [88, 34], [94, 86]],
-              width: { start: 0.14, peak: 17, peakAt: 0.56, end: 0.08 },
-              bias: 0.2, flip: true
-            },
-            zSplit: { enabled: false, at: 0.5, backFirst: true },
-            traits
-          }]
-        };
-      } else {
-        const bodyId = document.getElementById("sdk-body").value;
-        const def = registry.get("body", bodyId);
-        const fc = Math.max(12, Math.round((def?.durationSec || 1.2) * 24));
-        proj = {
-          id: "sdk_preview", name: bodyId,
-          stage: { width: 128, height: 128 },
-          clip: { frameCount: fc, fps: 24 },
-          layers: [{
-            id: "l1", kind: "body", name: bodyId, hidden: false, seed: 307,
-            bodyId, paletteId: palId, elementId: elemId,
-            frameStart: 0, offsetX: 0, offsetY: 0, scale: 1, traits
-          }]
-        };
-      }
-
-      const t0 = performance.now();
-      state.sdkRender = renderClip(proj, registry);
-      state.sdkBaked = bakeClipAudio(state.sdkRender, proj, registry);
-      const ms = Math.max(1, Math.round(performance.now() - t0));
-
-      state.width = state.sdkRender.width;
-      state.height = state.sdkRender.height;
-      state.frameCount = state.sdkRender.frameCount;
-      state.fps = state.sdkRender.fps;
-      state.frame = 0; state.accum = 0;
-      state.impactFrames = new Set(state.sdkRender.telemetry.filter(t => t.impact >= 0.8).map(t => t.frame));
-
-      stageBox.classList.remove("hidden");
-      dropEmpty.classList.add("hidden");
-      statusPill.textContent = `SDK 实时验收 · 烘焙 ${ms} ms`;
-      statusPill.classList.add("ok");
-      applyCanvasSize();
-      rebuildScrubber();
-      paintFrame();
-      updateScrubberActive();
-      syncSdkAudioBuffer(autoPlay);
-    }
-
-    function exportSdkPng() {
-      if (!state.sdkRender) return;
-      const { width: W, height: H, frameCount: N, frames } = state.sdkRender;
-      const c = document.createElement("canvas"); c.width = W * N; c.height = H;
-      const g = c.getContext("2d");
-      for (let f = 0; f < N; f++) {
-        const o = new Uint8ClampedArray(W * H * 4);
-        alphaBlend(o, frames[f].back); alphaBlend(o, frames[f].front);
-        g.putImageData(new ImageData(o, W, H), f * W, 0);
-      }
-      c.toBlob(b => {
-        const a = document.createElement("a"); a.href = URL.createObjectURL(b);
-        a.download = `vfx_preview_sheet.png`; a.click();
-      }, "image/png");
-    }
-
-    function exportSdkWav() {
-      if (!state.sdkBaked) return;
-      const L = state.sdkDry ? state.sdkBaked.dryL : state.sdkBaked.wetL;
-      const R = state.sdkDry ? state.sdkBaked.dryR : state.sdkBaked.wetR;
-      const n = L.length, bytes = n * 4, buf = new ArrayBuffer(44 + bytes), dv = new DataView(buf);
-      const ws = (o, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(o + i, s.charCodeAt(i)); };
-      ws(0, "RIFF"); dv.setUint32(4, 36 + bytes, true); ws(8, "WAVE"); ws(12, "fmt ");
-      dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 2, true);
-      dv.setUint32(24, 44100, true); dv.setUint32(28, 44100 * 4, true); dv.setUint16(32, 4, true); dv.setUint16(34, 16, true);
-      ws(36, "data"); dv.setUint32(40, bytes, true);
-      for (let i = 0, o = 44; i < n; i++, o += 4) {
-        const sl = Math.max(-1, Math.min(1, L[i])), sr = Math.max(-1, Math.min(1, R[i]));
-        dv.setInt16(o, sl < 0 ? sl * 32768 : sl * 32767, true);
-        dv.setInt16(o + 2, sr < 0 ? sr * 32768 : sr * 32767, true);
-      }
-      const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([buf], { type: "audio/wav" }));
-      a.download = `vfx_preview_sfx.wav`; a.click();
-    }
-
-    // UI Bindings
-    function setMode(m) {
-      state.mode = m;
-      document.getElementById("tab-sdk").classList.toggle("active", m === "sdk");
-      document.getElementById("tab-drop").classList.toggle("active", m === "drop");
-      document.getElementById("panel-sdk").classList.toggle("hidden", m !== "sdk");
-      document.getElementById("panel-drop").classList.toggle("hidden", m !== "drop");
-      const hasMedia = m === "sdk" ? Boolean(state.sdkRender) : Boolean(state.frontImg || state.backImg);
-      stageBox.classList.toggle("hidden", !hasMedia);
-      dropEmpty.classList.toggle("hidden", hasMedia);
-      if (hasMedia) { paintFrame(); updateScrubberActive(); }
-    }
-
-    document.getElementById("tab-sdk").addEventListener("click", () => { if (state.sdk) { setMode("sdk"); runSdkBake(false); } });
-    document.getElementById("tab-drop").addEventListener("click", () => setMode("drop"));
-    document.getElementById("btn-pick-files").addEventListener("click", () => filePicker.click());
-    document.getElementById("btn-pick-more").addEventListener("click", () => filePicker.click());
-    filePicker.addEventListener("change", () => { if (filePicker.files?.length) loadDroppedFiles(filePicker.files); filePicker.value = ""; });
-
-    dropZone.addEventListener("dragover", e => { e.preventDefault(); dropEmpty.classList.add("dragover"); });
-    dropZone.addEventListener("dragleave", () => dropEmpty.classList.remove("dragover"));
-    dropZone.addEventListener("drop", e => { e.preventDefault(); dropEmpty.classList.remove("dragover"); loadDroppedFiles(e.dataTransfer.files); });
-
-    document.querySelectorAll("#scale-seg .seg-btn").forEach(b => b.addEventListener("click", () => {
-      state.scale = Number(b.dataset.scale);
-      document.querySelectorAll("#scale-seg .seg-btn").forEach(x => x.classList.toggle("active", x === b));
-      applyCanvasSize();
-    }));
-    document.querySelectorAll("#bg-seg .seg-btn").forEach(b => b.addEventListener("click", () => {
-      state.bg = b.dataset.bg;
-      document.querySelectorAll("#bg-seg .seg-btn").forEach(x => x.classList.toggle("active", x === b));
-      stageBox.className = `stage-box bg-${state.bg} ${stageBox.classList.contains("hidden") ? "hidden" : ""}`;
-    }));
-    document.getElementById("btn-audio-toggle").addEventListener("click", e => {
-      state.audioOn = !state.audioOn;
-      e.target.classList.toggle("active", state.audioOn);
-      e.target.textContent = state.audioOn ? "音效开" : "静音";
-      if (!state.audioOn) stopSfx(); else playSfx();
-      paintWave();
-    });
-    document.getElementById("btn-play").addEventListener("click", e => {
-      state.playing = !state.playing;
-      e.target.textContent = state.playing ? "暂停" : "播放";
-      if (!state.playing) stopSfx();
-    });
-    document.getElementById("btn-prev").addEventListener("click", () => {
-      state.playing = false; document.getElementById("btn-play").textContent = "播放";
-      state.frame = (state.frame - 1 + state.frameCount) % state.frameCount;
-      paintFrame(); updateScrubberActive();
-    });
-    document.getElementById("btn-next").addEventListener("click", () => {
-      state.playing = false; document.getElementById("btn-play").textContent = "播放";
-      state.frame = (state.frame + 1) % state.frameCount;
-      paintFrame(); updateScrubberActive();
-    });
-    document.getElementById("btn-replay-sfx").addEventListener("click", () => { state.frame = 0; state.accum = 0; paintFrame(); updateScrubberActive(); playSfx(); });
-    waveCanvas.addEventListener("click", () => { state.frame = 0; state.accum = 0; paintFrame(); updateScrubberActive(); playSfx(); });
-    document.getElementById("drop-frames").addEventListener("change", e => {
-      state.frameCount = Math.max(1, parseInt(e.target.value, 10) || 1);
-      const ref = state.frontImg || state.backImg;
-      if (ref) state.width = Math.max(1, Math.round(ref.width / state.frameCount));
-      state.frame = 0; applyCanvasSize(); rebuildScrubber(); paintFrame(); updateScrubberActive();
-    });
-    document.getElementById("drop-fps").addEventListener("change", e => {
-      state.fps = Math.max(1, Math.min(60, parseInt(e.target.value, 10) || 24));
-      applyCanvasSize();
-    });
-    document.getElementById("btn-show-front").addEventListener("click", e => { state.showFront = !state.showFront; e.target.classList.toggle("active", state.showFront); paintFrame(); });
-    document.getElementById("btn-show-back").addEventListener("click", e => { state.showBack = !state.showBack; e.target.classList.toggle("active", state.showBack); paintFrame(); });
-    window.addEventListener("keydown", e => {
-      if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
-      if (e.code === "Space") { e.preventDefault(); document.getElementById("btn-play").click(); }
-      else if (e.code === "ArrowLeft") document.getElementById("btn-prev").click();
-      else if (e.code === "ArrowRight") document.getElementById("btn-next").click();
-    });
-
-    // Main playback loop (dirty-frame only, zero idle allocations)
-    let lastMs = performance.now();
-    function tick(now) {
-      const dt = Math.min(0.1, (now - lastMs) / 1000);
-      lastMs = now;
-      if (state.playing && !stageBox.classList.contains("hidden")) {
-        const step = 1 / Math.max(1, state.fps);
-        state.accum += dt;
-        if (state.accum >= step) {
-          state.accum -= step;
-          const prev = state.frame;
-          state.frame = (state.frame + 1) % state.frameCount;
-          paintFrame();
-          updateScrubberActive();
-          if (state.frame < prev) playSfx();
-        }
-      }
-      requestAnimationFrame(tick);
-    }
-    requestAnimationFrame(tick);
-    tryBootSdk();
-    window.__vfxViewer = { state, loadDroppedFiles, runSdkBake };
-  </script>
+  <script type="module" src="./viewer.js"></script>
 </body>
 </html>

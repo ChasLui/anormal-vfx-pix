@@ -91,10 +91,23 @@ export class SketchShapeModal {
     this._redoStack = [];
     this._playTimer = null;
     this._stageTimer = null;
+    this._tlDragCleanup = null;
+    this._scratchBuf = null;
+    this._scratchImg = null;
+    this._savingPreset = false;
+    this._exportingSkill = false;
 
     this.el = this._buildDom();
     document.body.appendChild(this.el);
     this._bindStage();
+  }
+
+  _cancelTimelineDrag() {
+    if (this._tlDragCleanup) {
+      const fn = this._tlDragCleanup;
+      this._tlDragCleanup = null;
+      fn();
+    }
   }
 
   _buildDom() {
@@ -102,7 +115,7 @@ export class SketchShapeModal {
     wrap.id = "sketch-modal";
     wrap.className = "sk-backdrop hidden";
     wrap.innerHTML = `
-      <div class="sk-dialog">
+      <div class="sk-dialog" role="dialog" aria-modal="true" aria-label="多曲线画板">
         <div class="sk-head">
           <div class="sk-head-l">
             <span class="sk-badge">多曲线画板</span>
@@ -239,6 +252,12 @@ export class SketchShapeModal {
     wrap.querySelector("#sk-frames-sel").addEventListener("change", e => {
       this.frameCount = parseInt(e.target.value, 10) || 24;
       this.curFrame = clamp(this.curFrame, 0, this.frameCount - 1);
+      const maxF = this.frameCount - 1;
+      for (const c of this.curves) {
+        c.frameStart = clamp(Number(c.frameStart) || 0, 0, Math.max(0, maxF - 1));
+        c.frameEnd = clamp(Number(c.frameEnd) || maxF, Math.min(maxF, c.frameStart + 1), maxF);
+        c.peakFrame = clamp(Number(c.peakFrame) || Math.round((c.frameStart + c.frameEnd) * 0.5), c.frameStart, c.frameEnd);
+      }
       this._renderAll();
     });
     wrap.querySelector("#sk-correct-sel").addEventListener("change", e => {
@@ -328,36 +347,60 @@ export class SketchShapeModal {
     });
 
     // Preset save & JSON export
-    wrap.querySelector("#sk-save-preset").addEventListener("click", async () => {
+    const savePresetBtn = wrap.querySelector("#sk-save-preset");
+    savePresetBtn.addEventListener("click", async () => {
+      if (this.busy || this._savingPreset) return;
       if (!this.curves.length) {
         this.onToast("请先在画板中绘制至少一条曲线");
         return;
       }
-      const name = this.el.querySelector("#sk-name").value.trim() || "自定义形态";
-      const payload = {
-        id: this.editingShapeId || undefined,
-        name,
-        fps: this.fps,
-        frameCount: this.frameCount,
-        curves: structuredClone(this.curves)
-      };
-      await this.onSavePreset(payload, this.boundNodeId);
-      this.close();
+      this._savingPreset = true;
+      savePresetBtn.disabled = true;
+      let ok = false;
+      try {
+        const name = this.el.querySelector("#sk-name").value.trim() || "自定义形态";
+        const payload = {
+          id: this.editingShapeId || undefined,
+          name,
+          fps: this.fps,
+          frameCount: this.frameCount,
+          curves: structuredClone(this.curves)
+        };
+        await this.onSavePreset(payload, this.boundNodeId);
+        ok = true;
+      } catch (err) {
+        this.onToast(`保存自定义形态失败：${err?.message || err}`);
+      } finally {
+        this._savingPreset = false;
+        savePresetBtn.disabled = false;
+      }
+      if (ok) this.close();
     });
 
-    wrap.querySelector("#sk-export-skill").addEventListener("click", async () => {
+    const exportSkillBtn = wrap.querySelector("#sk-export-skill");
+    exportSkillBtn.addEventListener("click", async () => {
+      if (this.busy || this._exportingSkill) return;
       if (!this.curves.length) {
         this.onToast("请先在画板中绘制曲线并填写备注上下文");
         return;
       }
-      const name = this.el.querySelector("#sk-name").value.trim() || "自定义形态";
-      await this.onExportSkillRequest({
-        name,
-        globalPrompt: this.globalPrompt,
-        fps: this.fps,
-        frameCount: this.frameCount,
-        curves: structuredClone(this.curves)
-      });
+      this._exportingSkill = true;
+      exportSkillBtn.disabled = true;
+      try {
+        const name = this.el.querySelector("#sk-name").value.trim() || "自定义形态";
+        await this.onExportSkillRequest({
+          name,
+          globalPrompt: this.globalPrompt,
+          fps: this.fps,
+          frameCount: this.frameCount,
+          curves: structuredClone(this.curves)
+        });
+      } catch (err) {
+        this.onToast(`导出任务包失败：${err?.message || err}`);
+      } finally {
+        this._exportingSkill = false;
+        exportSkillBtn.disabled = false;
+      }
     });
 
     return wrap;
@@ -506,6 +549,7 @@ export class SketchShapeModal {
       });
       this._abortCtrl = null;
       clearInterval(this._stageTimer);
+      this._stageTimer = null;
       this._setStatus("验收通过，正在热加载预览...", { loading: true });
       await this.onGeneratedBody(res);
       this.linkedAsset = {
@@ -526,6 +570,7 @@ export class SketchShapeModal {
     } catch (err) {
       this._abortCtrl = null;
       clearInterval(this._stageTimer);
+      this._stageTimer = null;
       this._setBusy(false);
       if (err?.cancelled) {
         this._setStatus("已取消生成", { loading: false, error: false });
@@ -574,6 +619,7 @@ export class SketchShapeModal {
       });
       this._abortCtrl = null;
       clearInterval(this._stageTimer);
+      this._stageTimer = null;
       this._setStatus("验收通过，正在热更新预览...", { loading: true });
       await this.onGeneratedBody(res);
       this.linkedAsset = {
@@ -591,6 +637,7 @@ export class SketchShapeModal {
     } catch (err) {
       this._abortCtrl = null;
       clearInterval(this._stageTimer);
+      this._stageTimer = null;
       this._setBusy(false);
       if (err?.cancelled) {
         this._setStatus("已取消修改", { loading: false, error: false });
@@ -619,6 +666,9 @@ export class SketchShapeModal {
   }
 
   open(opts = {}) {
+    this._cancelTimelineDrag();
+    this.drag = null;
+    this.draft = null;
     this.isOpen = true;
     const hasLinked = Boolean(opts.linkedAsset?.id);
     const hasPreset = Boolean(opts.shape?.id || opts.boundNodeId);
@@ -660,7 +710,13 @@ export class SketchShapeModal {
     if (this.busy) return;
     this.isOpen = false;
     this._stopPlay();
-    clearInterval(this._stageTimer);
+    this._cancelTimelineDrag();
+    this.drag = null;
+    this.draft = null;
+    if (this._stageTimer) {
+      clearInterval(this._stageTimer);
+      this._stageTimer = null;
+    }
     this.el.classList.add("hidden");
   }
 
@@ -985,16 +1041,34 @@ export class SketchShapeModal {
       }
     });
 
+    const cancelActiveDraw = () => {
+      if (!this.isOpen) return;
+      if (this.drag) {
+        const wasEllipse = this.drag.kind?.startsWith("ellipse_");
+        this.drag = null;
+        if (wasEllipse) this._renderListAndInspector();
+      }
+      if (this.draft) {
+        this.draft = null;
+        this._renderOverlay();
+      }
+    };
+    window.addEventListener("pointercancel", cancelActiveDraw);
+    window.addEventListener("blur", cancelActiveDraw);
+
     // Modal-scoped keyboard shortcuts: Escape close, Ctrl/Cmd+Z undo, Ctrl/Cmd+Shift+Z or Ctrl+Y redo, Delete selected curve
     window.addEventListener("keydown", e => {
-      if (!this.isOpen || this.busy) return;
+      if (e.defaultPrevented || !this.isOpen || this.busy) return;
+      if (document.querySelector(".aic-backdrop:not(.hidden)")) return;
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopImmediatePropagation();
         this.close();
         return;
       }
-      const tag = document.activeElement?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      const el = document.activeElement;
+      const tag = el?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el?.isContentEditable) return;
       const mod = e.metaKey || e.ctrlKey;
       const key = e.key.toLowerCase();
       if (mod && key === "z") {
@@ -1072,19 +1146,24 @@ export class SketchShapeModal {
       layers: [layer]
     };
     const { front, back } = renderClipFrame(proj, this.getRegistry(), this.curFrame);
-    const out = new Uint8ClampedArray(128 * 128 * 4);
+    if (!this._scratchBuf || this._scratchBuf.length !== 128 * 128 * 4) {
+      this._scratchBuf = new Uint8ClampedArray(128 * 128 * 4);
+      this._scratchImg = new ImageData(this._scratchBuf, 128, 128);
+    }
+    const out = this._scratchBuf;
     out.set(back);
     for (let i = 0; i < out.length; i += 4) {
       const sa = front[i + 3] / 255;
       if (sa <= 0) continue;
       const da = out[i + 3] / 255;
       const oa = sa + da * (1 - sa);
+      if (oa <= 0) continue;
       out[i] = (front[i] * sa + out[i] * da * (1 - sa)) / oa;
       out[i + 1] = (front[i + 1] * sa + out[i + 1] * da * (1 - sa)) / oa;
       out[i + 2] = (front[i + 2] * sa + out[i + 2] * da * (1 - sa)) / oa;
       out[i + 3] = oa * 255;
     }
-    ctx.putImageData(new ImageData(out, 128, 128), 0, 0);
+    ctx.putImageData(this._scratchImg, 0, 0);
   }
 
   _renderOverlay() {
@@ -1481,12 +1560,15 @@ export class SketchShapeModal {
     }
 
     for (const c of this.curves) {
+      const cStart = clamp(Number(c.frameStart) || 0, 0, Math.max(0, N - 1));
+      const cEnd = clamp(Number(c.frameEnd) || cStart, cStart, Math.max(0, N - 1));
+      const cColor = safeHex(c.color);
       const row = document.createElement("div");
       row.className = `sk-tl-row ${c.id === this.selectedId ? "active" : ""}`;
       row.innerHTML = `
-        <div class="sk-tl-lbl"><span class="sk-cnum" style="background:${safeHex(c.color)}">#${esc(c.index)}</span><span>${esc(c.frameStart)}-${esc(c.frameEnd)}f</span></div>
+        <div class="sk-tl-lbl"><span class="sk-cnum" style="background:${cColor}">#${esc(c.index)}</span><span>${cStart}-${cEnd}f</span></div>
         <div class="sk-tl-lane">
-          <div class="sk-tl-span" style="left:${(c.frameStart / N) * 100}%;width:${((c.frameEnd - c.frameStart + 1) / N) * 100}%;background:${safeHex(c.color)}40;border-color:${safeHex(c.color)}">
+          <div class="sk-tl-span" style="left:${(cStart / N) * 100}%;width:${((cEnd - cStart + 1) / N) * 100}%;background:${cColor}40;border-color:${cColor}">
             <div class="sk-tl-h left"></div>
             <div class="sk-tl-h right"></div>
           </div>
@@ -1500,7 +1582,7 @@ export class SketchShapeModal {
       lane.addEventListener("pointerdown", e => {
         if (e.target.closest(".sk-tl-span")) return;
         const rect = lane.getBoundingClientRect();
-        this.curFrame = clamp(Math.floor(((e.clientX - rect.left) / rect.width) * N), 0, N - 1);
+        this.curFrame = clamp(Math.floor(((e.clientX - rect.left) / Math.max(1, rect.width)) * N), 0, N - 1);
         this._renderCanvas();
         if (this.workMode === "ai") this._renderOverlay();
         this._renderTimelinePlayhead();
@@ -1511,17 +1593,19 @@ export class SketchShapeModal {
         this.selectedId = c.id;
         this._pushHistory();
         const rect = lane.getBoundingClientRect();
-        const os = c.frameStart, oe = c.frameEnd, sx = se.clientX;
+        const widthPx = Math.max(1, rect.width);
+        const os = cStart, oe = cEnd, sx = se.clientX;
         const onMove = ev => {
-          const df = Math.round(((ev.clientX - sx) / rect.width) * N);
+          if (!this.isOpen) return;
+          const df = Math.round(((ev.clientX - sx) / widthPx) * N);
           if (mode === "move") {
             const len = oe - os;
-            c.frameStart = clamp(os + df, 0, N - 1 - len);
+            c.frameStart = clamp(os + df, 0, Math.max(0, N - 1 - len));
             c.frameEnd = c.frameStart + len;
           } else if (mode === "left") {
-            c.frameStart = clamp(os + df, 0, c.frameEnd - 1);
+            c.frameStart = clamp(os + df, 0, Math.max(0, c.frameEnd - 1));
           } else if (mode === "right") {
-            c.frameEnd = clamp(oe + df, c.frameStart + 1, N - 1);
+            c.frameEnd = clamp(oe + df, Math.min(N - 1, c.frameStart + 1), N - 1);
           }
           c.peakFrame = Math.round((c.frameStart + c.frameEnd) * 0.5);
           span.style.left = `${(c.frameStart / N) * 100}%`;
@@ -1530,13 +1614,23 @@ export class SketchShapeModal {
           this._renderCanvas();
           if (this.workMode === "ai") this._renderOverlay();
         };
+        let finished = false;
         const onUp = () => {
+          if (finished) return;
+          finished = true;
           window.removeEventListener("pointermove", onMove);
           window.removeEventListener("pointerup", onUp);
-          this._renderListAndInspector();
+          window.removeEventListener("pointercancel", onUp);
+          window.removeEventListener("blur", onUp);
+          if (this._tlDragCleanup === onUp) this._tlDragCleanup = null;
+          if (this.isOpen) this._renderListAndInspector();
         };
+        this._cancelTimelineDrag();
+        this._tlDragCleanup = onUp;
         window.addEventListener("pointermove", onMove);
         window.addEventListener("pointerup", onUp);
+        window.addEventListener("pointercancel", onUp);
+        window.addEventListener("blur", onUp);
       };
 
       span.addEventListener("pointerdown", e => startDrag("move", e));

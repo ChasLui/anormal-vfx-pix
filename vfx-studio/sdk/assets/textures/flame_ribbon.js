@@ -12,15 +12,23 @@ export default {
   darkRim: true,
   audio: { material: "flame" },
   timeline: (life, revealFrac) => standardTimeline(life, revealFrac, { headPow: 2.2, hold: 0.12, thinOut: 0.42 }),
+  // @section sample | 采样对流焰舌密度与热阶（数学上界剪枝跳过冗余噪声）
   sample({ s, v, rel, life, erode, seed }) {
+    // Core sits biased toward the leading cutting edge (v ~ 0.68), tongues lick back toward v = 0
+    const core = 1 - Math.abs(v - 0.68) * 1.85;
+    const baseTail = core - erode * 0.72 - (1 - rel) * 0.18;
+    // Exact upper bound: (n - 0.46) * 1.05 <= 0.567, (curl - 0.5) * 0.35 <= 0.175
+    if (baseTail + 0.742 < 0.18) return 0;
+
     // Domain-warped convective turbulence flowing backward along the slash
     const warp = (fbm2(s * 8 - life * 5.2, v * 4.5, seed) - 0.5) * 0.36;
     const n = fbm2(s * 11 - life * 6.5, (v + warp) * 5.0, seed + 11);
-    const curl = fbm2(s * 22 - life * 8.0, v * 7.5, seed + 29);
+    const midHeat = baseTail + (n - 0.46) * 1.05;
+    if (midHeat + 0.175 < 0.18) return 0;
+    if (midHeat - 0.175 > 0.88 && rel > 0.25) return 6;
 
-    // Core sits biased toward the leading cutting edge (v ~ 0.68), tongues lick back toward v = 0
-    const core = 1 - Math.abs(v - 0.68) * 1.85;
-    const heat = core + (n - 0.46) * 1.05 + (curl - 0.5) * 0.35 - erode * 0.72 - (1 - rel) * 0.18;
+    const curl = fbm2(s * 22 - life * 8.0, v * 7.5, seed + 29);
+    const heat = midHeat + (curl - 0.5) * 0.35;
 
     if (heat < 0.18) return 0;
     if (heat > 0.88 && rel > 0.25) return 6;

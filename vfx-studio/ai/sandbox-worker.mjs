@@ -7,21 +7,32 @@ import { parentPort, workerData } from "node:worker_threads";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
+const ALLOWED_IMPORTS = new Set(["math.js", "bezier.js", "timeline.js", "ribbon.js", "index-surface.js"]);
+const VALID_KINDS = new Set(["body", "texture", "trait", "element"]);
+const ASSET_ID_RX = /^[a-z0-9_-]{1,64}$/i;
+
 function rewriteImportsForSandbox(src, sdkCoreDir) {
   const baseUrl = pathToFileURL(sdkCoreDir + path.sep).href;
   return src.replace(
     /(from\s+["'])(?:\/sdk\/core\/|\.\.\/\.\.\/sdk\/core\/|\.\.\/\.\.\/core\/)([a-zA-Z0-9_-]+\.js)(["'])/g,
-    (_, pre, file, post) => `${pre}${baseUrl}${file}${post}`
+    (full, pre, file, post) => (ALLOWED_IMPORTS.has(file) ? `${pre}${baseUrl}${file}${post}` : full)
   );
 }
 
 export async function runSandbox({ code, kind, sdkCoreDir, customAudio = false }) {
+  if (!VALID_KINDS.has(kind)) {
+    throw new Error(`Unsupported sandbox kind: ${kind}`);
+  }
   const { IndexSurface } = await import(pathToFileURL(path.join(sdkCoreDir, "index-surface.js")).href);
   const { mulberry32 } = await import(pathToFileURL(path.join(sdkCoreDir, "math.js")).href);
 
-  const rewritten = rewriteImportsForSandbox(code, sdkCoreDir);
+  const rewritten = rewriteImportsForSandbox(String(code || ""), sdkCoreDir);
   const dataUrl = `data:text/javascript;base64,${Buffer.from(rewritten, "utf8").toString("base64")}`;
-  for (const key of ["process", "global", "require", "module", "exports", "Buffer"]) {
+  for (const key of [
+    "process", "global", "require", "module", "exports", "Buffer",
+    "fetch", "WebSocket", "XMLHttpRequest", "EventSource",
+    "BroadcastChannel", "MessageChannel", "MessagePort"
+  ]) {
     try { delete globalThis[key]; } catch {}
   }
   const mod = await import(dataUrl);
@@ -30,8 +41,12 @@ export async function runSandbox({ code, kind, sdkCoreDir, customAudio = false }
   if (!asset || typeof asset !== "object") {
     throw new Error("Module must `export default { ... }` an asset object");
   }
-  if (!asset.id || typeof asset.id !== "string") throw new Error("Missing string `id`");
-  if (!asset.name || typeof asset.name !== "string") throw new Error("Missing string `name`");
+  if (!asset.id || typeof asset.id !== "string" || !ASSET_ID_RX.test(asset.id)) {
+    throw new Error("Invalid or missing string `id` (must match /^[a-z0-9_-]{1,64}$/i)");
+  }
+  if (!asset.name || typeof asset.name !== "string" || !asset.name.trim()) {
+    throw new Error("Missing non-empty string `name`");
+  }
 
   const surf = new IndexSurface(128, 128);
   const countNonZero = () => {
@@ -44,7 +59,8 @@ export async function runSandbox({ code, kind, sdkCoreDir, customAudio = false }
 
   if (kind === "body") {
     if (typeof asset.draw !== "function") throw new Error("body asset must implement `draw(surf, t)`");
-    const dur = Math.max(0.2, Number(asset.durationSec) || 0.8);
+    const rawDur = Number(asset.durationSec);
+    const dur = Number.isFinite(rawDur) && rawDur > 0 ? Math.max(0.2, Math.min(30, rawDur)) : 0.8;
     const snapshots = [];
     let maxHighlight = 0;
     let activeFrames = 0;

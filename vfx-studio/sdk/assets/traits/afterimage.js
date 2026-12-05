@@ -8,6 +8,11 @@
  */
 import { BAYER4, clamp, fbm2 } from "../../core/math.js";
 
+// Reusable per-frame jitter noise cache (same fbm2 across all ghosts in one frame)
+let _jitBuf = new Float64Array(0);
+let _jitStamp = new Uint32Array(0);
+let _jitGen = 0;
+
 export default {
   id: "afterimage",
   type: "trait",
@@ -18,6 +23,7 @@ export default {
     ghosts: { label: "层数", min: 2, max: 6, step: 1, value: 4 },
     decay: { label: "留存", min: 0.35, max: 0.92, step: 0.05, value: 0.72 }
   },
+  // @section apply | 渲染历史帧残影并按有效行域与抖动缓存剪枝
   apply(surf, ctx, p) {
     const st = ctx.state;
     st.hist = st.hist || [];
@@ -27,52 +33,109 @@ export default {
     const jitter = el ? el.motion.jitter : 0.4;
     const breakup = el ? el.motion.breakup : 0.35;
     const hollow = el ? Boolean(el.motion.hollowCore) : false;
-    const { w, h } = surf;
+    const { w, h, level, tint, zone, activeTint } = surf;
     const deco = [];
     const L = st.hist.length;
 
-    for (let g = 0; g < L; g++) {
-      const snap = st.hist[g];
-      const age = L - g; // 1 = newest ghost, L = oldest ghost
-      const frac = 1 - age / (L + 1.2); // 0..1 (newer = hotter)
-      const dy = Math.round(rise * age * 1.4);
+    if (L > 0) {
+      const nPix = w * h;
+      if (jitter > 0) {
+        if (_jitBuf.length < nPix) {
+          _jitBuf = new Float64Array(nPix);
+          _jitStamp = new Uint32Array(nPix);
+          _jitGen = 0;
+        }
+        _jitGen = (_jitGen + 1) >>> 0;
+        if (_jitGen === 0) { _jitStamp.fill(0); _jitGen = 1; }
+      }
+      const jitGen = _jitGen;
+      const frame = ctx.frame;
+      const jitYOff = frame * 0.65;
+      const nYOff = frame * (rise < 0 ? 0.55 : -0.4);
+      const decay = p.decay;
+      const wm3 = w - 3, hm3 = h - 3;
 
-      for (let y = 2; y < h - 2; y++) {
-        const sy = y - dy;
-        if (sy < 2 || sy >= h - 2) continue;
-        const row = y * w, sRow = sy * w;
-        for (let x = 2; x < w - 2; x++) {
-          const i = row + x;
-          if (surf.level[i] > 0) continue; // Never overwrite crisp live body!
+      for (let g = 0; g < L; g++) {
+        const snap = st.hist[g];
+        const snapLv = snap.level;
+        const snapZn = snap.zone;
+        const age = L - g; // 1 = newest ghost, L = oldest ghost
+        const frac = 1 - age / (L + 1.2); // 0..1 (newer = hotter)
+        const dy = Math.round(rise * age * 1.4);
+        const jitScale = jitter * age * 1.2;
+        const maxShift = jitter > 0 ? Math.ceil(0.5 * jitScale) : 0;
+        const baseDen = frac * decay;
+        const breakupTerm = breakup * (1 - frac) * 0.62;
+        const maxPossibleDen = baseDen * 1.27 - breakupTerm;
+        const seedG = 19 + g * 7;
 
-          let sx = x;
-          if (jitter > 0) {
-            sx = clamp(x + Math.round((fbm2(x * 0.16, y * 0.16 + ctx.frame * 0.65, 7) - 0.5) * jitter * age * 1.2), 2, w - 3);
+        const sMinY = snap.minY !== undefined ? snap.minY : 2;
+        const sMaxY = snap.maxY !== undefined ? snap.maxY : hm3;
+        if (sMaxY < sMinY) continue;
+        const yStart = Math.max(2, sMinY + dy);
+        const yEnd = Math.min(hm3, sMaxY + dy);
+        const rowMinX = snap.rowMinX;
+        const rowMaxX = snap.rowMaxX;
+
+        for (let y = yStart; y <= yEnd; y++) {
+          const sy = y - dy;
+          if (sy < 2 || sy > hm3) continue;
+          let xStart = 2, xEnd = wm3;
+          if (rowMinX) {
+            const rMin = rowMinX[sy], rMax = rowMaxX[sy];
+            if (rMax < rMin) continue;
+            xStart = Math.max(2, rMin - maxShift);
+            xEnd = Math.min(wm3, rMax + maxShift);
           }
-          const si = sRow + sx;
-          const lv0 = snap.level[si];
-          if (lv0 < 2) continue; // Skip dark outline pixels so ghosts don't bloat!
+          const row = y * w, sRow = sy * w;
+          const bayerRow = (y & 3) << 2;
+          const y016 = y * 0.16 + jitYOff;
+          const y020 = y * 0.20 + nYOff;
 
-          // Organic wispy FBM + Bayer 4x4 breakup (eliminates solid blocky bricks!)
-          const n = fbm2(x * 0.20, y * 0.20 + ctx.frame * (rise < 0 ? 0.55 : -0.4), 19 + g * 7);
-          const bayer = BAYER4[((y & 3) << 2) | (x & 3)];
-          const density = frac * p.decay * (0.55 + 0.72 * n) - breakup * (1 - frac) * 0.62;
-          if (density < bayer * 0.78) continue;
+          for (let x = xStart; x <= xEnd; x++) {
+            const i = row + x;
+            if (level[i] > 0) continue; // Never overwrite crisp live body!
 
-          let lv;
-          if (hollow) {
-            const isRim = snap.level[si - 1] < 2 || snap.level[si + 1] < 2 || snap.level[si - w] < 2 || snap.level[si + w] < 2;
-            lv = isRim ? (frac > 0.5 ? 5 : 4) : 1;
-          } else {
-            // Smooth heat cooling by age & noise density: bright core -> mid -> dark ember ash!
-            const heat = density * (lv0 / 6) * 1.45;
-            lv = heat > 0.72 ? 5 : (heat > 0.48 ? 4 : (heat > 0.28 ? 3 : (heat > 0.14 ? 2 : 1)));
+            let sx = x;
+            if (jitter > 0) {
+              let jn;
+              if (_jitStamp[i] === jitGen) {
+                jn = _jitBuf[i];
+              } else {
+                jn = fbm2(x * 0.16, y016, 7) - 0.5;
+                _jitBuf[i] = jn;
+                _jitStamp[i] = jitGen;
+              }
+              sx = x + Math.round(jn * jitScale);
+              if (sx < 2) sx = 2; else if (sx > wm3) sx = wm3;
+            }
+            const si = sRow + sx;
+            const lv0 = snapLv[si];
+            if (lv0 < 2) continue; // Skip dark outline pixels so ghosts don't bloat!
+
+            const bayerTh = BAYER4[bayerRow | (x & 3)] * 0.78;
+            if (maxPossibleDen < bayerTh) continue;
+
+            // Organic wispy FBM + Bayer 4x4 breakup (eliminates solid blocky bricks!)
+            const n = fbm2(x * 0.20, y020, seedG);
+            const density = baseDen * (0.55 + 0.72 * n) - breakupTerm;
+            if (density < bayerTh) continue;
+
+            let lv;
+            if (hollow) {
+              const isRim = snapLv[si - 1] < 2 || snapLv[si + 1] < 2 || snapLv[si - w] < 2 || snapLv[si + w] < 2;
+              lv = isRim ? (frac > 0.5 ? 5 : 4) : 1;
+            } else {
+              // Smooth heat cooling by age & noise density: bright core -> mid -> dark ember ash!
+              const heat = density * (lv0 / 6) * 1.45;
+              lv = heat > 0.72 ? 5 : (heat > 0.48 ? 4 : (heat > 0.28 ? 3 : (heat > 0.14 ? 2 : 1)));
+            }
+
+            level[i] = lv;
+            tint[i] = activeTint;
+            zone[i] = snapZn[si];
+            if (el && lv >= 4 && ((x * 11 + y * 5 + g) % 19 === 0)) deco.push([x, y]);
           }
-
-          surf.level[i] = lv;
-          surf.tint[i] = surf.activeTint;
-          surf.zone[i] = snap.zone[si];
-          if (el && lv >= 4 && ((x * 11 + y * 5 + g) % 19 === 0)) deco.push([x, y]);
         }
       }
     }

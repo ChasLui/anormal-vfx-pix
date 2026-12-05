@@ -59,29 +59,64 @@ let whitebox = false;
 // Audio playback (Web Audio API)
 let audioCtx = null;
 let activeAudioSrc = null;
+let audioPlaySeq = 0;
+
+function stopActiveAudio() {
+  audioPlaySeq++;
+  if (!activeAudioSrc) return;
+  const src = activeAudioSrc;
+  activeAudioSrc = null;
+  try { src.onended = null; } catch {}
+  try { src.stop(); } catch {}
+  try { src.disconnect(); } catch {}
+}
+
 function ensureAudioUnlocked() {
   try {
     if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: SR });
-    if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+    if (audioCtx.state === "suspended") return audioCtx.resume().catch(() => {});
   } catch {}
+  return null;
 }
 window.addEventListener("pointerdown", ensureAudioUnlocked, { passive: true });
 window.addEventListener("keydown", ensureAudioUnlocked, { passive: true });
+window.addEventListener("pagehide", () => {
+  stopActiveAudio();
+  if (audioCtx && audioCtx.state !== "closed") {
+    audioCtx.close().catch(() => {});
+    audioCtx = null;
+  }
+});
 
 function playStereoBuffer(L, R) {
-  if (muted || !L?.length) return;
+  if (muted || !L?.length || !R?.length) return;
   try {
-    ensureAudioUnlocked();
-    if (!audioCtx || audioCtx.state === "suspended") return;
-    if (activeAudioSrc) { try { activeAudioSrc.stop(); } catch {} }
-    const ab = audioCtx.createBuffer(2, L.length, SR);
-    ab.getChannelData(0).set(L);
-    ab.getChannelData(1).set(R);
-    const src = audioCtx.createBufferSource();
-    src.buffer = ab;
-    src.connect(audioCtx.destination);
-    src.start();
-    activeAudioSrc = src;
+    const resumePromise = ensureAudioUnlocked();
+    if (!audioCtx) return;
+    stopActiveAudio();
+    const token = ++audioPlaySeq;
+    const startPlayback = () => {
+      if (muted || token !== audioPlaySeq || !audioCtx || audioCtx.state !== "running") return;
+      try {
+        const ab = audioCtx.createBuffer(2, L.length, SR);
+        ab.getChannelData(0).set(L);
+        ab.getChannelData(1).set(R);
+        const src = audioCtx.createBufferSource();
+        src.buffer = ab;
+        src.connect(audioCtx.destination);
+        src.onended = () => {
+          try { src.disconnect(); } catch {}
+          if (activeAudioSrc === src) activeAudioSrc = null;
+        };
+        src.start();
+        activeAudioSrc = src;
+      } catch {}
+    };
+    if (audioCtx.state === "running") {
+      startPlayback();
+    } else if (resumePromise) {
+      resumePromise.then(startPlayback);
+    }
   } catch {}
 }
 
@@ -98,25 +133,40 @@ function showToast(msg) {
 // Web Worker for background baking
 let bakeWorker = null;
 const pendingWorkerJobs = new Map();
+const latestJobByKey = new Map();
 let jobSeq = 1;
+
+function handleWorkerFailure(reason) {
+  const dead = bakeWorker;
+  bakeWorker = null;
+  if (dead) {
+    try { dead.terminate(); } catch {}
+  }
+  console.warn("[main] Bake worker failed, falling back to main-thread baking:", reason);
+  const jobs = [...pendingWorkerJobs.entries()];
+  pendingWorkerJobs.clear();
+  for (const [jid, job] of jobs) {
+    if (latestJobByKey.get(job.key) === jid) job.fallback();
+  }
+}
+
 try {
   bakeWorker = new Worker(new URL("./bake-worker.js", import.meta.url), { type: "module" });
   bakeWorker.onmessage = e => {
-    const { jobId, ok, render, baked, error } = e.data || {};
+    const { jobId, ok, skipped, render, baked } = e.data || {};
     const job = pendingWorkerJobs.get(jobId);
     if (!job) return;
     pendingWorkerJobs.delete(jobId);
+    if (latestJobByKey.get(job.key) !== jobId) return;
+    if (skipped) return;
     if (!ok) {
       job.fallback();
       return;
     }
     job.apply(render, baked);
   };
-  bakeWorker.onerror = () => {
-    bakeWorker = null;
-    for (const [, job] of pendingWorkerJobs) job.fallback();
-    pendingWorkerJobs.clear();
-  };
+  bakeWorker.onerror = err => handleWorkerFailure(err?.message || err);
+  bakeWorker.onmessageerror = err => handleWorkerFailure(err?.message || "onmessageerror");
 } catch {
   bakeWorker = null;
 }
@@ -127,45 +177,65 @@ function getRuntime(key) {
   return runtimes.get(key) || null;
 }
 
+function makeFileId() {
+  if (typeof crypto?.randomUUID === "function") return crypto.randomUUID().replace(/-/g, "").slice(0, 8);
+  return `${Date.now().toString(36)}${(jobSeq++).toString(36)}`.slice(-8);
+}
+
+function toRenderProject(compiled) {
+  return whitebox
+    ? { ...compiled, layers: compiled.layers.map(l => ({ ...l, paletteId: "mono", elementId: null })) }
+    : compiled;
+}
+
 function bakeRuntimeKey(key, compiled, opts = {}) {
   const existing = runtimes.get(key) || { frame: 0, acc: 0, version: 0, frameCache: new Map(), charFrames: [] };
   runtimes.set(key, existing);
-  const renderProject = whitebox
-    ? { ...compiled, layers: compiled.layers.map(l => ({ ...l, paletteId: "mono", elementId: null })) }
-    : compiled;
+  const renderProject = toRenderProject(compiled);
   const bakeAudio = key === "__file_stage__";
+  const jobId = jobSeq++;
+  latestJobByKey.set(key, jobId);
 
-  const applySync = () => {
-    const render = renderClip(renderProject, registry);
-    const baked = bakeAudio ? bakeClipAudio(render, compiled, registry) : null;
+  const commitResult = (render, baked) => {
     existing.render = render;
-    if (baked) existing.baked = baked;
+    existing.baked = bakeAudio ? baked : null;
+    if (render?.frameCount) {
+      existing.frame = clamp(existing.frame, 0, render.frameCount - 1);
+    } else {
+      existing.frame = 0;
+    }
     existing.version++;
     existing.frameCache.clear();
     if (opts.onDone) opts.onDone(existing);
   };
 
+  const applySync = () => {
+    if (latestJobByKey.get(key) !== jobId) return;
+    const render = renderClip(renderProject, registry);
+    const baked = bakeAudio ? bakeClipAudio(render, compiled, registry) : null;
+    commitResult(render, baked);
+  };
+
   if (bakeWorker && !opts.sync) {
-    const jobId = jobSeq++;
     pendingWorkerJobs.set(jobId, {
+      key,
       fallback: applySync,
-      apply(render, baked) {
-        existing.render = render;
-        if (baked) existing.baked = baked;
-        existing.version++;
-        existing.frameCache.clear();
-        if (opts.onDone) opts.onDone(existing);
-      }
+      apply: commitResult
     });
-    bakeWorker.postMessage({
-      jobId,
-      nodeId: key,
-      project: compiled,
-      renderProject,
-      customPalettes,
-      generatedModules: generatedManifest,
-      bakeAudio
-    });
+    try {
+      bakeWorker.postMessage({
+        jobId,
+        nodeId: key,
+        project: compiled,
+        renderProject,
+        customPalettes,
+        generatedModules: generatedManifest,
+        bakeAudio
+      });
+    } catch {
+      pendingWorkerJobs.delete(jobId);
+      applySync();
+    }
   } else {
     applySync();
   }
@@ -175,13 +245,22 @@ function rebakeActiveFile(sync = false) {
   const tab = tabs.activeTab;
   if (!tab) return;
   const store = tab.store;
+  const activeKeys = new Set(["__file_stage__"]);
   const compiled = compileFile(store.file, registry);
   bakeRuntimeKey("__file_stage__", compiled, { sync });
   for (const n of store.nodes) {
     if (n.type === "ribbon" || n.type === "curve") {
+      activeKeys.add(n.id);
       bakeRuntimeKey(n.id, compileStandaloneCurveNode(store.graph, n), { sync });
     } else if (n.type === "body") {
+      activeKeys.add(n.id);
       bakeRuntimeKey(n.id, compileStandaloneBodyNode(store.graph, n, registry), { sync });
+    }
+  }
+  for (const key of runtimes.keys()) {
+    if (!activeKeys.has(key)) {
+      runtimes.delete(key);
+      latestJobByKey.delete(key);
     }
   }
 }
@@ -190,6 +269,27 @@ function rebakeActiveFile(sync = false) {
 // CORE CONTROLLERS
 // =========================================================================
 const saveBadgeEl = document.getElementById("save-status");
+function syncSaveBadge(tab) {
+  if (!tab) {
+    saveBadgeEl.className = "save-dot";
+    saveBadgeEl.title = "已就绪";
+    return;
+  }
+  if (tab.saving) {
+    saveBadgeEl.className = "save-dot saving";
+    saveBadgeEl.title = "保存中...";
+  } else if (tab.error) {
+    saveBadgeEl.className = "save-dot error";
+    saveBadgeEl.title = `保存失败: ${tab.error}`;
+  } else if (tab.dirty) {
+    saveBadgeEl.className = "save-dot dirty";
+    saveBadgeEl.title = "未保存";
+  } else {
+    saveBadgeEl.className = "save-dot saved";
+    saveBadgeEl.title = "已保存到磁盘";
+  }
+}
+
 const fsClient = new ProjectFS({
   onStatus(relPath, status, errMsg) {
     tabs.setSaveState(relPath, status, errMsg);
@@ -206,12 +306,14 @@ const fsClient = new ProjectFS({
 const tabs = new TabManager({
   createStore(fileObj) {
     return new GraphStore(fileObj, (reason) => {
-      const tab = tabs.activeTab;
-      if (!tab || tab.store.file !== fileObj) return;
+      const tab = tabs.tabs.find(t => t.store.file === fileObj);
+      if (!tab) return;
       tabs.markDirty(tab.path, true);
-      saveBadgeEl.className = "save-dot dirty";
-      saveBadgeEl.title = "未保存";
-      fsClient.scheduleSave(tab.path, () => tab.store.file, () => refreshTree());
+      if (tabs.activeTab === tab) syncSaveBadge(tab);
+      fsClient.scheduleSave(tab.path, () => tab.store.file, err => {
+        if (!err) refreshTree();
+      });
+      if (tabs.activeTab !== tab) return;
       updateUndoRedoButtons();
       if (reason === "graph" || reason === "wires") {
         canvas.rebuildNodes();
@@ -225,16 +327,27 @@ const tabs = new TabManager({
   onChange(kind, tab) {
     renderTabBar();
     updateUndoRedoButtons();
+    syncSaveBadge(tabs.activeTab);
     const emptyEl = document.getElementById("graph-empty");
     if (!tab) {
+      stopActiveAudio();
+      runtimes.clear();
+      latestJobByKey.clear();
       emptyEl.classList.remove("hidden");
       canvas.setStore(null);
       modal.setStore(null);
       sidebar.setActiveFile(null);
+      stagePanel.syncMeta();
       return;
     }
     emptyEl.classList.add("hidden");
     if (kind === "open" || kind === "switch" || kind === "close") {
+      stopActiveAudio();
+      const stageRt = runtimes.get("__file_stage__");
+      if (stageRt) {
+        stageRt.frame = 0;
+        stageRt.acc = 0;
+      }
       canvas.setStore(tab.store);
       modal.setStore(tab.store);
       sidebar.setActiveFile(tab.path);
@@ -510,10 +623,11 @@ const modal = new CurveEditorModal(null, {
     if (!full && tab.store.file.pipeline === "pixel") {
       // Fast single-frame preview during handle drag
       const rt = getRuntime("__file_stage__");
-      if (rt?.render) {
+      if (rt?.render && rt.render.frameCount > 0) {
         const compiled = compileFile(tab.store.file, registry);
+        const renderProject = toRenderProject(compiled);
         const f = clamp(rt.frame, 0, rt.render.frameCount - 1);
-        rt.render.frames[f] = renderClipFrame(compiled, registry, f, { whitebox });
+        rt.render.frames[f] = renderClipFrame(renderProject, registry, f);
         rt.version++;
         rt.frameCache.clear();
       }
@@ -539,14 +653,14 @@ const stagePanel = new StagePanel({
         const rt = getRuntime("__file_stage__");
         if (rt) rt.frame = 0;
         auditionCurrentFile();
-      } else if (activeAudioSrc) {
-        try { activeAudioSrc.stop(); } catch {}
+      } else {
+        stopActiveAudio();
       }
     },
     onToggleMute: () => {
       muted = !muted;
-      if (muted && activeAudioSrc) { try { activeAudioSrc.stop(); } catch {} }
-      else if (!muted && playing) auditionCurrentFile();
+      if (muted) stopActiveAudio();
+      else if (playing) auditionCurrentFile();
     },
     onPlayAudio: () => auditionCurrentFile(),
     onExportPng: () => exportCurrentPng(),
@@ -559,6 +673,8 @@ function joinRel(folderPath, name) {
   return folderPath ? `${folderPath}/${name}` : name;
 }
 
+let openFileSeq = 0;
+
 const sidebar = new SidebarController({
   treeEl: document.getElementById("ft-tree"),
   searchEl: document.getElementById("ft-search"),
@@ -568,13 +684,15 @@ const sidebar = new SidebarController({
   registry,
   callbacks: {
     async onOpenFile(relPath) {
+      const reqId = ++openFileSeq;
       const existing = tabs.getTab(relPath);
       if (existing) { tabs.switchTab(relPath); return; }
       try {
         const data = await fsClient.readFile(relPath);
+        if (reqId !== openFileSeq) return;
         tabs.openTab(relPath, data);
       } catch (err) {
-        showToast(`打开失败：${err.message}`);
+        if (reqId === openFileSeq) showToast(`打开失败：${err.message}`);
       }
     },
     async onCreateBlank(folderPath, preset = "curve") {
@@ -599,7 +717,7 @@ const sidebar = new SidebarController({
       const safe = name.trim().replace(/[\\/:*?"<>|]/g, "_");
       const relPath = joinRel(folderPath, `${safe}.vfx.json`);
       const obj = structuredClone(tpl.data);
-      obj.id = Math.random().toString(36).slice(2, 10);
+      obj.id = makeFileId();
       obj.name = name.trim();
       obj.meta = { ...(obj.meta || {}), source: "user", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
       try {
@@ -633,7 +751,7 @@ const sidebar = new SidebarController({
         const copyName = `${base}_副本`;
         const copyPath = joinRel(dir, `${copyName}.vfx.json`);
         const clone = structuredClone(data);
-        clone.id = Math.random().toString(36).slice(2, 10);
+        clone.id = makeFileId();
         clone.name = copyName;
         await fsClient.writeFile(copyPath, clone);
         await refreshTree();
@@ -650,6 +768,8 @@ const sidebar = new SidebarController({
       const parent = item.path.includes("/") ? item.path.split("/").slice(0, -1).join("/") : "";
       const newPath = joinRel(parent, item.type === "file" ? `${safe}.vfx.json` : safe);
       try {
+        fsClient.cancelSave(item.path);
+        if (item.type === "folder") fsClient.cancelSavesUnder(item.path);
         await fsClient.move(item.path, newPath);
         if (item.type === "file") {
           const tab = tabs.getTab(item.path);
@@ -658,6 +778,9 @@ const sidebar = new SidebarController({
             tabs.renamePath(item.path, newPath, tab.store.file);
             await fsClient.saveNow(newPath, tab.store.file);
           }
+        } else if (item.type === "folder") {
+          tabs.renamePrefix(item.path, newPath);
+          if (tabs.activePath) sidebar.setActiveFile(tabs.activePath);
         }
         await refreshTree();
         showToast(`已重命名为 ${safe}`);
@@ -670,6 +793,7 @@ const sidebar = new SidebarController({
       try {
         await fsClient.remove(item.path);
         if (item.type === "file") tabs.closeTab(item.path, true);
+        else if (item.type === "folder") tabs.closeTabsUnder(item.path);
         await refreshTree();
         showToast(`已删除 ${item.name}`);
       } catch (err) {
@@ -681,6 +805,8 @@ const sidebar = new SidebarController({
       const dstPath = joinRel(targetFolder, base);
       if (srcPath === dstPath) return;
       try {
+        fsClient.cancelSave(srcPath);
+        if (!srcPath.endsWith(".vfx.json")) fsClient.cancelSavesUnder(srcPath);
         await fsClient.move(srcPath, dstPath);
         if (srcPath.endsWith(".vfx.json") && tabs.getTab(srcPath)) {
           const updated = await fsClient.readFile(dstPath);
@@ -690,6 +816,9 @@ const sidebar = new SidebarController({
             sidebar.setActiveFile(dstPath);
             stagePanel.syncMeta();
           }
+        } else if (!srcPath.endsWith(".vfx.json")) {
+          tabs.renamePrefix(srcPath, dstPath);
+          if (tabs.activePath) sidebar.setActiveFile(tabs.activePath);
         }
         await refreshTree();
         showToast("已移动");
@@ -797,7 +926,7 @@ function renderTabBar() {
     el.innerHTML = `
       ${t.dirty ? `<span class="tab-dirty" title="未保存"></span>` : ""}
       <span>${esc(t.store.file.name)}</span>
-      <button class="tab-close" title="关闭标签">×</button>
+      <button type="button" class="tab-close" title="关闭标签" aria-label="关闭标签">×</button>
     `;
     el.addEventListener("click", e => {
       if (e.target.classList.contains("tab-close")) {
@@ -824,11 +953,17 @@ function auditionCurrentFile() {
 }
 
 function downloadBlob(blob, filename) {
+  if (!blob) return;
+  const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
+  a.href = url;
   a.download = filename;
   a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
+function safeFileBase(name) {
+  return (String(name || "vfx").replace(/[\\/:*?"<>|\s]+/g, "_").replace(/^_+|_+$/g, "") || "vfx");
 }
 
 function encodeWavBlob(L, R) {
@@ -849,9 +984,12 @@ function encodeWavBlob(L, R) {
 function exportCurrentWav() {
   const tab = tabs.activeTab;
   if (!tab) return;
-  const base = (tab.store.file.name || "vfx").replace(/\s+/g, "_");
+  const base = safeFileBase(tab.store.file.name);
   const rt = getRuntime("__file_stage__");
-  if (!rt?.baked) return;
+  if (!rt?.baked?.wetL?.length) {
+    showToast("当前特效暂无可导出的音频");
+    return;
+  }
   downloadBlob(encodeWavBlob(rt.baked.wetL, rt.baked.wetR), `${base}.wav`);
   showToast(`已导出 ${base}.wav`);
 }
@@ -958,7 +1096,11 @@ function exportCurrentPng() {
     sctx.putImageData(new ImageData(out, W, H), f * W, 0);
   }
   sheet.toBlob(blob => {
-    const base = (tab.store.file.name || "vfx").replace(/\s+/g, "_");
+    if (!blob) {
+      showToast("导出 PNG 失败：画布编码为空");
+      return;
+    }
+    const base = safeFileBase(tab.store.file.name);
     downloadBlob(blob, `${base}_${N}f.png`);
     showToast(`已导出 ${base}_${N}f.png`);
   }, "image/png");
@@ -985,7 +1127,7 @@ document.getElementById("btn-tidy").addEventListener("click", tidyActiveGraph);
 document.getElementById("btn-fit").addEventListener("click", () => canvas.fitCamera());
 document.getElementById("btn-save-now").addEventListener("click", () => {
   const t = tabs.activeTab;
-  if (t) fsClient.saveNow(t.path, t.store.file, () => refreshTree());
+  if (t) fsClient.saveNow(t.path, t.store.file, err => { if (!err) refreshTree(); });
 });
 document.getElementById("btn-whitebox").addEventListener("click", e => {
   whitebox = !whitebox;
@@ -1013,8 +1155,9 @@ document.getElementById("btn-new-file")?.addEventListener("click", e => {
 // Floating bottom Text-to-VFX pill opens GenPopover centered on canvas
 const tgInput = document.getElementById("tg-input");
 const openCenteredGen = async () => {
+  if (genPopover.isOpen) return;
   const tab = await ensureActiveTab();
-  if (!tab) return;
+  if (!tab || genPopover.isOpen) return;
   const rect = canvas.viewport.getBoundingClientRect();
   const cx = rect.left + rect.width * 0.5 - 190;
   const cy = Math.max(80, rect.bottom - 290);
@@ -1068,18 +1211,26 @@ fileImp.addEventListener("change", async () => {
 
 // Keyboard shortcuts
 window.addEventListener("keydown", e => {
-  if (sketchModal.isOpen) return;
-  const tag = document.activeElement?.tagName;
-  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+  if (sketchModal.isOpen || aiConfigModal.isOpen || paletteModal.isOpen || genPopover.isOpen) return;
+  const activeEl = document.activeElement;
+  const tag = activeEl?.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || activeEl?.isContentEditable) return;
   const mod = e.metaKey || e.ctrlKey;
   if (mod && e.key.toLowerCase() === "s") {
     e.preventDefault();
     const t = tabs.activeTab;
-    if (t) fsClient.saveNow(t.path, t.store.file, () => refreshTree());
+    if (t) fsClient.saveNow(t.path, t.store.file, err => { if (!err) refreshTree(); });
   } else if (mod && e.key.toLowerCase() === "z") {
     e.preventDefault();
-    if (e.shiftKey) tabs.activeTab?.store.redo();
-    else tabs.activeTab?.store.undo();
+    const changed = e.shiftKey ? tabs.activeTab?.store.redo() : tabs.activeTab?.store.undo();
+    if (changed && modal.isOpen) {
+      modal.renderLayerBar();
+      modal.renderInspector();
+      modal.renderTimeline();
+      modal.renderStage(true);
+    }
+  } else if (modal.isOpen) {
+    return;
   } else if (mod && e.key.toLowerCase() === "d") {
     e.preventDefault();
     const s = tabs.activeTab?.store;
@@ -1124,9 +1275,14 @@ async function migrateLegacyLocalStorage() {
 }
 
 async function refreshTree() {
-  const entries = await fsClient.fetchTree();
-  sidebar.setData({ entries });
-  return entries;
+  try {
+    const entries = await fsClient.fetchTree();
+    sidebar.setData({ entries });
+    return entries;
+  } catch (err) {
+    showToast(`刷新目录失败：${err.message}`);
+    return null;
+  }
 }
 
 function findFirstFile(entries) {
@@ -1177,25 +1333,27 @@ function loop(now) {
   const dt = Math.min(0.05, (now - lastMs) / 1000);
   lastMs = now;
 
-  if (playing) {
-    for (const [key, rt] of runtimes) {
-      if (!rt.render) continue;
-      rt.acc += dt;
-      const step = 1 / (rt.render.fps || 24);
-      if (rt.acc >= step) {
-        rt.acc %= step;
-        const nextF = (rt.frame + 1) % rt.render.frameCount;
-        rt.frame = nextF;
-        if (key === "__file_stage__" && nextF === 0 && rt.baked && tabs.activeTab?.store.file.pipeline === "pixel") {
-          playStereoBuffer(rt.baked.wetL, rt.baked.wetR);
+  if (!document.hidden) {
+    if (playing) {
+      for (const [key, rt] of runtimes) {
+        if (!rt.render || !rt.render.frameCount) continue;
+        rt.acc += dt;
+        const step = 1 / (rt.render.fps || 24);
+        if (rt.acc >= step) {
+          rt.acc %= step;
+          const nextF = (rt.frame + 1) % rt.render.frameCount;
+          rt.frame = nextF;
+          if (key === "__file_stage__" && nextF === 0 && rt.baked && tabs.activeTab?.store.file.pipeline === "pixel") {
+            playStereoBuffer(rt.baked.wetL, rt.baked.wetR);
+          }
         }
       }
     }
-  }
 
-  canvas.paintMiniNodes(false);
-  stagePanel.tick(dt, now / 1000);
-  if (modal.isOpen) modal.tickPlayback();
+    canvas.paintMiniNodes(false);
+    stagePanel.tick(dt, now / 1000);
+    if (modal.isOpen) modal.tickPlayback();
+  }
 
   requestAnimationFrame(loop);
 }

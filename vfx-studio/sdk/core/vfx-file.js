@@ -10,14 +10,28 @@ const WIRE_PORT_TYPES = new Set(["texture", "palette", "element", "trait"]);
 const WIRE_TARGET_TYPES = new Set(["ribbon", "curve", "custom_shape", "body", "projectile", "beam", "emitter"]);
 
 const STAGE_SCENE_IDS = new Set(["cathedral", "plains", "dungeon", "dark"]);
-const isPointList = value => Array.isArray(value) && value.length >= 2 && value.every(p => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite));
-const isValidRibbonGeometry = geometry => !!geometry && typeof geometry === "object" && isPointList(geometry.center) && !!geometry.width && typeof geometry.width === "object";
+const META_SOURCE_IDS = new Set(["user", "template", "text", "agent"]);
+const isCubicPointList = value => Array.isArray(value) && value.length === 4 && value.every(p => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite));
+const isValidWidthSpec = w => !!w && typeof w === "object" && !Array.isArray(w)
+  && ["start", "peak", "end", "peakAt"].every(k => w[k] === undefined || Number.isFinite(w[k]));
+const isValidRibbonGeometry = geometry => !!geometry && typeof geometry === "object" && !Array.isArray(geometry)
+  && isCubicPointList(geometry.center)
+  && isValidWidthSpec(geometry.width)
+  && (geometry.mode !== "dual" || isCubicPointList(geometry.inner));
 export const VFX_FILE_FORMAT = "vfx-file/1";
 
+let _fallbackIdSeq = 0;
+
+// @section rand_id | 生成短随机工程或连线标识符
 function randId() {
-  return Math.random().toString(36).slice(2, 10);
+  if (globalThis.crypto?.randomUUID) {
+    return globalThis.crypto.randomUUID().replace(/-/g, "").slice(0, 8);
+  }
+  _fallbackIdSeq = (_fallbackIdSeq + 1) >>> 0;
+  return `${Date.now().toString(36).slice(-4)}${_fallbackIdSeq.toString(36).padStart(4, "0")}`;
 }
 
+// @section make_default_motion | 生成默认运动轨迹曲线配置
 export function makeDefaultMotion(preset = "arc", enabled = false) {
   if (preset === "projectile") {
     return {
@@ -40,6 +54,7 @@ export function makeDefaultMotion(preset = "arc", enabled = false) {
   };
 }
 
+// @section make_default_ribbon_node | 生成默认条带斩击节点
 export function makeDefaultRibbonNode(id = "n_ribbon_1", x = 340, y = 120, name = "条带容器") {
   return {
     id,
@@ -68,6 +83,7 @@ export function makeDefaultRibbonNode(id = "n_ribbon_1", x = 340, y = 120, name 
 
 export const makeDefaultCurveNode = makeDefaultRibbonNode;
 
+// @section make_default_projectile_node | 生成默认弹道飞行节点
 export function makeDefaultProjectileNode(id = "n_proj_1", x = 340, y = 120, name = "弹道飞行") {
   return {
     id,
@@ -95,6 +111,7 @@ export function makeDefaultProjectileNode(id = "n_proj_1", x = 340, y = 120, nam
   };
 }
 
+// @section make_default_beam_node | 生成默认激光射线节点
 export function makeDefaultBeamNode(id = "n_beam_1", x = 340, y = 120, name = "激光射线") {
   return {
     id,
@@ -119,6 +136,7 @@ export function makeDefaultBeamNode(id = "n_beam_1", x = 340, y = 120, name = "�
   };
 }
 
+// @section make_default_emitter_node | 生成默认循环状态节点
 export function makeDefaultEmitterNode(id = "n_emit_1", x = 340, y = 120, name = "循环状态") {
   return {
     id,
@@ -141,6 +159,7 @@ export function makeDefaultEmitterNode(id = "n_emit_1", x = 340, y = 120, name =
   };
 }
 
+// @section create_vfx_file | 按预设创建标准 vfx-file/1 工程对象
 export function createVfxFile(presetOrOpts = "curve", maybeOpts = {}) {
   const opts = typeof presetOrOpts === "object" && presetOrOpts !== null ? presetOrOpts : maybeOpts;
   const preset = typeof presetOrOpts === "string" ? presetOrOpts : (opts.preset || "curve");
@@ -253,26 +272,32 @@ export function createVfxFile(presetOrOpts = "curve", maybeOpts = {}) {
   };
 }
 
+// @section compile_vfx_file | 编译节点图为渲染管线扁平图层工程
 /**
  * Compile a vfx-file/1 graph into the flat layer project consumed by pipeline.js.
  * Shared by the Node CLI, agent API, and MCP server.
  */
 export function compileVfxFile(fileObj, registry) {
   const graph = fileObj.graph || { nodes: [], wires: [] };
-  const byId = new Map(graph.nodes.map(n => [n.id, n]));
+  const nodes = Array.isArray(graph.nodes) ? graph.nodes : [];
+  const wires = Array.isArray(graph.wires) ? graph.wires : [];
+  const byId = new Map(nodes.filter(n => n && typeof n.id === "string").map(n => [n.id, n]));
   const layers = [];
-  const fps = fileObj.playback?.fps || 24;
-  let frameCount = fileObj.playback?.frames || 20;
+  const rawFps = fileObj.playback?.fps;
+  const fps = Number.isFinite(rawFps) && rawFps > 0 ? Math.min(60, Math.round(rawFps)) : 24;
+  const rawFrames = fileObj.playback?.frames;
+  let frameCount = Number.isFinite(rawFrames) && rawFrames > 0 ? Math.round(rawFrames) : 20;
+  const safeNum = (v, fallback) => (Number.isFinite(v) ? v : fallback);
 
   const LAYER_TYPES = new Set(["custom_shape", "ribbon", "curve", "body", "projectile", "beam", "emitter"]);
-  for (const n of graph.nodes) {
-    if (n.bypass) continue;
+  for (const n of nodes) {
+    if (!n || n.bypass) continue;
     if (!LAYER_TYPES.has(n.type)) continue;
-    const incoming = graph.wires.filter(w => w.to === n.id);
-    let textureId = (n.type === "ribbon" || n.type === "curve") ? "crescent_blade" : null;
+    const incoming = wires.filter(w => w && w.to === n.id);
+    let textureId = (n.type === "ribbon" || n.type === "curve") ? (n.data?.brushId || "crescent_blade") : null;
     let paletteId = null, elementId = null, elementPaletteId = null;
     const resolveElPal = eid => {
-      const pw = graph.wires.find(x => x.to === eid && x.port === "palette");
+      const pw = wires.find(x => x && x.to === eid && x.port === "palette");
       const pn = pw ? byId.get(pw.from) : null;
       return (pn && !pn.bypass && pn.type === "palette") ? (pn.data?.assetId || null) : null;
     };
@@ -286,7 +311,7 @@ export function compileVfxFile(fileObj, registry) {
         elementId = src.data?.assetId || null;
         elementPaletteId = resolveElPal(src.id);
       } else if (w.port === "trait" && src.type === "trait") {
-        const ew = graph.wires.find(x => x.to === src.id && x.port === "element");
+        const ew = wires.find(x => x && x.to === src.id && x.port === "element");
         const en = ew ? byId.get(ew.from) : null;
         const validEl = en && !en.bypass && en.type === "element";
         traits.push({
@@ -301,68 +326,88 @@ export function compileVfxFile(fileObj, registry) {
     if (n.type === "custom_shape") {
       const d = n.data || {};
       const curves = Array.isArray(d.curves) ? d.curves.filter(c => c && typeof c === "object") : [];
-      for (const c of curves) frameCount = Math.max(frameCount, (c.frameEnd ?? 12) + 3);
+      if (Number.isFinite(d.frameCount) && d.frameCount > 0) {
+        frameCount = Math.max(frameCount, Math.round(d.frameCount));
+      }
+      for (const c of curves) frameCount = Math.max(frameCount, Math.round(safeNum(c.frameEnd, 12)) + 3);
       layers.push({
         id: n.id, kind: "custom_shape", name: d.name || "自定义形态", hidden: false,
-        seed: d.seed || 501, paletteId, elementId, elementPaletteId,
+        seed: safeNum(d.seed, 501) || 501, paletteId, elementId, elementPaletteId,
         curves, traits
       });
     } else if (n.type === "ribbon" || n.type === "curve") {
       const d = n.data || {};
-      frameCount = Math.max(frameCount, (d.frameEnd ?? 15) + 3);
+      const fStart = safeNum(d.frameStart, 5);
+      const fEnd = safeNum(d.frameEnd, 15);
+      const peakFrame = safeNum(d.peakFrame, 10);
+      frameCount = Math.max(frameCount, Math.round(fEnd) + 3);
       layers.push({
         id: n.id, kind: "ribbon", name: d.name || "条带容器", hidden: false,
-        seed: d.seed || 101, textureId, paletteId, elementId, elementPaletteId,
-        frameStart: d.frameStart ?? 5, frameEnd: d.frameEnd ?? 15, peakFrame: d.peakFrame ?? 10,
+        seed: safeNum(d.seed, 101) || 101, textureId, paletteId, elementId, elementPaletteId,
+        frameStart: fStart, frameEnd: fEnd, peakFrame,
         zSplit: d.zSplit || { enabled: false, at: 0.42, backFirst: true },
         geometry: isValidRibbonGeometry(d.geometry) ? d.geometry : makeDefaultRibbonNode().data.geometry, traits
       });
     } else if (n.type === "projectile") {
       const d = n.data || {};
-      frameCount = Math.max(frameCount, (d.frameEnd ?? 15) + 4);
+      const fStart = safeNum(d.frameStart, 1);
+      const fEnd = safeNum(d.frameEnd, 15);
+      frameCount = Math.max(frameCount, Math.round(fEnd) + 4);
       layers.push({
         id: n.id, kind: "projectile", name: d.name || "弹道飞行", hidden: false,
-        seed: d.seed || 203, textureId, paletteId, elementId, elementPaletteId,
-        projectile: d, motion: d.motion || null, frameStart: d.frameStart ?? 1, frameEnd: d.frameEnd ?? 15, traits
+        seed: safeNum(d.seed, 203) || 203, textureId, paletteId, elementId, elementPaletteId,
+        projectile: d, motion: d.motion || null, frameStart: fStart, frameEnd: fEnd, traits
       });
     } else if (n.type === "beam") {
       const d = n.data || {};
-      const tot = (d.chargeFrames ?? 4) + (d.holdFrames ?? 8) + (d.fadeFrames ?? 5);
-      frameCount = Math.max(frameCount, (d.frameStart ?? 1) + tot + 2);
+      const fStart = safeNum(d.frameStart, 1);
+      const chargeFrames = Math.max(0, safeNum(d.chargeFrames, 4));
+      const holdFrames = Math.max(1, safeNum(d.holdFrames, 8));
+      const fadeFrames = Math.max(1, safeNum(d.fadeFrames, 5));
+      const tot = chargeFrames + holdFrames + fadeFrames;
+      frameCount = Math.max(frameCount, Math.round(fStart + tot) + 2);
       layers.push({
         id: n.id, kind: "beam", name: d.name || "激光射线", hidden: false,
-        seed: d.seed || 307, textureId, paletteId, elementId, elementPaletteId,
-        beam: d, frameStart: d.frameStart ?? 1,
-        chargeFrames: d.chargeFrames ?? 4, holdFrames: d.holdFrames ?? 8, fadeFrames: d.fadeFrames ?? 5,
+        seed: safeNum(d.seed, 307) || 307, textureId, paletteId, elementId, elementPaletteId,
+        beam: d, frameStart: fStart,
+        chargeFrames, holdFrames, fadeFrames,
         traits
       });
     } else if (n.type === "emitter") {
       const d = n.data || {};
       layers.push({
         id: n.id, kind: "emitter", name: d.name || "循环状态", hidden: false,
-        seed: d.seed || 409, paletteId, elementId, elementPaletteId,
+        seed: safeNum(d.seed, 409) || 409, paletteId, elementId, elementPaletteId,
         emitter: d, motion: d.motion || null, traits
       });
     } else {
       const bodyId = n.data?.assetId || "hit_burst";
-      const def = registry.get("body", bodyId);
-      const fStart = n.data?.frameStart ?? 0;
-      frameCount = Math.max(frameCount, fStart + Math.max(12, Math.round((def?.durationSec || 0.8) * fps)));
+      const def = registry?.get("body", bodyId);
+      const fStart = safeNum(n.data?.frameStart, 0);
+      const durSec = Number.isFinite(def?.durationSec) && def.durationSec > 0 ? def.durationSec : 0.8;
+      frameCount = Math.max(frameCount, Math.round(fStart) + Math.max(12, Math.round(durSec * fps)));
       layers.push({
         id: n.id, kind: "body", name: def?.name || bodyId, hidden: false,
-        seed: n.data?.seed || 109, bodyId, paletteId, elementId, elementPaletteId,
-        frameStart: fStart, offsetX: n.data?.offsetX ?? 0, offsetY: n.data?.offsetY ?? 0,
-        scale: n.data?.scale ?? 1, motion: n.data?.motion || null, traits
+        seed: safeNum(n.data?.seed, 109) || 109, bodyId, paletteId, elementId, elementPaletteId,
+        frameStart: fStart, offsetX: safeNum(n.data?.offsetX, 0), offsetY: safeNum(n.data?.offsetY, 0),
+        scale: safeNum(n.data?.scale, 1), motion: n.data?.motion || null, traits
       });
     }
   }
-  return { id: fileObj.id, name: fileObj.name, stage: { width: 128, height: 128 }, clip: { frameCount: Math.min(240, frameCount), fps }, layers };
+  return {
+    id: fileObj.id,
+    name: fileObj.name,
+    stage: { width: 128, height: 128 },
+    clip: { frameCount: Math.max(1, Math.min(240, Math.round(frameCount))), fps },
+    layers
+  };
 }
 
+// @section validate_vfx_file | 校验 vfx-file/1 结构、数值范围与连线拓扑
 export function validateVfxFile(obj, registry = null) {
   const errors = [];
   const warnings = [];
-  if (!obj || typeof obj !== "object") {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
     return { ok: false, errors: ["文件内容必须是 JSON 对象"], warnings };
   }
   if (obj.format !== VFX_FILE_FORMAT) {
@@ -384,25 +429,25 @@ export function validateVfxFile(obj, registry = null) {
       if (!ELEMENT_IDS.includes(el)) errors.push(`未知元素标签: "${el}"`);
     }
   }
-  if (!obj.playback || typeof obj.playback !== "object") {
+  if (!obj.playback || typeof obj.playback !== "object" || Array.isArray(obj.playback)) {
     errors.push("缺少 playback 对象");
   } else {
     if (!["oneshot", "loop", "travel"].includes(obj.playback.mode)) errors.push(`无效 playback.mode: "${obj.playback.mode}"`);
     if (!Number.isInteger(obj.playback.frames) || obj.playback.frames < 1 || obj.playback.frames > 240) errors.push("playback.frames 必须为 1..240 的整数");
     if (!Number.isInteger(obj.playback.fps) || obj.playback.fps < 1 || obj.playback.fps > 60) errors.push("playback.fps 必须为 1..60 的整数");
   }
-  if (!obj.anchor || typeof obj.anchor !== "object") {
+  if (!obj.anchor || typeof obj.anchor !== "object" || Array.isArray(obj.anchor)) {
     errors.push("缺少 anchor 对象");
   } else {
     if (typeof obj.anchor.type !== "string" || !ANCHOR_TYPES.has(obj.anchor.type)) {
       errors.push(`无效 anchor.type: "${obj.anchor.type}"`);
     }
     if (obj.anchor.offset !== undefined) {
-      if (!Array.isArray(obj.anchor.offset) || obj.anchor.offset.length !== 2 || obj.anchor.offset.some(v => typeof v !== "number")) {
-        errors.push("anchor.offset 必须为两个数字");
+      if (!Array.isArray(obj.anchor.offset) || obj.anchor.offset.length !== 2 || obj.anchor.offset.some(v => !Number.isFinite(v))) {
+        errors.push("anchor.offset 必须为两个有限数字");
       }
     }
-    if (obj.anchor.scale !== undefined && (typeof obj.anchor.scale !== "number" || obj.anchor.scale < 0.1 || obj.anchor.scale > 4)) {
+    if (obj.anchor.scale !== undefined && (!Number.isFinite(obj.anchor.scale) || obj.anchor.scale < 0.1 || obj.anchor.scale > 4)) {
       errors.push("anchor.scale 必须在 0.1..4 之间");
     }
   }
@@ -415,29 +460,38 @@ export function validateVfxFile(obj, registry = null) {
     if (obj.stage.target !== undefined && typeof obj.stage.target !== "string") {
       errors.push("stage.target 必须为字符串");
     }
-    if (obj.stage.zoom !== undefined && (typeof obj.stage.zoom !== "number" || obj.stage.zoom < 1 || obj.stage.zoom > 4)) {
+    if (obj.stage.zoom !== undefined && (!Number.isFinite(obj.stage.zoom) || obj.stage.zoom < 1 || obj.stage.zoom > 4)) {
       errors.push("stage.zoom 必须在 1..4 之间");
     }
     if (obj.stage.triggerFrame !== undefined && (!Number.isInteger(obj.stage.triggerFrame) || obj.stage.triggerFrame < 0 || obj.stage.triggerFrame > 120)) {
       errors.push("stage.triggerFrame 必须为 0..120 的整数");
     }
   }
-  if (!obj.graph || !Array.isArray(obj.graph.nodes) || !Array.isArray(obj.graph.wires)) {
+  if (obj.meta !== undefined) {
+    if (!obj.meta || typeof obj.meta !== "object" || Array.isArray(obj.meta)) {
+      errors.push("meta 必须为对象");
+    } else if (obj.meta.source !== undefined && !META_SOURCE_IDS.has(obj.meta.source)) {
+      errors.push(`无效 meta.source: "${obj.meta.source}"`);
+    }
+  }
+  if (!obj.graph || typeof obj.graph !== "object" || !Array.isArray(obj.graph.nodes) || !Array.isArray(obj.graph.wires)) {
     errors.push("graph 必须包含 nodes 和 wires 数组");
   } else {
     const ids = new Set();
+    const nodesById = new Map();
     for (const n of obj.graph.nodes) {
-      if (!n || typeof n !== "object" || !n.id || !n.type) {
-        errors.push("节点缺少 id 或 type");
+      if (!n || typeof n !== "object" || typeof n.id !== "string" || !n.id.trim() || typeof n.type !== "string" || !n.type) {
+        errors.push("节点缺少非空字符串 id 或 type");
         continue;
       }
       if (ids.has(n.id)) errors.push(`重复节点 id: "${n.id}"`);
       ids.add(n.id);
+      nodesById.set(n.id, n);
       if (!PIXEL_NODE_TYPES.has(n.type)) {
         errors.push(`节点 "${n.id}" 类型 "${n.type}" 不受支持`);
       }
-      if (typeof n.x !== "number" || typeof n.y !== "number") {
-        errors.push(`节点 "${n.id}" 缺少数字坐标 x / y`);
+      if (!Number.isFinite(n.x) || !Number.isFinite(n.y)) {
+        errors.push(`节点 "${n.id}" 缺少有限数字坐标 x / y`);
       }
       if (!n.data || typeof n.data !== "object" || Array.isArray(n.data)) {
         errors.push(`节点 "${n.id}" 缺少 data 对象`);
@@ -454,7 +508,7 @@ export function validateVfxFile(obj, registry = null) {
       if (n.type === "custom_shape" && n.data?.curves !== undefined) {
         if (!Array.isArray(n.data.curves)) {
           errors.push(`节点 "${n.id}" 的 curves 必须为数组`);
-        } else if (n.data.curves.some(c => !c || typeof c !== "object")) {
+        } else if (n.data.curves.some(c => !c || typeof c !== "object" || Array.isArray(c))) {
           errors.push(`节点 "${n.id}" 的 curves 包含非法条目`);
         }
       }
@@ -464,29 +518,73 @@ export function validateVfxFile(obj, registry = null) {
         }
       }
     }
-    const nodesById = new Map(obj.graph.nodes.filter(n => n && typeof n.id === "string").map(n => [n.id, n]));
+    const wireIds = new Set();
+    const adj = new Map();
     for (const w of obj.graph.wires) {
-      if (!w || typeof w.id !== "string" || !w.id || typeof w.from !== "string" || typeof w.to !== "string" || typeof w.port !== "string" || !w.port) {
+      if (!w || typeof w.id !== "string" || !w.id.trim() || typeof w.from !== "string" || typeof w.to !== "string" || typeof w.port !== "string" || !w.port) {
         errors.push(`连线 "${w?.id || "?"}" 缺少 id / from / to / port`);
         continue;
       }
+      if (wireIds.has(w.id)) errors.push(`重复连线 id: "${w.id}"`);
+      wireIds.add(w.id);
       if (!ids.has(w.from) || !ids.has(w.to)) {
         errors.push(`连线 "${w.id}" 引用了不存在的节点 (${w.from} -> ${w.to})`);
         continue;
       }
+      if (w.from === w.to) {
+        errors.push(`连线 "${w.id}" 不能自环连接到同一节点 "${w.from}"`);
+        continue;
+      }
       const fromNode = nodesById.get(w.from);
       const toNode = nodesById.get(w.to);
-      if (fromNode && WIRE_PORT_TYPES.has(fromNode.type) && w.port !== fromNode.type) {
+      if (fromNode && !WIRE_PORT_TYPES.has(fromNode.type)) {
+        errors.push(`连线 "${w.id}" 的源节点 "${fromNode.id}" 类型 "${fromNode.type}" 不可作为连线输出`);
+      } else if (fromNode && w.port !== fromNode.type) {
         errors.push(`连线 "${w.id}" 的端口 "${w.port}" 与源节点类型 "${fromNode.type}" 不匹配`);
       }
-      if (toNode && WIRE_TARGET_TYPES.has(toNode.type) && !WIRE_PORT_TYPES.has(w.port)) {
-        errors.push(`连线 "${w.id}" 使用了目标不支持的端口 "${w.port}"`);
+      if (toNode) {
+        if (WIRE_TARGET_TYPES.has(toNode.type)) {
+          if (!WIRE_PORT_TYPES.has(w.port)) {
+            errors.push(`连线 "${w.id}" 使用了目标不支持的端口 "${w.port}"`);
+          }
+        } else if (toNode.type === "element") {
+          if (w.port !== "palette") errors.push(`连线 "${w.id}" 目标 element 节点仅接受 palette 端口，当前为 "${w.port}"`);
+        } else if (toNode.type === "trait") {
+          if (w.port !== "element") errors.push(`连线 "${w.id}" 目标 trait 节点仅接受 element 端口，当前为 "${w.port}"`);
+        } else {
+          errors.push(`连线 "${w.id}" 的目标节点 "${toNode.id}" 类型 "${toNode.type}" 不接受输入连线`);
+        }
+      }
+      let edges = adj.get(w.from);
+      if (!edges) { edges = []; adj.set(w.from, edges); }
+      edges.push(w.to);
+    }
+    // Cycle detection across graph wires (DFS 3-color)
+    const color = new Map();
+    let hasCycle = false;
+    const dfs = u => {
+      color.set(u, 1);
+      for (const v of adj.get(u) || []) {
+        const c = color.get(v) || 0;
+        if (c === 1) { hasCycle = true; return; }
+        if (c === 0) { dfs(v); if (hasCycle) return; }
+      }
+      color.set(u, 2);
+    };
+    for (const id of adj.keys()) {
+      if ((color.get(id) || 0) === 0) {
+        dfs(id);
+        if (hasCycle) {
+          errors.push("graph.wires 包含循环依赖");
+          break;
+        }
       }
     }
   }
   return { ok: errors.length === 0, errors, warnings };
 }
 
+// @section migrate_from_vfx_graph | 迁移旧版图工程格式到 vfx-file/1
 /**
  * Migrate legacy .vfxgraph.json or localStorage graph project into vfx-file/1 format.
  */

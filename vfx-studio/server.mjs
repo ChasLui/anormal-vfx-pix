@@ -2,12 +2,13 @@
  * VFX Studio Server:
  * - Static serving for /app and /sdk
  * - Freeform disk-backed Project Filesystem API locked to vfx-studio/projects/
- * - Built-in pixel templates API, node catalog preferences, & reserved POST /api/generate (501)
+ * - Built-in pixel templates, catalog preferences, custom shapes, MP4 export, and streaming AI generation
  */
 import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { validateVfxFile } from "./sdk/core/vfx-file.js";
@@ -32,6 +33,13 @@ const SDK_DIR = path.join(DIR, "sdk");
 const TEMPLATES_DIR = path.join(DIR, "sdk", "templates");
 const PORT = Number(process.env.PORT) || 4180;
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_MP4_FRAMES = 600;
+const MAX_TREE_DEPTH = 16;
+const VALID_GENERATE_KINDS = new Set(["body", "texture", "trait", "element", "palette", "projectile_cfg", "emitter_cfg"]);
+const GENERATED_MODULE_KINDS = new Set(["body", "texture", "trait", "element"]);
+const ASSET_ID_RX = /^[a-z0-9_-]{1,64}$/i;
+const WIN_RESERVED_NAME_RX = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
+const LOCAL_HOST_HEADER_RX = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$/i;
 
 function pathsEqual(a, b) {
   return IS_WIN ? a.toLowerCase() === b.toLowerCase() : a === b;
@@ -46,13 +54,22 @@ function isLocalHostname(hostname) {
   return hostname === "127.0.0.1" || hostname === "localhost" || hostname === "[::1]" || hostname === "::1";
 }
 
-function isLocalHostHeader(host) {
+function isLocalHostHeader(host, localPort) {
   if (!host) return true;
-  return isLocalHostname(host.replace(/:\d+$/, "").toLowerCase());
+  if (typeof host !== "string") return false;
+  const match = host.match(LOCAL_HOST_HEADER_RX);
+  if (!match) return false;
+  if (match[1] !== undefined) {
+    const portNum = Number(match[1]);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return false;
+    if (localPort && portNum !== localPort) return false;
+  }
+  return true;
 }
 
 function isLocalOrigin(origin, port) {
   if (!origin) return true;
+  if (typeof origin !== "string") return false;
   try {
     const parsed = new URL(origin);
     return (parsed.protocol === "http:" || parsed.protocol === "https:")
@@ -63,17 +80,37 @@ function isLocalOrigin(origin, port) {
   }
 }
 
+function isCrossSiteRequest(req) {
+  const sfs = String(req.headers["sec-fetch-site"] || "").trim().toLowerCase();
+  return sfs === "cross-site";
+}
+
 function hasSymlinkAncestor(fullPath) {
   let current = fullPath;
-  while (current !== PROJECTS_DIR) {
+  while (!pathsEqual(current, PROJECTS_DIR)) {
     try {
       if (fs.lstatSync(current).isSymbolicLink()) return true;
     } catch (err) {
       if (err?.code !== "ENOENT") throw err;
     }
     const parent = path.dirname(current);
-    if (parent === current) break;
+    if (pathsEqual(parent, current)) break;
     current = parent;
+  }
+  // Verify deepest existing ancestor stays inside real PROJECTS_DIR
+  if (fs.existsSync(PROJECTS_DIR)) {
+    const realRoot = fs.realpathSync(PROJECTS_DIR);
+    let probe = fullPath;
+    while (!pathsEqual(probe, PROJECTS_DIR)) {
+      if (fs.existsSync(probe)) {
+        const realProbe = fs.realpathSync(probe);
+        if (!pathsEqual(realProbe, realRoot) && !isSubPath(realRoot, realProbe)) return true;
+        break;
+      }
+      const parent = path.dirname(probe);
+      if (pathsEqual(parent, probe)) break;
+      probe = parent;
+    }
   }
   return false;
 }
@@ -86,7 +123,11 @@ const MIME = {
   ".json": "application/json; charset=utf-8",
   ".png": "image/png",
   ".svg": "image/svg+xml",
-  ".wav": "audio/wav"
+  ".wav": "audio/wav",
+  ".ico": "image/x-icon",
+  ".webp": "image/webp",
+  ".mp4": "video/mp4",
+  ".txt": "text/plain; charset=utf-8"
 };
 
 const SECURITY_HEADERS = {
@@ -113,38 +154,114 @@ function ensureProjectsDir() {
   fs.mkdirSync(PROJECTS_DIR, { recursive: true });
 }
 
-function sendJson(res, status, payload) {
+function sendJson(res, status, payload, { close = false } = {}) {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
+    ...(close ? { Connection: "close" } : {}),
     ...SECURITY_HEADERS
   });
+  if (close) {
+    res.once("finish", () => {
+      const sock = res.socket;
+      if (!sock || sock.destroyed) return;
+      const killer = setTimeout(() => {
+        try { if (!sock.destroyed) sock.destroy(); } catch {}
+      }, 2000);
+      killer.unref?.();
+      sock.once("close", () => clearTimeout(killer));
+    });
+  }
   res.end(body);
 }
 
-function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
+function sendPlain(res, status, message, extraHeaders = {}) {
+  res.writeHead(status, {
+    "Content-Type": "text/plain; charset=utf-8",
+    "Cache-Control": "no-store",
+    ...SECURITY_HEADERS,
+    ...extraHeaders
+  });
+  res.end(message);
+}
+
+function readJsonBody(req, maxBytes = MAX_BODY_BYTES, { requireObject = false } = {}) {
   return new Promise((resolve, reject) => {
+    const hardDropBytes = maxBytes + 8 * 1024 * 1024;
+    const contentLen = Number(req.headers["content-length"]);
+    if (Number.isFinite(contentLen) && contentLen > hardDropBytes) {
+      req.resume();
+      reject(Object.assign(new Error("Payload too large"), { status: 413, closeConnection: true }));
+      return;
+    }
     let bytes = 0;
+    let settled = false;
+    let overflowed = Number.isFinite(contentLen) && contentLen > maxBytes;
+    let drainTimer = null;
     const chunks = [];
+    const clearDrainTimer = () => {
+      if (drainTimer) {
+        clearTimeout(drainTimer);
+        drainTimer = null;
+      }
+    };
+    const fail = err => {
+      if (settled) return;
+      settled = true;
+      clearDrainTimer();
+      chunks.length = 0;
+      reject(err);
+    };
+    const armOverflowDrain = () => {
+      overflowed = true;
+      chunks.length = 0;
+      if (!drainTimer) {
+        drainTimer = setTimeout(() => {
+          fail(Object.assign(new Error("Payload too large"), { status: 413, closeConnection: true }));
+        }, 1500);
+        drainTimer.unref?.();
+      }
+    };
+    if (overflowed) armOverflowDrain();
     req.on("data", chunk => {
+      if (settled) return;
       bytes += chunk.length;
-      if (bytes > maxBytes) {
-        reject(Object.assign(new Error("Payload too large"), { status: 413 }));
-        req.destroy();
+      if (bytes > hardDropBytes) {
+        req.resume();
+        fail(Object.assign(new Error("Payload too large"), { status: 413, closeConnection: true }));
+        return;
+      }
+      if (overflowed || bytes > maxBytes) {
+        armOverflowDrain();
         return;
       }
       chunks.push(chunk);
     });
+    req.on("aborted", () => {
+      fail(Object.assign(new Error("Request aborted"), { status: 499 }));
+    });
     req.on("end", () => {
+      if (settled) return;
+      if (overflowed) {
+        fail(Object.assign(new Error("Payload too large"), { status: 413 }));
+        return;
+      }
       try {
         const text = Buffer.concat(chunks).toString("utf8");
-        resolve(text ? JSON.parse(text) : {});
+        const parsed = text ? JSON.parse(text) : {};
+        if (requireObject && (!parsed || typeof parsed !== "object" || Array.isArray(parsed))) {
+          fail(Object.assign(new Error("JSON body must be an object"), { status: 400 }));
+          return;
+        }
+        settled = true;
+        clearDrainTimer();
+        resolve(parsed);
       } catch {
-        reject(Object.assign(new Error("Invalid JSON body"), { status: 400 }));
+        fail(Object.assign(new Error("Invalid JSON body"), { status: 400 }));
       }
     });
-    req.on("error", err => reject(err));
+    req.on("error", err => fail(err));
   });
 }
 
@@ -152,19 +269,36 @@ function resolveFfmpegBin() {
   return findFfmpegExecutable() || "ffmpeg";
 }
 
-function encodeFramesToMp4({ frames, fps = 24, wavBase64 = "", transparent = true, outSize = 1024 }) {
+function encodeFramesToMp4({ frames, fps = 24, wavBase64 = "", transparent = true, outSize = 1024, signal = null }) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(Object.assign(new Error("Export cancelled"), { status: 499 }));
+      return;
+    }
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vfx-mp4-"));
+    let cleaned = false;
+    const cleanupDir = () => {
+      if (cleaned) return;
+      cleaned = true;
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+    };
     try {
       for (let i = 0; i < frames.length; i++) {
-        const raw = String(frames[i] || "").replace(/^data:image\/png;base64,/, "");
+        if (typeof frames[i] !== "string" || !frames[i]) {
+          throw Object.assign(new Error(`第 ${i + 1} 帧数据无效`), { status: 400 });
+        }
+        const raw = frames[i].replace(/^data:image\/png;base64,/, "");
+        const buf = Buffer.from(raw, "base64");
+        if (!buf.length) {
+          throw Object.assign(new Error(`第 ${i + 1} 帧解码为空`), { status: 400 });
+        }
         const fname = path.join(tmpDir, `f_${String(i).padStart(4, "0")}.png`);
-        fs.writeFileSync(fname, Buffer.from(raw, "base64"));
+        fs.writeFileSync(fname, buf);
       }
-      const hasAudio = Boolean(wavBase64);
+      const hasAudio = typeof wavBase64 === "string" && Boolean(wavBase64);
       const wavPath = path.join(tmpDir, "audio.wav");
       if (hasAudio) {
-        const rawWav = String(wavBase64).replace(/^data:audio\/wav;base64,/, "");
+        const rawWav = wavBase64.replace(/^data:audio\/wav;base64,/, "");
         fs.writeFileSync(wavPath, Buffer.from(rawWav, "base64"));
       }
       const outPath = path.join(tmpDir, "out.mp4");
@@ -204,20 +338,41 @@ function encodeFramesToMp4({ frames, fps = 24, wavBase64 = "", transparent = tru
       if (hasAudio) args.push("-c:a", "aac", "-b:a", "192k", "-shortest");
       args.push(outPath);
 
-      execFile(resolveFfmpegBin(), args, { timeout: 45000, windowsHide: true }, (err, _stdout, stderr) => {
-        try {
-          if (err) {
-            reject(new Error(`ffmpeg 编码失败: ${stderr?.trim() || err.message}`));
-            return;
-          }
-          const buf = fs.readFileSync(outPath);
-          resolve({ buf, alphaFallback: transparent && !useAlphaHevc });
-        } finally {
-          fs.rmSync(tmpDir, { recursive: true, force: true });
+      let child = null;
+      const onAbort = () => {
+        if (child && child.exitCode === null) {
+          try { child.kill(IS_WIN ? undefined : "SIGKILL"); } catch {}
         }
-      });
+      };
+      signal?.addEventListener?.("abort", onAbort, { once: true });
+
+      child = execFile(
+        resolveFfmpegBin(),
+        args,
+        { timeout: 45000, maxBuffer: 2 * 1024 * 1024, windowsHide: true, signal: signal || undefined },
+        (err, _stdout, stderr) => {
+          signal?.removeEventListener?.("abort", onAbort);
+          try {
+            if (signal?.aborted) {
+              reject(Object.assign(new Error("Export cancelled"), { status: 499 }));
+              return;
+            }
+            if (err) {
+              const tail = String(stderr || "").trim().slice(-1000);
+              reject(new Error(`ffmpeg 编码失败: ${tail || err.message}`));
+              return;
+            }
+            const buf = fs.readFileSync(outPath);
+            resolve({ buf, alphaFallback: transparent && !useAlphaHevc });
+          } catch (readErr) {
+            reject(readErr);
+          } finally {
+            cleanupDir();
+          }
+        }
+      );
     } catch (err) {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      cleanupDir();
       reject(err);
     }
   });
@@ -225,18 +380,21 @@ function encodeFramesToMp4({ frames, fps = 24, wavBase64 = "", transparent = tru
 
 /**
  * Safely resolve a relative path inside PROJECTS_DIR.
- * Rejects absolute paths, path traversal (`..`), dotfiles, and null bytes.
+ * Rejects absolute paths, path traversal (`..`), dotfiles, control chars, drive prefixes, and reserved names.
  */
 function resolveProjectPath(relInput, { requireVfxExt = false } = {}) {
   if (typeof relInput !== "string" || !relInput.trim()) {
     throw Object.assign(new Error("Path is required"), { status: 400 });
   }
-  if (relInput.includes("\0") || path.isAbsolute(relInput) || relInput.startsWith("/") || relInput.startsWith("\\")) {
+  if (/[\x00-\x1f]/.test(relInput) || /^[a-zA-Z]:/.test(relInput) || path.isAbsolute(relInput) || relInput.startsWith("/") || relInput.startsWith("\\")) {
     throw Object.assign(new Error("Forbidden path"), { status: 403 });
   }
   const normalized = relInput.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
   const segments = normalized.split("/").filter(Boolean);
-  if (!segments.length || segments.some(s => s === "." || s === ".." || s.startsWith("."))) {
+  if (
+    !segments.length
+    || segments.some(s => s === "." || s === ".." || s.startsWith(".") || /[<>:"|?*]/.test(s) || /[ .]$/.test(s) || WIN_RESERVED_NAME_RX.test(s))
+  ) {
     throw Object.assign(new Error("Forbidden path traversal"), { status: 403 });
   }
   if (requireVfxExt && !normalized.endsWith(".vfx.json")) {
@@ -252,13 +410,18 @@ function resolveProjectPath(relInput, { requireVfxExt = false } = {}) {
   return { full, rel: segments.join("/"), segments };
 }
 
-function scanTree(dirPath, relPrefix = "") {
-  if (!fs.existsSync(dirPath)) return [];
-  const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+function scanTree(dirPath, relPrefix = "", depth = 0) {
+  if (depth > MAX_TREE_DEPTH || !fs.existsSync(dirPath)) return [];
+  let entries;
+  try {
+    entries = fs.readdirSync(dirPath, { withFileTypes: true });
+  } catch {
+    return [];
+  }
   const folders = [];
   const files = [];
   for (const ent of entries) {
-    if (ent.name.startsWith(".")) continue;
+    if (ent.name.startsWith(".") || ent.isSymbolicLink()) continue;
     const childFull = path.join(dirPath, ent.name);
     const childRel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
     if (ent.isDirectory()) {
@@ -266,9 +429,16 @@ function scanTree(dirPath, relPrefix = "") {
         type: "folder",
         name: ent.name,
         path: childRel,
-        children: scanTree(childFull, childRel)
+        children: scanTree(childFull, childRel, depth + 1)
       });
     } else if (ent.isFile() && ent.name.endsWith(".vfx.json")) {
+      let st;
+      try {
+        st = fs.lstatSync(childFull);
+        if (!st.isFile() || st.isSymbolicLink()) continue;
+      } catch {
+        continue;
+      }
       let meta = { name: ent.name.replace(/\.vfx\.json$/, ""), elements: [], subtype: "" };
       try {
         const parsed = JSON.parse(fs.readFileSync(childFull, "utf8"));
@@ -279,7 +449,6 @@ function scanTree(dirPath, relPrefix = "") {
           elements: Array.isArray(parsed.elements) ? parsed.elements : []
         };
       } catch {}
-      const st = fs.statSync(childFull);
       files.push({
         type: "file",
         fileName: ent.name,
@@ -320,17 +489,22 @@ function listTemplates() {
 
 function atomicWriteJson(fullPath, obj) {
   fs.mkdirSync(path.dirname(fullPath), { recursive: true });
-  const tmp = `${fullPath}.tmp.${process.pid}.${Date.now()}`;
-  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), "utf8");
+  const tmp = `${fullPath}.tmp.${process.pid}.${randomUUID()}`;
   try {
-    fs.renameSync(tmp, fullPath);
-  } catch (err) {
-    if (IS_WIN && (err?.code === "EPERM" || err?.code === "EACCES" || err?.code === "EEXIST")) {
-      fs.copyFileSync(tmp, fullPath);
-      try { fs.unlinkSync(tmp); } catch {}
-    } else {
-      throw err;
+    fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), "utf8");
+    try {
+      fs.renameSync(tmp, fullPath);
+    } catch (err) {
+      if (IS_WIN && (err?.code === "EPERM" || err?.code === "EACCES" || err?.code === "EEXIST")) {
+        fs.copyFileSync(tmp, fullPath);
+        try { fs.unlinkSync(tmp); } catch {}
+      } else {
+        throw err;
+      }
     }
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch {}
+    throw err;
   }
 }
 
@@ -347,17 +521,31 @@ async function handleApi(req, res, urlObj) {
     if (pathname === "/api/fs/file" && method === "GET") {
       const rel = urlObj.searchParams.get("path") || "";
       const { full, rel: cleanRel } = resolveProjectPath(rel, { requireVfxExt: true });
-      if (!fs.existsSync(full) || !fs.statSync(full).isFile()) {
+      let st;
+      try {
+        st = fs.lstatSync(full);
+      } catch {
         return sendJson(res, 404, { ok: false, error: "File not found" });
       }
-      const data = JSON.parse(fs.readFileSync(full, "utf8"));
+      if (st.isSymbolicLink()) {
+        return sendJson(res, 403, { ok: false, error: "Symbolic links are not permitted" });
+      }
+      if (!st.isFile()) {
+        return sendJson(res, 404, { ok: false, error: "File not found" });
+      }
+      let data;
+      try {
+        data = JSON.parse(fs.readFileSync(full, "utf8"));
+      } catch {
+        return sendJson(res, 422, { ok: false, error: "Project file contains invalid JSON" });
+      }
       return sendJson(res, 200, { ok: true, path: cleanRel, data });
     }
 
     if (pathname === "/api/fs/file" && method === "PUT") {
       const rel = urlObj.searchParams.get("path") || "";
       const { full, rel: cleanRel } = resolveProjectPath(rel, { requireVfxExt: true });
-      const body = await readJsonBody(req);
+      const body = await readJsonBody(req, MAX_BODY_BYTES, { requireObject: true });
       const fileObj = body?.data && body.data.format ? body.data : body;
       const check = validateVfxFile(fileObj);
       if (!check.ok) {
@@ -372,28 +560,43 @@ async function handleApi(req, res, urlObj) {
     }
 
     if (pathname === "/api/fs/mkdir" && method === "POST") {
-      const body = await readJsonBody(req);
+      const body = await readJsonBody(req, MAX_BODY_BYTES, { requireObject: true });
       const { full, rel: cleanRel } = resolveProjectPath(body?.path || "");
+      if (fs.existsSync(full)) {
+        const st = fs.lstatSync(full);
+        if (!st.isDirectory()) {
+          return sendJson(res, 409, { ok: false, error: "A file already exists at this path" });
+        }
+      }
       fs.mkdirSync(full, { recursive: true });
       return sendJson(res, 200, { ok: true, path: cleanRel });
     }
 
     if (pathname === "/api/fs/move" && method === "POST") {
-      const body = await readJsonBody(req);
+      const body = await readJsonBody(req, MAX_BODY_BYTES, { requireObject: true });
       const src = resolveProjectPath(body?.from || "");
       const dst = resolveProjectPath(body?.to || "");
-      if (!fs.existsSync(src.full)) {
+      let srcStat;
+      try {
+        srcStat = fs.lstatSync(src.full);
+      } catch {
         return sendJson(res, 404, { ok: false, error: "Source does not exist" });
+      }
+      if (srcStat.isSymbolicLink()) {
+        return sendJson(res, 403, { ok: false, error: "Symbolic links are not permitted" });
       }
       if (fs.existsSync(dst.full) && !pathsEqual(src.full, dst.full)) {
         return sendJson(res, 409, { ok: false, error: "Destination already exists" });
       }
-      const isFile = fs.statSync(src.full).isFile();
+      const isFile = srcStat.isFile();
       if (isFile && !dst.rel.endsWith(".vfx.json")) {
         return sendJson(res, 400, { ok: false, error: "Target file must end with .vfx.json" });
       }
       if (!isFile && (pathsEqual(dst.full, src.full) || isSubPath(src.full, dst.full))) {
         return sendJson(res, 400, { ok: false, error: "Cannot move folder into itself" });
+      }
+      if (isFile && pathsEqual(src.full, dst.full)) {
+        return sendJson(res, 200, { ok: true, from: src.rel, to: dst.rel });
       }
       fs.mkdirSync(path.dirname(dst.full), { recursive: true });
       fs.renameSync(src.full, dst.full);
@@ -403,8 +606,14 @@ async function handleApi(req, res, urlObj) {
     if (pathname === "/api/fs/entry" && method === "DELETE") {
       const rel = urlObj.searchParams.get("path") || "";
       const { full, rel: cleanRel } = resolveProjectPath(rel);
-      if (!fs.existsSync(full)) {
+      let st;
+      try {
+        st = fs.lstatSync(full);
+      } catch {
         return sendJson(res, 404, { ok: false, error: "Entry not found" });
+      }
+      if (st.isSymbolicLink()) {
+        return sendJson(res, 403, { ok: false, error: "Symbolic links are not permitted" });
       }
       fs.rmSync(full, { recursive: true, force: true });
       return sendJson(res, 200, { ok: true, deleted: cleanRel });
@@ -428,7 +637,7 @@ async function handleApi(req, res, urlObj) {
     }
 
     if (pathname === "/api/catalog" && method === "PUT") {
-      const body = await readJsonBody(req);
+      const body = await readJsonBody(req, MAX_BODY_BYTES, { requireObject: true });
       const catPath = path.join(PROJECTS_DIR, ".catalog.json");
       const next = withFileLock(`${catPath}.lock`, () => {
         let prev = { hidden: [], customPalettes: [] };
@@ -467,64 +676,90 @@ async function handleApi(req, res, urlObj) {
     }
 
     if (pathname === "/api/shapes" && method === "POST") {
-      const body = await readJsonBody(req);
-      const shape = body?.shape || body;
+      const body = await readJsonBody(req, MAX_BODY_BYTES, { requireObject: true });
+      const shape = body?.shape && typeof body.shape === "object" && !Array.isArray(body.shape) ? body.shape : body;
       if (!shape || typeof shape.name !== "string" || !shape.name.trim() || !Array.isArray(shape.curves)) {
         return sendJson(res, 400, { ok: false, error: "Invalid shape payload (requires name and curves array)" });
       }
-      const shapesPath = path.join(PROJECTS_DIR, ".custom-shapes.json");
-      let shapes = [];
-      if (fs.existsSync(shapesPath)) {
-        try {
-          const parsed = JSON.parse(fs.readFileSync(shapesPath, "utf8"));
-          if (Array.isArray(parsed?.shapes)) shapes = parsed.shapes;
-        } catch {}
+      if (shape.curves.length > 200) {
+        return sendJson(res, 400, { ok: false, error: "Too many curves in shape (max 200)" });
       }
-      const id = shape.id && typeof shape.id === "string" ? shape.id : `shape_${Date.now().toString(36)}`;
+      if (shape.id !== undefined && (typeof shape.id !== "string" || !ASSET_ID_RX.test(shape.id))) {
+        return sendJson(res, 400, { ok: false, error: "Invalid shape id" });
+      }
+      const shapesPath = path.join(PROJECTS_DIR, ".custom-shapes.json");
+      const id = shape.id || `shape_${Date.now().toString(36)}_${randomUUID().slice(0, 4)}`;
       const entry = {
         id,
-        name: shape.name.trim(),
-        fps: shape.fps || 24,
-        frameCount: shape.frameCount || 24,
+        name: shape.name.trim().slice(0, 120),
+        fps: Math.max(1, Math.min(120, Math.round(Number(shape.fps) || 24))),
+        frameCount: Math.max(1, Math.min(240, Math.round(Number(shape.frameCount) || 24))),
         curves: shape.curves,
         updatedAt: new Date().toISOString()
       };
-      const idx = shapes.findIndex(s => s.id === id);
-      if (idx >= 0) shapes[idx] = entry;
-      else shapes.unshift(entry);
-      atomicWriteJson(shapesPath, { shapes });
+      const shapes = withFileLock(`${shapesPath}.lock`, () => {
+        let current = [];
+        if (fs.existsSync(shapesPath)) {
+          try {
+            const parsed = JSON.parse(fs.readFileSync(shapesPath, "utf8"));
+            if (Array.isArray(parsed?.shapes)) current = parsed.shapes;
+          } catch {}
+        }
+        const idx = current.findIndex(s => s.id === id);
+        if (idx >= 0) current[idx] = entry;
+        else current.unshift(entry);
+        atomicWriteJson(shapesPath, { shapes: current });
+        return current;
+      });
       return sendJson(res, 200, { ok: true, shape: entry, shapes });
     }
 
     if (pathname === "/api/shapes" && method === "DELETE") {
       const id = urlObj.searchParams.get("id") || "";
-      const shapesPath = path.join(PROJECTS_DIR, ".custom-shapes.json");
-      let shapes = [];
-      if (fs.existsSync(shapesPath)) {
-        try {
-          const parsed = JSON.parse(fs.readFileSync(shapesPath, "utf8"));
-          if (Array.isArray(parsed?.shapes)) shapes = parsed.shapes;
-        } catch {}
+      if (!id || !ASSET_ID_RX.test(id)) {
+        return sendJson(res, 400, { ok: false, error: "Invalid shape id" });
       }
-      shapes = shapes.filter(s => s.id !== id);
-      atomicWriteJson(shapesPath, { shapes });
+      const shapesPath = path.join(PROJECTS_DIR, ".custom-shapes.json");
+      const shapes = withFileLock(`${shapesPath}.lock`, () => {
+        let current = [];
+        if (fs.existsSync(shapesPath)) {
+          try {
+            const parsed = JSON.parse(fs.readFileSync(shapesPath, "utf8"));
+            if (Array.isArray(parsed?.shapes)) current = parsed.shapes;
+          } catch {}
+        }
+        current = current.filter(s => s.id !== id);
+        atomicWriteJson(shapesPath, { shapes: current });
+        return current;
+      });
       return sendJson(res, 200, { ok: true, shapes });
     }
 
     if (pathname === "/api/shapes/sketch-request" && method === "POST") {
-      const body = await readJsonBody(req);
-      const name = (body?.name || "未命名形态").trim();
+      const body = await readJsonBody(req, MAX_BODY_BYTES, { requireObject: true });
+      const rawName = typeof body?.name === "string" ? body.name.trim() : "";
+      const name = rawName || "未命名形态";
       const curves = Array.isArray(body?.curves) ? body.curves : [];
+      if (curves.length > 200) {
+        return sendJson(res, 400, { ok: false, error: "Too many curves in sketch request (max 200)" });
+      }
       const reqDir = path.join(PROJECTS_DIR, ".sketch-requests");
       fs.mkdirSync(reqDir, { recursive: true });
-      const safe = name.replace(/[\\/:*?"<>|\s]+/g, "_");
-      const fname = `${safe}_${Date.now().toString(36)}.json`;
-      const fullPath = path.join(reqDir, fname);
+      const safe = name
+        .replace(/[\x00-\x1f\\/:*?"<>|\s]+/g, "_")
+        .replace(/^\.+|\.+$/g, "")
+        .replace(/^_+|_+$/g, "")
+        .slice(0, 64) || "sketch";
+      const fname = `${safe}_${Date.now().toString(36)}_${randomUUID().slice(0, 6)}.json`;
+      const fullPath = path.resolve(reqDir, fname);
+      if (!isSubPath(reqDir, fullPath)) {
+        return sendJson(res, 400, { ok: false, error: "Invalid sketch request name" });
+      }
       const payload = {
         format: "vfx-sketch-request/1",
         name,
-        fps: body?.fps || 24,
-        frameCount: body?.frameCount || 24,
+        fps: Math.max(1, Math.min(120, Math.round(Number(body?.fps) || 24))),
+        frameCount: Math.max(1, Math.min(240, Math.round(Number(body?.frameCount) || 24))),
         curves,
         createdAt: new Date().toISOString()
       };
@@ -551,7 +786,7 @@ async function handleApi(req, res, urlObj) {
     }
 
     if (pathname === "/api/ai/config" && method === "PUT") {
-      const body = await readJsonBody(req);
+      const body = await readJsonBody(req, MAX_BODY_BYTES, { requireObject: true });
       const patch = { ...body };
       if (patch.apiKey === "••••••••") delete patch.apiKey;
       if (patch.anthropicApiKey === "••••••••") delete patch.anthropicApiKey;
@@ -569,10 +804,18 @@ async function handleApi(req, res, urlObj) {
     }
 
     if (pathname === "/api/ai/test" && method === "POST") {
-      const body = await readJsonBody(req);
+      const body = await readJsonBody(req, MAX_BODY_BYTES, { requireObject: true });
       res.setTimeout?.(0);
-      const result = await testAiConnection(body || {});
-      return sendJson(res, 200, result);
+      const reqAbort = new AbortController();
+      if (res.destroyed || req.socket?.destroyed) reqAbort.abort();
+      res.on("close", () => {
+        if (!res.writableEnded) reqAbort.abort();
+      });
+      const result = await testAiConnection(body || {}, { signal: reqAbort.signal });
+      if (!res.writableEnded && !res.destroyed) {
+        return sendJson(res, 200, result);
+      }
+      return;
     }
 
     if (pathname === "/api/generated/manifest" && method === "GET") {
@@ -586,7 +829,8 @@ async function handleApi(req, res, urlObj) {
       if (!src) return sendJson(res, 404, { ok: false, error: "Generated module not found" });
       res.writeHead(200, {
         "Content-Type": "application/javascript; charset=utf-8",
-        "Cache-Control": "no-store"
+        "Cache-Control": "no-store",
+        ...SECURITY_HEADERS
       });
       res.end(src);
       return;
@@ -600,7 +844,7 @@ async function handleApi(req, res, urlObj) {
     }
 
     if (pathname === "/api/generated/revert" && method === "POST") {
-      const body = await readJsonBody(req);
+      const body = await readJsonBody(req, MAX_BODY_BYTES, { requireObject: true });
       const kind = body?.kind || "";
       const id = body?.id || "";
       const result = revertGeneratedAsset(kind, id);
@@ -608,36 +852,57 @@ async function handleApi(req, res, urlObj) {
     }
 
     if (pathname === "/api/export/mp4" && method === "POST") {
-      const body = await readJsonBody(req, 32 * 1024 * 1024);
+      const body = await readJsonBody(req, 32 * 1024 * 1024, { requireObject: true });
       const frames = Array.isArray(body?.frames) ? body.frames : [];
       if (!frames.length) return sendJson(res, 400, { ok: false, error: "缺少导出帧序列" });
+      if (frames.length > MAX_MP4_FRAMES) {
+        return sendJson(res, 400, { ok: false, error: `导出帧数超过上限 (最多 ${MAX_MP4_FRAMES} 帧)` });
+      }
       res.setTimeout?.(0);
+      const reqAbort = new AbortController();
+      if (res.destroyed || req.socket?.destroyed) reqAbort.abort();
+      res.on("close", () => {
+        if (!res.writableEnded) reqAbort.abort();
+      });
       const { buf: mp4Buf, alphaFallback } = await encodeFramesToMp4({
         frames,
         fps: body?.fps || 24,
         wavBase64: body?.wavBase64 || "",
         transparent: body?.transparent !== false,
-        outSize: body?.outSize || 1024
+        outSize: body?.outSize || 1024,
+        signal: reqAbort.signal
       });
+      if (res.writableEnded || res.destroyed) return;
       res.writeHead(200, {
         "Content-Type": "video/mp4",
         "Content-Length": mp4Buf.length,
         "X-Vfx-Alpha-Fallback": alphaFallback ? "1" : "0",
-        "Cache-Control": "no-store"
+        "Cache-Control": "no-store",
+        ...SECURITY_HEADERS
       });
       res.end(mp4Buf);
       return;
     }
 
     if (pathname === "/api/generate" && method === "POST") {
-      const body = await readJsonBody(req);
-      const prompt = (body?.prompt || "").trim();
-      const targetKind = body?.targetKind || "body";
+      const body = await readJsonBody(req, MAX_BODY_BYTES, { requireObject: true });
+      const prompt = typeof body?.prompt === "string" ? body.prompt.trim() : "";
+      const targetKind = typeof body?.targetKind === "string" && body.targetKind ? body.targetKind : "body";
       const mode = body?.mode === "deep" ? "deep" : "fast";
       const customAudio = Boolean(body?.customAudio);
-      const editAsset = body?.editAsset || null;
-      const sketchContext = body?.sketchContext || null;
+      const editAsset = body?.editAsset && typeof body.editAsset === "object" && !Array.isArray(body.editAsset)
+        ? body.editAsset
+        : null;
+      const sketchContext = body?.sketchContext && typeof body.sketchContext === "object" && !Array.isArray(body.sketchContext)
+        ? body.sketchContext
+        : null;
       const regenerateWithSketch = Boolean(body?.regenerateWithSketch);
+      if (!VALID_GENERATE_KINDS.has(targetKind)) {
+        return sendJson(res, 400, { ok: false, error: `Unsupported targetKind: ${targetKind}` });
+      }
+      if (editAsset && (!GENERATED_MODULE_KINDS.has(editAsset.kind) || typeof editAsset.id !== "string" || !ASSET_ID_RX.test(editAsset.id))) {
+        return sendJson(res, 400, { ok: false, error: "Invalid editAsset kind or id" });
+      }
       if (!prompt && !sketchContext?.curves?.length) {
         return sendJson(res, 400, { ok: false, error: "请输入特效描述提示词或绘制曲线" });
       }
@@ -652,19 +917,23 @@ async function handleApi(req, res, urlObj) {
       res.writeHead(200, {
         "Content-Type": wantsNdjson ? "application/x-ndjson; charset=utf-8" : "application/json; charset=utf-8",
         "Cache-Control": "no-store",
-        "X-Accel-Buffering": "no"
+        "X-Accel-Buffering": "no",
+        ...SECURITY_HEADERS
       });
       if (!wantsNdjson) res.write(" ");
       const reqAbort = new AbortController();
+      if (res.destroyed || req.socket?.destroyed) reqAbort.abort();
       const hb = setInterval(() => {
         if (res.writableEnded || res.destroyed) return;
         if (wantsNdjson) writeNdjson({ type: "ping" });
         else res.write(" ");
       }, 10000);
-      res.on("close", () => {
+      const stopStream = () => {
         clearInterval(hb);
         if (!res.writableEnded) reqAbort.abort();
-      });
+      };
+      res.on("close", stopStream);
+      res.on("error", stopStream);
       try {
         const result = await generateVfxAsset({
           targetKind,
@@ -703,40 +972,51 @@ async function handleApi(req, res, urlObj) {
 
     return sendJson(res, 404, { ok: false, error: "API route not found" });
   } catch (err) {
+    if (res.destroyed || res.writableEnded) return;
     if (res.headersSent) {
-      if (!res.writableEnded && !res.destroyed) {
-        res.end(JSON.stringify({ ok: false, error: err.message || "Internal server error" }));
-      }
+      res.end(JSON.stringify({ ok: false, error: err?.message || "Internal server error" }));
       return;
     }
-    return sendJson(res, err.status || 500, { ok: false, error: err.message || "Internal server error" });
+    return sendJson(
+      res,
+      err?.status || 500,
+      { ok: false, error: err?.message || "Internal server error" },
+      { close: Boolean(err?.closeConnection) }
+    );
   }
 }
 
 export function createStudioServer() {
   ensureProjectsDir();
   const server = http.createServer((req, res) => {
+    const localPort = req.socket?.localPort || PORT;
     let urlObj;
     let reqPath;
     try {
-      urlObj = new URL(req.url || "/", `http://127.0.0.1:${PORT}`);
+      urlObj = new URL(req.url || "/", `http://127.0.0.1:${localPort}`);
       reqPath = decodeURIComponent(urlObj.pathname);
     } catch {
       sendJson(res, 400, { ok: false, error: "Invalid URL" });
       return;
     }
-    if (!isLocalHostHeader(req.headers.host)) {
+    if (!isLocalHostHeader(req.headers.host, req.socket?.localPort)) {
       sendJson(res, 403, { ok: false, error: "Forbidden host" });
       return;
     }
-    if (!isLocalOrigin(req.headers.origin, req.socket.localPort)) {
+    if (isCrossSiteRequest(req) || !isLocalOrigin(req.headers.origin, localPort)) {
       sendJson(res, 403, { ok: false, error: "Forbidden origin" });
       return;
     }
     if (reqPath.startsWith("/api/")) {
       handleApi(req, res, urlObj).catch(() => {
-        if (!res.writableEnded) res.destroy();
+        if (!res.writableEnded && !res.destroyed) res.destroy();
       });
+      return;
+    }
+
+    const method = req.method || "GET";
+    if (method !== "GET" && method !== "HEAD") {
+      sendPlain(res, 405, "Method Not Allowed", { Allow: "GET, HEAD" });
       return;
     }
 
@@ -750,8 +1030,17 @@ export function createStudioServer() {
     }
 
     if (reqPath === "/" || reqPath === "/app") {
-      res.writeHead(302, { Location: "/app/" });
+      res.writeHead(302, {
+        Location: "/app/",
+        "Cache-Control": "no-store",
+        ...SECURITY_HEADERS
+      });
       res.end();
+      return;
+    }
+
+    if (reqPath.includes("\0") || reqPath.includes("\\")) {
+      sendPlain(res, 404, "Not found");
       return;
     }
 
@@ -759,8 +1048,7 @@ export function createStudioServer() {
       ? APP_DIR
       : (reqPath.startsWith("/sdk/") ? SDK_DIR : null);
     if (!staticRoot) {
-      res.writeHead(404);
-      res.end("Not found");
+      sendPlain(res, 404, "Not found");
       return;
     }
 
@@ -769,15 +1057,13 @@ export function createStudioServer() {
     if (!rel || rel.endsWith("/")) rel += "index.html";
     const segments = rel.split("/");
     if (segments.some(segment => !segment || segment === "." || segment === ".." || segment.startsWith("."))) {
-      res.writeHead(404);
-      res.end("Not found");
+      sendPlain(res, 404, "Not found");
       return;
     }
 
     const lexical = path.resolve(staticRoot, ...segments);
     if (!isSubPath(staticRoot, lexical)) {
-      res.writeHead(404);
-      res.end("Not found");
+      sendPlain(res, 404, "Not found");
       return;
     }
 
@@ -787,28 +1073,34 @@ export function createStudioServer() {
       realRoot = fs.realpathSync(staticRoot);
       realFile = fs.realpathSync(lexical);
     } catch {
-      res.writeHead(404);
-      res.end("Not found");
+      sendPlain(res, 404, "Not found");
       return;
     }
-    let isFile = false;
-    try { isFile = fs.statSync(realFile).isFile(); } catch {}
-    if (!isSubPath(realRoot, realFile) || !isFile) {
-      res.writeHead(404);
-      res.end("Not found");
+    let stat = null;
+    try { stat = fs.statSync(realFile); } catch {}
+    if (!isSubPath(realRoot, realFile) || !stat?.isFile()) {
+      sendPlain(res, 404, "Not found");
       return;
     }
 
     res.writeHead(200, {
       "Content-Type": MIME[path.extname(realFile).toLowerCase()] || "application/octet-stream",
+      "Content-Length": stat.size,
       "Cache-Control": "no-store",
       "Content-Security-Policy": STATIC_CSP,
       ...SECURITY_HEADERS
     });
-    const stream = fs.createReadStream(realFile);
-    stream.on("error", () => {
-      if (!res.headersSent) res.writeHead(500);
+    if (method === "HEAD") {
       res.end();
+      return;
+    }
+    const stream = fs.createReadStream(realFile);
+    res.on("close", () => {
+      if (!stream.destroyed) stream.destroy();
+    });
+    stream.on("error", () => {
+      if (!res.headersSent) res.writeHead(500, SECURITY_HEADERS);
+      if (!res.writableEnded) res.end();
     });
     stream.pipe(res);
   });

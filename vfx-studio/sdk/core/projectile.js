@@ -28,6 +28,7 @@ export const PROJECTILE_DEFAULTS = {
   }
 };
 
+// @section apply_easing | 计算弹道轨迹缓动进度
 function applyEasing(u, easing) {
   const t = clamp(u, 0, 1);
   if (easing === "accel") return t * t;
@@ -36,6 +37,7 @@ function applyEasing(u, easing) {
   return t;
 }
 
+// @section eval_projectile_point | 按直线/弧线/波浪/曲线求弹道位置
 export function evalProjectilePoint(cfg, rawU, arcCurve = null) {
   const u = clamp(rawU, 0, 1);
   if (arcCurve) {
@@ -66,6 +68,7 @@ export function evalProjectilePoint(cfg, rawU, arcCurve = null) {
   return [x, y];
 }
 
+// @section eval_tangent | 数值或解析求弹道单位切向量
 function evalTangent(cfg, u, arcCurve = null) {
   if (arcCurve) {
     const pt = arcCurve.at(clamp(u, 0, 1));
@@ -80,6 +83,7 @@ function evalTangent(cfg, u, arcCurve = null) {
   return [dx / l, dy / l];
 }
 
+// @section draw_warhead | 按造型绘制弹头白模与局域光晕
 function drawWarhead(surf, shape, cx, cy, tx, ty, r, frame, seed) {
   const nx = -ty;
   const ny = tx;
@@ -189,13 +193,16 @@ function drawWarhead(surf, shape, cx, cy, tx, ty, r, frame, seed) {
   surf.addLight(cx, cy, r * 2.0, 0.78);
 }
 
+// @section render_projectile_frame | 渲染弹道单帧拖尾、弹头与发射闪光
 export function renderProjectileFrame(surf, layer, tex, frame, motionCurve = null) {
   const cfg = { ...PROJECTILE_DEFAULTS, ...(layer.projectile || layer) };
   const fStart = cfg.frameStart ?? 1;
   const fEnd = Math.max(fStart + 1, cfg.frameEnd ?? 15);
   if (frame < fStart || frame > fEnd) return null;
 
-  const useCurve = (cfg.path === "curve" || cfg.motion?.enabled) && cfg.motion?.points?.length === 4;
+  const validMotionPts = Array.isArray(cfg.motion?.points) && cfg.motion.points.length === 4
+    && cfg.motion.points.every(p => Array.isArray(p) && p.length === 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]));
+  const useCurve = (cfg.path === "curve" || cfg.motion?.enabled) && validMotionPts;
   const arcCurve = useCurve ? (motionCurve || new ArcCurve(cfg.motion.points)) : null;
 
   const span = Math.max(1, fEnd - fStart);
@@ -209,6 +216,11 @@ export function renderProjectileFrame(surf, layer, tex, frame, motionCurve = nul
 
   // 1. Render tapered ribbon trail from tail to head
   const samples = Math.max(14, Math.ceil(trailLen * 64));
+  const hasTex = Boolean(tex && typeof tex.sample === "function");
+  const isPositionalTex = hasTex && tex.sample.length >= 2;
+  const texCtx = hasTex
+    ? { s: 0, v: 0, rel: 0, cross: 0, life: rawU, erode: 0, reveal: 1, seed, frame, u: 0, dist: 0 }
+    : null;
   for (let i = 0; i <= samples; i++) {
     const k = i / samples; // 0 = tail tip, 1 = right behind head
     const u = lerp(uTail, uHead, k);
@@ -218,29 +230,29 @@ export function renderProjectileFrame(surf, layer, tex, frame, motionCurve = nul
     const ny = tx;
     const halfW = headR * 0.85 * Math.pow(k, 0.75);
     const wSteps = Math.max(1, Math.ceil(halfW * 1.5));
+    const kNoise = k * 6 - frame * 0.35;
 
     for (let j = -wSteps; j <= wSteps; j++) {
       const vNorm = j / Math.max(1, wSteps); // -1..1
       const v01 = (vNorm + 1) * 0.5;
       const sx = px + nx * halfW * vNorm;
       const sy = py + ny * halfW * vNorm;
-      const n = fbm2(k * 6 - frame * 0.35, vNorm * 2.5, seed, 2);
 
       let lv = 0;
-      if (tex && typeof tex.sample === "function") {
-        const sampled = tex.sample(k, v01, {
-          life: rawU,
-          frame,
-          seed,
-          u: k,
-          v: v01,
-          dist: Math.abs(vNorm)
-        });
+      if (hasTex) {
+        texCtx.s = u;
+        texCtx.v = v01;
+        texCtx.rel = k;
+        texCtx.cross = halfW * 2;
+        texCtx.u = k;
+        texCtx.dist = Math.abs(vNorm);
+        const sampled = isPositionalTex ? tex.sample(k, v01, texCtx) : tex.sample(texCtx);
         if (sampled > 0) {
           lv = Math.round(clamp(sampled * (0.45 + 0.6 * k), 1, 5));
         }
       } else {
         const core = 1 - Math.abs(vNorm);
+        const n = fbm2(kNoise, vNorm * 2.5, seed, 2);
         const density = core * (0.45 + 0.65 * k) - (1 - k) * 0.25 * n;
         if (density > 0.14) {
           lv = Math.round(clamp(1 + density * 4.5, 1, 5));

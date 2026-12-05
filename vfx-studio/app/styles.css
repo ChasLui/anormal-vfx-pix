@@ -35,8 +35,12 @@ html, body {
   font-family: var(--font-ui); font-size: 12px;
   -webkit-font-smoothing: antialiased;
 }
-input, select, button { font-family: inherit; color: inherit; }
-input[type="text"], input[type="number"] { user-select: text; }
+input, select, textarea, button { font-family: inherit; color: inherit; }
+input[type="text"], input[type="number"], input[type="password"], textarea { user-select: text; }
+button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-visible {
+  outline: 1.5px solid var(--accent);
+  outline-offset: 1px;
+}
 .hidden { display: none !important; }
 
 .glass {
@@ -375,7 +379,8 @@ input[type="range"] { width: 100%; height: 4px; accent-color: var(--accent); cur
 }
 .zbtn:hover { background: rgba(255, 255, 255, 0.08); color: var(--text); }
 
-.drop-overlay {
+.drop-overlay,
+.drop-hint {
   position: absolute; inset: 12px; z-index: 35;
   border-radius: var(--radius-lg); border: 1.5px dashed var(--accent-border);
   background: rgba(12, 16, 26, 0.42); backdrop-filter: blur(4px);
@@ -439,8 +444,25 @@ input[type="range"] { width: 100%; height: 4px; accent-color: var(--accent); cur
   background: rgba(14, 16, 22, 0.8); border: 1px solid var(--border);
 }
 
-.cm-right-col {
+.cm-right-col,
+.modal-inspector-col {
   display: flex; flex-direction: column; min-height: 0; overflow: hidden;
+}
+.cm-layer-sec {
+  padding: 9px 12px 0;
+  border-bottom: 1px solid var(--border);
+  background: rgba(14, 16, 21, 0.56);
+}
+.cm-layer-sec .cm-layer-bar {
+  padding: 6px 0 9px;
+  border-bottom: none;
+  background: transparent;
+}
+.tl-readout {
+  font-family: var(--font-mono); font-size: 11px; color: var(--text-muted);
+  padding: 2px 7px; border-radius: 5px;
+  background: rgba(10, 11, 15, 0.62); border: 1px solid var(--border);
+  white-space: nowrap;
 }
 .cm-layer-bar {
   display: flex; flex-wrap: wrap; gap: 5px;
@@ -759,6 +781,10 @@ input[type="range"] { width: 100%; height: 4px; accent-color: var(--accent); cur
 }
 .ctx-item:hover { background: rgba(255,255,255,0.08); }
 .ctx-item.danger { color: #ef7070; }
+.ctx-hdr {
+  font-size: 10px; font-weight: 600; color: var(--text-dim);
+  padding: 4px 9px 2px; letter-spacing: 0.02em;
+}
 .ctx-sep { height: 1px; background: var(--border); margin: 3px 4px; }
 
 

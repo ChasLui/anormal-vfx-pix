@@ -1,11 +1,38 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import zlib from "node:zlib";
 import { createRegistry } from "../assets/registry.js";
 import { renderClip, renderClipFrame } from "./pipeline.js";
 import { compileVfxFile, createVfxFile, validateVfxFile } from "./vfx-file.js";
 import { EMITTER_DEFAULTS, renderEmitterFrame } from "./emitter.js";
+import { renderProjectileFrame } from "./projectile.js";
+import { renderBeamFrame } from "./beam.js";
+import { renderCustomShapeFrame } from "./custom-shape.js";
+import { composeSurface } from "./compositor.js";
 import { IndexSurface } from "./index-surface.js";
-import { prepareProject } from "../node/render.mjs";
+import {
+  SR,
+  addChestKick,
+  addSweptWhoosh,
+  biquadStereo,
+  combStereo,
+  createStereo,
+  encodeStereoWavBlob,
+  extractEnvelope,
+  lutPowFromSqrt,
+  masterLimit,
+  mixStamp,
+  POW078_LUT,
+  sampleEnvelope
+} from "../audio/dsp_core.js";
+import { bakeClipAudio, composeAudio } from "../audio/clip-audio.js";
+import { addEnvelopeFollowedBed, getElementKit } from "../audio/element_kits.js";
+import { TRAIT_AUDIO_FX } from "../audio/trait_fx.js";
+import { encodePng, encodePngSheet, encodeWav, prepareProject, renderPreview, renderToDir } from "../node/render.mjs";
+import { withFileLock } from "../node/catalog-lock.mjs";
 
 function litPixels(frames) {
   let total = 0;
@@ -140,4 +167,483 @@ test("validator and renderer tolerate malformed custom shape curves", () => {
 
   const project = compileVfxFile(file, registry);
   assert.doesNotThrow(() => renderClipFrame(project, registry, 0));
+});
+
+function decodePng(buf) {
+  const sig = [137, 80, 78, 71, 13, 10, 26, 10];
+  assert.deepEqual([...buf.subarray(0, 8)], sig);
+  let off = 8;
+  let w = 0, h = 0, bitDepth = 0, colorType = 0;
+  let plte = null, trns = null;
+  const idatParts = [];
+  while (off < buf.length) {
+    const len = buf.readUInt32BE(off);
+    const type = buf.toString("ascii", off + 4, off + 8);
+    const data = buf.subarray(off + 8, off + 8 + len);
+    const crc = buf.readUInt32BE(off + 8 + len);
+    if (typeof zlib.crc32 === "function") {
+      assert.equal(crc, zlib.crc32(buf.subarray(off + 4, off + 8 + len)), `CRC mismatch on ${type}`);
+    }
+    if (type === "IHDR") {
+      w = data.readUInt32BE(0);
+      h = data.readUInt32BE(4);
+      bitDepth = data[8];
+      colorType = data[9];
+    } else if (type === "PLTE") {
+      plte = data;
+    } else if (type === "tRNS") {
+      trns = data;
+    } else if (type === "IDAT") {
+      idatParts.push(data);
+    } else if (type === "IEND") {
+      break;
+    }
+    off += 12 + len;
+  }
+  const raw = zlib.inflateSync(Buffer.concat(idatParts));
+  const rgba = new Uint8Array(w * h * 4);
+  if (colorType === 6 && bitDepth === 8) {
+    const stride = 1 + w * 4;
+    for (let y = 0; y < h; y++) {
+      assert.equal(raw[y * stride], 0);
+      rgba.set(raw.subarray(y * stride + 1, (y + 1) * stride), y * w * 4);
+    }
+  } else if (colorType === 3) {
+    const rowBytes = Math.ceil((w * bitDepth) / 8);
+    const stride = 1 + rowBytes;
+    const mask = (1 << bitDepth) - 1;
+    const perByte = 8 / bitDepth;
+    for (let y = 0; y < h; y++) {
+      assert.equal(raw[y * stride], 0);
+      for (let x = 0; x < w; x++) {
+        const b = raw[y * stride + 1 + Math.floor(x / perByte)];
+        const shift = 8 - bitDepth * ((x % perByte) + 1);
+        const idx = (b >> shift) & mask;
+        const o = (y * w + x) * 4;
+        rgba[o] = plte[idx * 3];
+        rgba[o + 1] = plte[idx * 3 + 1];
+        rgba[o + 2] = plte[idx * 3 + 2];
+        rgba[o + 3] = trns && idx < trns.length ? trns[idx] : 255;
+      }
+    }
+  } else {
+    throw new Error(`Unsupported PNG mode colorType=${colorType} bitDepth=${bitDepth}`);
+  }
+  return { w, h, bitDepth, colorType, rgba };
+}
+
+test("cross_flare produces visible flares without an attached element", () => {
+  const registry = createRegistry();
+  const base = createVfxFile("impact", { playback: { frames: 12, fps: 24 } });
+  const without = compileVfxFile(base, registry);
+  const withFlare = structuredClone(without);
+  withFlare.layers[0].traits = [{ instanceId: "t_flare", traitId: "cross_flare", params: { flareLen: 36, count: 3 } }];
+
+  const rWithout = renderClip(without, registry);
+  const rWith = renderClip(withFlare, registry);
+  assert.ok(litPixels(rWith.frames) > litPixels(rWithout.frames), "cross_flare should add flare pixels");
+});
+
+test("aiGenerated traits receive computed surface fields and edgeDist", () => {
+  let sawEdgePoints = 0;
+  let sawEdgeDist = false;
+  const registry = createRegistry([], [{
+    id: "ai_field_probe",
+    type: "trait",
+    stage: "surface",
+    name: "ai probe",
+    params: {},
+    apply(surf) {
+      sawEdgePoints = surf.edgePoints.length;
+      for (let i = 0; i < surf.edgeDist.length; i++) {
+        if (surf.edgeDist[i] > 0 && surf.edgeDist[i] < 10) { sawEdgeDist = true; break; }
+      }
+    }
+  }]);
+  const project = {
+    stage: { width: 64, height: 64 },
+    clip: { frameCount: 2, fps: 24 },
+    layers: [{
+      id: "b1", kind: "body", bodyId: "hit_burst", frameStart: 0, seed: 1,
+      traits: [{ instanceId: "tr1", traitId: "ai_field_probe", params: {} }]
+    }]
+  };
+  renderClip(project, registry);
+  assert.ok(sawEdgePoints > 0);
+  assert.equal(sawEdgeDist, true);
+});
+
+test("renderClipFrame matches renderClip for stateful shock_rings and high-ghost afterimage", () => {
+  const registry = createRegistry();
+  for (const trait of [
+    { instanceId: "t1", traitId: "shock_rings", params: { power: 1.2, rings: 3 } },
+    { instanceId: "t2", traitId: "afterimage", params: { ghosts: 6, decay: 0.78 } }
+  ]) {
+    const project = {
+      stage: { width: 128, height: 128 },
+      clip: { frameCount: 16, fps: 24 },
+      layers: [{ id: "b1", kind: "body", bodyId: "hit_burst", paletteId: "aurum", frameStart: 0, seed: 42, traits: [trait] }]
+    };
+    const full = renderClip(project, registry);
+    for (let f = 0; f < full.frameCount; f++) {
+      const single = renderClipFrame(project, registry, f);
+      assert.deepEqual([...single.front], [...full.frames[f].front], `${trait.traitId} front mismatch at frame ${f}`);
+      assert.deepEqual([...single.back], [...full.frames[f].back], `${trait.traitId} back mismatch at frame ${f}`);
+    }
+  }
+});
+
+test("projectile, beam, and custom_shape call tex.sample with canonical finite object args", () => {
+  const seen = [];
+  const probeTex = {
+    id: "probe_tex",
+    type: "texture",
+    timeline: () => ({ life: 0.5, reveal: 1, head: 1, tail: 0, thin: 1, erode: 0 }),
+    sample(arg) {
+      assert.equal(typeof arg, "object");
+      assert.ok(Number.isFinite(arg.s) && Number.isFinite(arg.v) && Number.isFinite(arg.rel));
+      assert.ok(Number.isFinite(arg.life) && Number.isFinite(arg.erode) && Number.isFinite(arg.seed));
+      seen.push(arg.s);
+      return 4;
+    }
+  };
+  const legacyCalls = [];
+  const legacyTex = {
+    id: "legacy_tex",
+    type: "texture",
+    timeline: () => ({ life: 0.5, reveal: 1, head: 1, tail: 0, thin: 1, erode: 0 }),
+    sample(u, v, ctx) {
+      assert.ok(Number.isFinite(u) && Number.isFinite(v) && typeof ctx === "object");
+      legacyCalls.push(u);
+      return 3;
+    }
+  };
+
+  const surf = new IndexSurface(64, 64);
+  renderProjectileFrame(surf, { seed: 7, frameStart: 0, frameEnd: 8 }, probeTex, 4);
+  assert.ok(seen.length > 0);
+  const afterProj = seen.length;
+
+  surf.clear();
+  renderBeamFrame(surf, { seed: 7, frameStart: 0, chargeFrames: 1, holdFrames: 4, fadeFrames: 2 }, probeTex, 2);
+  assert.ok(seen.length > afterProj);
+  const afterBeam = seen.length;
+
+  const reg = createRegistry([], [probeTex, legacyTex]);
+  surf.clear();
+  renderCustomShapeFrame(surf, {
+    seed: 7,
+    curves: [
+      { mode: "freehand", brushId: "probe_tex", points: [[10, 32], [32, 20], [54, 32]], frameStart: 0, frameEnd: 8 },
+      { mode: "ellipse", brushId: "probe_tex", cx: 32, cy: 32, rx: 14, ry: 10, frameStart: 0, frameEnd: 8 }
+    ]
+  }, reg, 4);
+  assert.ok(seen.length > afterBeam);
+
+  surf.clear();
+  renderProjectileFrame(surf, { seed: 7, frameStart: 0, frameEnd: 8 }, legacyTex, 4);
+  assert.ok(legacyCalls.length > 0);
+});
+
+test("validator rejects NaN, Infinity, self-loops, invalid wire targets, cycles, and accepts agent source", () => {
+  const base = createVfxFile("curve", { source: "agent" });
+  assert.equal(validateVfxFile(base).ok, true);
+
+  assert.equal(validateVfxFile({ ...base, anchor: { ...base.anchor, scale: Number.NaN } }).ok, false);
+  assert.equal(validateVfxFile({ ...base, anchor: { ...base.anchor, offset: [0, Number.POSITIVE_INFINITY] } }).ok, false);
+  assert.equal(validateVfxFile({ ...base, stage: { ...base.stage, zoom: Number.NaN } }).ok, false);
+  assert.equal(validateVfxFile({ ...base, meta: { ...base.meta, source: "bogus" } }).ok, false);
+
+  const badNode = structuredClone(base);
+  badNode.graph.nodes[0].x = Number.NaN;
+  assert.equal(validateVfxFile(badNode).ok, false);
+
+  const selfLoop = structuredClone(base);
+  selfLoop.graph.wires.push({ id: "w_self", from: "n_pal_1", to: "n_pal_1", port: "palette" });
+  assert.equal(validateVfxFile(selfLoop).ok, false);
+
+  const dupWire = structuredClone(base);
+  dupWire.graph.wires.push({ ...dupWire.graph.wires[0] });
+  assert.equal(validateVfxFile(dupWire).ok, false);
+
+  const badCycle = createVfxFile("blank");
+  badCycle.graph.nodes.push(
+    { id: "e1", type: "element", x: 0, y: 0, data: { assetId: "fire" } },
+    { id: "t1", type: "trait", x: 10, y: 0, data: { assetId: "afterimage" } }
+  );
+  badCycle.graph.wires.push(
+    { id: "w1", from: "e1", to: "t1", port: "element" },
+    { id: "w2", from: "t1", to: "e1", port: "trait" }
+  );
+  assert.equal(validateVfxFile(badCycle).ok, false);
+
+  // compileVfxFile honors custom_shape frameCount, ribbon brushId fallback, and survives NaN frame bounds
+  const reg = createRegistry();
+  const customFile = createVfxFile("blank", { playback: { frames: 10, fps: 24 } });
+  customFile.graph.nodes.push({
+    id: "cs1", type: "custom_shape", x: 0, y: 0,
+    data: { name: "cs", frameCount: 36, curves: [{ mode: "freehand", points: [[10, 10], [40, 40]], frameStart: 0, frameEnd: Number.NaN }] }
+  });
+  const compiled = compileVfxFile(customFile, reg);
+  assert.equal(compiled.clip.frameCount, 36);
+
+  const brushFallback = createVfxFile("blank");
+  brushFallback.graph.nodes.push({
+    id: "r1", type: "ribbon", x: 0, y: 0,
+    data: { name: "r", brushId: "ink_brush", frameStart: Number.NaN, frameEnd: Number.NaN }
+  });
+  const compiledBrush = compileVfxFile(brushFallback, reg);
+  assert.equal(compiledBrush.layers[0].textureId, "ink_brush");
+  assert.ok(Number.isInteger(compiledBrush.clip.frameCount) && compiledBrush.clip.frameCount >= 1);
+});
+
+test("IndexSurface handles odd/tiny dimensions, NaN/Infinity guards, and stale edgeDist hygiene", () => {
+  assert.throws(() => new IndexSurface(0, 8), RangeError);
+  assert.throws(() => new IndexSurface(8, -1), RangeError);
+
+  const surf = new IndexSurface(5, 7);
+  assert.equal(surf.index(Number.NaN, 3), -1);
+  surf.put(Number.NaN, 3, 6);
+  surf.putBehind(2, Number.NaN, 5);
+  surf.line(1, 1, Number.POSITIVE_INFINITY, 2, 5);
+  surf.disk(2, 2, Number.NaN, 5);
+  surf.addLight(2, 2, 3, Number.NaN);
+  surf.quadRibbon([1, 1], [Number.POSITIVE_INFINITY, 2], [3, 3], 1, 2, 1);
+  surf.ring(2, 2, Number.POSITIVE_INFINITY, 2, 1);
+  assert.equal(surf.level.some(v => v !== 0), false);
+  assert.equal(surf.light.some(v => !Number.isFinite(v) || v !== 0), false);
+
+  surf.put(2, 3, 6);
+  surf.addDarkRim(2);
+  surf.computeFields(10, true);
+  assert.ok(surf.edgePoints.length > 0);
+  assert.ok(surf.edgeDist.some(v => v < 255));
+
+  // Emptying pixels and recomputing fields must not leave stale edgeDist
+  surf.level.fill(0);
+  surf.computeFields(10, true);
+  assert.equal(surf.edgeDist.every(v => v === 255), true);
+
+  // Compositor tolerates out-of-range direct level writes without throwing
+  surf.level[3 * 5 + 2] = 9;
+  const front = new Uint8ClampedArray(5 * 7 * 4);
+  const back = new Uint8ClampedArray(5 * 7 * 4);
+  const pal = [[0, 0, 0], [1, 1, 1], [2, 2, 2], [3, 3, 3], [4, 4, 4], [5, 5, 5], [255, 255, 255]];
+  assert.doesNotThrow(() => composeSurface(surf, [pal], front, back, 0));
+  assert.equal(front[(3 * 5 + 2) * 4], 255);
+});
+
+test("audio DSP handles NaN/Inf, short clips, negative phase offsets, and scratch re-entrancy", async () => {
+  // encodeWav & encodeStereoWavBlob turn NaN into 0 (never -32768!)
+  const nanL = new Float32Array([Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 0.5]);
+  const nanR = new Float32Array([Number.NaN, -1, 1, -0.5]);
+  const wav = encodeWav(nanL, nanR, SR);
+  assert.equal(wav.readInt16LE(44), 0, "NaN L sample must encode to 0, not -32768");
+  assert.equal(wav.readInt16LE(46), 0, "NaN R sample must encode to 0, not -32768");
+  assert.equal(wav.readInt16LE(48), 32767);
+  assert.equal(wav.readInt16LE(52), -32768);
+
+  const blob = encodeStereoWavBlob(nanL, nanR, SR);
+  const blobBuf = Buffer.from(await blob.arrayBuffer());
+  assert.equal(blobBuf.readInt16LE(44), 0);
+  assert.equal(blobBuf.readInt16LE(46), 0);
+
+  // Short-clip masterLimit (n=100, fadeStart=97 < fadeInEnd=100) does not double-process trailing samples or emit NaN
+  const shortL = new Float32Array(100);
+  const shortR = new Float32Array(100);
+  for (let i = 0; i < 100; i++) {
+    const s = Math.sin(i * 0.4) * 0.6;
+    shortL[i] = s;
+    shortR[i] = s;
+  }
+  shortL[10] = Number.NaN;
+  masterLimit(shortL, shortR, 0.9);
+  assert.equal(shortL.every(Number.isFinite), true);
+  assert.equal(shortR.every(Number.isFinite), true);
+  // Compare against a clean 100-sample sine: trailing sample 99 gets single fade-in * fade-out (not double tanh/ceiling)
+  const refL = new Float32Array(100);
+  const refR = new Float32Array(100);
+  for (let i = 0; i < 100; i++) { refL[i] = Math.sin((i + 1) * 0.15) * 0.5; refR[i] = refL[i]; }
+  const dcL = new Float32Array(refL);
+  let x1 = 0, y1 = 0, peak = 0;
+  for (let i = 0; i < 100; i++) {
+    const d = dcL[i] - x1 + 0.996 * y1; x1 = dcL[i]; y1 = d; dcL[i] = d;
+    peak = Math.max(peak, Math.abs(d));
+  }
+  const normGain = peak > 1.35 ? (1.35 / peak) : (peak > 0.05 && peak < 0.55 ? Math.min(1.6, 0.72 / peak) : 1.0);
+  const expected99 = Math.tanh(dcL[99] * normGain * 1.08) * 0.9 * (99 / 120) * ((100 - 99) / 3);
+  masterLimit(refL, refR, 0.9);
+  assert.ok(Math.abs(refL[99] - expected99) < 1e-4, `expected ${expected99}, got ${refL[99]}`);
+
+  // sampleEnvelope never extrapolates negative values on negative or NaN indices
+  const env = { data: new Float32Array([0.1, 0.9]), hop: 100, sr: SR };
+  assert.equal(sampleEnvelope(env, -500), env.data[0]);
+  assert.equal(sampleEnvelope(env, Number.NaN), 0);
+  assert.equal(lutPowFromSqrt(POW078_LUT, -0.5), 0);
+  assert.equal(lutPowFromSqrt(POW078_LUT, 1.5), POW078_LUT[2048]);
+  assert.equal(lutPowFromSqrt(POW078_LUT, Number.NaN), 0);
+
+  // Primitive & filter NaN/short guards
+  const tiny = createStereo(Number.NaN);
+  assert.equal(tiny.len, 1);
+  addChestKick(tiny.L, tiny.R, Number.NaN, 200, 40, 0.1);
+  addSweptWhoosh(tiny.L, tiny.R, 0, 0.1, 400, -100);
+  mixStamp(tiny.L, tiny.R, tiny.L, tiny.R, 0, 1, 0, 0);
+  const filt = biquadStereo(shortL, shortR, "lowpass", Number.NaN, Number.NaN);
+  assert.equal(filt.L.every(Number.isFinite), true);
+  const comb = combStereo(shortL, shortR, Number.NaN, 1.5, 0.5);
+  assert.equal(comb.L.every(Number.isFinite), true);
+
+  // addEnvelopeFollowedBed handles negative phaseOffsetSec cleanly
+  const bedL = new Float32Array(256), bedR = new Float32Array(256);
+  addEnvelopeFollowedBed(bedL, bedR, getElementKit("fire"), extractEnvelope(shortL, shortR, SR, 16), 0.3, -0.25);
+  assert.equal(bedL.every(Number.isFinite), true);
+
+  // Every TRAIT_AUDIO_FX handles very short clips (n=1 and n=100) without NaN/throw
+  for (const n of [1, 100]) {
+    const dryL = new Float32Array(n).fill(0.2);
+    const dryR = new Float32Array(n).fill(0.2);
+    const dry = {
+      L: dryL, R: dryR, len: n, sr: SR, durationSec: n / SR,
+      impacts: [{ t: 0.001, strength: 0.9 }],
+      peakSec: 0.001,
+      env: extractEnvelope(dryL, dryR, SR, 16)
+    };
+    const wired = Object.keys(TRAIT_AUDIO_FX).map((traitId, i) => ({
+      instanceId: `tr_${i}`, traitId, elementId: i % 2 === 0 ? "fire" : null, params: {}
+    }));
+    const wet = composeAudio(dry, wired, ["fire"]);
+    assert.equal(wet.L.every(Number.isFinite), true, `NaN in wet.L for n=${n}`);
+    assert.equal(wet.R.every(Number.isFinite), true, `NaN in wet.R for n=${n}`);
+  }
+
+  // Re-entrant custom audioFx calling composeAudio does not corrupt outer clip audio
+  const registry = createRegistry([], [{
+    id: "reentrant_audio_body",
+    type: "body",
+    name: "reentrant probe",
+    durationSec: 0.25,
+    audio: { material: "steel" },
+    draw(surf) {
+      surf.disk(32, 32, 6, 6);
+      return { headX: 32, headY: 32, impact: 0.9, energy: 0.8 };
+    },
+    audioFx(L, R, ctx) {
+      const innerDry = {
+        L: new Float32Array(128).fill(0.3), R: new Float32Array(128).fill(0.3),
+        len: 128, sr: ctx.sr, durationSec: 128 / ctx.sr,
+        impacts: [], peakSec: 0, env: extractEnvelope(new Float32Array(128).fill(0.3), new Float32Array(128).fill(0.3), ctx.sr, 32)
+      };
+      const inner = composeAudio(innerDry, [{ instanceId: "x", traitId: "fbm_erosion", elementId: "ice", params: {} }], ["ice"]);
+      for (let i = 0; i < Math.min(L.length, inner.L.length); i++) {
+        L[i] += inner.L[i] * 0.5;
+        R[i] += inner.R[i] * 0.5;
+      }
+    }
+  }]);
+  const proj = { stage: { width: 64, height: 64 }, clip: { frameCount: 6, fps: 24 }, layers: [{ id: "l1", kind: "body", bodyId: "reentrant_audio_body", frameStart: 0, seed: 1, traits: [] }] };
+  const rendered = renderClip(proj, registry);
+  const baked = bakeClipAudio(rendered, proj, registry);
+  assert.equal(baked.wetL.every(Number.isFinite), true);
+  assert.equal(baked.wetR.every(Number.isFinite), true);
+});
+
+test("PNG encoder round-trips 1-bit, 4-bit, 8-bit, and >256-color RGBA images including odd widths", () => {
+  // 1-bit all-transparent odd width (5x3)
+  const empty = new Uint8Array(5 * 3 * 4);
+  const dEmpty = decodePng(encodePng(5, 3, empty));
+  assert.equal(dEmpty.colorType, 3);
+  assert.equal(dEmpty.bitDepth, 1);
+  assert.deepEqual(dEmpty.rgba, empty);
+
+  // 4-bit indexed (<=16 colors) odd width (7x5)
+  const rgba4 = new Uint8Array(7 * 5 * 4);
+  for (let i = 0; i < 7 * 5; i++) {
+    const c = i % 5;
+    if (c === 0) continue;
+    rgba4[i * 4] = c * 50;
+    rgba4[i * 4 + 1] = 255 - c * 40;
+    rgba4[i * 4 + 2] = c * 30;
+    rgba4[i * 4 + 3] = c === 1 ? 145 : 255;
+  }
+  const d4 = decodePng(encodePng(7, 5, rgba4));
+  assert.equal(d4.colorType, 3);
+  assert.equal(d4.bitDepth, 4);
+  assert.deepEqual(d4.rgba, rgba4);
+
+  // 8-bit indexed (17..256 colors) odd width (19x3)
+  const rgba8 = new Uint8Array(19 * 3 * 4);
+  for (let i = 0; i < 19 * 3; i++) {
+    rgba8[i * 4] = (i * 4) & 255;
+    rgba8[i * 4 + 1] = (i * 7) & 255;
+    rgba8[i * 4 + 2] = 128;
+    rgba8[i * 4 + 3] = 255;
+  }
+  const d8 = decodePng(encodePng(19, 3, rgba8));
+  assert.equal(d8.colorType, 3);
+  assert.equal(d8.bitDepth, 8);
+  assert.deepEqual(d8.rgba, rgba8);
+
+  // 32-bit RGBA fallback (>256 unique colors) odd width (17x17 = 289 unique colors)
+  const rgba32 = new Uint8Array(17 * 17 * 4);
+  for (let i = 0; i < 17 * 17; i++) {
+    rgba32[i * 4] = i & 255;
+    rgba32[i * 4 + 1] = (i >> 8) * 120 + (i % 17);
+    rgba32[i * 4 + 2] = (i * 13) & 255;
+    rgba32[i * 4 + 3] = 255;
+  }
+  const d32 = decodePng(encodePng(17, 17, rgba32));
+  assert.equal(d32.colorType, 6);
+  assert.equal(d32.bitDepth, 8);
+  assert.deepEqual(d32.rgba, rgba32);
+
+  // encodePngSheet odd width & multiple-of-4 width
+  const fA = new Uint8Array(5 * 4 * 4); fA.set([255, 0, 0, 255], 0);
+  const fB = new Uint8Array(5 * 4 * 4); fB.set([0, 255, 0, 255], (4 * 3 + 4) * 4);
+  const sheetOdd = decodePng(encodePngSheet([fA, fB], 5, 4, 2));
+  assert.equal(sheetOdd.w, 10);
+  assert.equal(sheetOdd.h, 4);
+  assert.deepEqual([...sheetOdd.rgba.subarray(0, 4)], [255, 0, 0, 255]);
+
+  assert.throws(() => encodePng(0, 4, new Uint8Array(0)), RangeError);
+  assert.throws(() => encodePng(4, 4, new Uint8Array(4)), RangeError);
+  assert.throws(() => encodePngSheet([], 4, 4, 0), RangeError);
+});
+
+test("renderPreview, renderToDir, prepareProject, and catalog lock handle edge cases safely", () => {
+  const file = createVfxFile("impact", { name: "edge_probe", playback: { frames: 6, fps: 24 } });
+  const prev1 = renderPreview(file, { frameLimit: 1, scale: 2 });
+  assert.equal(prev1.frames.length, 1);
+  assert.equal(prev1.scale, 2);
+  const decoded = decodePng(Buffer.from(prev1.png, "base64"));
+  assert.equal(decoded.w, 256);
+  assert.equal(decoded.h, 256);
+
+  // Huge scale is clamped to prevent OOM
+  const clamped = renderPreview(file, { frameLimit: 1, scale: 999 });
+  assert.equal(clamped.scale, 8);
+
+  // prepareProject rejects unsupported formats and malformed raw objects
+  assert.throws(() => prepareProject({ format: "vfx-file/99" }), /Unsupported VFX format/);
+  assert.throws(() => prepareProject({}), /Invalid compiled project/);
+
+  // renderToDir sanitizes dangerous prefixes and stays inside outDir
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vfx-core-test-"));
+  try {
+    const out = renderToDir(file, outDir, { prefix: "../evil\0name" });
+    assert.ok(path.resolve(out.files.front).startsWith(path.resolve(outDir) + path.sep));
+    assert.ok(fs.existsSync(out.files.front));
+
+    // withFileLock verifies owner token before unlink (never unlinks another owner's lock)
+    const lockPath = path.join(outDir, "owner.lock");
+    withFileLock(lockPath, () => {
+      // Simulate lock replaced by a different owner
+      fs.writeFileSync(lockPath, "other-owner-token", "utf8");
+    });
+    assert.equal(fs.existsSync(lockPath), true);
+    assert.equal(fs.readFileSync(lockPath, "utf8"), "other-owner-token");
+    fs.unlinkSync(lockPath);
+  } finally {
+    fs.rmSync(outDir, { recursive: true, force: true });
+  }
 });

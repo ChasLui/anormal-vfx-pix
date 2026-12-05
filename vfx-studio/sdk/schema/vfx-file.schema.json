@@ -97,7 +97,7 @@
     "meta": {
       "type": "object",
       "properties": {
-        "source": { "type": "string", "enum": ["user", "template", "text"] },
+        "source": { "type": "string", "enum": ["user", "template", "text", "agent"] },
         "prompt": { "type": ["string", "null"] },
         "createdAt": { "type": "string" },
         "updatedAt": { "type": "string" }

@@ -13,8 +13,10 @@ export default {
     power: { label: "尺度", min: 0.6, max: 1.8, step: 0.1, value: 1.2 },
     rings: { label: "环数", min: 1, max: 3, step: 1, value: 2 }
   },
+  // @section apply | 峰值命中触发多层碎裂扩张冲击波与流光刺
   apply(surf, ctx, p) {
     const st = ctx.state;
+    // @section apply:spawn | 检测命中上升沿并压入延迟冲击环队列
     if (!st.rings) { st.rings = []; st.prevImp = 0; }
     if (ctx.impact >= 0.7 && st.prevImp < 0.7) {
       const cx = ctx.tele?.headX ?? surf.cx;
@@ -26,6 +28,7 @@ export default {
     }
     st.prevImp = ctx.impact;
 
+    // @section apply:render_rings | 逐环推进扩张半径、噪声碎裂与放射流光
     const next = [];
     const { w, h } = surf;
     for (const rg of st.rings) {
@@ -38,14 +41,19 @@ export default {
       const thick = Math.max(0.85, lerp(3.2, 0.75, u));
       const x0 = Math.max(2, Math.floor(rg.x - rad - 4)), x1 = Math.min(w - 3, Math.ceil(rg.x + rad + 4));
       const y0 = Math.max(2, Math.floor(rg.y - rad - 4)), y1 = Math.min(h - 3, Math.ceil(rg.y + rad + 4));
+      const rMin = rad - thick - 0.5, rMin2 = rMin > 0 ? rMin * rMin : 0;
+      const rMax = rad + thick + 0.5, rMax2 = rMax * rMax;
+      const u32 = u * 3.2, thU = (u - 0.22) * 1.28;
       const deco = [];
       for (let y = y0; y <= y1; y++) {
+        const dy = y - rg.y, dy2 = dy * dy;
         for (let x = x0; x <= x1; x++) {
-          const dx = x - rg.x, dy = y - rg.y;
+          const dx = x - rg.x, d2 = dx * dx + dy2;
+          if (d2 < rMin2 || d2 > rMax2) continue;
           const d = Math.hypot(dx, dy);
           const diff = d - rad;
           if (Math.abs(diff) <= thick) {
-            if (u > 0.22 && fbm2(x * 0.17 + u * 3.2, y * 0.17, ctx.seed) < (u - 0.22) * 1.28) continue;
+            if (u > 0.22 && fbm2(x * 0.17 + u32, y * 0.17, ctx.seed) < thU) continue;
             // Leading outer edge burns hottest (lv 6), inner trailing wake cools smoothly (lv 3..2)
             const isLip = diff > 0 && diff < thick * 0.55;
             const lv = isLip && u < 0.45 ? 6 : (u < 0.3 ? 5 : (u < 0.65 ? 4 : 2));

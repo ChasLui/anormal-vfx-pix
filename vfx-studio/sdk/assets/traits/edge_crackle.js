@@ -9,6 +9,7 @@ export default {
     bolts: { label: "数量", min: 2, max: 12, step: 1, value: 6 },
     reach: { label: "跨度", min: 6, max: 22, step: 1, value: 14 }
   },
+  // @section apply | 沿轮廓边界生成三段分叉电弧与元素微粒
   apply(surf, ctx, p) {
     const pts = surf.edgePoints;
     if (pts.length < 6) return;
@@ -17,6 +18,7 @@ export default {
     const bias = el ? el.motion.rise * 2.5 : 0;
     const n = Math.min(Math.round(p.bolts), Math.floor(pts.length / 4));
     const reach = p.reach * 0.72;
+    // @section apply:bolts | 匹配边界起止点并绘制三段锯齿电弧
     for (let b = 0; b < n; b++) {
       const a = pts[(rng() * pts.length) | 0];
       let best = null, bestDiff = Infinity;

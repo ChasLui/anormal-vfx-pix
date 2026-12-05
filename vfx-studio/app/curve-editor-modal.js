@@ -57,6 +57,7 @@ export class CurveEditorModal {
     this.view = { char: true, onion: false, guides: true };
     this.drag = null;
     this.penDraft = null;
+    this._tlDragCleanup = null;
     this._scratchBuf = null;
     this._scratchImg = null;
     this._lastStageFrame = -1;
@@ -64,8 +65,20 @@ export class CurveEditorModal {
     this._bind();
   }
 
+  _cancelTimelineDrag() {
+    if (this._tlDragCleanup) {
+      const fn = this._tlDragCleanup;
+      this._tlDragCleanup = null;
+      fn();
+    }
+  }
+
   setStore(store) {
+    this._cancelTimelineDrag();
+    this.drag = null;
+    this.penDraft = null;
     this.store = store;
+    if (!store) this.backdrop.classList.add("hidden");
   }
 
   get isOpen() {
@@ -120,6 +133,9 @@ export class CurveEditorModal {
   }
 
   close() {
+    this._cancelTimelineDrag();
+    this.drag = null;
+    this.penDraft = null;
     if (this.store) this.store.editingLayerNodeId = null;
     this.backdrop.classList.add("hidden");
     this.store?.emit("graph");
@@ -153,14 +169,17 @@ export class CurveEditorModal {
       const al = this.activeLayer;
       if (!al || (!isRibbonNode(al) && al.type !== "projectile" && al.type !== "emitter")) return;
       this.store.pushHistory();
+      al.data = al.data || {};
       al.data.name = this.nameInp.value.trim() || "主图层";
       this.cb.onLayerChanged(this.previewNodeId, true);
       this.renderLayerBar();
       this.renderTimeline();
     });
     this.fpsSel.addEventListener("change", () => {
+      if (!this.store) return;
       const fps = parseInt(this.fpsSel.value, 10) || 24;
       this.store.pushHistory();
+      this.store.file.playback = this.store.file.playback || { fps: 24, frames: 20 };
       this.store.file.playback.fps = fps;
       this.cb.onLayerChanged(this.previewNodeId, true);
     });
@@ -184,6 +203,23 @@ export class CurveEditorModal {
     this.svg.addEventListener("pointerdown", e => this._onDown(e));
     window.addEventListener("pointermove", e => this._onMove(e));
     window.addEventListener("pointerup", () => this._onUp());
+    window.addEventListener("pointercancel", () => this._onUp());
+    window.addEventListener("blur", () => this._onUp());
+    window.addEventListener("keydown", e => {
+      if (e.defaultPrevented || !this.isOpen) return;
+      if (document.querySelector(".aic-backdrop:not(.hidden)")) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (this.drag || this.penDraft) {
+          this.drag = null;
+          this.penDraft = null;
+          this.renderOverlay();
+        } else {
+          this.close();
+        }
+      }
+    });
   }
 
   _step(delta) {
@@ -256,6 +292,7 @@ export class CurveEditorModal {
   }
 
   _onMove(e) {
+    if (!this.isOpen) return;
     const al = this.activeLayer;
     if (!this.drag || !al) return;
     const [sx, sy] = this._clientToStage(e.clientX, e.clientY);
@@ -298,8 +335,17 @@ export class CurveEditorModal {
   }
 
   _onUp() {
+    if (!this.isOpen) {
+      this.drag = null;
+      this.penDraft = null;
+      return;
+    }
     const al = this.activeLayer;
-    if (!this.drag || !al) return;
+    if (!this.drag || !al) {
+      this.drag = null;
+      this.penDraft = null;
+      return;
+    }
     if (this.drag.kind === "bodyTarget" || this.drag.kind === "motionHandle" || this.drag.kind === "handle") {
       this.cb.onLayerChanged(this.previewNodeId, true);
     } else if (this.drag.kind === "pen" && this.penDraft) {
@@ -344,6 +390,7 @@ export class CurveEditorModal {
     }
     for (const layer of layers) {
       const btn = document.createElement("button");
+      btn.type = "button";
       const isAct = layer.id === this.store.editingLayerNodeId;
       btn.className = `cm-layer-chip ${layer.type === "body" ? "body-chip" : ""} ${isAct ? "active" : ""} ${layer.bypass ? "bypassed" : ""}`;
       btn.innerHTML = `<i class="cm-layer-dot"></i><span>${esc(this._layerLabel(layer))}</span>`;
@@ -356,9 +403,11 @@ export class CurveEditorModal {
     const pid = this.previewNodeId;
     if (!pid) return;
     const rt = this.cb.getRuntime(pid);
-    if (!rt?.render) return;
+    if (!rt?.render || !rt.render.frameCount) return;
     const { width: W, height: H, frameCount: N } = rt.render;
     const f = clamp(rt.frame, 0, N - 1);
+    const frame = rt.render.frames?.[f];
+    if (!frame) return;
     if (!force && this._lastStageFrame === f && this._lastStageVer === rt.version) return;
     this._lastStageFrame = f;
     this._lastStageVer = rt.version;
@@ -373,12 +422,18 @@ export class CurveEditorModal {
     const charAt = fi => rt.charFrames[clamp(Math.floor((fi / N) * rt.charFrames.length), 0, rt.charFrames.length - 1)];
 
     if (this.view.onion) {
-      if (f > 0) { if (this.view.char && hasChar) alphaBlend(out, charAt(f - 1), 0.16); alphaBlend(out, rt.render.frames[f - 1].front, 0.22); }
-      if (f < N - 1) { if (this.view.char && hasChar) alphaBlend(out, charAt(f + 1), 0.12); alphaBlend(out, rt.render.frames[f + 1].front, 0.14); }
+      if (f > 0 && rt.render.frames[f - 1]) {
+        if (this.view.char && hasChar) alphaBlend(out, charAt(f - 1), 0.16);
+        if (rt.render.frames[f - 1].front) alphaBlend(out, rt.render.frames[f - 1].front, 0.22);
+      }
+      if (f < N - 1 && rt.render.frames[f + 1]) {
+        if (this.view.char && hasChar) alphaBlend(out, charAt(f + 1), 0.12);
+        if (rt.render.frames[f + 1].front) alphaBlend(out, rt.render.frames[f + 1].front, 0.14);
+      }
     }
-    alphaBlend(out, rt.render.frames[f].back, 1);
+    if (frame.back) alphaBlend(out, frame.back, 1);
     if (this.view.char && hasChar) alphaBlend(out, charAt(f), 1);
-    alphaBlend(out, rt.render.frames[f].front, 1);
+    if (frame.front) alphaBlend(out, frame.front, 1);
     this.ctx.putImageData(this._scratchImg, 0, 0);
     this.frameReadout.textContent = `帧 ${String(f + 1).padStart(2, "0")} / ${String(N).padStart(2, "0")}`;
     if (force) this.renderOverlay();
@@ -559,7 +614,11 @@ export class CurveEditorModal {
     this.inspectorEl.innerHTML = "";
 
     if (isRibbonNode(al)) {
-      const g = al.data.geometry, z = al.data.zSplit;
+      al.data = al.data || {};
+      const g = al.data.geometry;
+      if (!g) return;
+      al.data.zSplit = al.data.zSplit || { enabled: false, at: 0.42, backFirst: true };
+      const z = al.data.zSplit;
       const sec1 = document.createElement("div");
       sec1.className = "sec";
       sec1.innerHTML = `
@@ -567,15 +626,15 @@ export class CurveEditorModal {
         <div class="toggle-row">
           <span>轨道模式</span>
           <div class="switch">
-            <button data-mode="center" class="${g.mode === "center" ? "active" : ""}">单轨</button>
-            <button data-mode="dual" class="${g.mode === "dual" ? "active" : ""}">双轨透视</button>
+            <button type="button" data-mode="center" class="${g.mode === "center" ? "active" : ""}">单轨</button>
+            <button type="button" data-mode="dual" class="${g.mode === "dual" ? "active" : ""}">双轨透视</button>
           </div>
         </div>
         <div class="toggle-row">
           <span>外刃朝向</span>
           <div class="switch">
-            <button data-flip="1" class="${g.flip ? "active" : ""}">外侧</button>
-            <button data-flip="0" class="${!g.flip ? "active" : ""}">反转</button>
+            <button type="button" data-flip="1" class="${g.flip ? "active" : ""}">外侧</button>
+            <button type="button" data-flip="0" class="${!g.flip ? "active" : ""}">反转</button>
           </div>
         </div>
       `;
@@ -612,8 +671,8 @@ export class CurveEditorModal {
         <div class="toggle-row">
           <span>启用前后分层</span>
           <div class="switch">
-            <button data-zen="0" class="${!z.enabled ? "active" : ""}">关闭</button>
-            <button data-zen="1" class="${z.enabled ? "active" : ""}">开启</button>
+            <button type="button" data-zen="0" class="${!z.enabled ? "active" : ""}">关闭</button>
+            <button type="button" data-zen="1" class="${z.enabled ? "active" : ""}">开启</button>
           </div>
         </div>
       `;
@@ -646,8 +705,8 @@ export class CurveEditorModal {
         <div class="toggle-row">
           <span>应用运动曲线</span>
           <div class="switch">
-            <button data-men="0" class="${!mOn ? "active" : ""}">关闭</button>
-            <button data-men="1" class="${mOn ? "active" : ""}">开启</button>
+            <button type="button" data-men="0" class="${!mOn ? "active" : ""}">关闭</button>
+            <button type="button" data-men="1" class="${mOn ? "active" : ""}">开启</button>
           </div>
         </div>
         <div class="field-row" style="margin-top:6px;">
@@ -655,7 +714,7 @@ export class CurveEditorModal {
           <select class="gn-select" id="cm-motion-easing">${easingOpts}</select>
         </div>
         <div class="pb-row" style="margin-top:6px;">
-          <button class="tbtn sm" id="cm-motion-reset" style="flex:1;justify-content:center;">重置默认曲线</button>
+          <button type="button" class="tbtn sm" id="cm-motion-reset" style="flex:1;justify-content:center;">重置默认曲线</button>
         </div>
       `;
       secM.querySelectorAll("[data-men]").forEach(b => b.addEventListener("click", () => {
@@ -695,7 +754,7 @@ export class CurveEditorModal {
           <div class="sec-title">主体特效空间变换</div>
           <div class="pb-row" style="justify-content:space-between;">
             <span style="font-size:11px;color:var(--text-muted)">${mOn ? "叠加在运动曲线上的微调偏移" : "可直接拖动左侧画布靶心定位"}</span>
-            <button class="tbtn sm" id="cm-body-reset">归零居中</button>
+            <button type="button" class="tbtn sm" id="cm-body-reset">归零居中</button>
           </div>
         `;
         secB.querySelector("#cm-body-reset").addEventListener("click", () => {
@@ -729,33 +788,6 @@ export class CurveEditorModal {
         this.inspectorEl.appendChild(secB);
       }
     }
-
-    if (false) {
-      const sec3 = document.createElement("div");
-      sec3.className = "sec";
-      sec3.innerHTML = `
-        <div class="sec-title">舞台角色动画底图</div>
-        <div class="pb-row">
-          <button class="tbtn sm" id="cm-char-demo">内置剑士</button>
-          <button class="tbtn sm primary" id="cm-char-up">导入序列帧</button>
-          <input id="cm-char-file" type="file" accept="image/png,image/webp" hidden />
-        </div>
-        <div class="pb-row">
-          <span style="font-size:11px;color:var(--text-muted)">总帧数</span>
-          <input id="cm-char-frames" class="input-clean" style="width:64px;height:24px;" type="number" min="4" max="48" value="${st.data.frameCount}" />
-        </div>
-      `;
-      sec3.querySelector("#cm-char-demo").addEventListener("click", () => { this.cb.onCharReset(st.id); this.renderInspector(); this.renderTimeline(); this.renderStage(); });
-      const fInp = sec3.querySelector("#cm-char-file");
-      sec3.querySelector("#cm-char-up").addEventListener("click", () => fInp.click());
-      fInp.addEventListener("change", () => {
-        const f = fInp.files?.[0];
-        if (!f) return;
-        const cnt = clamp(parseInt(sec3.querySelector("#cm-char-frames").value, 10) || 12, 4, 48);
-        this.cb.onCharUploaded(st.id, f, cnt);
-      });
-      this.inspectorEl.appendChild(sec3);
-    }
   }
 
   renderTimeline() {
@@ -770,6 +802,7 @@ export class CurveEditorModal {
     const wrap = this.rulerEl.querySelector(".tl-ruler-cells");
     for (let f = 0; f < N; f++) {
       const b = document.createElement("button");
+      b.type = "button";
       b.className = `tl-cell ${f === fCur ? "current" : ""}`;
       b.textContent = f % 2 === 0 || N <= 16 ? String(f).padStart(2, "0") : "·";
       b.addEventListener("click", () => { rt.frame = f; this.renderStage(); this.renderTimeline(); });
@@ -807,12 +840,14 @@ export class CurveEditorModal {
           if (!isAct) this.selectLayer(layer.id);
           this.store.pushHistory();
           const rect = track.getBoundingClientRect();
+          const widthPx = Math.max(1, rect.width);
           const os = d.frameStart, oe = d.frameEnd, op = d.peakFrame, sx = se.clientX;
           const onM = ev => {
-            const df = Math.round(((ev.clientX - sx) / rect.width) * N);
+            if (!this.isOpen) return;
+            const df = Math.round(((ev.clientX - sx) / widthPx) * N);
             if (mode === "move") {
               const len = oe - os;
-              const ns = clamp(os + df, 0, N - 1 - len);
+              const ns = clamp(os + df, 0, Math.max(0, N - 1 - len));
               d.frameStart = ns; d.frameEnd = ns + len;
               d.peakFrame = clamp(op + (ns - os), d.frameStart, d.frameEnd);
             } else if (mode === "left") {
@@ -828,9 +863,23 @@ export class CurveEditorModal {
             this.renderTimeline();
             this.renderStage();
           };
-          const onU = () => { window.removeEventListener("pointermove", onM); window.removeEventListener("pointerup", onU); this.cb.onLayerChanged(pid, true); };
+          let finished = false;
+          const onU = () => {
+            if (finished) return;
+            finished = true;
+            window.removeEventListener("pointermove", onM);
+            window.removeEventListener("pointerup", onU);
+            window.removeEventListener("pointercancel", onU);
+            window.removeEventListener("blur", onU);
+            if (this._tlDragCleanup === onU) this._tlDragCleanup = null;
+            if (this.isOpen) this.cb.onLayerChanged(pid, true);
+          };
+          this._cancelTimelineDrag();
+          this._tlDragCleanup = onU;
           window.addEventListener("pointermove", onM);
           window.addEventListener("pointerup", onU);
+          window.addEventListener("pointercancel", onU);
+          window.addEventListener("blur", onU);
         };
 
         span.addEventListener("pointerdown", e => {
@@ -858,18 +907,34 @@ export class CurveEditorModal {
           if (!isAct) this.selectLayer(layer.id);
           this.store.pushHistory();
           const rect = track.getBoundingClientRect();
+          const widthPx = Math.max(1, rect.width);
           const os = fs, sx = se.clientX;
           const onM = ev => {
-            const df = Math.round(((ev.clientX - sx) / rect.width) * N);
+            if (!this.isOpen) return;
+            const df = Math.round(((ev.clientX - sx) / widthPx) * N);
             bd.frameStart = clamp(os + df, 0, N - 1);
             this.cb.onLayerChanged(pid, false);
             this.renderTimeline();
             this.renderInspector();
             this.renderStage();
           };
-          const onU = () => { window.removeEventListener("pointermove", onM); window.removeEventListener("pointerup", onU); this.cb.onLayerChanged(pid, true); };
+          let finished = false;
+          const onU = () => {
+            if (finished) return;
+            finished = true;
+            window.removeEventListener("pointermove", onM);
+            window.removeEventListener("pointerup", onU);
+            window.removeEventListener("pointercancel", onU);
+            window.removeEventListener("blur", onU);
+            if (this._tlDragCleanup === onU) this._tlDragCleanup = null;
+            if (this.isOpen) this.cb.onLayerChanged(pid, true);
+          };
+          this._cancelTimelineDrag();
+          this._tlDragCleanup = onU;
           window.addEventListener("pointermove", onM);
           window.addEventListener("pointerup", onU);
+          window.addEventListener("pointercancel", onU);
+          window.addEventListener("blur", onU);
         });
         track.appendChild(span);
       }

@@ -41,7 +41,7 @@
    - **圆 / 椭圆范围工具**：以圆心向外拖拽生成圆形（按住 `Shift`）或椭圆轮廓，支持中心平移、横纵半径缩放与自由角度旋转，专为地面法阵、冲击波、护盾等区域特效设计。
    - **双模式拆分**：**「文生特效」**模式将多条轨迹/范围坐标、时间帧与自然语言备注直接打包驱动 `body-design` + `audio-design` Skill；**「预设笔触」**模式直接渲染并保存为可复用形态预设。
 3. **AI 文生特效 & 精准局部修改**
-   - 支持 **本机 CLI**（`claude` / `codex` / `gemini`）与 **OpenAI 兼容 HTTP API** 双通道。
+   - 支持 **本机 CLI**（`claude` / `codex` / `gemini`）与 **OpenAI / Anthropic 兼容 HTTP API** 双通道。
    - 支持 **快速 / 深度** 两档生成模式、可选联读 `audio-design` Skill 生成专属 `audioFx()` 程序化 DSP 音效。
    - 内置 `// @section` 代码区块索引与 `SEARCH/REPLACE` 局部补丁修改引擎，修改后自动备份支持一键撤销回退。
    - 所有生成代码均经静态安全扫描 + 独立受限 Node 子进程 5 帧沙箱实跑验收，通过后零刷新热加载至节点库与画布。
@@ -58,7 +58,7 @@
 - **ffmpeg**（可选，仅导出 1024×1024 高清 MP4 时需要；PNG 序列帧与 WAV 导出无需 ffmpeg）
 - **AI 生成通道**（可选，以下任选其一）：
   - 本机已安装并登录 `claude` / `codex` / `gemini` CLI；或
-  - 在工作室弹窗设置中填写任意 OpenAI 兼容 API（Base URL / API Key / Model）。
+  - 在工作室弹窗设置中填写任意 OpenAI / Anthropic 兼容 API（Base URL / API Key / Model）。
 
 ### 环境检查与一键自动适配（Windows / macOS / Linux）
 
@@ -148,7 +148,7 @@ Agent 契约见 [AGENTS.md](AGENTS.md)，API 参考见 [vfx-studio/agent/README.
 │   │   ├── core/                   # IndexSurface、贝塞尔/样条、管线、合成器、自定义形态引擎
 │   │   ├── assets/                 # 内置色板、元素粒子、动态修饰、条带笔触与爆发主体
 │   │   ├── audio/                  # 遥测驱动三层程序化 DSP 音频合成引擎
-│   │   ├── templates/              # 14 套内置战斗特效工程模板
+│   │   ├── templates/              # 15 套内置战斗特效工程模板
 │   │   ├── cli/                    # CLI 批量校验、渲染、资产门禁与 doctor
 │   │   └── node/                   # Node 渲染与 PNG / WAV 编码
 │   ├── agent/                      # Agent API、MCP server 与 Code Mode worker

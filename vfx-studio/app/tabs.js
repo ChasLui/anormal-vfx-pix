@@ -74,7 +74,7 @@ export class TabManager {
     const tab = this.getTab(oldPath);
     if (!tab) return;
     tab.path = newPath;
-    if (updatedFile) {
+    if (updatedFile && tab.store?.file) {
       tab.store.file.category = updatedFile.category;
       tab.store.file.pipeline = updatedFile.pipeline;
       tab.store.file.anchor = updatedFile.anchor;
@@ -85,6 +85,35 @@ export class TabManager {
     this.onChange("meta", tab);
   }
 
+  renamePrefix(oldPrefix, newPrefix) {
+    const slash = `${oldPrefix}/`;
+    let changed = false;
+    for (const tab of this.tabs) {
+      if (tab.path.startsWith(slash)) {
+        tab.path = `${newPrefix}/${tab.path.slice(slash.length)}`;
+        changed = true;
+      }
+    }
+    if (this.activePath && this.activePath.startsWith(slash)) {
+      this.activePath = `${newPrefix}/${this.activePath.slice(slash.length)}`;
+    }
+    if (changed) this.onChange("meta", this.activeTab);
+    return changed;
+  }
+
+  closeTabsUnder(folderPath) {
+    const slash = `${folderPath}/`;
+    const targets = this.tabs.filter(t => t.path.startsWith(slash)).map(t => t.path);
+    if (!targets.length) return false;
+    const wasActiveAffected = Boolean(this.activePath && this.activePath.startsWith(slash));
+    this.tabs = this.tabs.filter(t => !t.path.startsWith(slash));
+    if (wasActiveAffected) {
+      this.activePath = this.tabs[0]?.path || null;
+    }
+    this.onChange(wasActiveAffected ? "close" : "meta", this.activeTab);
+    return true;
+  }
+
   closeTab(relPath, force = false) {
     const idx = this.tabs.findIndex(t => t.path === relPath);
     if (idx < 0) return true;
@@ -93,12 +122,13 @@ export class TabManager {
       const ok = window.confirm(`「${tab.store.file.name}」有未保存的修改，确定关闭标签页吗？`);
       if (!ok) return false;
     }
+    const wasActive = this.activePath === relPath;
     this.tabs.splice(idx, 1);
-    if (this.activePath === relPath) {
+    if (wasActive) {
       const next = this.tabs[idx] || this.tabs[idx - 1] || null;
       this.activePath = next ? next.path : null;
     }
-    this.onChange("close", this.activeTab);
+    this.onChange(wasActive ? "close" : "meta", this.activeTab);
     return true;
   }
 }

@@ -9,32 +9,83 @@
  *    with exact match first and line-trimmed indentation-tolerant fallback.
  */
 
-function countBraceDelta(line) {
-  // Strip single-line comments and simple strings before counting braces
-  const clean = line
-    .replace(/\/\/.*$/, "")
-    .replace(/(["'`])(?:\\.|(?!\1).)*\1/g, "");
-  let d = 0;
-  for (let i = 0; i < clean.length; i++) {
-    if (clean[i] === "{") d++;
-    else if (clean[i] === "}") d--;
+function scanLineBraces(line, state) {
+  let delta = 0;
+  let hasOpen = false;
+  let inSingle = false;
+  let inDouble = false;
+  let inBlock = Boolean(state?.inBlockComment);
+  let inTemplate = Boolean(state?.inTemplate);
+
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    const next = line[i + 1];
+
+    if (inBlock) {
+      if (ch === "*" && next === "/") {
+        inBlock = false;
+        i++;
+      }
+      continue;
+    }
+
+    if (inSingle) {
+      if (ch === "\\") { i++; continue; }
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+
+    if (inDouble) {
+      if (ch === "\\") { i++; continue; }
+      if (ch === "\"") inDouble = false;
+      continue;
+    }
+
+    if (inTemplate) {
+      if (ch === "\\") { i++; continue; }
+      if (ch === "`") inTemplate = false;
+      continue;
+    }
+
+    if (ch === "/" && next === "/") break;
+    if (ch === "/" && next === "*") {
+      inBlock = true;
+      i++;
+      continue;
+    }
+    if (ch === "'") { inSingle = true; continue; }
+    if (ch === "\"") { inDouble = true; continue; }
+    if (ch === "`") { inTemplate = true; continue; }
+
+    if (ch === "{") {
+      delta++;
+      hasOpen = true;
+    } else if (ch === "}") {
+      delta--;
+    }
   }
-  return d;
+
+  if (state) {
+    state.inBlockComment = inBlock;
+    state.inTemplate = inTemplate;
+  }
+  return { delta, hasOpen };
 }
 
 function findBlockEnd(lines, startIdx) {
   let depth = 0;
   let seenOpen = false;
+  const state = { inBlockComment: false, inTemplate: false };
   for (let i = startIdx; i < lines.length; i++) {
-    const d = countBraceDelta(lines[i]);
-    if (lines[i].includes("{")) seenOpen = true;
-    depth += d;
+    const { delta, hasOpen } = scanLineBraces(lines[i], state);
+    if (hasOpen) seenOpen = true;
+    depth += delta;
     if (seenOpen && depth <= 0) return i;
   }
   return lines.length - 1;
 }
 
-const AT_SECTION_RX = /^\s*\/\/\s*@section\s+([a-zA-Z0-9_.:-]+)\s*\|\s*(.+?)\s*$/;
+const AT_SECTION_RX = /^\s*\/\/\s*@section\s+([a-zA-Z0-9_.:-]+)(?:\s*\|\s*(.+?))?\s*$/;
 
 function splitMethodSubsections(lines, methodName, startIdx, endIdx) {
   // Priority 1: Explicit `// @section <id> | <brief description>` anchors
@@ -42,7 +93,9 @@ function splitMethodSubsections(lines, methodName, startIdx, endIdx) {
   for (let i = startIdx + 1; i < endIdx; i++) {
     const m = lines[i].match(AT_SECTION_RX);
     if (m) {
-      atMarkers.push({ lineIdx: i, id: m[1].trim(), desc: m[2].trim().slice(0, 64) });
+      const id = m[1].trim();
+      const desc = (m[2] || id).trim().slice(0, 64);
+      atMarkers.push({ lineIdx: i, id, desc });
     }
   }
   if (atMarkers.length >= 1) {
@@ -58,7 +111,7 @@ function splitMethodSubsections(lines, methodName, startIdx, endIdx) {
       });
     }
     for (let k = 0; k < atMarkers.length; k++) {
-      const s = atMarkers[k].lineIdx;
+      const s = (k === 0 && atMarkers[0].lineIdx === startIdx + 1) ? startIdx : atMarkers[k].lineIdx;
       const e = k + 1 < atMarkers.length ? atMarkers[k + 1].lineIdx - 1 : endIdx;
       const secId = atMarkers[k].id.includes(":") ? atMarkers[k].id : `${methodName}:${atMarkers[k].id}`;
       subs.push({
@@ -149,13 +202,21 @@ function splitMethodSubsections(lines, methodName, startIdx, endIdx) {
  * Parse a generated ESM VFX file into non-overlapping semantic sections (1-based inclusive line numbers).
  */
 export function indexModuleSections(source) {
-  const lines = String(source || "").split(/\r?\n/);
+  const raw = typeof source === "string" ? source : "";
+  if (!raw.trim()) return [];
+  const lines = raw.split(/\r?\n/);
   const sections = [];
   let i = 0;
 
+  const TOP_FN_RX = /^(?:export\s+)?(?:async\s+)?function\s+([a-zA-Z0-9_$]+)\s*\(/;
+  const EXPORT_DEFAULT_RX = /^export\s+default\s*(?:\(?\s*\{|$)/;
+
   // 1. Collect leading imports / top-level constants before first function or export default
-  const firstDeclIdx = lines.findIndex(l => /^(?:export\s+default\b|function\s+[a-zA-Z0-9_$]+\s*\()/.test(l));
-  const headerEndIdx = (firstDeclIdx > 0 && AT_SECTION_RX.test(lines[firstDeclIdx - 1])) ? firstDeclIdx - 1 : firstDeclIdx;
+  const firstDeclIdx = lines.findIndex(l => EXPORT_DEFAULT_RX.test(l) || TOP_FN_RX.test(l));
+  const firstIsFn = firstDeclIdx >= 0 && TOP_FN_RX.test(lines[firstDeclIdx]);
+  const headerEndIdx = (firstIsFn && firstDeclIdx > 0 && AT_SECTION_RX.test(lines[firstDeclIdx - 1]))
+    ? firstDeclIdx - 1
+    : firstDeclIdx;
   if (headerEndIdx > 0) {
     sections.push({
       id: "imports_and_header",
@@ -172,15 +233,17 @@ export function indexModuleSections(source) {
   while (i < lines.length) {
     const line = lines[i];
 
-    const fnMatch = line.match(/^function\s+([a-zA-Z0-9_$]+)\s*\(/);
+    const fnMatch = line.match(TOP_FN_RX);
     if (fnMatch) {
       const endIdx = findBlockEnd(lines, i);
       // Check if line immediately above has `// @section <id> | <desc>`
       const prevAt = i > 0 ? lines[i - 1].match(AT_SECTION_RX) : null;
       const secStart = prevAt ? i - 1 : i;
+      const atId = prevAt ? prevAt[1].trim() : `fn:${fnMatch[1]}`;
+      const atDesc = prevAt ? (prevAt[2] || atId).trim().slice(0, 64) : `辅助函数 ${fnMatch[1]}()`;
       sections.push({
-        id: prevAt ? prevAt[1].trim() : `fn:${fnMatch[1]}`,
-        label: prevAt ? prevAt[2].trim().slice(0, 64) : `辅助函数 ${fnMatch[1]}()`,
+        id: atId,
+        label: atDesc,
         kind: "helper",
         startLine: secStart + 1,
         endLine: endIdx + 1,
@@ -190,23 +253,30 @@ export function indexModuleSections(source) {
       continue;
     }
 
-    if (/^export\s+default\s*\{/.test(line)) {
+    if (/^export\s+default\s*\(?\s*\{/.test(line)
+      || (/^export\s+default\s*$/.test(line) && i + 1 < lines.length && /^\s*\{/.test(lines[i + 1]))) {
       const exportEnd = findBlockEnd(lines, i);
       // Scan methods inside `export default { ... }`
       const methodStarts = [];
       let depth = 0;
+      const braceState = { inBlockComment: false, inTemplate: false };
       for (let j = i; j <= exportEnd; j++) {
         const l = lines[j];
-        if (depth === 1) {
-          const mm = l.match(/^\s{1,4}(draw|sample|apply|decorate|audioFx|timeline)\s*\(/);
+        if (depth === 1 && !braceState.inBlockComment && !braceState.inTemplate) {
+          const mm = l.match(/^\s*(draw|sample|apply|decorate|audioFx|timeline)\s*(?:\(|:\s*(?:async\s+)?function\b|:\s*\([^)]*\)\s*=>\s*\{)/);
           if (mm) {
-            const mEnd = findBlockEnd(lines, j);
-            methodStarts.push({ name: mm[1], startIdx: j, endIdx: mEnd });
-            j = mEnd;
-            continue;
+            const probeState = { inBlockComment: false, inTemplate: false };
+            const firstScan = scanLineBraces(l, probeState);
+            const nextHasBrace = !firstScan.hasOpen && j + 1 <= exportEnd && /^\s*\{/.test(lines[j + 1]);
+            if (firstScan.hasOpen || nextHasBrace) {
+              const mEnd = findBlockEnd(lines, j);
+              methodStarts.push({ name: mm[1], startIdx: j, endIdx: mEnd });
+              j = mEnd;
+              continue;
+            }
           }
         }
-        depth += countBraceDelta(l);
+        depth += scanLineBraces(l, braceState).delta;
       }
 
       // Metadata block (export default { id, name, description, ... } before first method)
@@ -234,6 +304,17 @@ export function indexModuleSections(source) {
     i++;
   }
 
+  if (!sections.length) {
+    sections.push({
+      id: "module",
+      label: "完整模块源码",
+      kind: "module",
+      startLine: 1,
+      endLine: lines.length,
+      preview: lines[0]?.trim().slice(0, 80) || ""
+    });
+  }
+
   // Deduplicate section IDs if any collision occurred
   const seen = new Map();
   for (const s of sections) {
@@ -249,6 +330,7 @@ export function indexModuleSections(source) {
  * Format compact structural outline (~30-50 lines) for Pass A LLM locator.
  */
 export function formatOutline(sections) {
+  if (!Array.isArray(sections)) return "";
   return sections
     .map(s => `[${s.id}] L${s.startLine}-L${s.endLine} (${s.lineCount}L) | ${s.label}${s.preview ? ` :: ${s.preview}` : ""}`)
     .join("\n");
@@ -259,8 +341,10 @@ export function formatOutline(sections) {
  * collapsing all unselected sections into 1-line placeholders.
  */
 export function extractFocusedContext(source, sections, selectedIds = []) {
-  const lines = String(source || "").split(/\r?\n/);
-  const wanted = new Set(["imports_and_header", "meta", ...selectedIds]);
+  const raw = String(source || "");
+  if (!raw || !Array.isArray(sections) || !sections.length) return raw;
+  const lines = raw.split(/\r?\n/);
+  const wanted = new Set(["imports_and_header", "meta", ...(Array.isArray(selectedIds) ? selectedIds : [])]);
 
   // Expand line ranges with 3-line safety margin around each wanted section
   const keep = new Uint8Array(lines.length);
@@ -303,34 +387,37 @@ export function extractFocusedContext(source, sections, selectedIds = []) {
  */
 export function extractLineWindow(source, centerLine, radius = 25) {
   const lines = String(source || "").split(/\r?\n/);
-  const c = Math.max(1, Math.min(lines.length, centerLine || 1));
-  const a = Math.max(1, c - radius);
-  const b = Math.min(lines.length, c + radius);
+  const safeRadius = Math.max(0, Math.floor(Number.isFinite(Number(radius)) ? Number(radius) : 25));
+  const c = Math.max(1, Math.min(lines.length, Math.floor(Number(centerLine)) || 1));
+  const a = Math.max(1, c - safeRadius);
+  const b = Math.min(lines.length, c + safeRadius);
   return lines.slice(a - 1, b).map((l, idx) => `${a + idx}: ${l}`).join("\n");
 }
 
 /**
  * Parse `<<<SEARCH ... === ... >>>` patch blocks from LLM output and apply them to `source`.
- * Supports exact substring match first, then line-trimmed indentation-tolerant match.
+ * Supports exact substring match first, then LF-normalized match, then line-trimmed indentation-tolerant match.
  */
 export function parseAndApplyPatches(source, llmText) {
+  const orig = String(source ?? "");
+  const eol = orig.includes("\r\n") ? "\r\n" : "\n";
   const text = String(llmText || "");
-  const rx = /<<<SEARCH\s*\r?\n([\s\S]*?)\r?\n===\s*\r?\n([\s\S]*?)\r?\n>>>/g;
+  const rx = /<<<SEARCH[ \t]*\r?\n([\s\S]*?)\r?\n===[ \t]*\r?\n(?:([\s\S]*?)\r?\n)?>>>/g;
   const patches = [];
   let m;
   while ((m = rx.exec(text)) !== null) {
-    patches.push({ search: m[1], replace: m[2] });
+    patches.push({ search: m[1], replace: m[2] ?? "" });
   }
   if (!patches.length) {
     return {
       ok: false,
-      code: source,
+      code: orig,
       appliedCount: 0,
       error: "No valid <<<SEARCH ... === ... >>> patch blocks found in model output"
     };
   }
 
-  let current = source;
+  let current = orig;
   const failed = [];
 
   for (let pIdx = 0; pIdx < patches.length; pIdx++) {
@@ -347,7 +434,18 @@ export function parseAndApplyPatches(source, llmText) {
       continue;
     }
 
-    // 2. Line-trimmed indentation-tolerant match
+    // 2. Line-ending normalized exact match (handles CRLF vs LF mismatch)
+    const normCurrent = current.replace(/\r\n/g, "\n");
+    const normSearch = search.replace(/\r\n/g, "\n");
+    const normPos = normCurrent.indexOf(normSearch);
+    if (normPos !== -1) {
+      const normReplace = replace.replace(/\r\n/g, "\n");
+      const patched = normCurrent.slice(0, normPos) + normReplace + normCurrent.slice(normPos + normSearch.length);
+      current = eol === "\r\n" ? patched.replace(/\n/g, "\r\n") : patched;
+      continue;
+    }
+
+    // 3. Line-trimmed indentation-tolerant match
     const srcLines = current.split(/\r?\n/);
     const patLines = search.split(/\r?\n/).map(l => l.trim());
     let matchStart = -1;
@@ -360,9 +458,9 @@ export function parseAndApplyPatches(source, llmText) {
     }
 
     if (matchStart !== -1) {
-      const repLines = replace.split(/\r?\n/);
+      const repLines = replace === "" ? [] : replace.split(/\r?\n/);
       srcLines.splice(matchStart, patLines.length, ...repLines);
-      current = srcLines.join("\n");
+      current = srcLines.join(eol);
       continue;
     }
 

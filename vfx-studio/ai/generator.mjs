@@ -10,8 +10,8 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
 import { Worker } from "node:worker_threads";
-import { randomUUID } from "node:crypto";
-import { fileURLToPath } from "node:url";
+import { createHash, randomInt, randomUUID } from "node:crypto";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { indexModuleSections, formatOutline, extractFocusedContext, parseAndApplyPatches } from "./code-indexer.mjs";
 import { withFileLock } from "../sdk/node/catalog-lock.mjs";
 
@@ -27,27 +27,43 @@ const SDK_CORE_DIR = path.join(STUDIO_DIR, "sdk", "core");
 const SUBSKILLS_DIR = path.resolve(STUDIO_DIR, "../.agents/skills/craft-pixel-vfx-composable/subskills");
 
 const ALLOWED_IMPORTS = new Set(["math.js", "bezier.js", "timeline.js", "ribbon.js", "index-surface.js"]);
+const ALLOWED_IMPORT_SPEC_RX = /^(?:\/sdk\/core\/|\.\.\/\.\.\/sdk\/core\/|\.\.\/\.\.\/core\/)(math|bezier|timeline|ribbon|index-surface)\.js$/;
+const ALLOWED_CLI_TOOLS = new Set(["claude", "codex", "gemini"]);
+const GENERATED_MODULE_KINDS = new Set(["body", "texture", "trait", "element"]);
+const ASSET_ID_RX = /^[a-z0-9_-]{1,64}$/i;
+const CLI_MODEL_RX = /^[a-zA-Z0-9._:/@-]{1,128}$/;
 const SANDBOX_CHILD = path.join(AI_DIR, "sandbox-child.mjs");
+const SANDBOX_WORKER = path.join(AI_DIR, "sandbox-worker.mjs");
 const SANDBOX_PERMISSION_FLAG = process.allowedNodeEnvironmentFlags?.has("--permission")
   ? "--permission"
   : (process.allowedNodeEnvironmentFlags?.has("--experimental-permission") ? "--experimental-permission" : "");
 
+const MAX_STREAM_BUF_CHARS = 256 * 1024;
+const MAX_STREAM_CONTENT_CHARS = 512 * 1024;
+const MAX_GENERATED_ASSET_BYTES = 512 * 1024;
+const MAX_GENERATED_CACHE_ENTRIES = 256;
+const REQUIRED_ASSET_METHOD = { body: "draw", texture: "sample", trait: "apply", element: "decorate" };
+const _generatedAssetCache = new Map();
+const MAX_CLI_STDOUT_CHARS = 2 * 1024 * 1024;
+const MAX_CLI_STDERR_CHARS = 16 * 1024;
+
 const FORBIDDEN_PATTERNS = [
-  [/\beval\s*\(/, "eval() is forbidden"],
+  [/\beval\b(?!\s*:)/, "eval is forbidden"],
   [/\bnew\s+Function\b/, "new Function is forbidden"],
-  [/\bFunction\s*\(/, "Function() is forbidden"],
-  [/\bfetch\s*\(/, "fetch() is forbidden"],
+  [/\bFunction\b(?!\s*:)/, "Function is forbidden"],
+  [/\b(?:AsyncFunction|GeneratorFunction|AsyncGeneratorFunction)\b/, "dynamic function constructors are forbidden"],
+  [/\bfetch\b(?!\s*:)/, "fetch is forbidden"],
   [/\bXMLHttpRequest\b/, "XMLHttpRequest is forbidden"],
-  [/\bWebSocket\b/, "WebSocket is forbidden"],
+  [/\bWebSocket\b|\bEventSource\b/, "network streaming APIs are forbidden"],
   [/\bimport\s*\(/, "dynamic import() inside generated asset is forbidden"],
-  [/\b(window|document|globalThis|process|require)\b/, "host/DOM globals are forbidden"],
-  [/\bglobal\b/, "global object access is forbidden"],
-  [/\bconstructor\b|\b__proto__\b|\bprototype\b/, "prototype/constructor access is forbidden"],
+  [/\b(window|document|globalThis|process|require|Deno|Bun)\b/, "host/DOM globals are forbidden"],
+  [/\bglobal\b|\bBuffer\b/, "global/Buffer access is forbidden"],
+  [/\bconstructor\b|\b__proto__\b|\bprototype\b|\bsetPrototypeOf\b|\bgetPrototypeOf\b|\b__lookupGetter__\b|\b__defineGetter__\b/, "prototype/constructor access is forbidden"],
   [/\bReflect\b|\bProxy\b/, "reflection is forbidden"],
   [/\bWebAssembly\b/, "WebAssembly is forbidden"],
   [/\bworker_threads\b|\bparentPort\b/, "worker APIs are forbidden"],
   [/\bimport\.meta\b/, "import.meta is forbidden"],
-  [/\bchild_process\b|\bnode:fs\b/, "Node built-in modules are forbidden"],
+  [/\b(?:child_process|node:fs|node:os|node:path|node:http|node:https|node:net|node:dns|node:vm|node:module|node:inspector|node:cluster|node:dgram|node:tls)\b/, "Node built-in modules are forbidden"],
   [/\bMath\.random\b/, "Math.random() is forbidden; use deterministic mulberry32 or hash2"]
 ];
 
@@ -56,15 +72,109 @@ function replaceFileSync(tmp, dest) {
     fs.renameSync(tmp, dest);
   } catch (err) {
     if (IS_WIN && (err?.code === "EPERM" || err?.code === "EACCES" || err?.code === "EEXIST")) {
-      fs.copyFileSync(tmp, dest);
-      try { fs.unlinkSync(tmp); } catch {}
+      try {
+        fs.copyFileSync(tmp, dest);
+      } finally {
+        try { fs.unlinkSync(tmp); } catch {}
+      }
     } else {
+      try { fs.unlinkSync(tmp); } catch {}
       throw err;
     }
   }
 }
 
+function atomicWriteFileSync(dest, content, { mode = null } = {}) {
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  const tmp = `${dest}.tmp.${process.pid}.${randomUUID()}`;
+  try {
+    const opts = mode != null && !IS_WIN ? { encoding: "utf8", mode } : "utf8";
+    fs.writeFileSync(tmp, content, opts);
+    if (mode != null && !IS_WIN) {
+      try { fs.chmodSync(tmp, mode); } catch {}
+    }
+    replaceFileSync(tmp, dest);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch {}
+    throw err;
+  }
+}
+
+function validateAssetKey(kind, id) {
+  if (!GENERATED_MODULE_KINDS.has(kind) || typeof id !== "string" || !ASSET_ID_RX.test(id)) {
+    throw Object.assign(new Error("Invalid asset kind or id"), { status: 400 });
+  }
+}
+
+function validateCliTool(cliTool) {
+  const clean = String(cliTool || "").trim();
+  if (!ALLOWED_CLI_TOOLS.has(clean)) {
+    const err = Object.assign(new Error(`Unsupported CLI tool "${clean}"; allowed: ${[...ALLOWED_CLI_TOOLS].join(", ")}`), {
+      status: 400,
+      nonRetryable: true
+    });
+    throw err;
+  }
+  return clean;
+}
+
+function validateCliModel(cliModel) {
+  const clean = String(cliModel ?? "").trim();
+  if (!clean || clean === "default") return clean;
+  if (clean.startsWith("-") || !CLI_MODEL_RX.test(clean)) {
+    const err = Object.assign(new Error("Invalid CLI model name"), {
+      status: 400,
+      nonRetryable: true
+    });
+    throw err;
+  }
+  return clean;
+}
+
+function sanitizeUrlForDisplay(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (u.username || u.password) {
+      u.username = "";
+      u.password = "";
+    }
+    if (u.search) u.search = "";
+    return u.toString();
+  } catch {
+    return String(rawUrl || "").replace(/\/\/[^/\s@]+@/g, "//***@").replace(/\?.*$/, "");
+  }
+}
+
+function assertValidHttpUrl(rawUrl, label = "API URL") {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    const err = Object.assign(new Error(`Invalid ${label}`), { status: 400, nonRetryable: true });
+    throw err;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    const err = Object.assign(new Error(`${label} must use http:// or https://`), { status: 400, nonRetryable: true });
+    throw err;
+  }
+  return parsed.toString();
+}
+
+export function sanitizeErrorText(text, secrets = []) {
+  let out = String(text || "");
+  for (const s of secrets) {
+    if (typeof s === "string" && s.length >= 6) {
+      out = out.split(s).join("[REDACTED]");
+    }
+  }
+  out = out.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [REDACTED]");
+  out = out.replace(/\bsk-(?:ant-)?[A-Za-z0-9_-]{10,}/g, "[REDACTED]");
+  out = out.replace(/(https?:\/\/)[^/\s@:]+:[^/\s@]+@/gi, "$1***@");
+  return out;
+}
+
 export function findLocalCliPath(cmd) {
+  if (!ALLOWED_CLI_TOOLS.has(cmd)) return "";
   const locator = IS_WIN ? "where" : "which";
   try {
     const raw = execFileSync(locator, [cmd], {
@@ -102,8 +212,13 @@ export function readAiConfig() {
   }
   const defaultProvider = saved.provider
     || (saved.apiKey ? "openai" : (saved.anthropicApiKey ? "anthropic" : (clis[0] ? "cli" : "openai")));
+  const safeCliTool = ALLOWED_CLI_TOOLS.has(saved.cliTool) ? saved.cliTool : (clis[0]?.id || "claude");
+  const rawCliModel = typeof saved.cliModel === "string" ? saved.cliModel.trim() : "";
+  const safeCliModel = (!rawCliModel || rawCliModel === "default" || (!rawCliModel.startsWith("-") && CLI_MODEL_RX.test(rawCliModel)))
+    ? (rawCliModel || "sonnet")
+    : "sonnet";
   return {
-    provider: defaultProvider,
+    provider: ["cli", "openai", "anthropic"].includes(defaultProvider) ? defaultProvider : "openai",
     baseUrl: saved.baseUrl || "https://api.openai.com/v1",
     apiKey: saved.apiKey || "",
     model: saved.model || "gpt-4o-mini",
@@ -111,31 +226,40 @@ export function readAiConfig() {
     anthropicApiKey: saved.anthropicApiKey || "",
     anthropicModel: saved.anthropicModel || "claude-sonnet-4-20250514",
     anthropicVersion: saved.anthropicVersion || "2023-06-01",
-    cliTool: saved.cliTool || (clis[0]?.id || "claude"),
-    cliModel: saved.cliModel || "sonnet",
+    cliTool: safeCliTool,
+    cliModel: safeCliModel,
     detectedClis: clis
   };
 }
 
 export function saveAiConfig(patch) {
+  if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+    throw Object.assign(new Error("Invalid AI config payload"), { status: 400 });
+  }
   fs.mkdirSync(PROJECTS_DIR, { recursive: true });
-  const prev = readAiConfig();
-  const next = {
-    provider: ["cli", "openai", "anthropic"].includes(patch.provider) ? patch.provider : prev.provider,
-    baseUrl: String(patch.baseUrl ?? prev.baseUrl).trim(),
-    apiKey: patch.apiKey !== undefined ? String(patch.apiKey).trim() : prev.apiKey,
-    model: String(patch.model ?? prev.model).trim(),
-    anthropicBaseUrl: String(patch.anthropicBaseUrl ?? prev.anthropicBaseUrl).trim(),
-    anthropicApiKey: patch.anthropicApiKey !== undefined ? String(patch.anthropicApiKey).trim() : prev.anthropicApiKey,
-    anthropicModel: String(patch.anthropicModel ?? prev.anthropicModel).trim(),
-    anthropicVersion: String(patch.anthropicVersion ?? prev.anthropicVersion).trim() || "2023-06-01",
-    cliTool: patch.cliTool || prev.cliTool,
-    cliModel: patch.cliModel || prev.cliModel || "sonnet"
-  };
-  const tmp = `${CONFIG_PATH}.tmp.${Date.now()}`;
-  fs.writeFileSync(tmp, JSON.stringify(next, null, 2), "utf8");
-  replaceFileSync(tmp, CONFIG_PATH);
-  return readAiConfig();
+  return withFileLock(`${CONFIG_PATH}.lock`, () => {
+    const prev = readAiConfig();
+    const baseUrl = String(patch.baseUrl ?? prev.baseUrl).trim();
+    const anthropicBaseUrl = String(patch.anthropicBaseUrl ?? prev.anthropicBaseUrl).trim();
+    if (baseUrl) assertValidHttpUrl(baseUrl, "OpenAI baseUrl");
+    if (anthropicBaseUrl) assertValidHttpUrl(anthropicBaseUrl, "Anthropic baseUrl");
+    const cliTool = patch.cliTool !== undefined ? validateCliTool(patch.cliTool) : prev.cliTool;
+    const cliModel = patch.cliModel !== undefined ? (validateCliModel(patch.cliModel) || "sonnet") : (prev.cliModel || "sonnet");
+    const next = {
+      provider: ["cli", "openai", "anthropic"].includes(patch.provider) ? patch.provider : prev.provider,
+      baseUrl: baseUrl || "https://api.openai.com/v1",
+      apiKey: patch.apiKey !== undefined ? String(patch.apiKey).trim() : prev.apiKey,
+      model: String(patch.model ?? prev.model).trim(),
+      anthropicBaseUrl: anthropicBaseUrl || "https://api.anthropic.com",
+      anthropicApiKey: patch.anthropicApiKey !== undefined ? String(patch.anthropicApiKey).trim() : prev.anthropicApiKey,
+      anthropicModel: String(patch.anthropicModel ?? prev.anthropicModel).trim(),
+      anthropicVersion: String(patch.anthropicVersion ?? prev.anthropicVersion).trim() || "2023-06-01",
+      cliTool,
+      cliModel
+    };
+    atomicWriteFileSync(CONFIG_PATH, JSON.stringify(next, null, 2), { mode: 0o600 });
+    return readAiConfig();
+  });
 }
 
 function backupPathFor(kind, id) {
@@ -143,29 +267,30 @@ function backupPathFor(kind, id) {
 }
 
 export function hasBackupSnapshot(kind, id) {
-  if (!/^[a-z0-9_-]+$/i.test(kind) || !/^[a-z0-9_-]+$/i.test(id)) return false;
+  if (!GENERATED_MODULE_KINDS.has(kind) || typeof id !== "string" || !ASSET_ID_RX.test(id)) return false;
   return fs.existsSync(backupPathFor(kind, id));
 }
 
 function saveBackupSnapshot(kind, id, source) {
-  const dir = path.join(HISTORY_DIR, kind);
-  fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(backupPathFor(kind, id), source, "utf8");
+  validateAssetKey(kind, id);
+  atomicWriteFileSync(backupPathFor(kind, id), source);
 }
 
 export function revertGeneratedAsset(kind, id) {
-  if (!/^[a-z0-9_-]+$/i.test(kind) || !/^[a-z0-9_-]+$/i.test(id)) {
-    throw new Error("Invalid asset kind or id");
-  }
+  validateAssetKey(kind, id);
   return withFileLock(`${MANIFEST_PATH}.lock`, () => {
     const bak = backupPathFor(kind, id);
-    if (!fs.existsSync(bak)) throw new Error("没有可撤销的历史版本快照");
+    if (!fs.existsSync(bak) || fs.lstatSync(bak).isSymbolicLink()) {
+      throw Object.assign(new Error("没有可撤销的历史版本快照"), { status: 404 });
+    }
     const curPath = path.join(GENERATED_DIR, kind, `${id}.js`);
     const prevSrc = fs.readFileSync(bak, "utf8");
-    const curSrc = fs.existsSync(curPath) ? fs.readFileSync(curPath, "utf8") : "";
-    fs.writeFileSync(curPath, prevSrc, "utf8");
-    if (curSrc) fs.writeFileSync(bak, curSrc, "utf8");
-    else fs.unlinkSync(bak);
+    const curSrc = (fs.existsSync(curPath) && !fs.lstatSync(curPath).isSymbolicLink())
+      ? fs.readFileSync(curPath, "utf8")
+      : "";
+    atomicWriteFileSync(curPath, prevSrc);
+    if (curSrc) atomicWriteFileSync(bak, curSrc);
+    else fs.rmSync(bak, { force: true });
 
     const manifest = readGeneratedManifest();
     const existing = manifest.assets.find(a => a.kind === kind && a.id === id);
@@ -195,45 +320,123 @@ export function readGeneratedManifest() {
 }
 
 export function writeGeneratedManifest(manifest) {
-  fs.mkdirSync(GENERATED_DIR, { recursive: true });
-  const tmp = `${MANIFEST_PATH}.tmp.${Date.now()}`;
-  fs.writeFileSync(tmp, JSON.stringify(manifest, null, 2), "utf8");
-  replaceFileSync(tmp, MANIFEST_PATH);
+  atomicWriteFileSync(MANIFEST_PATH, JSON.stringify(manifest, null, 2));
 }
 
 
 export function deleteGeneratedAsset(kind, id) {
-  if (!/^[a-z0-9_-]+$/i.test(kind) || !/^[a-z0-9_-]+$/i.test(id)) {
-    throw Object.assign(new Error("Invalid asset kind or id"), { status: 400 });
-  }
+  validateAssetKey(kind, id);
   return withFileLock(`${MANIFEST_PATH}.lock`, () => {
     const manifest = readGeneratedManifest();
     manifest.assets = manifest.assets.filter(a => !(a.kind === kind && a.id === id));
     writeGeneratedManifest(manifest);
     const fp = path.join(GENERATED_DIR, kind, `${id}.js`);
-    if (fs.existsSync(fp)) fs.unlinkSync(fp);
+    if (fs.existsSync(fp)) fs.rmSync(fp, { force: true });
+    _generatedAssetCache.delete(`${kind}:${id}`);
+    const bak = backupPathFor(kind, id);
+    if (fs.existsSync(bak)) fs.rmSync(bak, { force: true });
     return manifest;
   });
 }
 
 export function getGeneratedModuleSource(kind, id) {
-  if (!/^[a-z0-9_-]+$/i.test(kind) || !/^[a-z0-9_-]+$/i.test(id)) return null;
+  if (!GENERATED_MODULE_KINDS.has(kind) || typeof id !== "string" || !ASSET_ID_RX.test(id)) return null;
   const fp = path.join(GENERATED_DIR, kind, `${id}.js`);
-  if (!fs.existsSync(fp)) return null;
-  return fs.readFileSync(fp, "utf8");
+  try {
+    const st = fs.lstatSync(fp);
+    if (!st.isFile() || st.isSymbolicLink()) return null;
+    return fs.readFileSync(fp, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+// @section rewrite_generated_imports | 将受控核心模块导入改写为 Node 文件绝对 URL
+function rewriteGeneratedImportsForNode(src) {
+  const baseUrl = pathToFileURL(SDK_CORE_DIR + path.sep).href;
+  return src.replace(
+    /(from\s+["'])(?:\/sdk\/core\/|\.\.\/\.\.\/sdk\/core\/|\.\.\/\.\.\/core\/)([a-zA-Z0-9_-]+\.js)(["'])/g,
+    (full, pre, file, post) => (ALLOWED_IMPORTS.has(file) ? `${pre}${baseUrl}${file}${post}` : full)
+  );
+}
+
+// @section load_generated_assets | 安全校验并动态加载已安装的生成资产插件
+export async function loadGeneratedAssets({ warn = false } = {}) {
+  const { assets } = readGeneratedManifest();
+  if (!assets.length || !fs.existsSync(GENERATED_DIR)) return [];
+  let realGeneratedDir;
+  try {
+    realGeneratedDir = fs.realpathSync(GENERATED_DIR);
+  } catch {
+    return [];
+  }
+  const loaded = [];
+  const seenKeys = new Set();
+  for (const entry of assets) {
+    if (!entry || typeof entry !== "object") continue;
+    const { kind, id } = entry;
+    if (!GENERATED_MODULE_KINDS.has(kind) || typeof id !== "string" || !ASSET_ID_RX.test(id)) continue;
+    const cacheKey = `${kind}:${id}`;
+    if (seenKeys.has(cacheKey)) continue;
+    seenKeys.add(cacheKey);
+    const candidate = path.join(GENERATED_DIR, kind, `${id}.js`);
+    try {
+      const lstat = fs.lstatSync(candidate);
+      if (!lstat.isFile() || lstat.isSymbolicLink() || lstat.size > MAX_GENERATED_ASSET_BYTES) continue;
+      const realFp = fs.realpathSync(candidate);
+      const rel = path.relative(realGeneratedDir, realFp);
+      if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) continue;
+      const src = fs.readFileSync(realFp, "utf8");
+      const safety = staticSafetyCheck(src);
+      if (!safety.ok) {
+        if (warn) console.warn(`[generated] skipped unsafe asset ${cacheKey}: ${safety.issues.join("; ")}`);
+        continue;
+      }
+      const rewritten = rewriteGeneratedImportsForNode(src);
+      const hash = createHash("sha256").update(rewritten).digest("hex");
+      const cached = _generatedAssetCache.get(cacheKey);
+      if (cached && cached.hash === hash) {
+        loaded.push(cached.asset);
+        continue;
+      }
+      const dataUrl = `data:text/javascript;base64,${Buffer.from(rewritten, "utf8").toString("base64")}`;
+      const mod = await import(dataUrl);
+      const asset = mod?.default;
+      const reqMethod = REQUIRED_ASSET_METHOD[kind];
+      if (!asset || typeof asset !== "object" || asset.id !== id || typeof asset[reqMethod] !== "function") {
+        if (warn) console.warn(`[generated] skipped invalid asset ${cacheKey}: contract mismatch`);
+        continue;
+      }
+      const prepared = {
+        ...asset,
+        name: (typeof asset.name === "string" && asset.name.trim()) ? asset.name : (entry.name || id),
+        type: kind,
+        aiGenerated: true
+      };
+      if (_generatedAssetCache.size >= MAX_GENERATED_CACHE_ENTRIES) {
+        const oldestKey = _generatedAssetCache.keys().next().value;
+        if (oldestKey !== undefined) _generatedAssetCache.delete(oldestKey);
+      }
+      _generatedAssetCache.set(cacheKey, { hash, asset: prepared });
+      loaded.push(prepared);
+    } catch (err) {
+      if (warn) console.warn(`[generated] failed to load ${cacheKey}: ${err?.message || err}`);
+    }
+  }
+  return loaded;
 }
 
 export function persistGeneratedAsset({ kind, id, code, name, description = "", prompt = "", mode = "manual", sketchData = null }) {
-  if (!/^[a-z0-9_-]+$/i.test(kind) || !/^[a-z0-9_-]+$/i.test(id)) {
-    throw new Error("Invalid asset kind or id");
-  }
+  validateAssetKey(kind, id);
   return withFileLock(`${MANIFEST_PATH}.lock`, () => {
     const kindDir = path.join(GENERATED_DIR, kind);
     fs.mkdirSync(kindDir, { recursive: true });
     const target = path.join(kindDir, `${id}.js`);
-    const previousSource = fs.existsSync(target) ? fs.readFileSync(target, "utf8") : "";
+    const previousSource = (fs.existsSync(target) && !fs.lstatSync(target).isSymbolicLink())
+      ? fs.readFileSync(target, "utf8")
+      : "";
     if (previousSource && previousSource !== code) saveBackupSnapshot(kind, id, previousSource);
-    fs.writeFileSync(target, code, "utf8");
+    atomicWriteFileSync(target, code);
     const manifest = readGeneratedManifest();
     const prevEntry = manifest.assets.find(a => a.kind === kind && a.id === id);
     const entry = {
@@ -254,30 +457,65 @@ export function persistGeneratedAsset({ kind, id, code, name, description = "", 
   });
 }
 
+function decodeUnicodeEscapesForScan(src) {
+  return src.replace(/\\u(?:\{([0-9a-fA-F]{1,6})\}|([0-9a-fA-F]{4}))/g, (full, braced, four) => {
+    const cp = parseInt(braced || four, 16);
+    if (!Number.isFinite(cp) || cp > 0x10ffff) return full;
+    try { return String.fromCodePoint(cp); } catch { return full; }
+  });
+}
+
+function collectStaticModuleSpecifiers(src) {
+  const specs = [];
+  const patterns = [
+    /\bimport\s*["']([^"']+)["']/g,
+    /\b(?:import|export)\b[^;\n]*?\bfrom\s*["']([^"']+)["']/g,
+    /\b(?:import|export)\s*\{[\s\S]*?\}\s*from\s*["']([^"']+)["']/g
+  ];
+  for (const rx of patterns) {
+    let m;
+    while ((m = rx.exec(src)) !== null) {
+      specs.push(m[1]);
+    }
+  }
+  return specs;
+}
+
 export function staticSafetyCheck(code) {
   const issues = [];
+  const seenIssues = new Set();
+  const addIssue = msg => {
+    if (!seenIssues.has(msg)) {
+      seenIssues.add(msg);
+      issues.push(msg);
+    }
+  };
   if (typeof code !== "string" || code.length < 40) {
     return { ok: false, issues: ["Generated code is empty or too short"] };
   }
   if (code.length > 32000) {
     return { ok: false, issues: ["Generated code exceeds 32KB safety limit"] };
   }
+  const decoded = decodeUnicodeEscapesForScan(code);
+  const decommented = decoded
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .replace(/\/\/[^\r\n]*/g, " ");
   for (const [rx, msg] of FORBIDDEN_PATTERNS) {
-    if (rx.test(code)) issues.push(msg);
+    if (rx.test(code) || rx.test(decommented)) addIssue(msg);
   }
-  // Validate every import specifier
-  const impRx = /\bimport\s+[^;]*?\s+from\s+["']([^"']+)["']/g;
-  let m;
-  while ((m = impRx.exec(code)) !== null) {
-    const spec = m[1];
-    const base = path.posix.basename(spec);
-    const validPrefix = spec.startsWith("/sdk/core/") || spec.startsWith("../../sdk/core/") || spec.startsWith("../../core/");
-    if (!validPrefix || !ALLOWED_IMPORTS.has(base)) {
-      issues.push(`Disallowed import "${spec}". Only /sdk/core/{math,bezier,timeline,ribbon,index-surface}.js are permitted.`);
+  // Validate every static import/re-export specifier (reject traversal, side-effect imports, unknown modules)
+  const specs = new Set([
+    ...collectStaticModuleSpecifiers(code),
+    ...collectStaticModuleSpecifiers(decommented)
+  ]);
+  for (const spec of specs) {
+    const match = spec.match(ALLOWED_IMPORT_SPEC_RX);
+    if (!match || !ALLOWED_IMPORTS.has(`${match[1]}.js`)) {
+      addIssue(`Disallowed import "${spec}". Only /sdk/core/{math,bezier,timeline,ribbon,index-surface}.js are permitted.`);
     }
   }
-  if (!/\bexport\s+default\b/.test(code)) {
-    issues.push("Code must contain `export default { ... }`");
+  if (!/\bexport\s+default\b/.test(code) && !/\bexport\s+default\b/.test(decommented)) {
+    addIssue("Code must contain `export default { ... }`");
   }
   return { ok: issues.length === 0, issues };
 }
@@ -333,8 +571,9 @@ export function runSandboxTest(code, kind, timeoutMs = 2500, customAudio = false
 
 function runSandboxWorker(code, kind, timeoutMs, customAudio, signal) {
   return new Promise(resolve => {
-    const worker = new Worker(path.join(AI_DIR, "sandbox-worker.mjs"), {
+    const worker = new Worker(SANDBOX_WORKER, {
       workerData: { code, kind, sdkCoreDir: SDK_CORE_DIR, customAudio },
+      resourceLimits: { maxOldGenerationSizeMb: 512, maxYoungGenerationSizeMb: 64 },
       execArgv: [],
       stdout: true,
       stderr: true
@@ -347,7 +586,7 @@ function runSandboxWorker(code, kind, timeoutMs, customAudio, signal) {
       settled = true;
       clearTimeout(timer);
       signal?.removeEventListener?.("abort", onAbort);
-      worker.terminate();
+      worker.terminate().catch(() => {});
       resolve(result);
     };
     const onAbort = () => finish({ ok: false, cancelled: true, error: "已取消生成" });
@@ -357,7 +596,22 @@ function runSandboxWorker(code, kind, timeoutMs, customAudio, signal) {
     }, timeoutMs);
     worker.on("message", msg => finish(msg));
     worker.on("error", err => finish({ ok: false, error: err?.message || String(err) }));
+    worker.on("exit", exitCode => {
+      if (!settled) finish({ ok: false, error: `Sandbox worker exited with code ${exitCode}` });
+    });
   });
+}
+
+function killProcessHard(child) {
+  if (!child || child.exitCode !== null) return;
+  if (IS_WIN) {
+    if (child.pid) {
+      try { spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }); } catch {}
+    }
+    try { child.kill(); } catch {}
+  } else {
+    try { child.kill("SIGKILL"); } catch {}
+  }
 }
 
 function runSandboxChild(code, kind, timeoutMs, customAudio, signal) {
@@ -367,47 +621,57 @@ function runSandboxChild(code, kind, timeoutMs, customAudio, signal) {
       SANDBOX_PERMISSION_FLAG,
       "--no-warnings",
       "--max-old-space-size=512",
-      `--allow-fs-read=${AI_DIR}`,
+      `--allow-fs-read=${SANDBOX_CHILD}`,
+      `--allow-fs-read=${SANDBOX_WORKER}`,
       `--allow-fs-read=${SDK_CORE_DIR}`,
       SANDBOX_CHILD
     ], {
       stdio: ["pipe", "pipe", "pipe"],
-      env: process.platform === "win32" ? { SystemRoot: process.env.SystemRoot || "", TEMP: process.env.TEMP || "" } : {},
+      env: IS_WIN ? { SystemRoot: process.env.SystemRoot || "", TEMP: process.env.TEMP || "" } : {},
       windowsHide: true
     });
     let settled = false;
     let stdout = "";
     let stderr = "";
-    const finish = result => {
+    const finish = (result, { forceKill = false } = {}) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       signal?.removeEventListener?.("abort", onAbort);
-      try { child.kill(); } catch {}
+      if (forceKill) killProcessHard(child);
+      else if (child.exitCode === null) {
+        try { child.kill(); } catch {}
+      }
       resolve(result);
     };
-    const onAbort = () => finish({ ok: false, cancelled: true, error: "已取消生成" });
+    const onAbort = () => finish({ ok: false, cancelled: true, error: "已取消生成" }, { forceKill: true });
     signal?.addEventListener?.("abort", onAbort, { once: true });
     const timer = setTimeout(() => {
-      finish({ ok: false, error: `Sandbox execution timed out after ${timeoutMs}ms (possible infinite loop)` });
+      finish({ ok: false, error: `Sandbox execution timed out after ${timeoutMs}ms (possible infinite loop)` }, { forceKill: true });
     }, timeoutMs);
+    child.stdin.on("error", () => {});
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", chunk => {
+      if (settled) return;
       stdout += chunk;
-      if (stdout.length > 1000000) finish({ ok: false, error: "Sandbox output exceeded 1MB" });
+      if (stdout.length > 1000000) {
+        finish({ ok: false, error: "Sandbox output exceeded 1MB" }, { forceKill: true });
+      }
     });
     child.stderr.on("data", chunk => {
-      stderr = (stderr + chunk).slice(-4000);
-    });
-    child.on("error", err => finish({ ok: false, error: err?.message || String(err) }));
-    child.on("exit", exitCode => {
       if (settled) return;
-      const line = stdout.trim().split(/\r?\n/).pop();
+      stderr = (stderr + chunk.slice(-4000)).slice(-4000);
+    });
+    child.on("error", err => finish({ ok: false, error: err?.message || String(err) }, { forceKill: true }));
+    child.on("close", exitCode => {
+      if (settled) return;
+      const lines = stdout.trim().split(/\r?\n/);
+      const line = lines.pop();
       if (line) {
         try {
           const parsed = JSON.parse(line);
-          if (parsed.nonce !== nonce) {
+          if (!parsed || typeof parsed !== "object" || parsed.nonce !== nonce) {
             finish({ ok: false, error: "Sandbox result authentication failed" });
           } else {
             const { nonce: _nonce, ...result } = parsed;
@@ -854,27 +1118,47 @@ export function spliceContinuation(prev, next) {
   return prev + tail;
 }
 
+async function readBoundedText(res, maxChars = MAX_STREAM_CONTENT_CHARS) {
+  if (!res.body || typeof res.body.getReader !== "function") {
+    const text = await res.text();
+    if (text.length > maxChars) throw new Error("Upstream response exceeded size limit");
+    return text;
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let out = "";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      out += decoder.decode(value, { stream: true });
+      if (out.length > maxChars) {
+        throw new Error("Upstream response exceeded size limit");
+      }
+    }
+    out += decoder.decode();
+    return out;
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+}
+
 async function readOpenAiStreamOrJson(res, { idleTimeoutMs = 90000, controller, onProgress } = {}) {
   const ct = String(res.headers.get("content-type") || "").toLowerCase();
-  if (ct.includes("application/json")) {
-    const data = await res.json().catch(() => ({}));
+  if (ct.includes("application/json") || !res.body || typeof res.body.getReader !== "function") {
+    const text = await readBoundedText(res);
+    let data;
+    try {
+      data = text.trim() ? JSON.parse(text) : {};
+    } catch {
+      throw new Error("上游返回了无效的 JSON 响应");
+    }
     if (data?.error?.message) throw new Error(data.error.message);
     const choice = data?.choices?.[0];
     const msg = choice?.message || {};
     return {
       content: typeof msg.content === "string" ? msg.content : "",
       reasoningLen: String(msg.reasoning_content || msg.reasoning || "").length,
-      finishReason: choice?.finish_reason || null
-    };
-  }
-
-  if (!res.body || typeof res.body.getReader !== "function") {
-    const text = await res.text();
-    const data = JSON.parse(text);
-    const choice = data?.choices?.[0];
-    return {
-      content: typeof choice?.message?.content === "string" ? choice.message.content : "",
-      reasoningLen: String(choice?.message?.reasoning_content || "").length,
       finishReason: choice?.finish_reason || null
     };
   }
@@ -912,6 +1196,29 @@ async function readOpenAiStreamOrJson(res, { idleTimeoutMs = 90000, controller, 
   };
   resetIdle();
 
+  const processDataLine = payload => {
+    let parsed = null;
+    try { parsed = JSON.parse(payload); } catch { return; }
+    if (parsed?.error?.message) {
+      throw new Error(parsed.error.message);
+    }
+    const choice = parsed?.choices?.[0];
+    if (!choice) return;
+    const delta = choice.delta || {};
+    if (typeof delta.content === "string") {
+      content += delta.content;
+      if (content.length > MAX_STREAM_CONTENT_CHARS) {
+        throw new Error("上游流式输出超过安全长度上限");
+      }
+    } else if (!content && typeof choice.message?.content === "string") {
+      content = choice.message.content.slice(0, MAX_STREAM_CONTENT_CHARS);
+    }
+    const rChunk = delta.reasoning_content || delta.reasoning;
+    if (typeof rChunk === "string") reasoningLen += rChunk.length;
+    if (choice.finish_reason) finishReason = choice.finish_reason;
+    emitStreamProgress(false);
+  };
+
   try {
     while (true) {
       const { value, done } = await reader.read();
@@ -919,6 +1226,9 @@ async function readOpenAiStreamOrJson(res, { idleTimeoutMs = 90000, controller, 
       resetIdle();
       const chunk = decoder.decode(value, { stream: true });
       buf += chunk;
+      if (buf.length > MAX_STREAM_BUF_CHARS) {
+        throw new Error("上游 SSE 单行缓冲超过安全上限");
+      }
       if (!sawDataLine && rawAll.length < 262144) rawAll += chunk;
 
       const lines = buf.split(/\r?\n/);
@@ -931,37 +1241,18 @@ async function readOpenAiStreamOrJson(res, { idleTimeoutMs = 90000, controller, 
         const payload = trimmed.slice(5).trim();
         if (!payload) continue;
         if (payload === "[DONE]") {
-          clearTimeout(idleTimer);
-          try { reader.cancel(); } catch {}
           return { content, reasoningLen, finishReason };
         }
-        let parsed = null;
-        try { parsed = JSON.parse(payload); } catch { continue; }
-        if (parsed?.error?.message) {
-          throw new Error(parsed.error.message);
-        }
-        const choice = parsed?.choices?.[0];
-        if (!choice) continue;
-        const delta = choice.delta || {};
-        if (typeof delta.content === "string") content += delta.content;
-        else if (!content && typeof choice.message?.content === "string") content = choice.message.content;
-        const rChunk = delta.reasoning_content || delta.reasoning;
-        if (typeof rChunk === "string") reasoningLen += rChunk.length;
-        if (choice.finish_reason) finishReason = choice.finish_reason;
-        emitStreamProgress(false);
+        processDataLine(payload);
       }
     }
     const tail = decoder.decode();
     if (tail) buf += tail;
     if (buf.trim().startsWith("data:")) {
+      sawDataLine = true;
       const payload = buf.trim().slice(5).trim();
       if (payload && payload !== "[DONE]") {
-        try {
-          const parsed = JSON.parse(payload);
-          const choice = parsed?.choices?.[0];
-          if (typeof choice?.delta?.content === "string") content += choice.delta.content;
-          if (choice?.finish_reason) finishReason = choice.finish_reason;
-        } catch {}
+        processDataLine(payload);
       }
     }
     // Fallback: proxy returned JSON with non-JSON Content-Type
@@ -989,6 +1280,7 @@ async function readOpenAiStreamOrJson(res, { idleTimeoutMs = 90000, controller, 
     throw err;
   } finally {
     clearTimeout(idleTimer);
+    reader.cancel().catch(() => {});
   }
 }
 
@@ -1005,7 +1297,8 @@ async function singleOpenAiChatTurn(
     err.nonRetryable = true;
     throw err;
   }
-  const url = normalizeChatCompletionsUrl(cfg.baseUrl);
+  const url = assertValidHttpUrl(normalizeChatCompletionsUrl(cfg.baseUrl), "OpenAI baseUrl");
+  const safeUrl = sanitizeUrlForDisplay(url);
   const model = String(cfg.model || "gpt-4o-mini").trim();
   const isReasoner = isReasoningModelName(model);
 
@@ -1111,30 +1404,31 @@ async function singleOpenAiChatTurn(
         }
 
         // Non-retryable client/auth errors fail fast with clear diagnostics
+        const safeApiMsg = sanitizeErrorText(apiMsg, [apiKey]);
         if (status === 401 || status === 403) {
-          const err = new Error(`API 鉴权失败 (HTTP ${status}): ${apiMsg || "请检查 API Key 是否有效"}`);
+          const err = new Error(`API 鉴权失败 (HTTP ${status}): ${safeApiMsg || "请检查 API Key 是否有效"}`);
           err.nonRetryable = true;
           throw err;
         }
         if (status === 402) {
-          const err = new Error(`API 余额不足 (HTTP 402): ${apiMsg || "请检查账户额度"}`);
+          const err = new Error(`API 余额不足 (HTTP 402): ${safeApiMsg || "请检查账户额度"}`);
           err.nonRetryable = true;
           throw err;
         }
         if (status === 404) {
-          const err = new Error(`API 地址或模型不存在 (HTTP 404): ${apiMsg || url}`);
+          const err = new Error(`API 地址或模型不存在 (HTTP 404): ${safeApiMsg || safeUrl}`);
           err.nonRetryable = true;
           throw err;
         }
         if (status === 400) {
-          const err = new Error(`API 请求参数被拒绝 (HTTP 400): ${apiMsg || "请检查模型名称与 Base URL"}`);
+          const err = new Error(`API 请求参数被拒绝 (HTTP 400): ${safeApiMsg || "请检查模型名称与 Base URL"}`);
           err.nonRetryable = true;
           throw err;
         }
 
         // Transient rate-limit / gateway / upstream errors -> retry with backoff
         const retryableStatus = status === 408 || status === 429 || (status >= 500 && status <= 599);
-        const err = new Error(apiMsg ? `HTTP ${status}: ${apiMsg}` : `HTTP ${status}`);
+        const err = new Error(safeApiMsg ? `HTTP ${status}: ${safeApiMsg}` : `HTTP ${status}`);
         if (!retryableStatus) err.nonRetryable = true;
         throw err;
       }
@@ -1145,11 +1439,12 @@ async function singleOpenAiChatTurn(
       if (err?.nonRetryable) throw err;
       const isAbort = err?.name === "AbortError" && err?.code !== "STREAM_IDLE_TIMEOUT";
       const code = err?.cause?.code || err?.code || "";
+      const safeErrMsg = sanitizeErrorText(err?.message || "fetch failed", [apiKey]);
       lastErr = isAbort
         ? new Error(`上游 API 响应超时 (${Math.round(timeoutMs / 1000)}s)`)
-        : new Error(`网络/流式连接中断 (${code || err?.message || "fetch failed"})`);
+        : new Error(`网络/流式连接中断 (${code || safeErrMsg})`);
       if (netTry < maxNetTries) {
-        const delay = 800 * netTry + Math.floor(Math.random() * 400);
+        const delay = 800 * netTry + randomInt(0, 400);
         await sleepAbortable(delay, signal);
         continue;
       }
@@ -1246,15 +1541,14 @@ function extractAnthropicTextBlocks(contentArr) {
 
 async function readAnthropicStreamOrJson(res, { idleTimeoutMs = 90000, controller, onProgress } = {}) {
   const ct = String(res.headers.get("content-type") || "").toLowerCase();
-  if (ct.includes("application/json")) {
-    const data = await res.json().catch(() => ({}));
-    if (data?.error?.message) throw new Error(data.error.message);
-    const { content, reasoningLen } = extractAnthropicTextBlocks(data?.content);
-    return { content, reasoningLen, stopReason: data?.stop_reason || null, model: data?.model || "" };
-  }
-
-  if (!res.body || typeof res.body.getReader !== "function") {
-    const data = JSON.parse(await res.text());
+  if (ct.includes("application/json") || !res.body || typeof res.body.getReader !== "function") {
+    const text = await readBoundedText(res);
+    let data;
+    try {
+      data = text.trim() ? JSON.parse(text) : {};
+    } catch {
+      throw new Error("Anthropic 兼容 API 返回了无效的 JSON 响应");
+    }
     if (data?.error?.message) throw new Error(data.error.message);
     const { content, reasoningLen } = extractAnthropicTextBlocks(data?.content);
     return { content, reasoningLen, stopReason: data?.stop_reason || null, model: data?.model || "" };
@@ -1294,6 +1588,39 @@ async function readAnthropicStreamOrJson(res, { idleTimeoutMs = 90000, controlle
   };
   resetIdle();
 
+  const processEventPayload = payload => {
+    let ev = null;
+    try { ev = JSON.parse(payload); } catch { return false; }
+    if (ev?.type === "error" || ev?.error?.message) {
+      throw new Error(ev?.error?.message || ev?.message || "Anthropic SSE stream error");
+    }
+    if (ev?.type === "message_start" && ev?.message?.model) {
+      respModel = ev.message.model;
+    } else if (ev?.type === "content_block_delta") {
+      const d = ev.delta || {};
+      if (d.type === "text_delta" && typeof d.text === "string") {
+        content += d.text;
+        if (content.length > MAX_STREAM_CONTENT_CHARS) {
+          throw new Error("Anthropic 流式输出超过安全长度上限");
+        }
+      } else if (d.type === "thinking_delta" && typeof d.thinking === "string") {
+        reasoningLen += d.thinking.length;
+      }
+      emitStreamProgress();
+    } else if (ev?.type === "content_block_start" && ev?.content_block?.type === "text" && ev.content_block.text) {
+      content += ev.content_block.text;
+      if (content.length > MAX_STREAM_CONTENT_CHARS) {
+        throw new Error("Anthropic 流式输出超过安全长度上限");
+      }
+      emitStreamProgress();
+    } else if (ev?.type === "message_delta") {
+      if (ev?.delta?.stop_reason) stopReason = ev.delta.stop_reason;
+    } else if (ev?.type === "message_stop") {
+      return true;
+    }
+    return false;
+  };
+
   try {
     while (true) {
       const { value, done } = await reader.read();
@@ -1301,6 +1628,9 @@ async function readAnthropicStreamOrJson(res, { idleTimeoutMs = 90000, controlle
       resetIdle();
       const chunk = decoder.decode(value, { stream: true });
       buf += chunk;
+      if (buf.length > MAX_STREAM_BUF_CHARS) {
+        throw new Error("Anthropic SSE 单行缓冲超过安全上限");
+      }
       if (!sawDataLine && rawAll.length < 262144) rawAll += chunk;
 
       const lines = buf.split(/\r?\n/);
@@ -1312,28 +1642,18 @@ async function readAnthropicStreamOrJson(res, { idleTimeoutMs = 90000, controlle
         sawDataLine = true;
         const payload = trimmed.slice(5).trim();
         if (!payload || payload === "[DONE]") continue;
-        let ev = null;
-        try { ev = JSON.parse(payload); } catch { continue; }
-        if (ev?.type === "error" || ev?.error?.message) {
-          throw new Error(ev?.error?.message || ev?.message || "Anthropic SSE stream error");
-        }
-        if (ev?.type === "message_start" && ev?.message?.model) {
-          respModel = ev.message.model;
-        } else if (ev?.type === "content_block_delta") {
-          const d = ev.delta || {};
-          if (d.type === "text_delta" && typeof d.text === "string") content += d.text;
-          else if (d.type === "thinking_delta" && typeof d.thinking === "string") reasoningLen += d.thinking.length;
-          emitStreamProgress();
-        } else if (ev?.type === "content_block_start" && ev?.content_block?.type === "text" && ev.content_block.text) {
-          content += ev.content_block.text;
-          emitStreamProgress();
-        } else if (ev?.type === "message_delta") {
-          if (ev?.delta?.stop_reason) stopReason = ev.delta.stop_reason;
-        } else if (ev?.type === "message_stop") {
-          clearTimeout(idleTimer);
-          try { reader.cancel(); } catch {}
+        if (processEventPayload(payload)) {
           return { content, reasoningLen, stopReason, model: respModel };
         }
+      }
+    }
+    const tail = decoder.decode();
+    if (tail) buf += tail;
+    if (buf.trim().startsWith("data:")) {
+      sawDataLine = true;
+      const payload = buf.trim().slice(5).trim();
+      if (payload && payload !== "[DONE]") {
+        processEventPayload(payload);
       }
     }
     if (!sawDataLine && rawAll.trim().startsWith("{")) {
@@ -1361,6 +1681,7 @@ async function readAnthropicStreamOrJson(res, { idleTimeoutMs = 90000, controlle
     throw err;
   } finally {
     clearTimeout(idleTimer);
+    reader.cancel().catch(() => {});
   }
 }
 
@@ -1377,7 +1698,8 @@ async function singleAnthropicTurn(
     err.nonRetryable = true;
     throw err;
   }
-  const url = normalizeAnthropicMessagesUrl(cfg.anthropicBaseUrl);
+  const url = assertValidHttpUrl(normalizeAnthropicMessagesUrl(cfg.anthropicBaseUrl), "Anthropic baseUrl");
+  const safeUrl = sanitizeUrlForDisplay(url);
   const model = String(cfg.anthropicModel || "claude-sonnet-4-20250514").trim();
   const version = String(cfg.anthropicVersion || "2023-06-01").trim() || "2023-06-01";
 
@@ -1401,6 +1723,7 @@ async function singleAnthropicTurn(
 
   let lastErr = null;
   for (let netTry = 1; netTry <= maxNetTries; netTry++) {
+    throwIfAborted(signal);
     const payload = {
       model,
       max_tokens: tokenLimit,
@@ -1469,29 +1792,30 @@ async function singleAnthropicTurn(
           }
         }
 
+        const safeApiMsg = sanitizeErrorText(apiMsg, [apiKey]);
         if (status === 401 || status === 403) {
-          const err = new Error(`Anthropic API 鉴权失败 (HTTP ${status}): ${apiMsg || "请检查 API Key 是否有效"}`);
+          const err = new Error(`Anthropic API 鉴权失败 (HTTP ${status}): ${safeApiMsg || "请检查 API Key 是否有效"}`);
           err.nonRetryable = true;
           throw err;
         }
         if (status === 402) {
-          const err = new Error(`Anthropic API 余额不足 (HTTP 402): ${apiMsg || "请检查账户额度"}`);
+          const err = new Error(`Anthropic API 余额不足 (HTTP 402): ${safeApiMsg || "请检查账户额度"}`);
           err.nonRetryable = true;
           throw err;
         }
         if (status === 404) {
-          const err = new Error(`Anthropic 接口或模型不存在 (HTTP 404): ${apiMsg || url}`);
+          const err = new Error(`Anthropic 接口或模型不存在 (HTTP 404): ${safeApiMsg || safeUrl}`);
           err.nonRetryable = true;
           throw err;
         }
         if (status === 400) {
-          const err = new Error(`Anthropic 请求参数被拒绝 (HTTP 400): ${apiMsg || "请检查模型名称与 Base URL"}`);
+          const err = new Error(`Anthropic 请求参数被拒绝 (HTTP 400): ${safeApiMsg || "请检查模型名称与 Base URL"}`);
           err.nonRetryable = true;
           throw err;
         }
 
         const retryableStatus = status === 408 || status === 429 || status === 529 || (status >= 500 && status <= 599);
-        const err = new Error(apiMsg ? `HTTP ${status}: ${apiMsg}` : `HTTP ${status}`);
+        const err = new Error(safeApiMsg ? `HTTP ${status}: ${safeApiMsg}` : `HTTP ${status}`);
         if (!retryableStatus) err.nonRetryable = true;
         throw err;
       }
@@ -1502,11 +1826,12 @@ async function singleAnthropicTurn(
       if (err?.nonRetryable) throw err;
       const isAbort = err?.name === "AbortError" && err?.code !== "STREAM_IDLE_TIMEOUT";
       const code = err?.cause?.code || err?.code || "";
+      const safeErrMsg = sanitizeErrorText(err?.message || "fetch failed", [apiKey]);
       lastErr = isAbort
         ? new Error(`Anthropic API 响应超时 (${Math.round(timeoutMs / 1000)}s)`)
-        : new Error(`网络/流式连接中断 (${code || err?.message || "fetch failed"})`);
+        : new Error(`网络/流式连接中断 (${code || safeErrMsg})`);
       if (netTry < maxNetTries) {
-        const delay = 800 * netTry + Math.floor(Math.random() * 400);
+        const delay = 800 * netTry + randomInt(0, 400);
         await sleepAbortable(delay, signal);
         continue;
       }
@@ -1600,9 +1925,10 @@ function readClaudeDirectFastChannel(mode = "fast") {
 
 async function callLocalCli(cfg, system, messages, { mode = "fast", timeoutMs = 150000, onProgress, signal = null } = {}) {
   throwIfAborted(signal);
-  const cli = cfg.cliTool || "claude";
+  const cli = validateCliTool(cfg.cliTool || "claude");
+  const validatedModel = validateCliModel(cfg.cliModel);
   // Fast/Deep direct HTTP path when local Claude CLI is backed by DeepSeek
-  if (cli === "claude" && cfg.cliModel !== "default") {
+  if (cli === "claude" && validatedModel !== "default") {
     const direct = readClaudeDirectFastChannel(mode);
     if (direct) {
       try {
@@ -1629,7 +1955,7 @@ async function callLocalCli(cfg, system, messages, { mode = "fast", timeoutMs = 
     const needsWinShell = IS_WIN && !/\.(exe|com)$/i.test(resolvedBin);
     const spawnCmd = needsWinShell ? cli : resolvedBin;
     const useStdin = cli === "claude" || cli === "codex" || (cli === "gemini" && IS_WIN);
-    const safeModel = cfg.cliModel && cfg.cliModel !== "default" ? String(cfg.cliModel).trim() : "";
+    const safeModel = validatedModel && validatedModel !== "default" ? validatedModel : "";
     const args = cli === "claude"
       ? [
           "-p",
@@ -1647,6 +1973,7 @@ async function callLocalCli(cfg, system, messages, { mode = "fast", timeoutMs = 
     const child = spawn(spawnCmd, args, {
       stdio: ["pipe", "pipe", "pipe"],
       shell: needsWinShell,
+      detached: !IS_WIN,
       windowsHide: true
     });
     let stdout = "", stderr = "";
@@ -1655,6 +1982,10 @@ async function callLocalCli(cfg, system, messages, { mode = "fast", timeoutMs = 
       if (IS_WIN && child.pid) {
         try { spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }); } catch {}
         try { child.kill(); } catch {}
+      } else if (child.pid) {
+        try { process.kill(-child.pid, "SIGKILL"); } catch {
+          try { child.kill("SIGKILL"); } catch {}
+        }
       } else {
         try { child.kill("SIGKILL"); } catch {}
       }
@@ -1680,16 +2011,29 @@ async function callLocalCli(cfg, system, messages, { mode = "fast", timeoutMs = 
       reject(new Error(`本机 ${cli} CLI 调用超时 (${Math.round(timeoutMs / 1000)}s)`));
     }, timeoutMs);
 
+    child.stdin.on("error", () => {});
     let lastCliEmit = 0;
     child.stdout.on("data", d => {
+      if (settled) return;
       stdout += d.toString("utf8");
+      if (stdout.length > MAX_CLI_STDOUT_CHARS) {
+        settled = true;
+        cleanup();
+        killChild();
+        reject(new Error(`本机 ${cli} CLI 输出超过 2MB 安全上限`));
+        return;
+      }
       const now = Date.now();
       if (typeof onProgress === "function" && now - lastCliEmit >= 300) {
         lastCliEmit = now;
         onProgress({ stage: "streaming", chars: stdout.length });
       }
     });
-    child.stderr.on("data", d => { stderr += d.toString("utf8"); });
+    child.stderr.on("data", d => {
+      if (settled) return;
+      const chunk = d.toString("utf8");
+      stderr = (stderr + chunk.slice(-MAX_CLI_STDERR_CHARS)).slice(-MAX_CLI_STDERR_CHARS);
+    });
     child.on("error", err => {
       if (settled) return;
       settled = true;
@@ -1701,12 +2045,14 @@ async function callLocalCli(cfg, system, messages, { mode = "fast", timeoutMs = 
       settled = true;
       cleanup();
       const out = stdout.trim();
-      if (code !== 0) reject(new Error(`${cli} 退出码 ${code}: ${stderr.trim() || out}`));
+      if (code !== 0) reject(new Error(`${cli} 退出码 ${code}: ${sanitizeErrorText(stderr.trim() || out.slice(-1000))}`));
       else if (!out) reject(new Error(`${cli} 返回为空（请确认服务具备网络权限且 ${cli} 已登录）`));
       else resolve(out);
     });
     if (useStdin) {
       child.stdin.write(combined, "utf8");
+      child.stdin.end();
+    } else {
       child.stdin.end();
     }
   });
@@ -1722,9 +2068,11 @@ async function invokeModel(cfg, system, messages, opts = {}) {
  * Live end-to-end connectivity probe for CLI / OpenAI-compatible / Anthropic-compatible channels.
  * Accepts unsaved form drafts (falls back to saved API key when key input is omitted or masked).
  */
-export async function testAiConnection(draftPatch = {}) {
+export async function testAiConnection(draftPatch = {}, { signal = null } = {}) {
   const saved = readAiConfig();
-  const cleanDraft = { ...(draftPatch || {}) };
+  const cleanDraft = (draftPatch && typeof draftPatch === "object" && !Array.isArray(draftPatch))
+    ? { ...draftPatch }
+    : {};
   if (!cleanDraft.apiKey || cleanDraft.apiKey === "••••••••") delete cleanDraft.apiKey;
   if (!cleanDraft.anthropicApiKey || cleanDraft.anthropicApiKey === "••••••••") delete cleanDraft.anthropicApiKey;
 
@@ -1740,45 +2088,48 @@ export async function testAiConnection(draftPatch = {}) {
 
   try {
     if (cfg.provider === "openai") {
-      const endpoint = normalizeChatCompletionsUrl(cfg.baseUrl);
+      const endpoint = assertValidHttpUrl(normalizeChatCompletionsUrl(cfg.baseUrl), "OpenAI baseUrl");
       const turn = await singleOpenAiChatTurn(cfg, probeSystem, probeMessages, {
         mode: "fast",
         maxTokensOverride: 64,
         timeoutMs: 25000,
-        maxNetTries: 1
+        maxNetTries: 1,
+        signal
       });
       const reply = (turn.content || "").trim().slice(0, 80) || "(已连接)";
       return {
         ok: true,
         provider: "openai",
         model: cfg.model,
-        endpoint,
+        endpoint: sanitizeUrlForDisplay(endpoint),
         latencyMs: Date.now() - t0,
         reply
       };
     }
 
     if (cfg.provider === "anthropic") {
-      const endpoint = normalizeAnthropicMessagesUrl(cfg.anthropicBaseUrl);
+      const endpoint = assertValidHttpUrl(normalizeAnthropicMessagesUrl(cfg.anthropicBaseUrl), "Anthropic baseUrl");
       const turn = await singleAnthropicTurn(cfg, probeSystem, probeMessages, {
         mode: "fast",
         maxTokensOverride: 64,
         timeoutMs: 25000,
-        maxNetTries: 1
+        maxNetTries: 1,
+        signal
       });
       const reply = (turn.content || "").trim().slice(0, 80) || "(已连接)";
       return {
         ok: true,
         provider: "anthropic",
         model: turn.model || cfg.anthropicModel,
-        endpoint,
+        endpoint: sanitizeUrlForDisplay(endpoint),
         latencyMs: Date.now() - t0,
         reply
       };
     }
 
     // Local CLI probe
-    const cliTool = cfg.cliTool || "claude";
+    const cliTool = validateCliTool(cfg.cliTool || "claude");
+    const safeModel = validateCliModel(cfg.cliModel);
     const cliPath = findLocalCliPath(cliTool);
     if (!cliPath) {
       return {
@@ -1789,27 +2140,30 @@ export async function testAiConnection(draftPatch = {}) {
         error: `未在本机检测到 ${cliTool}，可先安装（npm run setup -- --install-cli=${cliTool}）或切换为 OpenAI / Anthropic API`
       };
     }
-    const out = await callLocalCli(cfg, probeSystem, probeMessages, { mode: "fast", timeoutMs: 35000 });
+    const out = await callLocalCli({ ...cfg, cliTool, cliModel: safeModel }, probeSystem, probeMessages, { mode: "fast", timeoutMs: 35000, signal });
     return {
       ok: true,
       provider: "cli",
       cliTool,
       cliPath,
-      model: cfg.cliModel || "sonnet",
+      model: safeModel || "sonnet",
       endpoint: cliPath,
       latencyMs: Date.now() - t0,
       reply: String(out || "").trim().slice(0, 80) || "OK"
     };
   } catch (err) {
+    const safeEndpoint = cfg.provider === "anthropic"
+      ? sanitizeUrlForDisplay(normalizeAnthropicMessagesUrl(cfg.anthropicBaseUrl))
+      : (cfg.provider === "openai"
+          ? sanitizeUrlForDisplay(normalizeChatCompletionsUrl(cfg.baseUrl))
+          : (ALLOWED_CLI_TOOLS.has(cfg.cliTool) ? (findLocalCliPath(cfg.cliTool) || cfg.cliTool) : String(cfg.cliTool || "")));
     return {
       ok: false,
       provider: cfg.provider,
       model: cfg.provider === "anthropic" ? cfg.anthropicModel : (cfg.provider === "openai" ? cfg.model : cfg.cliTool),
-      endpoint: cfg.provider === "anthropic"
-        ? normalizeAnthropicMessagesUrl(cfg.anthropicBaseUrl)
-        : (cfg.provider === "openai" ? normalizeChatCompletionsUrl(cfg.baseUrl) : (findLocalCliPath(cfg.cliTool || "claude") || cfg.cliTool)),
+      endpoint: safeEndpoint,
       latencyMs: Date.now() - t0,
-      error: err?.message || String(err)
+      error: sanitizeErrorText(err?.message || String(err), [cfg.apiKey, cfg.anthropicApiKey])
     };
   }
 }
@@ -2120,10 +2474,18 @@ export async function generateVfxAsset({
     if (built.isJson) {
       try {
         const obj = JSON.parse(extracted);
+        if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+          throw new Error("Expected a JSON object");
+        }
         if (resolvedKind === "palette") {
-          if (!Array.isArray(obj.colors) || obj.colors.length !== 7) {
-            throw new Error("colors must be an array of exactly 7 hex strings");
+          if (typeof obj.name !== "string" || !obj.name.trim()) {
+            throw new Error("palette name must be a non-empty string");
           }
+          if (!Array.isArray(obj.colors) || obj.colors.length !== 7 || !obj.colors.every(c => typeof c === "string" && /^#[0-9a-f]{6}$/i.test(c))) {
+            throw new Error("colors must be an array of exactly 7 #rrggbb hex strings");
+          }
+          obj.name = obj.name.trim();
+          obj.colors = obj.colors.map(c => c.toLowerCase());
           obj.id = uniqueId;
           obj.type = "palette";
           obj.custom = true;

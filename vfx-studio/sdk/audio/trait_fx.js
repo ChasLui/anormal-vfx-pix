@@ -19,6 +19,7 @@ import {
   biquadStereo,
   clamp,
   duckRegion,
+  fastTanh,
   fbm1,
   lerp,
   mixStamp,
@@ -124,20 +125,29 @@ export const TRAIT_AUDIO_FX = {
       // Spawn tight crackle micro-arcs ONLY where Body envelope is active!
       const sparkCount = Math.round(bolts * 5 * meta.durationSec);
       const sparkLen = Math.round(lerp(0.012, 0.042, (reach - 6) / 16) * SR);
-      for (let s = 0; s < sparkCount; s++) {
-        const pos = Math.floor(rng() * (n - sparkLen - 10));
-        const env = sampleEnvelope(meta.env, pos);
-        if (env < 0.14) continue;
-        const pan = rng() * 2 - 1;
-        const gL = env * (pan < 0 ? 0.95 : 0.35);
-        const gR = env * (pan > 0 ? 0.95 : 0.35);
-        const hz = lerp(1800, 5600, rng());
-        for (let k = 0; k < sparkLen; k++) {
-          const u = k / sparkLen;
-          const decay = Math.exp(-u * 6.5);
-          const zap = Math.tanh(((rng() * 2 - 1) * 0.75 + Math.sin(TWO_PI * hz * k / SR) * 0.45) * 2.4) * decay;
-          outL[pos + k] += zap * gL;
-          outR[pos + k] += zap * gR;
+      const maxPos = n - sparkLen - 10;
+      if (maxPos > 0) {
+        for (let s = 0; s < sparkCount; s++) {
+          const pos = Math.floor(rng() * maxPos);
+          const env = sampleEnvelope(meta.env, pos);
+          if (env < 0.14) continue;
+          const pan = rng() * 2 - 1;
+          const gL = env * (pan < 0 ? 0.95 : 0.35);
+          const gR = env * (pan > 0 ? 0.95 : 0.35);
+          const hz = lerp(1800, 5600, rng());
+          const wStep = (TWO_PI * hz) / SR;
+          const dStep = Math.exp(-6.5 / sparkLen);
+          const dr = Math.cos(wStep), di = Math.sin(wStep);
+          let re = 1, im = 0, dec = 1;
+          for (let k = 0; k < sparkLen; k++) {
+            const zap = fastTanh(((rng() * 2 - 1) * 0.75 + im * 0.45) * 2.4) * dec;
+            outL[pos + k] += zap * gL;
+            outR[pos + k] += zap * gR;
+            dec *= dStep;
+            const nre = re * dr - im * di;
+            im = re * di + im * dr;
+            re = nre;
+          }
         }
       }
       let res = biquadStereo(outL, outR, "highpass", 1500, 0.8);
@@ -222,7 +232,8 @@ export const TRAIT_AUDIO_FX = {
     audioTag: "左右声道色散失谐",
     apply(ctx) {
       const { coreL, coreR, elemKit, params } = ctx;
-      const n = coreL.length;
+      const n = Math.min(coreL.length, coreR.length);
+      if (n < 2) return;
       const offset = clamp(params.offset ?? 2, 1, 5);
       const intensity = clamp(params.intensity ?? 1.0, 0.3, 1.5);
       const delaySamps = Math.round((offset * 4.5) * SR / 1000); // 4.5..22.5ms Haas stereo widening
@@ -289,9 +300,11 @@ export const TRAIT_AUDIO_FX = {
       }
       // Subtle inward stardust micro-twinkles
       const dustN = Math.round(count * 0.7);
+      const endDustT = Math.max(startT, peakT - 0.02);
       for (let d = 0; d < dustN; d++) {
-        const t = lerp(startT, peakT - 0.02, rng());
+        const t = lerp(startT, endDustT, rng());
         const idx = Math.floor(t * SR);
+        if (idx < 0 || idx >= n) continue;
         const hz = lerp(900, 3200, (t - startT) / Math.max(0.05, pullDur));
         const pan = rng() * 2 - 1;
         for (let k = 0; k < 900 && idx + k < n; k++) {
@@ -427,12 +440,32 @@ export const TRAIT_AUDIO_FX = {
           const pan = (k % 2 === 0 ? -0.42 : 0.42) * (k === 0 ? 0.3 : 1.0);
           const gL = (k === 0 ? 0.42 : 0.24) * im.strength * (1 - Math.max(0, pan) * 0.4);
           const gR = (k === 0 ? 0.42 : 0.24) * im.strength * (1 + Math.min(0, pan) * 0.4);
-          for (let i = 0; i < len && s0 + i < n; i++) {
-            const t = i / SR;
-            const env = Math.min(1, i / 55) * Math.exp(-t * (7.5 / Math.max(0.25, decay * 2)));
-            const shimmer = Math.sin(TWO_PI * base * t) + 0.45 * Math.sin(TWO_PI * base * 1.5 * t) + 0.25 * Math.sin(TWO_PI * base * 2.005 * t);
-            outL[s0 + i] += shimmer * env * gL;
-            outR[s0 + i] += shimmer * env * gR;
+          const iEnd = s0 + len < n ? len : n - s0;
+          if (s0 < 0 || iEnd <= 0) continue;
+          const decRate = 7.5 / Math.max(0.25, decay * 2);
+          const dStep = Math.exp(-decRate / SR);
+          const w1 = (TWO_PI * base) / SR, w2 = w1 * 1.5, w3 = w1 * 2.005;
+          const dr1 = Math.cos(w1) * dStep, di1 = Math.sin(w1) * dStep;
+          const dr2 = Math.cos(w2) * dStep, di2 = Math.sin(w2) * dStep;
+          const dr3 = Math.cos(w3) * dStep, di3 = Math.sin(w3) * dStep;
+          let r1 = 1, m1 = 0, r2 = 1, m2 = 0, r3 = 1, m3 = 0;
+          const atkEnd = iEnd < 55 ? iEnd : 55;
+          const inv55 = 1 / 55;
+          for (let i = 0; i < atkEnd; i++) {
+            const shimmer = (m1 + 0.45 * m2 + 0.25 * m3) * (i * inv55);
+            outL[s0 + i] += shimmer * gL;
+            outR[s0 + i] += shimmer * gR;
+            let nr = r1 * dr1 - m1 * di1; m1 = r1 * di1 + m1 * dr1; r1 = nr;
+            nr = r2 * dr2 - m2 * di2; m2 = r2 * di2 + m2 * dr2; r2 = nr;
+            nr = r3 * dr3 - m3 * di3; m3 = r3 * di3 + m3 * dr3; r3 = nr;
+          }
+          for (let i = atkEnd; i < iEnd; i++) {
+            const shimmer = m1 + 0.45 * m2 + 0.25 * m3;
+            outL[s0 + i] += shimmer * gL;
+            outR[s0 + i] += shimmer * gR;
+            let nr = r1 * dr1 - m1 * di1; m1 = r1 * di1 + m1 * dr1; r1 = nr;
+            nr = r2 * dr2 - m2 * di2; m2 = r2 * di2 + m2 * dr2; r2 = nr;
+            nr = r3 * dr3 - m3 * di3; m3 = r3 * di3 + m3 * dr3; r3 = nr;
           }
         }
       }
@@ -461,27 +494,29 @@ export const TRAIT_AUDIO_FX = {
       const dsFactor = Math.max(2, Math.round(lerp(3, 14, (shift - 2) / 12)));
       const qLevels = Math.max(6, Math.round(lerp(28, 7, chaos)));
 
-      for (let s = 0; s < sliceCount; s++) {
-        const start = Math.floor(rng() * (n - 3200));
-        const env = sampleEnvelope(meta.env, start);
-        if (env < 0.16) continue;
-        const grainLen = Math.floor(lerp(0.012, 0.032, rng()) * SR);
-        const repeats = 2 + Math.floor(rng() * 3);
-        const offset = Math.floor((rng() - 0.5) * shift * 180);
-        const srcStart = clamp(start + offset, 0, n - grainLen - 1);
+      if (n > 3200) {
+        for (let s = 0; s < sliceCount; s++) {
+          const start = Math.floor(rng() * (n - 3200));
+          const env = sampleEnvelope(meta.env, start);
+          if (env < 0.16) continue;
+          const grainLen = Math.floor(lerp(0.012, 0.032, rng()) * SR);
+          const repeats = 2 + Math.floor(rng() * 3);
+          const offset = Math.floor((rng() - 0.5) * shift * 180);
+          const srcStart = clamp(start + offset, 0, Math.max(0, n - grainLen - 1));
 
-        for (let r = 0; r < repeats; r++) {
-          const dstStart = start + r * grainLen;
-          if (dstStart + grainLen >= n) break;
-          let holdL = 0, holdR = 0;
-          for (let k = 0; k < grainLen; k++) {
-            if (k % dsFactor === 0) {
-              holdL = Math.round(srcL[srcStart + k] * qLevels) / qLevels;
-              holdR = Math.round(srcR[srcStart + k] * qLevels) / qLevels;
+          for (let r = 0; r < repeats; r++) {
+            const dstStart = start + r * grainLen;
+            if (dstStart + grainLen >= n) break;
+            let holdL = 0, holdR = 0;
+            for (let k = 0; k < grainLen; k++) {
+              if (k % dsFactor === 0) {
+                holdL = Math.round(srcL[srcStart + k] * qLevels) / qLevels;
+                holdR = Math.round(srcR[srcStart + k] * qLevels) / qLevels;
+              }
+              const fade = k < 32 ? k / 32 : (k > grainLen - 32 ? (grainLen - k) / 32 : 1);
+              coreL[dstStart + k] = lerp(coreL[dstStart + k], holdL * 1.15, fade * 0.88);
+              coreR[dstStart + k] = lerp(coreR[dstStart + k], holdR * 1.15, fade * 0.88);
             }
-            const fade = k < 32 ? k / 32 : (k > grainLen - 32 ? (grainLen - k) / 32 : 1);
-            coreL[dstStart + k] = lerp(coreL[dstStart + k], holdL * 1.15, fade * 0.88);
-            coreR[dstStart + k] = lerp(coreR[dstStart + k], holdR * 1.15, fade * 0.88);
           }
         }
       }
