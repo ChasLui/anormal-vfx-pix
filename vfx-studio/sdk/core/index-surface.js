@@ -410,7 +410,7 @@ export class IndexSurface {
       if (y0 < this._fMinY) this._fMinY = y0;
       if (y1 > this._fMaxY) this._fMaxY = y1;
     }
-    const xs = this._xs;
+    const xs = isFn ? [] : this._xs;
 
     for (let y = y0; y <= y1; y++) {
       let xCount = 0;
@@ -476,7 +476,7 @@ export class IndexSurface {
     const cCore = lvCore > MAX_LEVEL ? MAX_LEVEL : (lvCore | 0);
     const cMid = lvMid > MAX_LEVEL ? MAX_LEVEL : (lvMid | 0);
     const cEdge = lvEdge > MAX_LEVEL ? MAX_LEVEL : (lvEdge | 0);
-    let fMinY = this._fMinY, fMaxY = this._fMaxY;
+    let fMinY = h, fMaxY = -1;
     for (let i = 0; i <= steps; i++) {
       const u = i / steps, iu = 1 - u;
       const iu2 = iu * iu, u2 = u * u, twoIuU = 2 * iu * u;
@@ -514,8 +514,8 @@ export class IndexSurface {
         }
       }
     }
-    this._fMinY = fMinY;
-    this._fMaxY = fMaxY;
+    if (fMinY < this._fMinY) this._fMinY = fMinY;
+    if (fMaxY > this._fMaxY) this._fMaxY = fMaxY;
   }
 
   // @section ring | 椭圆冲击波光环绘制（内联像素直写）
@@ -531,7 +531,7 @@ export class IndexSurface {
     const cCore = lvCore > MAX_LEVEL ? MAX_LEVEL : (lvCore | 0);
     const cMid = lvMid > MAX_LEVEL ? MAX_LEVEL : (lvMid | 0);
     const cEdge = lvEdge > MAX_LEVEL ? MAX_LEVEL : (lvEdge | 0);
-    let fMinY = this._fMinY, fMaxY = this._fMaxY;
+    let fMinY = h, fMaxY = -1;
     for (let i = 0; i < segs; i++) {
       const a = i * twoPiOverSegs;
       const ca = Math.cos(a), sa = Math.sin(a);
@@ -558,8 +558,8 @@ export class IndexSurface {
         }
       }
     }
-    this._fMinY = fMinY;
-    this._fMaxY = fMaxY;
+    if (fMinY < this._fMinY) this._fMinY = fMinY;
+    if (fMaxY > this._fMaxY) this._fMaxY = fMaxY;
   }
 
   // @section add_dark_rim | 在形体外缘生成 1px 暗影收边（紧密包围盒与 4 像素空块跳过）

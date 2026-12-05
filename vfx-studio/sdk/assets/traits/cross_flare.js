@@ -9,7 +9,7 @@ export default {
     flareLen: { label: "长度", min: 12, max: 52, step: 2, value: 32 },
     count: { label: "个数", min: 1, max: 6, step: 1, value: 3 }
   },
-  // @section apply | 从高亮核心发射宽幅横向耀斑与十字星芒（直接写入类型化缓冲）
+  // @section apply | 从高亮核心发射宽幅横向耀斑与星芒
   apply(surf, ctx, p) {
     const pts = surf.hotPoints;
     if (!pts.length) return;

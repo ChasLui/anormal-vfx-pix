@@ -4,7 +4,7 @@ const INV_NORM4 = 1 / 0.9375;
 
 let _erodeSrc = new Uint8Array(0);
 
-// @section erode_classify | 逐层短路判定侵蚀噪声区间（0=抹除 1=高亮 2=保留）
+// @section erode_classify | 逐层短路判定侵蚀噪声分级区间
 function erodeClassify(x, y, seed, th0, th1) {
   const t0 = th0 * 0.9375, t1 = th1 * 0.9375;
   let sd = seed | 0;
@@ -76,7 +76,7 @@ export default {
     bite: { label: "强度", min: 0.2, max: 0.85, step: 0.05, value: 0.5 },
     scale: { label: "尺度", min: 0.08, max: 0.24, step: 0.01, value: 0.15 }
   },
-  // @section apply | 对形体外缘像素执行 FBM 噪声侵蚀（包围盒裁剪与逐层短路）
+  // @section apply | 对形体外缘像素执行 FBM 噪声侵蚀
   apply(surf, ctx, p) {
     const { w, h, level, tint, activeTint } = surf;
     const b = surf.scanBounds();

@@ -148,7 +148,8 @@ const KIT_BUILDERS = {
         const b0 = _bqC[0], b1 = _bqC[1], b2 = _bqC[2], a1 = _bqC[3], a2 = _bqC[4];
         const drive = 1 + 2.6 * intensity;
         const bias = 0.06 * intensity;
-        const biasTanh = Math.tanh(bias * drive);
+        const biasU = bias * drive;
+        const biasTanh = biasU <= -4 ? -1 : (biasU >= 4 ? 1 : TANH_LUT[((biasU + 4) * TANH_LUT_SCALE) | 0]);
         const mix = clamp(intensity * 0.85) * outBlend;
         const dryKeep = 1 - mix;
         const wetScale = 0.82 * mix;
@@ -686,7 +687,7 @@ const KIT_BUILDERS = {
       colorAudio(L, R, intensity = 1.0, outL = null, outR = null, start = 0, end = -1, outBlend = 1) {
         const n = Math.min(L.length, R.length);
         const s0 = start > 0 ? (start < n ? start : n) : 0;
-        const s1 = end >= 0 && end < n ? Math.min(n, Math.ceil(end / 0.78) + 256) : n;
+        const s1 = end >= 0 && end < n ? end : n;
         const srcL = outL === L ? new Float32Array(L) : L;
         const srcR = outR === R ? new Float32Array(R) : R;
         const dstL = outL || new Float32Array(n);
@@ -707,7 +708,6 @@ const KIT_BUILDERS = {
         const cD = Math.cos(wLfo16), sD = Math.sin(wLfo16);
         let cLfo = Math.cos(wLfo * s0), sLfo = Math.sin(wLfo * s0);
         let zL1 = 0, zL2 = 0, zR1 = 0, zR2 = 0;
-        const maxIdx = n - 1;
         let downPos = s0 * 0.78;
 
         let i = s0;
@@ -728,19 +728,19 @@ const KIT_BUILDERS = {
               phL += stepL;
               phR += stepR;
 
-              let downIdx = downPos | 0;
+              const downIdx = downPos | 0;
               downPos += 0.78;
-              if (downIdx > maxIdx) downIdx = maxIdx;
+              const inDown = downIdx >= s0 && downIdx < s1;
 
               const xL = srcL[i];
-              const mL = xL * (dryBase + rmScale * rmL) + srcL[downIdx] * downScale;
+              const mL = xL * (dryBase + rmScale * rmL) + (inDown ? srcL[downIdx] * downScale : 0);
               const yL = b0 * mL + zL1;
               zL1 = b1 * mL - a1 * yL + zL2;
               zL2 = b2 * mL - a2 * yL;
               dstL[i] = yL;
 
               const xR = srcR[i];
-              const mR = xR * (dryBase + rmScale * rmR) + srcR[downIdx] * downScale;
+              const mR = xR * (dryBase + rmScale * rmR) + (inDown ? srcR[downIdx] * downScale : 0);
               const yR = b0 * mR + zR1;
               zR1 = b1 * mR - a1 * yR + zR2;
               zR2 = b2 * mR - a2 * yR;
@@ -764,19 +764,19 @@ const KIT_BUILDERS = {
               phL += stepL;
               phR += stepR;
 
-              let downIdx = downPos | 0;
+              const downIdx = downPos | 0;
               downPos += 0.78;
-              if (downIdx > maxIdx) downIdx = maxIdx;
+              const inDown = downIdx >= s0 && downIdx < s1;
 
               const xL = srcL[i];
-              const mL = xL * (dryBase + rmScale * rmL) + srcL[downIdx] * downScale;
+              const mL = xL * (dryBase + rmScale * rmL) + (inDown ? srcL[downIdx] * downScale : 0);
               const yL = b0 * mL + zL1;
               zL1 = b1 * mL - a1 * yL + zL2;
               zL2 = b2 * mL - a2 * yL;
               dstL[i] = xL * obDry + yL * outBlend;
 
               const xR = srcR[i];
-              const mR = xR * (dryBase + rmScale * rmR) + srcR[downIdx] * downScale;
+              const mR = xR * (dryBase + rmScale * rmR) + (inDown ? srcR[downIdx] * downScale : 0);
               const yR = b0 * mR + zR1;
               zR1 = b1 * mR - a1 * yR + zR2;
               zR2 = b2 * mR - a2 * yR;
@@ -970,6 +970,29 @@ export function getElementKit(elemId) {
   const kit = builder();
   kitCache.set(elemId, kit);
   return kit;
+}
+
+// @section envelope_active_range | 计算包络超过阈值门限的精确样本起止范围
+export function envelopeActiveRange(envObj, n) {
+  if (!envObj?.data?.length || !(envObj.hop > 0) || !(n > 0)) return null;
+  const data = envObj.data;
+  const len = data.length;
+  const hop = envObj.hop;
+  let firstF = -1, lastF = -1;
+  for (let f = 0; f < len; f++) {
+    const s0 = f * hop;
+    if (s0 >= n) break;
+    const e0 = data[f];
+    const e1 = f + 1 < len ? data[f + 1] : e0;
+    if (e0 >= 0.03 || e1 >= 0.03) {
+      if (firstF < 0) firstF = f;
+      lastF = f;
+    }
+  }
+  if (firstF < 0) return null;
+  const e0 = firstF * hop;
+  const e1 = Math.min(n, (lastF + 1) * hop);
+  return [e0, e1];
 }
 
 // @section add_envelope_followed_bed | 按干声包络分段线性调制元素循环底噪（零内环分支与开方）

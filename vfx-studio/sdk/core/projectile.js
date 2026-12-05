@@ -37,17 +37,14 @@ function applyEasing(u, easing) {
   return t;
 }
 
-const _tmpPt = { x: 0, y: 0, tx: 0, ty: 0 };
-const _tmpA = { x: 0, y: 0 };
-const _tmpB = { x: 0, y: 0 };
-
 // @section eval_point_into | 零分配求弹道轨迹位置并写入输出对象
-function evalPointInto(x0, y0, dx, dy, nx, ny, pathKind, arcH, waveAmp, waveCyc, rawU, arcCurve, out) {
+function evalPointInto(x0, y0, dx, dy, nx, ny, pathKind, arcH, waveAmp, waveCyc, rawU, arcCurve, out, tmpPt = null) {
   const u = clamp(rawU, 0, 1);
   if (arcCurve) {
-    arcCurve.atInto(u, _tmpPt);
-    out.x = _tmpPt.x;
-    out.y = _tmpPt.y;
+    const pt = tmpPt || { x: 0, y: 0, tx: 0, ty: 0 };
+    arcCurve.atInto(u, pt);
+    out.x = pt.x;
+    out.y = pt.y;
     return out;
   }
   let x = x0 + dx * u;
@@ -66,18 +63,20 @@ function evalPointInto(x0, y0, dx, dy, nx, ny, pathKind, arcH, waveAmp, waveCyc,
 }
 
 // @section eval_point_and_tangent | 零分配同时求弹道位置与单位切向量
-function evalPointAndTangent(x0, y0, dx, dy, nx, ny, pathKind, arcH, waveAmp, waveCyc, rawU, arcCurve, out) {
+function evalPointAndTangent(x0, y0, dx, dy, nx, ny, pathKind, arcH, waveAmp, waveCyc, rawU, arcCurve, out, tmpA = null, tmpB = null) {
   const u = clamp(rawU, 0, 1);
   if (arcCurve) {
     arcCurve.atInto(u, out);
     return out;
   }
+  const a = tmpA || { x: 0, y: 0 };
+  const b = tmpB || { x: 0, y: 0 };
   evalPointInto(x0, y0, dx, dy, nx, ny, pathKind, arcH, waveAmp, waveCyc, u, null, out);
   const eps = 0.015;
-  evalPointInto(x0, y0, dx, dy, nx, ny, pathKind, arcH, waveAmp, waveCyc, Math.max(0, u - eps), null, _tmpA);
-  evalPointInto(x0, y0, dx, dy, nx, ny, pathKind, arcH, waveAmp, waveCyc, Math.min(1, u + eps), null, _tmpB);
-  const tdx = _tmpB.x - _tmpA.x;
-  const tdy = _tmpB.y - _tmpA.y;
+  evalPointInto(x0, y0, dx, dy, nx, ny, pathKind, arcH, waveAmp, waveCyc, Math.max(0, u - eps), null, a);
+  evalPointInto(x0, y0, dx, dy, nx, ny, pathKind, arcH, waveAmp, waveCyc, Math.min(1, u + eps), null, b);
+  const tdx = b.x - a.x;
+  const tdy = b.y - a.y;
   const l = Math.max(1e-4, Math.sqrt(tdx * tdx + tdy * tdy));
   out.tx = tdx / l;
   out.ty = tdy / l;
@@ -88,7 +87,7 @@ function evalPointAndTangent(x0, y0, dx, dy, nx, ny, pathKind, arcH, waveAmp, wa
 export function evalProjectilePoint(cfg, rawU, arcCurve = null) {
   const u = clamp(rawU, 0, 1);
   if (arcCurve) {
-    const pt = arcCurve.atInto(u, _tmpPt);
+    const pt = arcCurve.atInto(u, { x: 0, y: 0, tx: 0, ty: 0 });
     return [pt.x, pt.y];
   }
   const st = cfg.start || PROJECTILE_DEFAULTS.start;
@@ -97,8 +96,9 @@ export function evalProjectilePoint(cfg, rawU, arcCurve = null) {
   const dx = x1 - x0;
   const dy = y1 - y0;
   const len = Math.max(1, Math.sqrt(dx * dx + dy * dy));
-  evalPointInto(x0, y0, dx, dy, -dy / len, dx / len, cfg.path, cfg.arcHeight ?? 18, cfg.waveAmp ?? 10, cfg.waveCycles ?? 2, u, null, _tmpA);
-  return [_tmpA.x, _tmpA.y];
+  const pt = { x: 0, y: 0 };
+  evalPointInto(x0, y0, dx, dy, -dy / len, dx / len, cfg.path, cfg.arcHeight ?? 18, cfg.waveAmp ?? 10, cfg.waveCycles ?? 2, u, null, pt);
+  return [pt.x, pt.y];
 }
 
 // @section draw_warhead | 按造型绘制弹头白模与局域光晕
@@ -249,23 +249,22 @@ export function renderProjectileFrame(surf, layer, tex, frame, motionCurve = nul
   const samples = Math.max(14, Math.ceil(trailLen * 64));
   const hasTex = Boolean(tex && typeof tex.sample === "function");
   const isPositionalTex = hasTex && tex.sample.length >= 2;
-  const texCtx = hasTex
-    ? { s: 0, v: 0, rel: 0, cross: 0, life: rawU, erode: 0, reveal: 1, seed, frame, u: 0, dist: 0 }
-    : null;
 
   const { w, h, level, tint, zone: zoneArr, flowX, flowY, ucoord, activeTint } = surf;
   const wm1 = w - 1, hm1 = h - 1;
-  let fMinY = surf._fMinY, fMaxY = surf._fMaxY;
-  let uMinY = surf._uMinY, uMaxY = surf._uMaxY;
+  let fMinY = h, fMaxY = -1;
+  let uMinY = h, uMaxY = -1;
   const f035 = frame * 0.35;
   const f09 = frame * 0.9;
   const seed51 = seed + 51;
   const ptOut = { x: 0, y: 0, tx: 0, ty: 0 };
+  const tmpA = { x: 0, y: 0 };
+  const tmpB = { x: 0, y: 0 };
 
   for (let i = 0; i <= samples; i++) {
     const k = i / samples; // 0 = tail tip, 1 = right behind head
     const u = lerp(uTail, uHead, k);
-    evalPointAndTangent(x0, y0, dx0, dy0, nx0, ny0, pathKind, arcH, waveAmp, waveCyc, u, arcCurve, ptOut);
+    evalPointAndTangent(x0, y0, dx0, dy0, nx0, ny0, pathKind, arcH, waveAmp, waveCyc, u, arcCurve, ptOut, tmpA, tmpB);
     const px = ptOut.x, py = ptOut.y, tx = ptOut.tx, ty = ptOut.ty;
     const nx = -ty, ny = tx;
     const halfW = headR * 0.85 * Math.pow(k, 0.75);
@@ -273,6 +272,7 @@ export function renderProjectileFrame(surf, layer, tex, frame, motionCurve = nul
     const kNoise = k * 6 - f035;
     const nxW = nx * halfW, nyW = ny * halfW;
     const hasFlow = Boolean(tx || ty);
+    const crossW = halfW * 2;
 
     for (let j = -wSteps; j <= wSteps; j++) {
       const vNorm = j / wSteps; // -1..1
@@ -282,13 +282,9 @@ export function renderProjectileFrame(surf, layer, tex, frame, motionCurve = nul
 
       let lv = 0;
       if (hasTex) {
-        texCtx.s = u;
-        texCtx.v = v01;
-        texCtx.rel = k;
-        texCtx.cross = halfW * 2;
-        texCtx.u = k;
-        texCtx.dist = vNorm < 0 ? -vNorm : vNorm;
-        const sampled = isPositionalTex ? tex.sample(k, v01, texCtx) : tex.sample(texCtx);
+        const dist = vNorm < 0 ? -vNorm : vNorm;
+        const tc = { s: u, v: v01, rel: k, cross: crossW, life: rawU, erode: 0, reveal: 1, seed, frame, u: k, dist };
+        const sampled = isPositionalTex ? tex.sample(k, v01, tc) : tex.sample(tc);
         if (sampled > 0) {
           lv = Math.round(clamp(sampled * (0.45 + 0.6 * k), 1, 5));
         }
@@ -333,22 +329,22 @@ export function renderProjectileFrame(surf, layer, tex, frame, motionCurve = nul
       }
     }
   }
-  surf._fMinY = fMinY;
-  surf._fMaxY = fMaxY;
-  surf._uMinY = uMinY;
-  surf._uMaxY = uMaxY;
+  if (fMinY < surf._fMinY) surf._fMinY = fMinY;
+  if (fMaxY > surf._fMaxY) surf._fMaxY = fMaxY;
+  if (uMinY < surf._uMinY) surf._uMinY = uMinY;
+  if (uMaxY > surf._uMaxY) surf._uMaxY = uMaxY;
 
   // 2. Render warhead on top of trail
-  evalPointAndTangent(x0, y0, dx0, dy0, nx0, ny0, pathKind, arcH, waveAmp, waveCyc, uHead, arcCurve, ptOut);
+  evalPointAndTangent(x0, y0, dx0, dy0, nx0, ny0, pathKind, arcH, waveAmp, waveCyc, uHead, arcCurve, ptOut, tmpA, tmpB);
   const hx = ptOut.x, hy = ptOut.y, htx = ptOut.tx, hty = ptOut.ty;
   drawWarhead(surf, src.shape || PROJECTILE_DEFAULTS.shape, hx, hy, htx, hty, headR, frame, seed);
 
   // Subtle muzzle flash on launch frames
   if (frame <= fStart + 2) {
-    evalPointInto(x0, y0, dx0, dy0, nx0, ny0, pathKind, arcH, waveAmp, waveCyc, 0, arcCurve, _tmpA);
+    evalPointInto(x0, y0, dx0, dy0, nx0, ny0, pathKind, arcH, waveAmp, waveCyc, 0, arcCurve, tmpA, ptOut);
     const mScale = 1 - (frame - fStart) / 3;
-    surf.disk(_tmpA.x, _tmpA.y, headR * 0.95 * mScale, 5, htx, hty);
-    surf.addLight(_tmpA.x, _tmpA.y, headR * 1.8 * mScale, 0.6 * mScale);
+    surf.disk(tmpA.x, tmpA.y, headR * 0.95 * mScale, 5, htx, hty);
+    surf.addLight(tmpA.x, tmpA.y, headR * 1.8 * mScale, 0.6 * mScale);
   }
 
   surf.addDarkRim(2);

@@ -15,7 +15,7 @@ export default {
   darkRim: true,
   audio: { material: "arc" },
   timeline: (life, revealFrac) => standardTimeline(life, revealFrac, { headPow: 3.4, hold: 0.08, thinOut: 0.25 }),
-  // @section sample | 采样双链锯齿高压电弧与分叉微火花（沿弧双脊缓存与条件前置）
+  // @section sample | 采样双链锯齿高压电弧与分叉微火花
   sample({ s, v, rel, life, erode, seed }) {
     // @section sample:snap_erode | 步进时间量化与分段熄灭剔除
     const tSnap = Math.floor(life * 10);

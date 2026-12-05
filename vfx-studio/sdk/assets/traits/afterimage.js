@@ -21,7 +21,7 @@ function heatToLv(heat) {
   return heat > 0.72 ? 5 : (heat > 0.48 ? 4 : (heat > 0.28 ? 3 : (heat > 0.14 ? 2 : 1)));
 }
 
-// @section ghost_level | 逐层短路计算残影密度与白模等级（0 表示剔除）
+// @section ghost_level | 逐层短路计算残影密度与白模等级
 function evalGhostLv(x, y, seed, baseDen, breakupTerm, bayerTh, heatMul, hollow) {
   let sd = seed | 0;
   let sx = x, sy = y;

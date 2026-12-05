@@ -13,7 +13,7 @@ let _frS = NaN, _frLife = NaN, _frSeed = NaN;
 let _frHasWarp = false, _frHasN = false, _frHasCurl = false;
 
 const _w0 = new Float64Array(7), _w1 = new Float64Array(12), _w2 = new Float64Array(21), _w3 = new Float64Array(40);
-const _n0 = new Float64Array(9), _n1 = new Float64Array(16), _n2 = new Float64Array(31), _n3 = new Float64Array(61);
+const _n0 = new Float64Array(9), _n1 = new Float64Array(17), _n2 = new Float64Array(31), _n3 = new Float64Array(61);
 const _c0 = new Float64Array(10), _c1 = new Float64Array(18), _c2 = new Float64Array(34);
 let _cx3Hx0 = 0, _cx3Hx1 = 0, _cx3Ux = 0, _cx3Hs = 0;
 
@@ -38,7 +38,7 @@ function fillCol(out, iyMin, count, x, sd) {
   }
 }
 
-// @section sample_x_oct | 基于已提升的 X 晶格参数按需采样单倍频值噪声
+// @section sample_x_oct | 基于提升 X 参数按需采样单倍频噪声
 function sampleXOct(hx0, hx1, ux, hs, y) {
   const iy = Math.floor(y), fy = y - iy, uy = fy * fy * (3 - 2 * fy);
   const hy0 = (Math.imul(iy | 0, 668265263) + hs) | 0;
@@ -52,7 +52,7 @@ function sampleXOct(hx0, hx1, ux, hs, y) {
   return ab + (cd - ab) * uy;
 }
 
-// @section sample_col4 | 从预计算四倍频列执行零哈希 Y 向平滑插值
+// @section sample_col4 | 从预计算四倍频列执行 Y 向平滑插值
 function sampleCol4(c0, o0, c1, o1, c2, o2, c3, o3, y) {
   let iy = Math.floor(y), fy = y - iy, uy = fy * fy * (3 - 2 * fy);
   let k = iy - o0;
@@ -75,7 +75,7 @@ function sampleCol4(c0, o0, c1, o1, c2, o2, c3, o3, y) {
   return sum * INV_NORM4;
 }
 
-// @section sample_col3 | 从预计算三倍频列执行零哈希 Y 向平滑插值
+// @section sample_col3 | 从预计算三倍频列执行 Y 向平滑插值
 function sampleCol3(c0, o0, c1, o1, c2, o2, y) {
   let iy = Math.floor(y), fy = y - iy, uy = fy * fy * (3 - 2 * fy);
   let k = iy - o0;
@@ -111,7 +111,7 @@ export default {
   darkRim: true,
   audio: { material: "flame" },
   timeline: (life, revealFrac) => standardTimeline(life, revealFrac, { headPow: 2.2, hold: 0.12, thinOut: 0.42 }),
-  // @section sample | 采样对流焰舌密度与热阶（沿弧列缓存与卷曲高频短路）
+  // @section sample | 采样对流焰舌热阶并执行沿弧列缓存
   sample({ s, v, rel, life, erode, seed }) {
     // @section sample:core_reject | 中心热核上界快速剔除
     const core = 1 - Math.abs(v - 0.68) * 1.85;
@@ -119,21 +119,22 @@ export default {
     // Exact upper bound: (n - 0.46) * 1.05 <= 0.567, (curl - 0.5) * 0.35 <= 0.175
     if (baseTail + 0.742 < 0.18) return 0;
 
-    if (s !== _frS || life !== _frLife || seed !== _frSeed) {
+    if (s !== _frS || life !== _frLife || (seed !== _frSeed && !(seed !== seed && _frSeed !== _frSeed))) {
       _frS = s; _frLife = life; _frSeed = seed;
       _frHasWarp = false; _frHasN = false; _frHasCurl = false;
     }
 
-    // @section sample:warp_broad | 惰性填充沿弧四倍频列并计算对流扭曲与主焰密度
+    // @section sample:warp_broad | 惰性填充四倍频列计算对流与主焰
     const inUnitV = v >= 0 && v <= 1;
     let warp;
     if (inUnitV) {
       if (!_frHasWarp) {
         const xw = s * 8 - life * 5.2;
-        fillCol(_w0, 0, 7, xw, seed);
-        fillCol(_w1, 0, 12, xw * 2.03, (seed + 17) | 0);
-        fillCol(_w2, 0, 21, xw * 4.1209, (seed + 34) | 0);
-        fillCol(_w3, 0, 40, xw * 8.365427, (seed + 51) | 0);
+        const sw = seed | 0;
+        fillCol(_w0, 0, 7, xw, sw);
+        fillCol(_w1, 0, 12, xw * 2.03, (sw + 17) | 0);
+        fillCol(_w2, 0, 21, xw * 4.1209, (sw + 34) | 0);
+        fillCol(_w3, 0, 40, xw * 8.365427, (sw + 51) | 0);
         _frHasWarp = true;
       }
       warp = (sampleCol4(_w0, 0, _w1, 0, _w2, 0, _w3, 0, v * 4.5) - 0.5) * 0.36;
@@ -148,7 +149,7 @@ export default {
         const xn = s * 11 - life * 6.5;
         const sn = (seed + 11) | 0;
         fillCol(_n0, -1, 9, xn, sn);
-        fillCol(_n1, -3, 16, xn * 2.03, (sn + 17) | 0);
+        fillCol(_n1, -3, 17, xn * 2.03, (sn + 17) | 0);
         fillCol(_n2, -5, 31, xn * 4.1209, (sn + 34) | 0);
         fillCol(_n3, -9, 61, xn * 8.365427, (sn + 51) | 0);
         _frHasN = true;

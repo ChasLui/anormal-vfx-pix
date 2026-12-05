@@ -710,7 +710,7 @@ export function buildBedrockPolyMeshGeo(identifier, bounds = { width: 10, height
           {
             name: "root",
             pivot: [0, 0, 0],
-            poly_mesh: getStaticPolyMesh()
+            poly_mesh: structuredClone(getStaticPolyMesh())
           }
         ]
       }

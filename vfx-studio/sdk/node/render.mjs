@@ -318,7 +318,7 @@ export function encodePng(w, h, rgba) {
   return assembleRgbaPng(w, h, zlib.deflateSync(raw, { level: 1 }));
 }
 
-// @section encode_wav | 立体声 16-bit PCM WAV 快速编码（ArrayBuffer 对齐直写与精确位取整）
+// @section encode_wav | 编码双声道 16 位 WAV 音频
 export function encodeWav(L, R, sr = 44100) {
   const n = Math.min(L?.length || 0, R?.length || 0);
   const safeSr = Number.isFinite(sr) && sr > 0 ? Math.round(sr) : 44100;

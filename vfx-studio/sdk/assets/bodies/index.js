@@ -82,17 +82,18 @@ function ensureBhGeom(w, h) {
         _bhRD[i] = 1e9;
         continue;
       }
-      const rS = Math.sqrt(rS2) || 1;
+      const rS = Math.sqrt(rS2);
+      const rSafe = rS || 1;
       const rD = Math.sqrt(rD2);
       _bhRS[i] = rS;
       _bhRD[i] = rD;
       _bhTh[i] = Math.atan2(vD, u);
       _bhRPow[i] = Math.pow((rD > 8 ? rD : 8) / 14, -1.45);
-      _bhPolar[i] = Math.pow((v < 0 ? -v : v) / rS, 0.75);
+      _bhPolar[i] = Math.pow((v < 0 ? -v : v) / rSafe, 0.75);
       _bhCosRd[i] = Math.cos(rD * 0.24);
       _bhSinRd[i] = Math.sin(rD * 0.24);
-      _bhFlowX[i] = (-dy / rS) * 0.7 - (dx / rS) * 0.7;
-      _bhFlowY[i] = (dx / rS) * 0.7 - (dy / rS) * 0.7;
+      _bhFlowX[i] = (-dy / rSafe) * 0.7 - (dx / rSafe) * 0.7;
+      _bhFlowY[i] = (dx / rSafe) * 0.7 - (dy / rSafe) * 0.7;
       _bhSteadyDop[i] = clamp(-u / stDopDen, -1, 1);
 
       if (rD >= stInnerMin && rD <= stOuterR) {
@@ -308,7 +309,7 @@ export const blackHole = {
     else if (t < 1.12) { horizonR = 15.5; diskScale = 1.0; diskPower = 1.0; }
     else if (t < 1.24) { const u = inCubic((t - 1.12) / 0.12); horizonR = lerp(16, 0, u); diskScale = lerp(1.05, 0.05, u); diskPower = lerp(1.0, 0.25, u); }
 
-    // @section draw:accretion | 绘制倾斜吸积盘、事件视界与引力透镜（极坐标几何缓存与三倍频晶格查表）
+    // @section draw:accretion | 绘制倾斜吸积盘、事件视界与引力透镜
     if (t < 1.24 && horizonR > 0.5) {
       const { w, h, level, tint, zone, flowX, flowY, activeTint, activeZone } = surf;
       ensureBhGeom(w, h);
@@ -338,8 +339,8 @@ export const blackHole = {
       const gy0 = Math.floor(fyMin), gh0 = Math.floor(fyMax) - gy0 + 2;
       const gx1 = Math.floor(fxMin * 2.03), gw1 = Math.floor(fxMax * 2.03) - gx1 + 2;
       const gy1 = Math.floor(fyMin * 2.03), gh1 = Math.floor(fyMax * 2.03) - gy1 + 2;
-      const gx2 = Math.floor(fxMin * 4.1209), gw2 = Math.floor(fxMax * 4.1209) - gx2 + 2;
-      const gy2 = Math.floor(fyMin * 4.1209), gh2 = Math.floor(fyMax * 4.1209) - gy2 + 2;
+      const gx2 = Math.floor((fxMin * 2.03) * 2.03), gw2 = Math.floor((fxMax * 2.03) * 2.03) - gx2 + 2;
+      const gy2 = Math.floor((fyMin * 2.03) * 2.03), gh2 = Math.floor((fyMax * 2.03) * 2.03) - gy2 + 2;
       const o0 = 0, o1 = gw0 * gh0, o2 = o1 + gw1 * gh1, totG = o2 + gw2 * gh2;
       if (_bhGrid.length < totG) _bhGrid = new Float64Array(totG);
       const g = _bhGrid;
@@ -544,7 +545,7 @@ export const blackHole = {
         }
       }
       surf.addLight(CX - 16 * diskScale, CY + 5 * diskScale, 20 * diskScale, 0.65 * diskPower);
-    // @section draw:collapse_ring | 绘制终末奇点坍缩爆裂冲击环（圆环跨度裁剪与直写）
+    // @section draw:collapse_ring | 绘制终末奇点坍缩爆裂冲击环
     } else if (t >= 1.24 && t < 1.56) {
       const age = t - 1.24, u = age / 0.32;
       const rad = lerp(4, 50, easeOutCubic(u)), halfT = Math.max(0.8, lerp(2.8, 0.7, u));
@@ -705,8 +706,8 @@ export const nuclearPlume = {
       const gy0 = Math.floor(y011Min), gh0 = Math.floor(y011Max) - gy0 + 2;
       const gx1 = Math.floor(x011Min * 2.03), gw1 = Math.floor(x011Max * 2.03) - gx1 + 2;
       const gy1 = Math.floor(y011Min * 2.03), gh1 = Math.floor(y011Max * 2.03) - gy1 + 2;
-      const gx2 = Math.floor(x011Min * 4.1209), gw2 = Math.floor(x011Max * 4.1209) - gx2 + 2;
-      const gy2 = Math.floor(y011Min * 4.1209), gh2 = Math.floor(y011Max * 4.1209) - gy2 + 2;
+      const gx2 = Math.floor((x011Min * 2.03) * 2.03), gw2 = Math.floor((x011Max * 2.03) * 2.03) - gx2 + 2;
+      const gy2 = Math.floor((y011Min * 2.03) * 2.03), gh2 = Math.floor((y011Max * 2.03) * 2.03) - gy2 + 2;
       const o0 = 0, o1 = gw0 * gh0, o2 = o1 + gw1 * gh1, totG = o2 + gw2 * gh2;
       if (_npGrid.length < totG) _npGrid = new Float64Array(totG);
       if (_npR0.length < gw0) _npR0 = new Float64Array(gw0);

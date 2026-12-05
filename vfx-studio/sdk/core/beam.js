@@ -108,15 +108,13 @@ export function renderBeamFrame(surf, layer, tex, frame) {
   const hasTex = Boolean(tex && typeof tex.sample === "function");
   const isPositionalTex = hasTex && tex.sample.length >= 2;
   const texErode = phase === "fade" ? clamp(1 - widthFrac) : 0;
-  const texCtx = hasTex
-    ? { s: 0, v: 0, rel: 0, cross: 0, life: localF / totalF, erode: texErode, reveal: 1, seed, frame, u: 0, dist: 0 }
-    : null;
+  const texLife = localF / totalF;
 
   const { w, h, level, tint, zone: zoneArr, flowX, flowY, ucoord, activeTint } = surf;
   const wm1 = w - 1, hm1 = h - 1;
   const hasFlow = Boolean(tx || ty);
-  let fMinY = surf._fMinY, fMaxY = surf._fMaxY;
-  let uMinY = surf._uMinY, uMaxY = surf._uMaxY;
+  let fMinY = h, fMaxY = -1;
+  let uMinY = h, uMaxY = -1;
   const coreCut = 0.32 * coreBoost;
   const seed19 = seed + 19;
   const seed83 = seed + 83;
@@ -145,13 +143,8 @@ export function renderBeamFrame(surf, layer, tex, frame) {
     const uStreak = u * 10 - f11;
     const nxW = nx * localHalfW;
     const nyW = ny * localHalfW;
-
-    if (texCtx) {
-      texCtx.s = (u * 2 + frame * 0.15) % 1;
-      texCtx.rel = u;
-      texCtx.cross = localHalfW * 2;
-      texCtx.u = u;
-    }
+    const texS = hasTex ? ((u * 2 + frame * 0.15) % 1) : 0;
+    const texCross = localHalfW * 2;
 
     for (let j = -wSteps; j <= wSteps; j++) {
       const vNorm = j / wSteps;
@@ -175,9 +168,9 @@ export function renderBeamFrame(surf, layer, tex, frame) {
       }
 
       if (hasTex && dist > 0.3) {
-        texCtx.v = (vNorm + 1) * 0.5;
-        texCtx.dist = dist;
-        const ts = isPositionalTex ? tex.sample(texCtx.s, texCtx.v, texCtx) : tex.sample(texCtx);
+        const tv = (vNorm + 1) * 0.5;
+        const tc = { s: texS, v: tv, rel: u, cross: texCross, life: texLife, erode: texErode, reveal: 1, seed, frame, u, dist };
+        const ts = isPositionalTex ? tex.sample(texS, tv, tc) : tex.sample(tc);
         if (ts > 0) lv = Math.max(lv, Math.min(5, Math.round(ts)));
       }
 
@@ -214,10 +207,10 @@ export function renderBeamFrame(surf, layer, tex, frame) {
       }
     }
   }
-  surf._fMinY = fMinY;
-  surf._fMaxY = fMaxY;
-  surf._uMinY = uMinY;
-  surf._uMaxY = uMaxY;
+  if (fMinY < surf._fMinY) surf._fMinY = fMinY;
+  if (fMaxY > surf._fMaxY) surf._fMaxY = fMaxY;
+  if (uMinY < surf._uMinY) surf._uMinY = uMinY;
+  if (uMaxY > surf._uMaxY) surf._uMaxY = uMaxY;
 
   // Muzzle and impact flares
   if (endFlare !== false && widthFrac > 0.15) {

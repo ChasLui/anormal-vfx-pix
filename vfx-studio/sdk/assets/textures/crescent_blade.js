@@ -49,7 +49,7 @@ function fillCol(out, iyMin, count, x, sd) {
   }
 }
 
-// @section sample_x_oct | 基于已提升的 X 晶格参数按需采样单倍频值噪声
+// @section sample_x_oct | 基于提升 X 参数按需采样单倍频噪声
 function sampleXOct(hx0, hx1, ux, hs, y) {
   const iy = Math.floor(y), fy = y - iy, uy = fy * fy * (3 - 2 * fy);
   const hy0 = (Math.imul(iy | 0, 668265263) + hs) | 0;
@@ -71,9 +71,9 @@ export default {
   darkRim: true,
   audio: { material: "steel" },
   timeline: (life, revealFrac) => standardTimeline(life, revealFrac, { headPow: 2.8, hold: 0.08, thinOut: 0.52 }),
-  // @section sample | 采样月牙斩刃刀锋与流槽（低频列缓存与高频阈值短路）
+  // @section sample | 采样月牙斩刃刀锋与流槽白模等级
   sample({ s, v, rel, life, erode, seed }) {
-    if (s !== _cbS || life !== _cbLife || seed !== _cbSeed) {
+    if (s !== _cbS || life !== _cbLife || (seed !== _cbSeed && !(seed !== seed && _cbSeed !== _cbSeed))) {
       _cbS = s; _cbLife = life; _cbSeed = seed;
       _cbHasTooth = false; _cbHasTrail = false; _cbHasBite = false; _cbHasGroove = false;
     }
@@ -87,14 +87,15 @@ export default {
         if (inUnitV) {
           if (!_cbHasTrail) {
             const xt = s * 18 - life * 3.2;
-            fillCol(_t0, 0, 7, xt, seed);
-            fillCol(_t1, 0, 12, xt * 2.03, (seed + 17) | 0);
-            fillCol(_t2, 0, 21, xt * 4.1209, (seed + 34) | 0);
+            const st = seed | 0;
+            fillCol(_t0, 0, 7, xt, st);
+            fillCol(_t1, 0, 12, xt * 2.03, (st + 17) | 0);
+            fillCol(_t2, 0, 21, xt * 4.1209, (st + 34) | 0);
             const xt3 = xt * 8.365427, ix3 = Math.floor(xt3), fx3 = xt3 - ix3;
             _tx3Ux = fx3 * fx3 * (3 - 2 * fx3);
             _tx3Hx0 = Math.imul(ix3 | 0, 374761393);
             _tx3Hx1 = (_tx3Hx0 + 374761393) | 0;
-            _tx3Hs = Math.imul((seed + 51) | 0, 982451653);
+            _tx3Hs = Math.imul((st + 51) | 0, 982451653);
             _cbHasTrail = true;
           }
           const y0 = v * 4.5, iy0 = Math.floor(y0), fy0 = y0 - iy0, uy0 = fy0 * fy0 * (3 - 2 * fy0);

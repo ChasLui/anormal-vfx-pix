@@ -71,7 +71,7 @@ export const fire = {
     const sl = Math.hypot(streamX, streamY) || 1;
     streamX /= sl; streamY /= sl;
 
-    // @section decorate:flame_mantle | 预计算可分离晶格噪声表并沿距离场雕刻平流焰浪
+    // @section decorate:flame_mantle | 预计算晶格噪声表并雕刻平流焰浪
     const tShiftX = -streamX * f * 0.52;
     const tShiftY = -streamY * f * 0.52;
     const maxBand = 10;
@@ -107,8 +107,8 @@ export const fire = {
           const byMin0 = Math.floor(bsy0), bgh0 = Math.floor(bsy1) - byMin0 + 2;
           const bxMin1 = Math.floor(bsx0 * 2.03), bgw1 = Math.floor(bsx1 * 2.03) - bxMin1 + 2;
           const byMin1 = Math.floor(bsy0 * 2.03), bgh1 = Math.floor(bsy1 * 2.03) - byMin1 + 2;
-          const bxMin2 = Math.floor(bsx0 * 4.1209), bgw2 = Math.floor(bsx1 * 4.1209) - bxMin2 + 2;
-          const byMin2 = Math.floor(bsy0 * 4.1209), bgh2 = Math.floor(bsy1 * 4.1209) - byMin2 + 2;
+          const bxMin2 = Math.floor((bsx0 * 2.03) * 2.03), bgw2 = Math.floor((bsx1 * 2.03) * 2.03) - bxMin2 + 2;
+          const byMin2 = Math.floor((bsy0 * 2.03) * 2.03), bgh2 = Math.floor((bsy1 * 2.03) * 2.03) - byMin2 + 2;
 
           const ddx0 = bsx0 * 2.2 + 7, ddx1 = bsx1 * 2.2 + 7;
           const ddy0 = bsy0 * 2.2 + detailYOff, ddy1 = bsy1 * 2.2 + detailYOff;

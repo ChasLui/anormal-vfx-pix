@@ -139,6 +139,33 @@ function validateOutDir(rawOutDir, allowedRoot) {
   return resolved;
 }
 
+// @section resolve_canonical_root | 解析根目录规范路径并拒绝悬空符号链接
+function resolveCanonicalRoot(rootPath) {
+  const resolved = path.resolve(rootPath);
+  let cur = resolved;
+  while (true) {
+    let st = null;
+    try {
+      st = fs.lstatSync(cur);
+    } catch (err) {
+      if (!err || err.code !== "ENOENT") throw err;
+    }
+    if (st) {
+      let realAnc;
+      try {
+        realAnc = fs.realpathSync(cur);
+      } catch (err) {
+        throw new Error(`Invalid root path (dangling symlink): ${rootPath}`);
+      }
+      const tail = path.relative(cur, resolved);
+      return tail ? path.resolve(realAnc, tail) : realAnc;
+    }
+    const next = path.dirname(cur);
+    if (next === cur) return resolved;
+    cur = next;
+  }
+}
+
 // @section assert_contained_path | 确保所有导出子路径严格位于输出根目录内
 function assertContainedPath(realRoot, targetPath, verifiedDirs = null) {
   const resolved = path.resolve(targetPath);
@@ -146,18 +173,55 @@ function assertContainedPath(realRoot, targetPath, verifiedDirs = null) {
   if (lexRel.startsWith("..") || path.isAbsolute(lexRel)) {
     throw new Error(`Export target escapes output root: ${targetPath}`);
   }
+  if (lexRel === "") {
+    return resolved;
+  }
+
+  let targetStat = null;
+  try {
+    targetStat = fs.lstatSync(resolved);
+  } catch (err) {
+    if (!err || err.code !== "ENOENT") throw err;
+  }
+  if (targetStat && targetStat.isSymbolicLink()) {
+    throw new Error(`Symlink target escapes output root: ${targetPath}`);
+  }
+
   const parent = path.dirname(resolved);
+  let deepestExisting = targetStat ? resolved : null;
   if (!verifiedDirs || !verifiedDirs.has(parent)) {
-    if (fs.existsSync(parent)) {
-      const realParent = fs.realpathSync(parent);
-      const parentRel = path.relative(realRoot, realParent);
-      if (parentRel.startsWith("..") || path.isAbsolute(parentRel)) {
+    let cur = parent;
+    const newlyChecked = [];
+    while (cur !== realRoot) {
+      if (verifiedDirs && verifiedDirs.has(cur)) break;
+      let st = null;
+      try {
+        st = fs.lstatSync(cur);
+      } catch (err) {
+        if (!err || err.code !== "ENOENT") throw err;
+      }
+      if (st) {
+        if (st.isSymbolicLink()) {
+          throw new Error(`Symlink parent escapes output root: ${targetPath}`);
+        }
+        if (!deepestExisting) deepestExisting = cur;
+        if (st.isDirectory()) newlyChecked.push(cur);
+      }
+      const next = path.dirname(cur);
+      if (next === cur) break;
+      cur = next;
+    }
+    if (deepestExisting) {
+      const realAnc = fs.realpathSync(deepestExisting);
+      const ancRel = path.relative(realRoot, realAnc);
+      if (ancRel.startsWith("..") || path.isAbsolute(ancRel)) {
         throw new Error(`Symlink parent escapes output root: ${targetPath}`);
       }
-      if (verifiedDirs) verifiedDirs.add(parent);
+      if (verifiedDirs) {
+        for (const d of newlyChecked) verifiedDirs.add(d);
+      }
     }
-  }
-  if (fs.existsSync(resolved)) {
+  } else if (targetStat) {
     const realTarget = fs.realpathSync(resolved);
     const realRel = path.relative(realRoot, realTarget);
     if (realRel.startsWith("..") || path.isAbsolute(realRel)) {
@@ -175,15 +239,22 @@ function deterministicUuid(seedStr) {
 
 // @section ensure_dir | 递归创建受根目录约束的导出目录
 function ensureDir(realRoot, dirPath, verifiedDirs = null) {
-  assertContainedPath(realRoot, dirPath, verifiedDirs);
-  fs.mkdirSync(dirPath, { recursive: true });
+  const resolved = assertContainedPath(realRoot, dirPath, verifiedDirs);
+  fs.mkdirSync(resolved, { recursive: true });
+  const realDir = fs.realpathSync(resolved);
+  const rel = path.relative(realRoot, realDir);
+  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new Error(`Symlink directory escapes output root: ${dirPath}`);
+  }
   if (verifiedDirs) {
-    const realDir = fs.realpathSync(dirPath);
-    const rel = path.relative(realRoot, realDir);
-    if (rel.startsWith("..") || path.isAbsolute(rel)) {
-      throw new Error(`Symlink directory escapes output root: ${dirPath}`);
+    let cur = resolved;
+    while (cur !== realRoot) {
+      if (verifiedDirs.has(cur)) break;
+      verifiedDirs.add(cur);
+      const next = path.dirname(cur);
+      if (next === cur) break;
+      cur = next;
     }
-    verifiedDirs.add(path.resolve(dirPath));
   }
 }
 
@@ -327,12 +398,18 @@ export function exportVfxToMc3d(fileObjs, registry, options = {}) {
   const includeManifests = opts.includeManifests !== false;
   const reg = registry || getDefaultRegistry();
 
+  let realAllowed = null;
+  if (opts.allowedRoot !== undefined && opts.allowedRoot !== null) {
+    const resolvedAllowed = path.resolve(opts.allowedRoot);
+    realAllowed = resolveCanonicalRoot(resolvedAllowed);
+    const relFromAllowed = path.relative(resolvedAllowed, outDir);
+    const candidateOutDir = relFromAllowed ? path.resolve(realAllowed, relFromAllowed) : realAllowed;
+    assertContainedPath(realAllowed, candidateOutDir);
+  }
+
   fs.mkdirSync(outDir, { recursive: true });
   const realOutDir = fs.realpathSync(outDir);
-  if (opts.allowedRoot !== undefined && opts.allowedRoot !== null) {
-    const realAllowed = fs.existsSync(opts.allowedRoot)
-      ? fs.realpathSync(opts.allowedRoot)
-      : path.resolve(opts.allowedRoot);
+  if (realAllowed !== null) {
     const rel = path.relative(realAllowed, realOutDir);
     if (rel.startsWith("..") || path.isAbsolute(rel)) {
       throw new Error(`Resolved output directory "${realOutDir}" escapes allowedRoot "${realAllowed}"`);

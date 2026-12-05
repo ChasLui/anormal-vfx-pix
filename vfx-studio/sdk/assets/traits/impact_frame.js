@@ -14,7 +14,7 @@ export default {
     if (ctx.impact < 1 - p.threshold) return;
     const flip = p.invert > 0.5 && ctx.impact < 0.95;
     const { level } = surf;
-    // @section apply:binarize | 仅在有效包围盒内将前景白模压平为高反差两级
+    // @section apply:binarize | 在包围盒内将前景压平为高反差两级
     const b = surf.scanBounds();
     if (b.minX <= b.maxX) {
       const w = surf.w;

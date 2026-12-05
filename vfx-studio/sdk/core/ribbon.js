@@ -8,11 +8,6 @@
 import { ArcCurve } from "./bezier.js";
 import { clamp, fbm2, lerp } from "./math.js";
 
-const _tmpOuter = { x: 0, y: 0, tx: 0, ty: 0 };
-const _tmpInner = { x: 0, y: 0, tx: 0, ty: 0 };
-const _tmpEdge = { ox: 0, oy: 0, ix: 0, iy: 0, tx: 0, ty: 0, cx: 0, cy: 0 };
-const _tmpSample = { s: 0, v: 0, rel: 0, cross: 0, life: 0, erode: 0, reveal: 0, seed: 0 };
-
 // @section envelope | 计算刀光沿弧长宽度包络曲线
 export function envelope(s, w) {
   const peakAt = clamp(w.peakAt ?? 0.56, 0.08, 0.92);
@@ -35,12 +30,12 @@ export function buildRibbon(geom) {
 }
 
 // @section edges_at_into | 零分配计算指定弧长处的内外边缘点
-function edgesAtInto(rb, s, thin, out) {
+function edgesAtInto(rb, s, thin, out, tmpOuter = null, tmpInner = null) {
   const g = rb.geom;
-  const o = rb.outer.atInto(s, _tmpOuter);
+  const o = rb.outer.atInto(s, tmpOuter || { x: 0, y: 0, tx: 0, ty: 0 });
   const k = envelope(s, g.width) * thin;
   if (rb.inner) {
-    const i = rb.inner.atInto(s, _tmpInner);
+    const i = rb.inner.atInto(s, tmpInner || { x: 0, y: 0, tx: 0, ty: 0 });
     out.ox = o.x; out.oy = o.y;
     out.ix = lerp(o.x, i.x, k); out.iy = lerp(o.y, i.y, k);
     out.tx = o.tx; out.ty = o.ty; out.cx = o.x; out.cy = o.y;
@@ -64,8 +59,11 @@ export function edgesAt(rb, s, thin = 1) {
 // @section ribbon_outline | 采样条带内外轮廓点集
 export function ribbonOutline(rb, steps = 48) {
   const outer = [], inner = [];
+  const edge = { ox: 0, oy: 0, ix: 0, iy: 0, tx: 0, ty: 0, cx: 0, cy: 0 };
+  const tmpOuter = { x: 0, y: 0, tx: 0, ty: 0 };
+  const tmpInner = { x: 0, y: 0, tx: 0, ty: 0 };
   for (let i = 0; i <= steps; i++) {
-    const e = edgesAtInto(rb, i / steps, 1, _tmpEdge);
+    const e = edgesAtInto(rb, i / steps, 1, edge, tmpOuter, tmpInner);
     outer.push([e.ox, e.oy]);
     inner.push([e.ix, e.iy]);
   }
@@ -86,18 +84,19 @@ export function rasterizeRibbon(surf, rb, texture, tl, opts = {}) {
   const zAt = zEnabled ? z.at : 0;
   const tail = tl.tail, head = tl.head, headEnd = head + 1e-6;
   const thin = tl.thin;
-  const life25 = tl.life * 2.5;
-  const sampleArg = _tmpSample;
-  sampleArg.life = tl.life;
-  sampleArg.erode = tl.erode;
-  sampleArg.reveal = tl.reveal;
-  sampleArg.seed = seed;
+  const life = tl.life;
+  const erode = tl.erode;
+  const reveal = tl.reveal;
+  const life25 = life * 2.5;
+  const tmpOuter = { x: 0, y: 0, tx: 0, ty: 0 };
+  const tmpInner = { x: 0, y: 0, tx: 0, ty: 0 };
+  const edge = { ox: 0, oy: 0, ix: 0, iy: 0, tx: 0, ty: 0, cx: 0, cy: 0 };
   let maxCross = 0;
 
   const { w, h, level, tint, zone: zoneArr, flowX, flowY, ucoord, activeTint } = surf;
   const wm1 = w - 1, hm1 = h - 1;
-  let fMinY = surf._fMinY, fMaxY = surf._fMaxY;
-  let uMinY = surf._uMinY, uMaxY = surf._uMaxY;
+  let fMinY = h, fMaxY = -1;
+  let uMinY = h, uMaxY = -1;
 
   for (let s = tail; s <= headEnd; s += ds) {
     const rel = clamp((s - tail) / span);
@@ -108,7 +107,7 @@ export function rasterizeRibbon(surf, rb, texture, tl, opts = {}) {
     const wob = 0.86 + 0.28 * fbm2(s * 12, life25, seed5);
     const localThin = thin * clamp(tipTaper * 0.45 + tailPinch * headSharp * 0.65, 0.08, 1.15) * wob;
 
-    const e = edgesAtInto(rb, s, localThin, _tmpEdge);
+    const e = edgesAtInto(rb, s, localThin, edge, tmpOuter, tmpInner);
     const ix0 = e.ix, iy0 = e.iy;
     const dx = e.ox - ix0, dy = e.oy - iy0;
     const cross = Math.sqrt(dx * dx + dy * dy);
@@ -121,14 +120,9 @@ export function rasterizeRibbon(surf, rb, texture, tl, opts = {}) {
     const hasFlow = Boolean(etx || ety);
     const hasU = s >= 0;
 
-    sampleArg.s = s;
-    sampleArg.rel = rel;
-    sampleArg.cross = cross;
-
     for (let k = 0; k <= vs; k++) {
       const v = k / vs;
-      sampleArg.v = v;
-      let lv = texture.sample(sampleArg);
+      let lv = texture.sample({ s, v, rel, cross, life, erode, reveal, seed });
       if (!(lv > 0)) continue;
       if (back) lv = lv > 1 ? lv - 1 : 1;
       const xi = Math.round(ix0 + dx * v);
@@ -155,24 +149,24 @@ export function rasterizeRibbon(surf, rb, texture, tl, opts = {}) {
       }
     }
   }
-  surf._fMinY = fMinY;
-  surf._fMaxY = fMaxY;
-  surf._uMinY = uMinY;
-  surf._uMaxY = uMaxY;
+  if (fMinY < surf._fMinY) surf._fMinY = fMinY;
+  if (fMaxY > surf._fMaxY) surf._fMaxY = fMaxY;
+  if (uMinY < surf._uMinY) surf._uMinY = uMinY;
+  if (uMaxY > surf._uMaxY) surf._uMaxY = uMaxY;
 
   // Crisp dark silhouette anchor framing the slash against any game background
   if (texture.darkRim !== false) surf.addDarkRim(3);
 
   // Budgeted localized glow strictly near the hot cutting front (never washes out whole arc!)
-  const glowPower = (1 - tl.erode * 0.85) * 0.55;
+  const glowPower = (1 - erode * 0.85) * 0.55;
   if (glowPower > 0.06) {
-    const h0 = edgesAtInto(rb, clamp(head), thin, _tmpEdge);
+    const h0 = edgesAtInto(rb, clamp(head), thin, edge, tmpOuter, tmpInner);
     surf.addLight(h0.ox, h0.oy, 9, 0.62 * glowPower);
-    const h1 = edgesAtInto(rb, clamp(lerp(tail, head, 0.72)), thin, _tmpEdge);
+    const h1 = edgesAtInto(rb, clamp(lerp(tail, head, 0.72)), thin, edge, tmpOuter, tmpInner);
     surf.addLight((h1.ox + h1.ix) * 0.5, (h1.oy + h1.iy) * 0.5, 11, 0.42 * glowPower);
   }
 
-  const he = edgesAtInto(rb, clamp(head), thin, _tmpEdge);
+  const he = edgesAtInto(rb, clamp(head), thin, edge, tmpOuter, tmpInner);
   const hdx = he.ox - he.ix, hdy = he.oy - he.iy;
   return {
     headX: he.ox, headY: he.oy,

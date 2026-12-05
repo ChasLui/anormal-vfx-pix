@@ -13,12 +13,25 @@ export default {
     shift: { label: "错位", min: 2, max: 14, step: 1, value: 7 },
     chaos: { label: "频率", min: 0.2, max: 1, step: 0.05, value: 0.65 }
   },
-  // @section apply | 对含像素扫描行执行随机水平切片错位（复用缓冲与包围盒剪枝）
+  // @section apply | 对含像素扫描行执行随机水平切片错位
   apply(surf, ctx, p) {
     const { w, h, level, tint, zone } = surf;
     const rng = ctx.rng;
+    const power = Math.min(1, p.chaos * (0.45 + ctx.impact * 0.9));
+    const pHalf = power * 0.5;
+    const wm1 = w - 1;
     const b = surf.scanBounds();
-    if (b.minX > b.maxX) return;
+    const scanX0 = b.minX > 1 ? b.minX : 1;
+    const scanX1 = b.maxX < wm1 - 1 ? b.maxX : wm1 - 1;
+    if (b.minX > b.maxX || scanX0 > scanX1) {
+      let y = 1;
+      while (y < h - 1) {
+        const bandH = 1 + ((rng() * 4) | 0);
+        if (rng() < pHalf) rng();
+        y += bandH;
+      }
+      return;
+    }
     const n = w * h;
     if (_gtLv.length < n) {
       _gtLv = new Uint8Array(n);
@@ -30,22 +43,20 @@ export default {
     _gtTn.set(tint.subarray(copyStart, copyEnd), copyStart);
     _gtZn.set(zone.subarray(copyStart, copyEnd), copyStart);
 
-    const power = Math.min(1, p.chaos * (0.45 + ctx.impact * 0.9));
     const lv = _gtLv, tn = _gtTn, zn = _gtZn;
     const minY = b.minY, maxY = b.maxY;
-    const wm1 = w - 1;
     // @section apply:bands | 按随机条带高度偏移像素并叠加高亮噪点
     let y = 1;
     while (y < h - 1) {
       const bandH = 1 + ((rng() * 4) | 0);
-      if (rng() < power * 0.5) {
+      if (rng() < pHalf) {
         const dx = Math.round((rng() - 0.5) * 2 * p.shift * 0.6 * (1 + ctx.impact));
         const yEnd = Math.min(h - 1, y + bandH);
         if (yEnd > minY && y <= maxY) {
           for (let yy = Math.max(y, minY); yy < Math.min(yEnd, maxY + 1); yy++) {
             const row = yy * w;
             let has = false;
-            for (let x = b.minX; x <= b.maxX; x++) if (lv[row + x]) { has = true; break; }
+            for (let x = scanX0; x <= scanX1; x++) if (lv[row + x]) { has = true; break; }
             if (!has) continue;
             for (let x = 1; x < wm1; x++) {
               const i = row + x;

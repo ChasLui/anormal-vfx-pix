@@ -96,46 +96,42 @@ function compositeFrameRgba(dst, front, back, frameBytes) {
     for (let p = 0; p < n; p++) {
       const fv = f32[p];
       const bv = b32[p];
-      if ((fv | bv) === 0) {
+      const faByte = fv >>> 24;
+      const baByte = bv >>> 24;
+      if ((faByte | baByte) === 0) {
         d32[p] = 0;
         continue;
       }
-      if (bv === 0 || (fv >>> 24) === 255) {
+      if (faByte === 255 || baByte === 0) {
         d32[p] = fv;
         continue;
       }
-      if (fv === 0) {
+      if (faByte === 0) {
         d32[p] = bv;
         continue;
       }
       const si = p << 2;
-      const fa = front[si + 3] / 255;
-      const ba = back[si + 3] / 255;
-      const ba1f = ba * (1 - fa);
-      const a = fa + ba1f;
+      const fa = faByte / 255;
+      const ba = baByte / 255;
+      const oneMinusFa = 1 - fa;
+      const a = fa + ba * oneMinusFa;
       dst[si + 3] = Math.round(a * 255);
-      if (a > 0) {
-        const inv = 1 / a;
-        dst[si] = Math.round((front[si] * fa + back[si] * ba1f) * inv);
-        dst[si + 1] = Math.round((front[si + 1] * fa + back[si + 1] * ba1f) * inv);
-        dst[si + 2] = Math.round((front[si + 2] * fa + back[si + 2] * ba1f) * inv);
-      } else {
-        d32[p] = 0;
-      }
+      dst[si] = Math.round((front[si] * fa + back[si] * ba * oneMinusFa) / a);
+      dst[si + 1] = Math.round((front[si + 1] * fa + back[si + 1] * ba * oneMinusFa) / a);
+      dst[si + 2] = Math.round((front[si + 2] * fa + back[si + 2] * ba * oneMinusFa) / a);
     }
     return;
   }
   for (let si = 0; si < frameBytes; si += 4) {
     const fa = front[si + 3] / 255;
     const ba = back[si + 3] / 255;
-    const ba1f = ba * (1 - fa);
-    const a = fa + ba1f;
+    const oneMinusFa = 1 - fa;
+    const a = fa + ba * oneMinusFa;
     dst[si + 3] = Math.round(a * 255);
     if (a > 0) {
-      const inv = 1 / a;
-      dst[si] = Math.round((front[si] * fa + back[si] * ba1f) * inv);
-      dst[si + 1] = Math.round((front[si + 1] * fa + back[si + 1] * ba1f) * inv);
-      dst[si + 2] = Math.round((front[si + 2] * fa + back[si + 2] * ba1f) * inv);
+      dst[si] = Math.round((front[si] * fa + back[si] * ba * oneMinusFa) / a);
+      dst[si + 1] = Math.round((front[si + 1] * fa + back[si + 1] * ba * oneMinusFa) / a);
+      dst[si + 2] = Math.round((front[si + 2] * fa + back[si + 2] * ba * oneMinusFa) / a);
     } else {
       dst[si] = 0; dst[si + 1] = 0; dst[si + 2] = 0;
     }
@@ -166,10 +162,54 @@ export function encodePngRgbaCompositeSheet(frames, W, H, opts = null) {
     const backBuf = Buffer.from(back.buffer, back.byteOffset, frameBytes);
     let srcBuf;
     if (backBuf.equals(zeroSlice)) {
-      // UKL Dead-Work Elimination: empty back layer skips all alpha compositing
-      srcBuf = Buffer.from(front.buffer, front.byteOffset, frameBytes);
+      // UKL Dead-Work Elimination: empty back skips alpha blending, sanitizing dirty zero-alpha RGB if present
+      let hasDirtyZeroAlpha = false;
+      if (IS_LE && (front.byteOffset & 3) === 0) {
+        const n = frameBytes >>> 2;
+        const f32 = new Uint32Array(front.buffer, front.byteOffset, n);
+        for (let p = 0; p < n; p++) {
+          const fv = f32[p];
+          if (fv !== 0 && (fv >>> 24) === 0) {
+            hasDirtyZeroAlpha = true;
+            break;
+          }
+        }
+        if (!hasDirtyZeroAlpha) {
+          srcBuf = Buffer.from(front.buffer, front.byteOffset, frameBytes);
+        } else {
+          if (_compFrame.length < frameBytes) _compFrame = Buffer.from(new ArrayBuffer(frameBytes));
+          const comp = _compFrame.subarray(0, frameBytes);
+          const d32 = new Uint32Array(comp.buffer, comp.byteOffset, n);
+          for (let p = 0; p < n; p++) {
+            const fv = f32[p];
+            d32[p] = (fv >>> 24) === 0 ? 0 : fv;
+          }
+          srcBuf = comp;
+        }
+      } else {
+        for (let si = 0; si < frameBytes; si += 4) {
+          if (front[si + 3] === 0 && (front[si] | front[si + 1] | front[si + 2]) !== 0) {
+            hasDirtyZeroAlpha = true;
+            break;
+          }
+        }
+        if (!hasDirtyZeroAlpha) {
+          srcBuf = Buffer.from(front.buffer, front.byteOffset, frameBytes);
+        } else {
+          if (_compFrame.length < frameBytes) _compFrame = Buffer.from(new ArrayBuffer(frameBytes));
+          const comp = _compFrame.subarray(0, frameBytes);
+          for (let si = 0; si < frameBytes; si += 4) {
+            if (front[si + 3] === 0) {
+              comp[si] = 0; comp[si + 1] = 0; comp[si + 2] = 0; comp[si + 3] = 0;
+            } else {
+              comp[si] = front[si]; comp[si + 1] = front[si + 1]; comp[si + 2] = front[si + 2]; comp[si + 3] = front[si + 3];
+            }
+          }
+          srcBuf = comp;
+        }
+      }
     } else {
-      if (_compFrame.length < frameBytes) _compFrame = Buffer.allocUnsafe(frameBytes);
+      if (_compFrame.length < frameBytes) _compFrame = Buffer.from(new ArrayBuffer(frameBytes));
       const comp = _compFrame.subarray(0, frameBytes);
       compositeFrameRgba(comp, front, back, frameBytes);
       srcBuf = comp;

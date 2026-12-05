@@ -93,7 +93,7 @@ export default {
     }
     st.prevImp = ctx.impact;
 
-    // @section apply:render_rings | 逐环推进扩张半径、圆环跨度裁剪、直写与放射流光
+    // @section apply:render_rings | 逐环推进扩张半径与放射流光绘制
     const next = [];
     const { w, h, level, tint, zone, flowX, flowY } = surf;
     const hasEl = Boolean(ctx.element);

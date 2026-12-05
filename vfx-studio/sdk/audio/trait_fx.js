@@ -31,7 +31,7 @@ import {
   mulberry32,
   sampleEnvelope
 } from "./dsp_core.js";
-import { addElementImpactHits, addEnvelopeFollowedBed } from "./element_kits.js";
+import { addElementImpactHits, addEnvelopeFollowedBed, envelopeActiveRange } from "./element_kits.js";
 
 const TWO_PI = Math.PI * 2;
 const INV_2_32 = 1 / 4294967296;
@@ -43,6 +43,7 @@ function allocTraitBuf(ctx, slot, n, zero = false) {
 
 // @section color_range | 按元素特性计算有效处理范围并执行染色
 function colorInRange(elemKit, srcL, srcR, intensity, dstL, dstR, a0, a1, n) {
+  if (a0 >= a1) return { L: dstL, R: dstR, a0: 0, a1: 0 };
   if (elemKit.id === "holy") {
     if (a0 > 0) { srcL.fill(0, 0, a0); srcR.fill(0, 0, a0); }
     if (a1 < n) { srcL.fill(0, a1, n); srcR.fill(0, a1, n); }
@@ -50,8 +51,8 @@ function colorInRange(elemKit, srcL, srcR, intensity, dstL, dstR, a0, a1, n) {
     return { L: res.L, R: res.R, a0: 0, a1: n };
   }
   const tail = elemKit.id === "void"
-    ? Math.min(n, Math.ceil(a1 / 0.78) + 256)
-    : Math.min(n, a1 + (elemKit.id === "ice" ? 1024 : 256));
+    ? Math.min(n, Math.ceil(a1 / 0.78) + 512)
+    : Math.min(n, a1 + (elemKit.id === "ice" ? Math.ceil(0.35 * SR) : (elemKit.id === "venom" ? 1024 : 512)));
   if (tail > a1) { srcL.fill(0, a1, tail); srcR.fill(0, a1, tail); }
   const res = elemKit.colorAudio(srcL, srcR, intensity, dstL, dstR, a0, tail);
   return { L: res.L, R: res.R, a0, a1: tail };
@@ -78,7 +79,10 @@ export const TRAIT_AUDIO_FX = {
       const decay = clamp(params.decay ?? 0.72, 0.35, 0.95);
 
       let g0 = src0, g1 = src1, ghostSrc;
-      if (elemKit) {
+      if (src0 >= src1) {
+        g0 = 0; g1 = 0;
+        ghostSrc = { L: tmpL, R: tmpR };
+      } else if (elemKit) {
         const cr = colorInRange(elemKit, midL, midR, 0.95, tmpL, tmpR, src0, src1, n);
         ghostSrc = cr; g0 = cr.a0; g1 = cr.a1;
       } else {
@@ -90,16 +94,18 @@ export const TRAIT_AUDIO_FX = {
       const tapStepSec = 0.088;
       const pitchStep = elemKit ? (elemKit.pitchDrift - 1.0) * 0.48 : -0.025;
       let a0 = n, a1 = 0;
-      for (let g = 1; g <= ghosts; g++) {
-        const delaySec = g * tapStepSec;
-        const amp = Math.pow(decay, g) * 0.56;
-        const pan = (g % 2 === 1 ? -0.58 : 0.58) * Math.min(1, 0.5 + g * 0.14);
-        const pitch = clamp(1.0 + pitchStep * g, 0.72, 1.32);
-        const dStart = Math.max(0, Math.round(delaySec * SR) + Math.floor(g0 / pitch));
-        const dEnd = Math.min(n, Math.round(delaySec * SR) + Math.ceil(g1 / pitch));
-        if (dStart < a0) a0 = dStart;
-        if (dEnd > a1) a1 = dEnd;
-        mixStamp(outL, outR, ghostSrc.L, ghostSrc.R, delaySec, amp, pan, pitch, SR, g0, g1);
+      if (g0 < g1) {
+        for (let g = 1; g <= ghosts; g++) {
+          const delaySec = g * tapStepSec;
+          const amp = Math.pow(decay, g) * 0.56;
+          const pan = (g % 2 === 1 ? -0.58 : 0.58) * Math.min(1, 0.5 + g * 0.14);
+          const pitch = clamp(1.0 + pitchStep * g, 0.72, 1.32);
+          const dStart = Math.max(0, Math.round(delaySec * SR) + (g0 > 0 ? Math.floor((g0 - 1) / pitch) : 0));
+          const dEnd = Math.min(n, Math.round(delaySec * SR) + Math.ceil(g1 / pitch));
+          if (dStart < a0) a0 = dStart;
+          if (dEnd > a1) a1 = dEnd;
+          mixStamp(outL, outR, ghostSrc.L, ghostSrc.R, delaySec, amp, pan, pitch, SR, g0, g1);
+        }
       }
       if (elemKit) {
         const delayedImpacts = meta.impacts.map(im => ({
@@ -564,6 +570,11 @@ export const TRAIT_AUDIO_FX = {
         g1 = noise < thresh ? (0.18 + 0.37 * (noise * invThresh)) : 1.12;
         const dg = (g1 - g0) * 0.0625;
         let gate = g0;
+        if (i < a0) {
+          const skip = (a0 < blkEnd ? a0 : blkEnd) - i;
+          gate += dg * skip;
+          i += skip;
+        }
         for (; i < blkEnd; i++) {
           coreL[i] *= gate;
           coreR[i] *= gate;
@@ -574,10 +585,26 @@ export const TRAIT_AUDIO_FX = {
         const tmpL = allocTraitBuf(ctx, 16, n, false);
         const tmpR = allocTraitBuf(ctx, 17, n, false);
         const cr = colorInRange(elemKit, coreL, coreR, 0.55 * bite, tmpL, tmpR, a0, a1, n);
-        coreL.set(cr.L.subarray(cr.a0, cr.a1), cr.a0);
-        coreR.set(cr.R.subarray(cr.a0, cr.a1), cr.a0);
-        if (ctx.expandCore) ctx.expandCore(cr.a0, cr.a1);
+        if (cr.a0 < cr.a1) {
+          coreL.set(cr.L.subarray(cr.a0, cr.a1), cr.a0);
+          coreR.set(cr.R.subarray(cr.a0, cr.a1), cr.a0);
+        }
+        let c0 = a0 < a1 ? (cr.a0 < cr.a1 ? Math.min(a0, cr.a0) : a0) : cr.a0;
+        let c1 = a0 < a1 ? (cr.a0 < cr.a1 ? Math.max(a1, cr.a1) : a1) : cr.a1;
+        const envRange = envelopeActiveRange(meta.env, n);
+        if (envRange) {
+          const e0 = envRange[0], e1 = envRange[1];
+          if (c0 >= c1) {
+            coreL.fill(0, e0, e1);
+            coreR.fill(0, e0, e1);
+            c0 = e0; c1 = e1;
+          } else {
+            if (e0 < c0) { coreL.fill(0, e0, c0); coreR.fill(0, e0, c0); c0 = e0; }
+            if (e1 > c1) { coreL.fill(0, c1, e1); coreR.fill(0, c1, e1); c1 = e1; }
+          }
+        }
         addEnvelopeFollowedBed(coreL, coreR, elemKit, meta.env, 0.34 * bite, 0.33);
+        if (ctx.expandCore && c0 < c1) ctx.expandCore(c0, c1);
       }
     }
   },

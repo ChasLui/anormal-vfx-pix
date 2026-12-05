@@ -13,7 +13,7 @@ import { buildRibbon, edgesAt, rasterizeRibbon } from "./ribbon.js";
 import { evalProjectilePoint, PROJECTILE_DEFAULTS, renderProjectileFrame } from "./projectile.js";
 import { BEAM_DEFAULTS, renderBeamFrame } from "./beam.js";
 import { renderEmitterFrame } from "./emitter.js";
-import { renderCustomShapeFrame } from "./custom-shape.js";
+import { isCustomShapeFrameActive, renderCustomShapeFrame } from "./custom-shape.js";
 import { composeSurface, composeSurfaceOver } from "./compositor.js";
 import { clamp, easeOutCubic, easeInOutCubic, mulberry32 } from "./math.js";
 
@@ -226,22 +226,25 @@ function prepareLayer(layer, registry) {
   let hasAfterimage = false;
   let hasShockRings = false;
   let warmupFrames = 0;
-  let shockRingsWindow = 0;
   let afterimageIdx = -1;
+  let lastShockRingsIdx = -1;
   for (let i = 0; i < traits.length; i++) {
     const t = traits[i];
     if (t.def.aiGenerated) hasAiTrait = true;
     if (t.def.id === "afterimage") {
       hasAfterimage = true;
       afterimageIdx = i;
-      warmupFrames = Math.max(warmupFrames, Math.max(1, Math.round(t.params.ghosts ?? 4)));
+      warmupFrames += Math.max(1, Math.round(t.params.ghosts ?? 4));
     }
     if (t.def.id === "shock_rings") {
       hasShockRings = true;
-      const cnt = Math.round(t.params.rings ?? 2);
-      const kMax = Math.max(0, cnt - 1);
-      // Max age of ring k is 8 + 2k starting at -2k (lifetime 7 + 4k frames), +1 frame for prevImp
-      shockRingsWindow = Math.max(shockRingsWindow, 8 + 4 * kMax);
+      lastShockRingsIdx = i;
+    }
+  }
+  let shockRingsNeedsFields = Boolean(baseElement);
+  if (!shockRingsNeedsFields && lastShockRingsIdx > 0) {
+    for (let i = 0; i < lastShockRingsIdx; i++) {
+      if (traits[i].needsFields) { shockRingsNeedsFields = true; break; }
     }
   }
   const warmupFromStart = hasShockRings || hasAiTrait;
@@ -253,7 +256,7 @@ function prepareLayer(layer, registry) {
     layer, kind, isBody, isRibbon, body, tex, ribbon, motionObj, motionCurve,
     basePal, palettes, baseElTint, baseElement, baseElementPal, baseNeedsDist, baseFieldsMask,
     traits, hasStateful, warmupFromStart, warmupFrames,
-    shockRingsOnlyWarmup, shockRingsWindow, afterimageOnlyWarmup, afterimageIdx
+    shockRingsOnlyWarmup, shockRingsNeedsFields, afterimageOnlyWarmup, afterimageIdx
   };
 }
 
@@ -274,34 +277,71 @@ function computeLayerStart(prep) {
     let minS = Infinity;
     for (let i = 0; i < curves.length; i++) {
       const c = curves[i];
-      if (c && Number.isFinite(c.frameStart) && c.frameStart < minS) minS = c.frameStart;
+      if (!c || typeof c !== "object") continue;
+      const fs = Number.isFinite(c.frameStart) ? Math.floor(c.frameStart) : 0;
+      if (fs < minS) minS = fs;
     }
     return Number.isFinite(minS) ? Math.max(0, minS) : 0;
   }
   if (kind === "emitter") return 0;
   if (kind === "projectile") {
-    const fs = layer.projectile?.frameStart ?? layer.frameStart;
-    return Math.max(0, Number.isFinite(fs) ? Math.floor(fs) : 1);
+    const pSrc = layer.projectile || layer;
+    const fs = pSrc.frameStart;
+    return Math.max(0, Number.isFinite(fs) ? Math.floor(fs) : PROJECTILE_DEFAULTS.frameStart);
   }
   if (kind === "beam") {
-    const fs = layer.beam?.frameStart ?? layer.frameStart;
-    return Math.max(0, Number.isFinite(fs) ? Math.floor(fs) : 1);
+    const bSrc = layer.beam || layer;
+    const fs = bSrc.frameStart;
+    return Math.max(0, Number.isFinite(fs) ? Math.floor(fs) : BEAM_DEFAULTS.frameStart);
   }
   return Math.max(0, Number.isFinite(layer.frameStart) ? Math.floor(layer.frameStart) : 0);
 }
 
+// @section is_layer_frame_active | 纯算术判断非主体图层在指定帧是否活跃
+function isLayerFrameActive(prep, f, registry) {
+  const { layer, kind, tex } = prep;
+  if (kind === "custom_shape") {
+    return isCustomShapeFrameActive(layer, registry, f);
+  }
+  if (kind === "projectile") {
+    const pSrc = layer.projectile || layer;
+    const fS = pSrc.frameStart ?? PROJECTILE_DEFAULTS.frameStart;
+    const fE = Math.max(fS + 1, pSrc.frameEnd ?? PROJECTILE_DEFAULTS.frameEnd);
+    return f >= fS && f <= fE;
+  }
+  if (kind === "beam") {
+    const bSrc = layer.beam || layer;
+    const fS = bSrc.frameStart ?? BEAM_DEFAULTS.frameStart;
+    const cF = Math.max(0, bSrc.chargeFrames ?? BEAM_DEFAULTS.chargeFrames);
+    const hF = Math.max(1, bSrc.holdFrames ?? BEAM_DEFAULTS.holdFrames);
+    const fdF = Math.max(1, bSrc.fadeFrames ?? BEAM_DEFAULTS.fadeFrames);
+    const localF = f - fS;
+    return localF >= 0 && localF < cF + hF + fdF;
+  }
+  if (kind === "emitter") return true;
+  if (f < layer.frameStart || f > layer.frameEnd) return false;
+  const ll = layerLife(layer, f);
+  const tl = tex.timeline(ll.life, ll.revealFrac);
+  return tl.head - tl.tail >= 0.004;
+}
+
 // @section compute_warmup_start | 计算单帧渲染所需的精确热身起始帧
-function computeWarmupStart(prep, fTarget) {
+function computeWarmupStart(prep, fTarget, registry) {
   const layerStart = computeLayerStart(prep);
-  if (prep.shockRingsOnlyWarmup && prep.kind !== "custom_shape") {
-    return Math.max(layerStart, fTarget - prep.shockRingsWindow);
-  }
+  if (prep.warmupFromStart) return layerStart;
   if (prep.afterimageOnlyWarmup) {
-    return Math.max(layerStart, fTarget - prep.warmupFrames);
+    if (prep.isBody) return layerStart;
+    if (prep.kind === "emitter") return Math.max(0, fTarget - prep.warmupFrames);
+    let activeNeeded = prep.warmupFrames;
+    for (let f = fTarget - 1; f >= layerStart; f--) {
+      if (isLayerFrameActive(prep, f, registry)) {
+        activeNeeded--;
+        if (activeNeeded <= 0) return f;
+      }
+    }
+    return layerStart;
   }
-  return prep.warmupFromStart
-    ? layerStart
-    : Math.max(layerStart, fTarget - Math.max(3, prep.warmupFrames));
+  return Math.max(layerStart, fTarget - Math.max(3, prep.warmupFrames));
 }
 
 // @section render_base_shape | 渲染图层基础形体到画布并返回遥测与生命进度
@@ -391,8 +431,8 @@ function renderBaseShape(prep, f, project, surf, tmpSurf, registry) {
           const dy1 = Math.min(H - 2, Math.ceil((syMax - cy) * sc + cy + oy) + 1);
           const rx0 = hasLt ? 1 : Math.max(1, Math.floor((tb.minX - cx) * sc + cx + ox) - 1);
           const rx1 = hasLt ? (W - 2) : Math.min(W - 2, Math.ceil((tb.maxX - cx) * sc + cx + ox) + 1);
-          let fMinY = surf._fMinY, fMaxY = surf._fMaxY;
-          let lMinY = surf._lMinY, lMaxY = surf._lMaxY;
+          let fMinY = H, fMaxY = -1;
+          let lMinY = H, lMaxY = -1;
           for (let y = dy0; y <= dy1; y++) {
             const sy = Math.round((y - cy - oy) * inv + cy);
             if (sy < 1 || sy >= H - 1) continue;
@@ -431,10 +471,10 @@ function renderBaseShape(prep, f, project, surf, tmpSurf, registry) {
               }
             }
           }
-          surf._fMinY = fMinY;
-          surf._fMaxY = fMaxY;
-          surf._lMinY = lMinY;
-          surf._lMaxY = lMaxY;
+          if (fMinY < surf._fMinY) surf._fMinY = fMinY;
+          if (fMaxY > surf._fMaxY) surf._fMaxY = fMaxY;
+          if (lMinY < surf._lMinY) surf._lMinY = lMinY;
+          if (lMaxY > surf._lMaxY) surf._lMaxY = lMaxY;
         }
         tele = {
           ...tele,
@@ -539,7 +579,6 @@ function warmupLayerFrame(prep, f, project, surf, tmpSurf, layerStates, registry
       headX = tele.headX;
       headY = tele.headY;
       if (impact >= 0.7) {
-        if (headX == null || headY == null) surf.computeFields(10, false, 0);
         let ox = layer.offsetX || 0;
         let oy = layer.offsetY || 0;
         if (motionCurve && motionObj?.enabled) {
@@ -551,8 +590,11 @@ function warmupLayerFrame(prep, f, project, surf, tmpSurf, layerStates, registry
         const sc = clamp(layer.scale ?? 1, 0.25, 2.5);
         if (ox !== 0 || oy !== 0 || Math.abs(sc - 1) >= 0.01) {
           const cx = W * 0.5, cy = H * 0.5;
-          if (headX != null) headX = clamp((headX - cx) * sc + cx + ox, 0, W);
-          if (headY != null) headY = clamp((headY - cy) * sc + cy + oy, 0, H);
+          headX = clamp((headX - cx) * sc + cx + ox, 0, W);
+          headY = clamp((headY - cy) * sc + cy + oy, 0, H);
+        } else if ((headX == null || headY == null) && prep.shockRingsNeedsFields) {
+          renderPreparedLayerFrame(prep, f, project, surf, tmpSurf, layerStates, null, null, registry, false);
+          return;
         }
       }
     } else {
@@ -598,7 +640,7 @@ function warmupLayerFrame(prep, f, project, surf, tmpSurf, layerStates, registry
     const stopIdx = prep.afterimageIdx;
     for (let ti = 0; ti <= stopIdx; ti++) {
       const t = traits[ti];
-      if (t.def.id === "afterimage") {
+      if (ti === stopIdx && t.def.id === "afterimage") {
         const st = layerStates[t.slot.instanceId] || (layerStates[t.slot.instanceId] = {});
         if (!st.hist) st.hist = [];
         st.hist.push(surf.snapshot());
@@ -815,7 +857,7 @@ export function renderClipFrame(project, registry, targetFrame) {
       const prep = prepareLayer(layers[li], registry);
       const layerStates = {};
       if (prep.hasStateful) {
-        const startF = computeWarmupStart(prep, fTarget);
+        const startF = computeWarmupStart(prep, fTarget, registry);
         for (let f = startF; f < fTarget; f++) {
           warmupLayerFrame(prep, f, project, surf, tmpSurf, layerStates, registry);
         }
@@ -872,7 +914,7 @@ export function renderClipFrames(project, registry, frameIndices) {
         let lastFrame = -1;
         for (let i = 0; i < uniqueSorted.length; i++) {
           const fTarget = uniqueSorted[i];
-          const neededStart = computeWarmupStart(prep, fTarget);
+          const neededStart = computeWarmupStart(prep, fTarget, registry);
           let fCursor;
           if (lastFrame < 0 || neededStart > lastFrame + 1) {
             layerStates = {};
@@ -894,6 +936,14 @@ export function renderClipFrames(project, registry, frameIndices) {
     releaseSurfaces(pair);
   }
 
-  const frames = normalized.map(f => byFrame.get(f));
+  const used = new Set();
+  const frames = normalized.map(f => {
+    const slot = byFrame.get(f);
+    if (!used.has(f)) {
+      used.add(f);
+      return slot;
+    }
+    return { front: slot.front.slice(), back: slot.back.slice() };
+  });
   return { width: W, height: H, frameCount: N, fps, frameIndices: normalized, frames, telemetry };
 }

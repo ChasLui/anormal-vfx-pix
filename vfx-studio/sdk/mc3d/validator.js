@@ -99,7 +99,6 @@ function checkPngFileAndAlpha(filePath, expectedOpaqueAlpha, baseRoot, realBaseR
   if (width <= 0 || height <= 0 || bitDepth !== 8 || colorType !== 6) {
     return [`Unexpected PNG format (${width}x${height}, depth=${bitDepth}, colorType=${colorType}) in ${filePath}`];
   }
-  if (!expectedOpaqueAlpha) return issues;
 
   // Collect IDAT chunks using integer tag comparison (zero string alloc)
   let firstIdat = null;
@@ -127,32 +126,111 @@ function checkPngFileAndAlpha(filePath, expectedOpaqueAlpha, baseRoot, realBaseR
   } catch (err) {
     return [`Corrupt PNG IDAT stream in ${filePath}: ${err.message}`];
   }
-  const rowBytes = width * 4 + 1;
-  if (raw.length < rowBytes * height) {
-    return [`Truncated PNG IDAT payload in ${filePath}`];
+  const stride = width * 4;
+  const rowBytes = stride + 1;
+  if (raw.length !== rowBytes * height) {
+    return [`Invalid PNG IDAT payload length (${raw.length} !== ${rowBytes * height}) in ${filePath}`];
   }
-  let badAlpha = 0;
-  const w4 = width & ~3;
-  for (let y = 0; y < height; y++) {
-    const base = y * rowBytes;
-    if (raw[base] !== 0) continue; // Our encoder always writes filter 0
-    let p = base + 4; // first pixel's alpha byte
-    let x = 0;
-    for (; x < w4; x += 4, p += 16) {
-      if ((raw[p] & raw[p + 4] & raw[p + 8] & raw[p + 12]) !== 255) {
-        badAlpha++;
-        break;
+
+  if (!expectedOpaqueAlpha) {
+    for (let y = 0; y < height; y++) {
+      const filter = raw[y * rowBytes];
+      if (filter > 4) {
+        return [`Invalid PNG filter type (${filter}) at row ${y} in ${filePath}`];
       }
     }
-    if (!badAlpha) {
-      for (; x < width; x++, p += 4) {
-        if (raw[p] !== 255) {
+    return issues;
+  }
+
+  let badAlpha = 0;
+  const w4 = width & ~3;
+  let reconA = null;
+  let reconB = null;
+  let prevWasFilter0 = false;
+  let prevRowRawOff = 0;
+  let prevReconBuf = null;
+
+  for (let y = 0; y < height; y++) {
+    const base = y * rowBytes;
+    const filter = raw[base];
+    if (filter === 0) {
+      let p = base + 4; // first pixel's alpha byte
+      let x = 0;
+      for (; x < w4; x += 4, p += 16) {
+        if ((raw[p] & raw[p + 4] & raw[p + 8] & raw[p + 12]) !== 255) {
           badAlpha++;
           break;
         }
       }
+      if (!badAlpha) {
+        for (; x < width; x++, p += 4) {
+          if (raw[p] !== 255) {
+            badAlpha++;
+            break;
+          }
+        }
+      }
+      if (badAlpha) break;
+      prevWasFilter0 = true;
+      prevRowRawOff = base + 1;
+      continue;
+    }
+    if (filter > 4) {
+      return [`Invalid PNG filter type (${filter}) at row ${y} in ${filePath}`];
+    }
+
+    if (!reconA) {
+      reconA = new Uint8Array(stride);
+      reconB = new Uint8Array(stride);
+    }
+    const prev = y === 0
+      ? null
+      : (prevWasFilter0 ? raw.subarray(prevRowRawOff, prevRowRawOff + stride) : prevReconBuf);
+    const curr = (!prevWasFilter0 && prevReconBuf === reconA) ? reconB : reconA;
+    const srcOff = base + 1;
+
+    if (filter === 1) {
+      // Sub (bpp = 4)
+      for (let i = 0; i < 4 && i < stride; i++) curr[i] = raw[srcOff + i];
+      for (let i = 4; i < stride; i++) curr[i] = (raw[srcOff + i] + curr[i - 4]) & 0xff;
+    } else if (filter === 2) {
+      // Up
+      if (prev) {
+        for (let i = 0; i < stride; i++) curr[i] = (raw[srcOff + i] + prev[i]) & 0xff;
+      } else {
+        for (let i = 0; i < stride; i++) curr[i] = raw[srcOff + i];
+      }
+    } else if (filter === 3) {
+      // Average (bpp = 4)
+      for (let i = 0; i < stride; i++) {
+        const left = i >= 4 ? curr[i - 4] : 0;
+        const up = prev ? prev[i] : 0;
+        curr[i] = (raw[srcOff + i] + ((left + up) >>> 1)) & 0xff;
+      }
+    } else {
+      // Paeth (filter === 4, bpp = 4)
+      for (let i = 0; i < stride; i++) {
+        const a = i >= 4 ? curr[i - 4] : 0;
+        const b = prev ? prev[i] : 0;
+        const c = (i >= 4 && prev) ? prev[i - 4] : 0;
+        const p = a + b - c;
+        const pa = p >= a ? p - a : a - p;
+        const pb = p >= b ? p - b : b - p;
+        const pc = p >= c ? p - c : c - p;
+        const pr = (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
+        curr[i] = (raw[srcOff + i] + pr) & 0xff;
+      }
+    }
+
+    for (let i = 3; i < stride; i += 4) {
+      if (curr[i] !== 255) {
+        badAlpha++;
+        break;
+      }
     }
     if (badAlpha) break;
+    prevWasFilter0 = false;
+    prevReconBuf = curr;
   }
   if (badAlpha > 0) {
     issues.push(`Seamless noise PNG must have constant A=255 everywhere: ${filePath}`);

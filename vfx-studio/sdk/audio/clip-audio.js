@@ -14,7 +14,7 @@ import {
   fastSinSmall, fastTanh, fbm1, finalizeEnvelope, getScratchF32, lerp,
   lutPowFromSqrt, masterLimit, masterLimitPass2, mulberry32
 } from "./dsp_core.js";
-import { addElementImpactHits, addEnvelopeFollowedBed, getElementKit } from "./element_kits.js";
+import { addElementImpactHits, addEnvelopeFollowedBed, envelopeActiveRange, getElementKit } from "./element_kits.js";
 import { TRAIT_AUDIO_FX } from "./trait_fx.js";
 import { traitParams } from "../core/pipeline.js";
 
@@ -26,6 +26,16 @@ const REL_BLOCK_32 = Math.pow(1 - 0.0008, 32);
 
 const _peaksCache = new WeakMap();
 const _activeRangeCache = new WeakMap();
+const _SILENT_SAFE_TRAITS = new Set([
+  "afterimage", "fbm_erosion", "shock_rings", "edge_crackle",
+  "glitch_tear", "impact_frame", "power_outline", "light_bend",
+  "chromatic_split", "speed_lines"
+]);
+const _NO_MID_TRAITS = new Set(["edge_crackle", "shock_rings", "gravity_pull", "speed_lines", "cross_flare"]);
+const _RANGE_AWARE_TRAITS = new Set([
+  "afterimage", "light_bend", "edge_crackle", "shock_rings",
+  "gravity_pull", "fbm_erosion", "speed_lines", "cross_flare"
+]);
 let _dryInUse = false;
 let _composeInUse = false;
 let _customAudioInUse = false;
@@ -331,7 +341,7 @@ function earlySpaceAndDcBlock(srcL, srcR, dstL, dstR, wetGain = 0.11, start = 0,
     zL1 = b1 * sL - a1 * yL + zL2;
     zL2 = b2 * sL - a2 * yL;
     let wL = inL + yL * wetGain;
-    if (wL * 0 !== 0) wL = 0;
+    if (wL * 0 !== 0) { wL = 0; if (yL * 0 !== 0) { zL1 = 0; zL2 = 0; } }
     const dL = wL - xL1 + 0.996 * yL1; xL1 = wL; yL1 = dL;
     dstL[i] = dL;
 
@@ -339,7 +349,7 @@ function earlySpaceAndDcBlock(srcL, srcR, dstL, dstR, wetGain = 0.11, start = 0,
     zR1 = b1 * sR - a1 * yR + zR2;
     zR2 = b2 * sR - a2 * yR;
     let wR = inR + yR * wetGain;
-    if (wR * 0 !== 0) wR = 0;
+    if (wR * 0 !== 0) { wR = 0; if (yR * 0 !== 0) { zR1 = 0; zR2 = 0; } }
     const dR = wR - xR1 + 0.996 * yR1; xR1 = wR; yR1 = dR;
     dstR[i] = dR;
 
@@ -355,7 +365,8 @@ function earlySpaceAndDcBlock(srcL, srcR, dstL, dstR, wetGain = 0.11, start = 0,
     const yL = b0 * sL + zL1;
     zL1 = b1 * sL - a1 * yL + zL2;
     zL2 = b2 * sL - a2 * yL;
-    const wL = inL + yL * wetGain;
+    let wL = inL + yL * wetGain;
+    if (wL * 0 !== 0) { wL = 0; if (yL * 0 !== 0) { zL1 = 0; zL2 = 0; } }
     const dL = wL - xL1 + 0.996 * yL1; xL1 = wL; yL1 = dL;
     dstL[i] = dL;
 
@@ -363,7 +374,8 @@ function earlySpaceAndDcBlock(srcL, srcR, dstL, dstR, wetGain = 0.11, start = 0,
     const yR = b0 * sR + zR1;
     zR1 = b1 * sR - a1 * yR + zR2;
     zR2 = b2 * sR - a2 * yR;
-    const wR = inR + yR * wetGain;
+    let wR = inR + yR * wetGain;
+    if (wR * 0 !== 0) { wR = 0; if (yR * 0 !== 0) { zR1 = 0; zR2 = 0; } }
     const dR = wR - xR1 + 0.996 * yR1; xR1 = wR; yR1 = dR;
     dstR[i] = dR;
 
@@ -945,14 +957,14 @@ export function composeAudio(dry, wired, elementIds) {
   const d0 = cachedRange ? cachedRange[0] : 0;
   const d1 = cachedRange ? cachedRange[1] : n;
 
-  // UKL Dead-Work Elimination: completely silent dry clips with no generator traits/impacts produce exact silence
-  if (d0 >= d1 && (!dry.impacts || dry.impacts.length === 0)) {
-    let hasGenerator = false;
+  // UKL Dead-Work Elimination: completely silent dry clips with only known non-generator traits produce exact silence
+  if (d0 >= d1 && (!dry.impacts || dry.impacts.length === 0) && !envelopeActiveRange(dry.env, n)) {
+    let allSafeSilent = true;
     for (let i = 0; i < wired.length; i++) {
       const tid = wired[i].traitId;
-      if (tid === "gravity_pull" || tid === "cross_flare") { hasGenerator = true; break; }
+      if (TRAIT_AUDIO_FX[tid] && !_SILENT_SAFE_TRAITS.has(tid)) { allSafeSilent = false; break; }
     }
-    if (!hasGenerator) {
+    if (allSafeSilent) {
       const L = new Float32Array(n), R = new Float32Array(n);
       _peaksCache.set(L, new Float32Array(160));
       return { L, R };
@@ -969,7 +981,7 @@ export function composeAudio(dry, wired, elementIds) {
       const fx = TRAIT_AUDIO_FX[tid];
       if (!fx) continue;
       if (fx.kind === "insert") { hasInsert = true; needsMid = true; }
-      else if (tid === "afterimage" || tid === "light_bend" || tid === "power_outline") needsMid = true;
+      else if (!_NO_MID_TRAITS.has(tid)) needsMid = true;
     }
 
     const sub0 = d0;
@@ -1001,8 +1013,8 @@ export function composeAudio(dry, wired, elementIds) {
             e0 = 0; e1 = n;
           } else {
             e1 = kit.id === "void"
-              ? Math.min(n, Math.ceil(sub1 / 0.78) + 256)
-              : Math.min(n, sub1 + (kit.id === "ice" ? 1024 : 256));
+              ? Math.min(n, Math.ceil(sub1 / 0.78) + 512)
+              : Math.min(n, sub1 + (kit.id === "ice" ? Math.ceil(0.35 * SR) : (kit.id === "venom" ? 1024 : 512)));
             if (e1 > sub1) { midL.fill(0, sub1, e1); midR.fill(0, sub1, e1); }
           }
           // Fused blend directly into coreL/coreR (zero tL/tR scratch, zero second pass!)
@@ -1066,11 +1078,15 @@ export function composeAudio(dry, wired, elementIds) {
       const wt = wired[idx];
       const fx = TRAIT_AUDIO_FX[wt.traitId];
       if (!fx) continue;
-      if (wt.traitId === "chromatic_split" || wt.traitId === "glitch_tear" || wt.traitId === "impact_frame") {
-        ensureFullCoreAndSub();
-      } else if (wt.traitId === "power_outline") {
+      if (wt.traitId === "power_outline") {
         if (sub0 > 0) { midL.fill(0, 0, sub0); midR.fill(0, 0, sub0); }
         if (sub1 < n) { midL.fill(0, sub1, n); midR.fill(0, sub1, n); }
+      } else if (!_RANGE_AWARE_TRAITS.has(wt.traitId)) {
+        ensureFullCoreAndSub();
+        if (!skipCrossover) {
+          if (sub0 > 0) { midL.fill(0, 0, sub0); midR.fill(0, 0, sub0); }
+          if (sub1 < n) { midL.fill(0, sub1, n); midR.fill(0, sub1, n); }
+        }
       }
       const ctx = {
         midL, midR, coreL, coreR, subL, subR,
@@ -1081,8 +1097,12 @@ export function composeAudio(dry, wired, elementIds) {
         act0: fx.kind === "insert" ? core0 : sub0,
         act1: fx.kind === "insert" ? core1 : sub1,
         expandCore(a0, a1) {
-          if (a0 < core0) core0 = a0;
-          if (a1 > core1) core1 = a1;
+          if (a0 >= a1) return;
+          if (core0 >= core1) { core0 = a0; core1 = a1; }
+          else {
+            if (a0 < core0) core0 = a0;
+            if (a1 > core1) core1 = a1;
+          }
         }
       };
       if (fx.kind === "insert") { fx.apply(ctx); continue; }
@@ -1118,6 +1138,11 @@ export function composeAudio(dry, wired, elementIds) {
       if (d0 < d1) {
         if (d0 < bus0) bus0 = d0;
         if (d1 > bus1) bus1 = d1;
+      }
+      const envRange = envelopeActiveRange(dry.env, n);
+      if (envRange) {
+        if (envRange[0] < bus0) bus0 = envRange[0];
+        if (envRange[1] > bus1) bus1 = envRange[1];
       }
       for (let i = 0; i < dry.impacts.length; i++) {
         const hs0 = Math.max(0, Math.floor(dry.impacts[i].t * SR));

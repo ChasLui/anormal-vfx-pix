@@ -41,20 +41,23 @@ function packBasePalette(base) {
 }
 
 // @section blend_glow_over | 将半透明像素光晕按 Alpha-Over 混合至目标缓冲
-function blendGlowOver(front, front32, i, c, sa, packed) {
+function blendGlowOver(front, front32, i, sa, packed) {
   if ((front32[i] >>> 24) === 0) {
     front32[i] = packed;
     return;
   }
   const o = i << 2;
+  const sr = packed & 255;
+  const sg = (packed >>> 8) & 255;
+  const sb = (packed >>> 16) & 255;
   const a = sa * INV_255;
   const da = front[o + 3] * INV_255;
   const da1a = da * (1 - a);
   const oa = a + da1a;
   const inv = 1 / oa;
-  front[o] = (c[0] * a + front[o] * da1a) * inv;
-  front[o + 1] = (c[1] * a + front[o + 1] * da1a) * inv;
-  front[o + 2] = (c[2] * a + front[o + 2] * da1a) * inv;
+  front[o] = (sr * a + front[o] * da1a) * inv;
+  front[o + 1] = (sg * a + front[o + 1] * da1a) * inv;
+  front[o + 2] = (sb * a + front[o + 2] * da1a) * inv;
   front[o + 3] = oa * 255;
 }
 
@@ -81,7 +84,6 @@ function composeCore(surf, palettes, front, back, glow, blendOverMode) {
     const gLo32 = _palGlow0[0], gMid32 = _palGlow0[1], gHi32 = _palGlow0[2];
     const gc = base[4];
     const gc0 = gc[0], gc1 = gc[1], gc2 = gc[2];
-    const bc2 = base[2], bc3 = base[3], bc4 = base[4];
 
     for (let y = 0; y < h; y++) {
       const row = y * w;
@@ -189,9 +191,9 @@ function composeCore(surf, palettes, front, back, glow, blendOverMode) {
                 const L = li * glow;
                 const Lc = L > 1.2 ? 1.2 : L;
                 if (Lc > BAYER4_TH[bayerRow | ((x0 + j) & 3)]) {
-                  if (Lc > 0.85) blendGlowOver(front, front32, i, bc4, 215, gHi32);
-                  else if (Lc > 0.48) blendGlowOver(front, front32, i, bc3, 145, gMid32);
-                  else blendGlowOver(front, front32, i, bc2, 145, gLo32);
+                  if (Lc > 0.85) blendGlowOver(front, front32, i, 215, gHi32);
+                  else if (Lc > 0.48) blendGlowOver(front, front32, i, 145, gMid32);
+                  else blendGlowOver(front, front32, i, 145, gLo32);
                 }
               }
             }
@@ -236,9 +238,9 @@ function composeCore(surf, palettes, front, back, glow, blendOverMode) {
                 const L = li * glow;
                 const Lc = L > 1.2 ? 1.2 : L;
                 if (Lc > BAYER4_TH[bayerRow | ((x0 + j) & 3)]) {
-                  if (Lc > 0.85) blendGlowOver(front, front32, i, bc4, 215, gHi32);
-                  else if (Lc > 0.48) blendGlowOver(front, front32, i, bc3, 145, gMid32);
-                  else blendGlowOver(front, front32, i, bc2, 145, gLo32);
+                  if (Lc > 0.85) blendGlowOver(front, front32, i, 215, gHi32);
+                  else if (Lc > 0.48) blendGlowOver(front, front32, i, 145, gMid32);
+                  else blendGlowOver(front, front32, i, 145, gLo32);
                 }
               }
             }
@@ -285,14 +287,17 @@ function composeCore(surf, palettes, front, back, glow, blendOverMode) {
                 front[o + 2] = c[2];
                 front[o + 3] = sa;
               } else {
+                _u8c[0] = c[0];
+                _u8c[1] = c[1];
+                _u8c[2] = c[2];
                 const a = sa * INV_255;
                 const da = front[o + 3] * INV_255;
                 const da1a = da * (1 - a);
                 const oa = a + da1a;
                 const inv = 1 / oa;
-                front[o] = (c[0] * a + front[o] * da1a) * inv;
-                front[o + 1] = (c[1] * a + front[o + 1] * da1a) * inv;
-                front[o + 2] = (c[2] * a + front[o + 2] * da1a) * inv;
+                front[o] = (_u8c[0] * a + front[o] * da1a) * inv;
+                front[o + 1] = (_u8c[1] * a + front[o + 1] * da1a) * inv;
+                front[o + 2] = (_u8c[2] * a + front[o + 2] * da1a) * inv;
                 front[o + 3] = oa * 255;
               }
             }
@@ -349,14 +354,17 @@ function composeCore(surf, palettes, front, back, glow, blendOverMode) {
               front[o + 2] = c[2];
               front[o + 3] = sa;
             } else {
+              _u8c[0] = c[0];
+              _u8c[1] = c[1];
+              _u8c[2] = c[2];
               const a = sa * INV_255;
               const da = front[o + 3] * INV_255;
               const da1a = da * (1 - a);
               const oa = a + da1a;
               const inv = 1 / oa;
-              front[o] = (c[0] * a + front[o] * da1a) * inv;
-              front[o + 1] = (c[1] * a + front[o + 1] * da1a) * inv;
-              front[o + 2] = (c[2] * a + front[o + 2] * da1a) * inv;
+              front[o] = (_u8c[0] * a + front[o] * da1a) * inv;
+              front[o + 1] = (_u8c[1] * a + front[o + 1] * da1a) * inv;
+              front[o + 2] = (_u8c[2] * a + front[o + 2] * da1a) * inv;
               front[o + 3] = oa * 255;
             }
           }

@@ -66,6 +66,7 @@ export function fastTanh(x) {
 
 // @section fast_sin | 范围归约多项式正弦（误差小于 6e-8）
 export function fastSin(x) {
+  if (!(x > -1e9 && x < 1e9)) return Math.sin(x);
   const k = Math.round(x * INV_PI);
   const r = x - k * Math.PI;
   const r2 = r * r;
@@ -116,7 +117,7 @@ export function clamp(v, lo = 0, hi = 1) {
   return v < lo ? lo : (v > hi ? hi : v);
 }
 
-// @section lerp | 音频线性插值
+// @section lerp | 音频双标量线性插值计算
 export function lerp(a, b, t) {
   return a + (b - a) * t;
 }
@@ -390,14 +391,11 @@ export function mixStamp(dstL, dstR, srcL, srcR, offsetSec, gain = 1, pan = 0, p
   const gR = gain * Math.sin(ang) * 1.414;
 
   let i0 = start < 0 ? -start : 0;
-  const minIForSrc = Math.floor(sStart / pitch);
-  if (minIForSrc > i0) i0 = minIForSrc;
-  const outSamples = Math.floor(sEnd / pitch);
   const maxDst = dstLen - start;
-  let i1 = outSamples < maxDst ? outSamples : maxDst;
 
   if (pitch === 1) {
-    if (sEnd < i1) i1 = sEnd;
+    if (sStart > i0) i0 = sStart;
+    let i1 = sEnd < maxDst ? sEnd : maxDst;
     if (i0 >= i1) return;
     for (let i = i0; i < i1; i++) {
       const di = start + i;
@@ -407,13 +405,38 @@ export function mixStamp(dstL, dstR, srcL, srcR, offsetSec, gain = 1, pan = 0, p
     return;
   }
 
-  const maxPitchIdx = Math.ceil((fullSrcLen - 1) / pitch);
-  if (maxPitchIdx < i1) i1 = maxPitchIdx;
-  while (i1 > i0 && (((i1 - 1) * pitch) | 0) >= fullSrcLen - 1) i1--;
+  const minIForSrc = sStart > 0 ? Math.ceil((sStart - 1) / pitch) : 0;
+  if (minIForSrc > i0) i0 = minIForSrc;
+  const outSamples = Math.ceil(sEnd / pitch);
+  let i1 = outSamples < maxDst ? outSamples : maxDst;
+
+  if (sEnd >= fullSrcLen) {
+    const maxPitchIdx = Math.ceil((fullSrcLen - 1) / pitch);
+    if (maxPitchIdx < i1) i1 = maxPitchIdx;
+    while (i1 > i0 && (((i1 - 1) * pitch) | 0) >= fullSrcLen - 1) i1--;
+  } else {
+    while (i1 > i0 && (((i1 - 1) * pitch) | 0) >= sEnd) i1--;
+  }
   if (i0 >= i1) return;
 
+  let i = i0;
   let pos = i0 * pitch;
-  for (let i = i0; i < i1; i++) {
+  while (i < i1 && (pos | 0) < sStart) {
+    const idx = pos | 0;
+    const frac = pos - idx;
+    pos += pitch;
+    const nextIdx = idx + 1;
+    if (nextIdx >= sStart && nextIdx < sEnd) {
+      const di = start + i;
+      dstL[di] += srcL[nextIdx] * frac * gL;
+      dstR[di] += srcR[nextIdx] * frac * gR;
+    }
+    i++;
+  }
+
+  const innerLim = Math.floor((sEnd - 1.0001) / pitch);
+  const innerEnd = innerLim < i1 ? innerLim : i1;
+  for (; i < innerEnd; i++) {
     const idx = pos | 0;
     const frac = pos - idx;
     pos += pitch;
@@ -421,6 +444,21 @@ export function mixStamp(dstL, dstR, srcL, srcR, offsetSec, gain = 1, pan = 0, p
     const l0 = srcL[idx], r0 = srcR[idx];
     dstL[di] += (l0 + (srcL[idx + 1] - l0) * frac) * gL;
     dstR[di] += (r0 + (srcR[idx + 1] - r0) * frac) * gR;
+  }
+
+  for (; i < i1; i++) {
+    const idx = pos | 0;
+    const frac = pos - idx;
+    pos += pitch;
+    if (idx >= sEnd) break;
+    const di = start + i;
+    const l0 = idx >= sStart ? srcL[idx] : 0;
+    const r0 = idx >= sStart ? srcR[idx] : 0;
+    const nextIdx = idx + 1;
+    const l1 = nextIdx >= sStart && nextIdx < sEnd ? srcL[nextIdx] : 0;
+    const r1 = nextIdx >= sStart && nextIdx < sEnd ? srcR[nextIdx] : 0;
+    dstL[di] += (l0 + (l1 - l0) * frac) * gL;
+    dstR[di] += (r0 + (r1 - r0) * frac) * gR;
   }
 }
 
@@ -786,24 +824,38 @@ export function addSweptWhoosh(L, R, t0, dur, f0, f1, Q = 2.4, gain = 0.55, pan0
 }
 
 // @section limit_steady_pure | 无统计稳态区九次多项式软限幅微内核
-function limitSteadyPure(L, R, start, end, k1, k3, k5, k7, k9) {
+function limitSteadyPure(L, R, start, end, k1, k3, k5, k7, k9, xLimSq, drive, ceil) {
   for (let i = start; i < end; i++) {
-    const xL = L[i], xL2 = xL * xL, xL4 = xL2 * xL2;
-    const xR = R[i], xR2 = xR * xR, xR4 = xR2 * xR2;
-    L[i] = xL * ((k1 + xL2 * k3) + xL4 * ((k5 + xL2 * k7) + xL4 * k9));
-    R[i] = xR * ((k1 + xR2 * k3) + xR4 * ((k5 + xR2 * k7) + xR4 * k9));
+    const xL = L[i], xL2 = xL * xL;
+    if (xL2 <= xLimSq) {
+      const xL4 = xL2 * xL2;
+      L[i] = xL * ((k1 + xL2 * k3) + xL4 * ((k5 + xL2 * k7) + xL4 * k9));
+    } else {
+      L[i] = Math.tanh(xL * drive) * ceil;
+    }
+    const xR = R[i], xR2 = xR * xR;
+    if (xR2 <= xLimSq) {
+      const xR4 = xR2 * xR2;
+      R[i] = xR * ((k1 + xR2 * k3) + xR4 * ((k5 + xR2 * k7) + xR4 * k9));
+    } else {
+      R[i] = Math.tanh(xR * drive) * ceil;
+    }
   }
 }
 
 // @section limit_steady_peaks | 融合步进峰值扫描的稳态区软限幅微内核
-function limitSteadyPeaks(L, R, start, end, k1, k3, k5, k7, k9, barMax) {
+function limitSteadyPeaks(L, R, start, end, k1, k3, k5, k7, k9, xLimSq, drive, ceil, barMax) {
   let i = start;
   const pairEnd = end - 1;
   for (; i < pairEnd; i += 2) {
     let xL = L[i], xL2 = xL * xL, xL4 = xL2 * xL2;
     let xR = R[i], xR2 = xR * xR, xR4 = xR2 * xR2;
-    const yL0 = xL * ((k1 + xL2 * k3) + xL4 * ((k5 + xL2 * k7) + xL4 * k9));
-    const yR0 = xR * ((k1 + xR2 * k3) + xR4 * ((k5 + xR2 * k7) + xR4 * k9));
+    const yL0 = xL2 <= xLimSq
+      ? xL * ((k1 + xL2 * k3) + xL4 * ((k5 + xL2 * k7) + xL4 * k9))
+      : Math.tanh(xL * drive) * ceil;
+    const yR0 = xR2 <= xLimSq
+      ? xR * ((k1 + xR2 * k3) + xR4 * ((k5 + xR2 * k7) + xR4 * k9))
+      : Math.tanh(xR * drive) * ceil;
     L[i] = yL0; R[i] = yR0;
     const al = yL0 < 0 ? -yL0 : yL0;
     const ar = yR0 < 0 ? -yR0 : yR0;
@@ -812,14 +864,22 @@ function limitSteadyPeaks(L, R, start, end, k1, k3, k5, k7, k9, barMax) {
 
     xL = L[i + 1]; xL2 = xL * xL; xL4 = xL2 * xL2;
     xR = R[i + 1]; xR2 = xR * xR; xR4 = xR2 * xR2;
-    L[i + 1] = xL * ((k1 + xL2 * k3) + xL4 * ((k5 + xL2 * k7) + xL4 * k9));
-    R[i + 1] = xR * ((k1 + xR2 * k3) + xR4 * ((k5 + xR2 * k7) + xR4 * k9));
+    L[i + 1] = xL2 <= xLimSq
+      ? xL * ((k1 + xL2 * k3) + xL4 * ((k5 + xL2 * k7) + xL4 * k9))
+      : Math.tanh(xL * drive) * ceil;
+    R[i + 1] = xR2 <= xLimSq
+      ? xR * ((k1 + xR2 * k3) + xR4 * ((k5 + xR2 * k7) + xR4 * k9))
+      : Math.tanh(xR * drive) * ceil;
   }
   if (i < end) {
     const xL = L[i], xL2 = xL * xL, xL4 = xL2 * xL2;
     const xR = R[i], xR2 = xR * xR, xR4 = xR2 * xR2;
-    const yL = xL * ((k1 + xL2 * k3) + xL4 * ((k5 + xL2 * k7) + xL4 * k9));
-    const yR = xR * ((k1 + xR2 * k3) + xR4 * ((k5 + xR2 * k7) + xR4 * k9));
+    const yL = xL2 <= xLimSq
+      ? xL * ((k1 + xL2 * k3) + xL4 * ((k5 + xL2 * k7) + xL4 * k9))
+      : Math.tanh(xL * drive) * ceil;
+    const yR = xR2 <= xLimSq
+      ? xR * ((k1 + xR2 * k3) + xR4 * ((k5 + xR2 * k7) + xR4 * k9))
+      : Math.tanh(xR * drive) * ceil;
     L[i] = yL; R[i] = yR;
     const al = yL < 0 ? -yL : yL;
     const ar = yR < 0 ? -yR : yR;
@@ -832,14 +892,18 @@ function limitSteadyPeaks(L, R, start, end, k1, k3, k5, k7, k9, barMax) {
 const _envPeakOut = new Float64Array(2);
 
 // @section limit_steady_env_peaks | 融合包络均方和与峰值扫描的稳态区软限幅微内核
-function limitSteadyEnvPeaks(L, R, start, end, k1, k3, k5, k7, k9, envSum, barMax) {
+function limitSteadyEnvPeaks(L, R, start, end, k1, k3, k5, k7, k9, xLimSq, drive, ceil, envSum, barMax) {
   let i = start;
   const pairEnd = end - 1;
   for (; i < pairEnd; i += 2) {
     let xL = L[i], xL2 = xL * xL, xL4 = xL2 * xL2;
     let xR = R[i], xR2 = xR * xR, xR4 = xR2 * xR2;
-    const yL0 = xL * ((k1 + xL2 * k3) + xL4 * ((k5 + xL2 * k7) + xL4 * k9));
-    const yR0 = xR * ((k1 + xR2 * k3) + xR4 * ((k5 + xR2 * k7) + xR4 * k9));
+    const yL0 = xL2 <= xLimSq
+      ? xL * ((k1 + xL2 * k3) + xL4 * ((k5 + xL2 * k7) + xL4 * k9))
+      : Math.tanh(xL * drive) * ceil;
+    const yR0 = xR2 <= xLimSq
+      ? xR * ((k1 + xR2 * k3) + xR4 * ((k5 + xR2 * k7) + xR4 * k9))
+      : Math.tanh(xR * drive) * ceil;
     L[i] = yL0; R[i] = yR0;
     const m0 = yL0 + yR0;
     envSum += m0 * m0;
@@ -850,8 +914,12 @@ function limitSteadyEnvPeaks(L, R, start, end, k1, k3, k5, k7, k9, envSum, barMa
 
     xL = L[i + 1]; xL2 = xL * xL; xL4 = xL2 * xL2;
     xR = R[i + 1]; xR2 = xR * xR; xR4 = xR2 * xR2;
-    const yL1 = xL * ((k1 + xL2 * k3) + xL4 * ((k5 + xL2 * k7) + xL4 * k9));
-    const yR1 = xR * ((k1 + xR2 * k3) + xR4 * ((k5 + xR2 * k7) + xR4 * k9));
+    const yL1 = xL2 <= xLimSq
+      ? xL * ((k1 + xL2 * k3) + xL4 * ((k5 + xL2 * k7) + xL4 * k9))
+      : Math.tanh(xL * drive) * ceil;
+    const yR1 = xR2 <= xLimSq
+      ? xR * ((k1 + xR2 * k3) + xR4 * ((k5 + xR2 * k7) + xR4 * k9))
+      : Math.tanh(xR * drive) * ceil;
     L[i + 1] = yL1; R[i + 1] = yR1;
     const m1 = yL1 + yR1;
     envSum += m1 * m1;
@@ -859,8 +927,12 @@ function limitSteadyEnvPeaks(L, R, start, end, k1, k3, k5, k7, k9, envSum, barMa
   if (i < end) {
     const xL = L[i], xL2 = xL * xL, xL4 = xL2 * xL2;
     const xR = R[i], xR2 = xR * xR, xR4 = xR2 * xR2;
-    const yL = xL * ((k1 + xL2 * k3) + xL4 * ((k5 + xL2 * k7) + xL4 * k9));
-    const yR = xR * ((k1 + xR2 * k3) + xR4 * ((k5 + xR2 * k7) + xR4 * k9));
+    const yL = xL2 <= xLimSq
+      ? xL * ((k1 + xL2 * k3) + xL4 * ((k5 + xL2 * k7) + xL4 * k9))
+      : Math.tanh(xL * drive) * ceil;
+    const yR = xR2 <= xLimSq
+      ? xR * ((k1 + xR2 * k3) + xR4 * ((k5 + xR2 * k7) + xR4 * k9))
+      : Math.tanh(xR * drive) * ceil;
     L[i] = yL; R[i] = yR;
     const m = yL + yR;
     envSum += m * m;
@@ -877,7 +949,7 @@ function limitSteadyEnvPeaks(L, R, start, end, k1, k3, k5, k7, k9, envSum, barMa
 export function masterLimitPass2(L, R, n, peak, ceiling = 0.93, opts = null) {
   const ceil = Number.isFinite(ceiling) ? ceiling : 0.93;
   const wantEnv = Boolean(opts?.wantEnv);
-  const envHop = opts?.envHop || 441;
+  const envHop = Math.max(1, (opts?.envHop | 0) || 441);
   const wantPeaks = opts?.peaksBars > 0;
   const peaksBars = opts?.peaksBars || 0;
   const peaks = wantPeaks ? new Float32Array(peaksBars) : null;
@@ -895,6 +967,8 @@ export function masterLimitPass2(L, R, n, peak, ceiling = 0.93, opts = null) {
 
   const normGain = peak > 1.35 ? (1.35 / peak) : (peak > 0.05 && peak < 0.55 ? Math.min(1.6, 0.72 / peak) : 1.0);
   const drive = normGain * 1.08;
+  const xLim = 1.4 / drive;
+  const xLimSq = xLim * xLim;
   const fadeOutSamples = Math.min(640, Math.floor(n * 0.03));
   const fadeStart = n - fadeOutSamples;
   const invFadeOut = fadeOutSamples > 0 ? 1 / fadeOutSamples : 0;
@@ -921,23 +995,31 @@ export function masterLimitPass2(L, R, n, peak, ceiling = 0.93, opts = null) {
     for (let i = act0; i < fiEnd; i++) {
       let fc = ceil * (i * inv120);
       if (i > fadeStart) fc *= (n - i) * invFadeOut;
-      const xL = L[i], xL2 = xL * xL, xL4 = xL2 * xL2;
-      const xR = R[i], xR2 = xR * xR, xR4 = xR2 * xR2;
-      L[i] = xL * ((p1 + xL2 * p3) + xL4 * ((p5 + xL2 * p7) + xL4 * p9)) * fc;
-      R[i] = xR * ((p1 + xR2 * p3) + xR4 * ((p5 + xR2 * p7) + xR4 * p9)) * fc;
+      const xL = L[i], xL2 = xL * xL;
+      const xR = R[i], xR2 = xR * xR;
+      L[i] = (xL2 <= xLimSq
+        ? xL * ((p1 + xL2 * p3) + (xL2 * xL2) * ((p5 + xL2 * p7) + (xL2 * xL2) * p9))
+        : Math.tanh(xL * drive)) * fc;
+      R[i] = (xR2 <= xLimSq
+        ? xR * ((p1 + xR2 * p3) + (xR2 * xR2) * ((p5 + xR2 * p7) + (xR2 * xR2) * p9))
+        : Math.tanh(xR * drive)) * fc;
     }
     const mStart = fadeInEnd > act0 ? fadeInEnd : act0;
     const mLim = midEnd + 1 < n ? midEnd + 1 : n;
     const mEnd = mLim < act1 ? mLim : act1;
-    if (mStart < mEnd) limitSteadyPure(L, R, mStart, mEnd, k1, k3, k5, k7, k9);
+    if (mStart < mEnd) limitSteadyPure(L, R, mStart, mEnd, k1, k3, k5, k7, k9, xLimSq, drive, ceil);
     const foBase = midEnd + 1 > fadeInEnd ? midEnd + 1 : fadeInEnd;
     const foStart = foBase > act0 ? foBase : act0;
     for (let i = foStart; i < act1; i++) {
       const fc = ceil * ((n - i) * invFadeOut);
-      const xL = L[i], xL2 = xL * xL, xL4 = xL2 * xL2;
-      const xR = R[i], xR2 = xR * xR, xR4 = xR2 * xR2;
-      L[i] = xL * ((p1 + xL2 * p3) + xL4 * ((p5 + xL2 * p7) + xL4 * p9)) * fc;
-      R[i] = xR * ((p1 + xR2 * p3) + xR4 * ((p5 + xR2 * p7) + xR4 * p9)) * fc;
+      const xL = L[i], xL2 = xL * xL;
+      const xR = R[i], xR2 = xR * xR;
+      L[i] = (xL2 <= xLimSq
+        ? xL * ((p1 + xL2 * p3) + (xL2 * xL2) * ((p5 + xL2 * p7) + (xL2 * xL2) * p9))
+        : Math.tanh(xL * drive)) * fc;
+      R[i] = (xR2 <= xLimSq
+        ? xR * ((p1 + xR2 * p3) + (xR2 * xR2) * ((p5 + xR2 * p7) + (xR2 * xR2) * p9))
+        : Math.tanh(xR * drive)) * fc;
     }
     return { env: null, peaks: null };
   }
@@ -951,16 +1033,24 @@ export function masterLimitPass2(L, R, n, peak, ceiling = 0.93, opts = null) {
   const barStep = wantPeaks ? n / peaksBars : n;
   let barIdx = wantPeaks ? Math.min(peaksBars - 1, Math.floor(act0 / barStep)) : 0;
   let barEnd = wantPeaks ? Math.min(n, Math.ceil((barIdx + 1) * barStep)) : n;
+  while (wantPeaks && barIdx < peaksBars && barEnd <= act0) {
+    barIdx++;
+    barEnd = barIdx < peaksBars ? Math.min(n, Math.ceil((barIdx + 1) * barStep)) : n + 1;
+  }
   let barMax = 0;
 
   const fiEnd = fadeInEnd < act1 ? fadeInEnd : act1;
   for (let i = act0; i < fiEnd; i++) {
     let fc = ceil * (i * inv120);
     if (i > fadeStart) fc *= (n - i) * invFadeOut;
-    const xL = L[i], xL2 = xL * xL, xL4 = xL2 * xL2;
-    const xR = R[i], xR2 = xR * xR, xR4 = xR2 * xR2;
-    const yL = xL * ((p1 + xL2 * p3) + xL4 * ((p5 + xL2 * p7) + xL4 * p9)) * fc;
-    const yR = xR * ((p1 + xR2 * p3) + xR4 * ((p5 + xR2 * p7) + xR4 * p9)) * fc;
+    const xL = L[i], xL2 = xL * xL;
+    const xR = R[i], xR2 = xR * xR;
+    const yL = (xL2 <= xLimSq
+      ? xL * ((p1 + xL2 * p3) + (xL2 * xL2) * ((p5 + xL2 * p7) + (xL2 * xL2) * p9))
+      : Math.tanh(xL * drive)) * fc;
+    const yR = (xR2 <= xLimSq
+      ? xR * ((p1 + xR2 * p3) + (xR2 * xR2) * ((p5 + xR2 * p7) + (xR2 * xR2) * p9))
+      : Math.tanh(xR * drive)) * fc;
     L[i] = yL; R[i] = yR;
     if (wantEnv) {
       const m = yL + yR;
@@ -981,9 +1071,12 @@ export function masterLimitPass2(L, R, n, peak, ceiling = 0.93, opts = null) {
       const v = al > ar ? al : ar;
       if (v > barMax) barMax = v;
       if (i + 1 >= barEnd && barIdx < peaksBars) {
-        peaks[barIdx++] = barMax;
+        const flushed = barMax;
         barMax = 0;
-        barEnd = barIdx < peaksBars ? Math.min(n, Math.ceil((barIdx + 1) * barStep)) : n + 1;
+        while (barIdx < peaksBars && barEnd <= i + 1) {
+          peaks[barIdx++] = flushed;
+          barEnd = barIdx < peaksBars ? Math.min(n, Math.ceil((barIdx + 1) * barStep)) : n + 1;
+        }
       }
     }
   }
@@ -993,18 +1086,26 @@ export function masterLimitPass2(L, R, n, peak, ceiling = 0.93, opts = null) {
   const mEnd = mLim < act1 ? mLim : act1;
   let i = mStart;
   while (i < mEnd) {
+    if (wantPeaks && barEnd <= i) {
+      const flushed = barMax;
+      barMax = 0;
+      while (barIdx < peaksBars && barEnd <= i) {
+        peaks[barIdx++] = flushed;
+        barEnd = barIdx < peaksBars ? Math.min(n, Math.ceil((barIdx + 1) * barStep)) : n + 1;
+      }
+    }
     let segEnd = mEnd;
     if (wantEnv && envEnd < segEnd) segEnd = envEnd;
     if (wantPeaks && barEnd < segEnd) segEnd = barEnd;
 
     if (wantEnv && wantPeaks) {
-      limitSteadyEnvPeaks(L, R, i, segEnd, k1, k3, k5, k7, k9, envSum, barMax);
+      limitSteadyEnvPeaks(L, R, i, segEnd, k1, k3, k5, k7, k9, xLimSq, drive, ceil, envSum, barMax);
       envSum = _envPeakOut[0];
       barMax = _envPeakOut[1];
     } else if (wantPeaks) {
-      barMax = limitSteadyPeaks(L, R, i, segEnd, k1, k3, k5, k7, k9, barMax);
+      barMax = limitSteadyPeaks(L, R, i, segEnd, k1, k3, k5, k7, k9, xLimSq, drive, ceil, barMax);
     } else {
-      limitSteadyEnvPeaks(L, R, i, segEnd, k1, k3, k5, k7, k9, envSum, 0);
+      limitSteadyEnvPeaks(L, R, i, segEnd, k1, k3, k5, k7, k9, xLimSq, drive, ceil, envSum, 0);
       envSum = _envPeakOut[0];
     }
     i = segEnd;
@@ -1019,9 +1120,12 @@ export function masterLimitPass2(L, R, n, peak, ceiling = 0.93, opts = null) {
       envCount = envEnd - i;
     }
     if (wantPeaks && i >= barEnd && barIdx < peaksBars) {
-      peaks[barIdx++] = barMax;
+      const flushed = barMax;
       barMax = 0;
-      barEnd = barIdx < peaksBars ? Math.min(n, Math.ceil((barIdx + 1) * barStep)) : n + 1;
+      while (barIdx < peaksBars && barEnd <= i) {
+        peaks[barIdx++] = flushed;
+        barEnd = barIdx < peaksBars ? Math.min(n, Math.ceil((barIdx + 1) * barStep)) : n + 1;
+      }
     }
   }
 
@@ -1029,10 +1133,14 @@ export function masterLimitPass2(L, R, n, peak, ceiling = 0.93, opts = null) {
   const foStart = foBase > act0 ? foBase : act0;
   for (let j = foStart; j < act1; j++) {
     const fc = ceil * ((n - j) * invFadeOut);
-    const xL = L[j], xL2 = xL * xL, xL4 = xL2 * xL2;
-    const xR = R[j], xR2 = xR * xR, xR4 = xR2 * xR2;
-    const yL = xL * ((p1 + xL2 * p3) + xL4 * ((p5 + xL2 * p7) + xL4 * p9)) * fc;
-    const yR = xR * ((p1 + xR2 * p3) + xR4 * ((p5 + xR2 * p7) + xR4 * p9)) * fc;
+    const xL = L[j], xL2 = xL * xL;
+    const xR = R[j], xR2 = xR * xR;
+    const yL = (xL2 <= xLimSq
+      ? xL * ((p1 + xL2 * p3) + (xL2 * xL2) * ((p5 + xL2 * p7) + (xL2 * xL2) * p9))
+      : Math.tanh(xL * drive)) * fc;
+    const yR = (xR2 <= xLimSq
+      ? xR * ((p1 + xR2 * p3) + (xR2 * xR2) * ((p5 + xR2 * p7) + (xR2 * xR2) * p9))
+      : Math.tanh(xR * drive)) * fc;
     L[j] = yL; R[j] = yR;
     if (wantEnv) {
       const m = yL + yR;
@@ -1053,9 +1161,12 @@ export function masterLimitPass2(L, R, n, peak, ceiling = 0.93, opts = null) {
       const v = al > ar ? al : ar;
       if (v > barMax) barMax = v;
       if (j + 1 >= barEnd && barIdx < peaksBars) {
-        peaks[barIdx++] = barMax;
+        const flushed = barMax;
         barMax = 0;
-        barEnd = barIdx < peaksBars ? Math.min(n, Math.ceil((barIdx + 1) * barStep)) : n + 1;
+        while (barIdx < peaksBars && barEnd <= j + 1) {
+          peaks[barIdx++] = flushed;
+          barEnd = barIdx < peaksBars ? Math.min(n, Math.ceil((barIdx + 1) * barStep)) : n + 1;
+        }
       }
     }
   }

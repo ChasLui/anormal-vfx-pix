@@ -36,7 +36,7 @@ function fillCol(out, iyMin, count, x, sd) {
   }
 }
 
-// @section sample_x_oct | 基于已提升的 X 晶格参数按需采样单倍频值噪声
+// @section sample_x_oct | 基于提升 X 参数按需采样单倍频噪声
 function sampleXOct(hx0, hx1, ux, hs, y) {
   const iy = Math.floor(y), fy = y - iy, uy = fy * fy * (3 - 2 * fy);
   const hy0 = (Math.imul(iy | 0, 668265263) + hs) | 0;
@@ -68,7 +68,7 @@ export default {
   darkRim: false,
   audio: { material: "air" },
   timeline: (life, revealFrac) => standardTimeline(life, revealFrac, { headPow: 2.3, hold: 0.14, thinOut: 0.32 }),
-  // @section sample | 采样水墨笔触飞白纹理（低频列缓存与高频分级短路）
+  // @section sample | 采样水墨笔触飞白纹理与白模分级
   sample({ s, v, rel, life, erode, seed }) {
     if (s !== _ibS || seed !== _ibSeed) {
       _ibS = s; _ibSeed = seed; _ibLife = life;

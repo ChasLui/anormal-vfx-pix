@@ -520,7 +520,6 @@ function buildPolylineArc(points) {
   return { length: total, at, atInto };
 }
 
-const _tmpArcPt = { x: 0, y: 0, tx: 0, ty: 0 };
 const isFinitePoint = p => Array.isArray(p) && p.length >= 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]);
 const hasFinitePoints = (pts, minLen = 2) => Array.isArray(pts) && pts.length >= minLen && pts.every(isFinitePoint);
 
@@ -539,20 +538,20 @@ function rasterizeFreehandCurve(surf, curve, tex, tl, seed, frame) {
   const hasTex = Boolean(tex && typeof tex.sample === "function");
   const isPositionalTex = hasTex && tex.sample.length >= 2;
   const erode = tl.erode || 0;
-  const texCtx = hasTex
-    ? { s: 0, v: 0, rel: 0, cross: 0, life: tl.life ?? 0.5, erode, reveal: tl.reveal ?? 1, seed, frame, u: 0, dist: 0 }
-    : null;
+  const texLife = tl.life ?? 0.5;
+  const texReveal = tl.reveal ?? 1;
+  const arcPt = { x: 0, y: 0, tx: 0, ty: 0 };
 
   const { w, h, level, tint, zone: zoneArr, flowX, flowY, ucoord, activeTint } = surf;
   const wm1 = w - 1, hm1 = h - 1;
-  let fMinY = surf._fMinY, fMaxY = surf._fMaxY;
-  let uMinY = surf._uMinY, uMaxY = surf._uMaxY;
+  let fMinY = h, fMaxY = -1;
+  let uMinY = h, uMaxY = -1;
   const f03 = frame * 0.3;
 
   for (let i = 0; i <= samples; i++) {
     const k = i / samples; // 0 = tail, 1 = head
     const s = lerp(tail, head, k);
-    const pt = arc.atInto(s, _tmpArcPt);
+    const pt = arc.atInto(s, arcPt);
     const x = pt.x, y = pt.y, tx = pt.tx, ty = pt.ty;
     const nx = -ty, ny = tx;
     const widthProfile = Math.sin(clamp(s, 0, 1) * Math.PI) * 0.85 + 0.15;
@@ -560,12 +559,7 @@ function rasterizeFreehandCurve(surf, curve, tex, tl, seed, frame) {
     const wSteps = Math.max(1, Math.ceil(halfW * 1.5));
     const nxW = nx * halfW, nyW = ny * halfW;
     const hasFlow = Boolean(tx || ty);
-    if (texCtx) {
-      texCtx.s = s;
-      texCtx.rel = k;
-      texCtx.cross = halfW * 2;
-      texCtx.u = k;
-    }
+    const crossW = halfW * 2;
 
     for (let j = -wSteps; j <= wSteps; j++) {
       const vNorm = j / wSteps;
@@ -574,9 +568,9 @@ function rasterizeFreehandCurve(surf, curve, tex, tl, seed, frame) {
       const py = y + nyW * vNorm;
       let lv = 0;
       if (hasTex) {
-        texCtx.v = v01;
-        texCtx.dist = vNorm < 0 ? -vNorm : vNorm;
-        const val = isPositionalTex ? tex.sample(k, v01, texCtx) : tex.sample(texCtx);
+        const dist = vNorm < 0 ? -vNorm : vNorm;
+        const tc = { s, v: v01, rel: k, cross: crossW, life: texLife, erode, reveal: texReveal, seed, frame, u: k, dist };
+        const val = isPositionalTex ? tex.sample(k, v01, tc) : tex.sample(tc);
         if (val > 0) lv = Math.round(clamp(val * (1 - erode * 0.7), 1, 6));
       } else {
         const core = 1 - (vNorm < 0 ? -vNorm : vNorm);
@@ -606,12 +600,12 @@ function rasterizeFreehandCurve(surf, curve, tex, tl, seed, frame) {
       }
     }
   }
-  surf._fMinY = fMinY;
-  surf._fMaxY = fMaxY;
-  surf._uMinY = uMinY;
-  surf._uMaxY = uMaxY;
+  if (fMinY < surf._fMinY) surf._fMinY = fMinY;
+  if (fMaxY > surf._fMaxY) surf._fMaxY = fMaxY;
+  if (uMinY < surf._uMinY) surf._uMinY = uMinY;
+  if (uMaxY > surf._uMaxY) surf._uMaxY = uMaxY;
 
-  const hp = arc.atInto(head, _tmpArcPt);
+  const hp = arc.atInto(head, arcPt);
   surf.addLight(hp.x, hp.y, peakW * 1.2, 0.45 * (1 - erode));
   surf.addDarkRim(2);
   return {
@@ -638,31 +632,26 @@ function rasterizeEllipseRegion(surf, curve, tex, tl, seed, frame) {
   const peakW = clamp((curve.widthPeak ?? 10) * 0.65, 2, 18);
   const samples = Math.max(28, Math.ceil(arc.length * 1.4));
   const erode = tl.erode || 0;
+  const texReveal = tl.reveal ?? 1;
   const hasTex = Boolean(tex && typeof tex.sample === "function");
   const isPositionalTex = hasTex && tex.sample.length >= 2;
-  const texCtx = hasTex
-    ? { s: 0, v: 0, rel: 1, cross: 0, life, erode, reveal: tl.reveal ?? 1, seed, frame, u: 0, dist: 0 }
-    : null;
+  const arcPt = { x: 0, y: 0, tx: 0, ty: 0 };
 
   const { w, h, level, tint, zone: zoneArr, flowX, flowY, ucoord, activeTint } = surf;
   const wm1 = w - 1, hm1 = h - 1;
-  let fMinY = surf._fMinY, fMaxY = surf._fMaxY;
-  let uMinY = surf._uMinY, uMaxY = surf._uMaxY;
+  let fMinY = h, fMaxY = -1;
+  let uMinY = h, uMaxY = -1;
   const halfW = Math.max(1, peakW * 0.5 * (1 - erode * 0.45));
+  const crossW = halfW * 2;
   const wSteps = Math.max(1, Math.ceil(halfW * 1.4));
   const f025 = frame * 0.25;
 
   for (let i = 0; i <= samples; i++) {
     const k = i / samples;
-    const pt = arc.atInto(k, _tmpArcPt);
+    const pt = arc.atInto(k, arcPt);
     const x = pt.x, y = pt.y, tx = pt.tx, ty = pt.ty;
     const nxW = -ty * halfW, nyW = tx * halfW;
     const hasFlow = Boolean(tx || ty);
-    if (texCtx) {
-      texCtx.s = k;
-      texCtx.cross = halfW * 2;
-      texCtx.u = k;
-    }
     for (let j = -wSteps; j <= wSteps; j++) {
       const vNorm = j / wSteps;
       const v01 = (vNorm + 1) * 0.5;
@@ -670,9 +659,9 @@ function rasterizeEllipseRegion(surf, curve, tex, tl, seed, frame) {
       const py = y + nyW * vNorm;
       let lv = 0;
       if (hasTex) {
-        texCtx.v = v01;
-        texCtx.dist = vNorm < 0 ? -vNorm : vNorm;
-        const val = isPositionalTex ? tex.sample(k, v01, texCtx) : tex.sample(texCtx);
+        const dist = vNorm < 0 ? -vNorm : vNorm;
+        const tc = { s: k, v: v01, rel: 1, cross: crossW, life, erode, reveal: texReveal, seed, frame, u: k, dist };
+        const val = isPositionalTex ? tex.sample(k, v01, tc) : tex.sample(tc);
         if (val > 0) lv = Math.round(clamp(val * (1 - erode * 0.65), 1, 6));
       } else {
         const core = 1 - (vNorm < 0 ? -vNorm : vNorm);
@@ -702,10 +691,10 @@ function rasterizeEllipseRegion(surf, curve, tex, tl, seed, frame) {
       }
     }
   }
-  surf._fMinY = fMinY;
-  surf._fMaxY = fMaxY;
-  surf._uMinY = uMinY;
-  surf._uMaxY = uMaxY;
+  if (fMinY < surf._fMinY) surf._fMinY = fMinY;
+  if (fMaxY > surf._fMaxY) surf._fMaxY = fMaxY;
+  if (uMinY < surf._uMinY) surf._uMinY = uMinY;
+  if (uMaxY > surf._uMaxY) surf._uMaxY = uMaxY;
   surf.addLight(cx, cy, Math.max(rx, ry) * 0.9, 0.35 * (1 - erode));
   surf.addDarkRim(2);
   return {
@@ -716,6 +705,33 @@ function rasterizeEllipseRegion(surf, curve, tex, tl, seed, frame) {
     speed: 0.5,
     area: clamp((rx + ry) / 60, 0.2, 1)
   };
+}
+
+// @section is_custom_shape_frame_active | 判断自定义形态图层在指定帧是否存在活跃曲线
+export function isCustomShapeFrameActive(layer, registry, frame) {
+  const curves = layer.curves || layer.customShape?.curves || [];
+  for (let idx = 0; idx < curves.length; idx++) {
+    const c = curves[idx];
+    if (!c || typeof c !== "object") continue;
+    const fStart = Number.isFinite(c.frameStart) ? c.frameStart : 0;
+    const fEnd = Math.max(fStart + 1, Number.isFinite(c.frameEnd) ? c.frameEnd : 12);
+    if (frame < fStart || frame > fEnd) continue;
+    if (c.mode === "ellipse") return true;
+    const span = Math.max(1, fEnd - fStart + 1);
+    const life = (frame - fStart + 0.55) / span;
+    const peakF = clamp(Number.isFinite(c.peakFrame) ? c.peakFrame : Math.round((fStart + fEnd) * 0.5), fStart, fEnd);
+    const revealFrac = clamp((peakF - fStart + 0.55) / span, 0.1, 0.92);
+    const tex = registry.get("texture", c.brushId || "crescent_blade") || registry.get("texture", "crescent_blade");
+    const tl = tex.timeline(life, revealFrac);
+    if (c.mode === "bezier" && hasFinitePoints(c.points, 4) && c.points.length === 4) {
+      if (tl.head - tl.tail >= 0.004) return true;
+    } else if (hasFinitePoints(c.points, 2)) {
+      const head = clamp(tl.head ?? 1, 0, 1);
+      const tail = clamp(tl.tail ?? 0, 0, head);
+      if (head - tail >= 0.01) return true;
+    }
+  }
+  return false;
 }
 
 // @section render_custom_shape_frame | 渲染多曲线自定义形态图层的单帧

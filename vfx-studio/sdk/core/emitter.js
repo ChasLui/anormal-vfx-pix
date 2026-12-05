@@ -106,7 +106,7 @@ function renderShield(surf, cfg, phase) {
   const invRy = 1 / Math.max(1, ry);
   const { w, h, level, tint, zone: zn, flowX, flowY, activeTint } = surf;
   const wm1 = w - 1, hm1 = h - 1;
-  let fMinY = surf._fMinY, fMaxY = surf._fMaxY;
+  let fMinY = h, fMaxY = -1;
 
   for (let dy = -maxDy; dy <= maxDy; dy++) {
     const ny = dy * invRy;
@@ -149,8 +149,8 @@ function renderShield(surf, cfg, phase) {
       }
     }
   }
-  surf._fMinY = fMinY;
-  surf._fMaxY = fMaxY;
+  if (fMinY < surf._fMinY) surf._fMinY = fMinY;
+  if (fMaxY > surf._fMaxY) surf._fMaxY = fMaxY;
 
   // Subtle hex/rune pips around equator
   const pips = clamp(Math.round(cfg.count), 4, 24);
@@ -207,6 +207,7 @@ function renderOrbit(surf, cfg, phase) {
   }
 }
 
+// @section render_rise | 渲染上升汇聚粒子发射帧
 function renderRise(surf, cfg, phase) {
   const [cx, cy] = cfg.center;
   const rx = clamp(cfg.radius, 8, 52);
