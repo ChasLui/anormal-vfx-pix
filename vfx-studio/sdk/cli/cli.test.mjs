@@ -232,11 +232,15 @@ test("preview server enforces loopback Host, methods, path/symlink bounds, and c
     child.on("error", err => { clearTimeout(timer); reject(err); });
   });
   assert.match(started, /http:\/\/127\.0\.0\.1:\d+\/preview\/viewer\.html/);
-  const exitCode = await new Promise(resolve => {
-    child.once("exit", code => resolve(code));
+  const exitInfo = await new Promise(resolve => {
+    child.once("exit", (code, signal) => resolve({ code, signal }));
     child.kill("SIGTERM");
   });
-  assert.equal(exitCode, 0);
+  if (process.platform === "win32") {
+    assert.ok(exitInfo.code === 0 || exitInfo.signal === "SIGTERM", `Unexpected Windows exit: ${JSON.stringify(exitInfo)}`);
+  } else {
+    assert.equal(exitInfo.code, 0);
+  }
 });
 
 test("sync-skill rejects unknown flags, filters junk files, and detects drift accurately", () => {
