@@ -35,6 +35,7 @@ async function withServer(fn) {
 }
 
 test("static serving is limited to app and sdk", async () => {
+  fs.mkdirSync(path.join(DIR, "projects"), { recursive: true });
   const probe = path.join(DIR, "projects", ".static-probe.json");
   fs.writeFileSync(probe, "{\"probe\":true}", "utf8");
   try {
@@ -75,6 +76,7 @@ test("foreign host and origin are rejected", async () => {
 });
 
 test("symbolic links cannot escape static or project roots", { skip: process.platform === "win32" }, async () => {
+  fs.mkdirSync(path.join(DIR, "projects"), { recursive: true });
   const staticLink = path.join(DIR, "app", "symlink-probe.js");
   const projectLink = path.join(DIR, "projects", "symlink-probe.vfx.json");
   fs.rmSync(staticLink, { force: true });
