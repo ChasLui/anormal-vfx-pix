@@ -22,8 +22,10 @@ import shockRings from "./traits/shock_rings.js";
 
 import elements from "./elements/index.js";
 import palettes from "./palettes/index.js";
+import mcShaders from "./mc-shaders/index.js";
+import mcPostFx from "./mc-postfx/index.js";
 
-export const ASSET_TYPES = ["texture", "body", "trait", "element", "palette"];
+export const ASSET_TYPES = ["texture", "body", "trait", "element", "palette", "mc_shader", "mc_postfx"];
 
 const prepareAsset = a => {
   const base = { ...a };
@@ -36,11 +38,14 @@ export const BUILTIN = {
   body: bodies.map(prepareAsset),
   trait: [afterimage, edgeCrackle, fbmErosion, glitchTear, impactFrame, crossFlare, shockRings].map(prepareAsset),
   element: elements.map(prepareAsset),
-  palette: palettes.map(prepareAsset)
+  palette: palettes.map(prepareAsset),
+  mc_shader: mcShaders.map(prepareAsset),
+  mc_postfx: mcPostFx.map(prepareAsset)
 };
 
 let registrySeq = 0;
 
+// @section create_registry | 创建支持自定义色板与扩展资产的资产注册表
 export function createRegistry(customPalettes = [], extraAssets = []) {
   const maps = {};
   const registryId = ++registrySeq;

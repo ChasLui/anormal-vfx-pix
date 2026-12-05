@@ -3,10 +3,30 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
-import { createRegistry } from "../assets/registry.js";
+import { createRegistry, ASSET_TYPES } from "../assets/registry.js";
+import { PIPELINE_MODES, MC_NODE_TYPES } from "./categories.js";
 import { renderClip, renderClipFrame } from "./pipeline.js";
-import { compileVfxFile, createVfxFile, validateVfxFile } from "./vfx-file.js";
+import {
+  compileVfxFile,
+  createVfxFile,
+  makeDefaultMcPostFxNode,
+  makeDefaultMcShaderNode,
+  validateVfxFile
+} from "./vfx-file.js";
+import { bakeSeamlessCurlFlowmapRgba, bakeSeamlessNoiseRgba } from "./noise-baker.js";
+import { encodePngRgba, encodeWavPcm16 } from "./media-encode.js";
+import { compileMc3dScene } from "../mc3d/compiler.js";
+import {
+  buildBedrockPolyMeshGeo,
+  buildLayerPreviewMeshes,
+  buildSparkShardsPreviewMesh
+} from "../mc3d/mesh-builder.js";
+import { generateCommonHeader, generateEntityVertex, generatePostProcessShaders } from "../mc3d/glsl-templates.js";
+import { generateEffectProfilesPy, generateModMainPy } from "../mc3d/python-templates.js";
+import { exportVfxToMc3d } from "../mc3d/exporter.js";
+import { validateMc3dExport } from "../mc3d/validator.js";
 import { EMITTER_DEFAULTS, renderEmitterFrame } from "./emitter.js";
 import { renderProjectileFrame } from "./projectile.js";
 import { renderBeamFrame } from "./beam.js";
@@ -645,5 +665,267 @@ test("renderPreview, renderToDir, prepareProject, and catalog lock handle edge c
     fs.unlinkSync(lockPath);
   } finally {
     fs.rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test("MC3D registry assets, presets, schema 3D stage fields, and wire validation work cleanly", () => {
+  assert.ok(ASSET_TYPES.includes("mc_shader"));
+  assert.ok(ASSET_TYPES.includes("mc_postfx"));
+  assert.deepEqual(PIPELINE_MODES, ["pixel", "mc3d"]);
+  assert.equal(MC_NODE_TYPES.has("mc_shader"), true);
+  assert.equal(MC_NODE_TYPES.has("mc_postfx"), true);
+
+  const registry = createRegistry();
+  assert.equal(registry.list("mc_shader").length, 6);
+  assert.equal(registry.list("mc_postfx").length, 6);
+  assert.ok(registry.get("mc_shader", "mc_energy_mesh"));
+  assert.ok(registry.get("mc_shader", "mc_ink_gold"));
+  assert.ok(registry.get("mc_postfx", "mc_bloom"));
+  assert.ok(registry.get("mc_postfx", "mc_depth_light"));
+
+  const shNode = makeDefaultMcShaderNode("n_sh", "mc_hex_shield");
+  assert.equal(shNode.type, "mc_shader");
+  assert.equal(shNode.data.assetId, "mc_hex_shield");
+  const ppNode = makeDefaultMcPostFxNode("n_pp", "mc_space_warp");
+  assert.equal(ppNode.type, "mc_postfx");
+  assert.equal(ppNode.data.assetId, "mc_space_warp");
+
+  for (const preset of ["mc3d_slash", "mc3d_ink", "mc3d_beam"]) {
+    const f = createVfxFile(preset, { name: `preset_${preset}` });
+    assert.equal(f.pipeline, "mc3d");
+    const check = validateVfxFile(f, registry);
+    assert.equal(check.ok, true, `${preset} failed validation: ${check.errors.join("; ")}`);
+    const compiled = compileVfxFile(f, registry);
+    assert.ok(compiled.layers.length >= 1);
+  }
+
+  // Invalid pipeline, invalid 3D stage enums, and mismatched mc_shader wire ports are rejected
+  const base = createVfxFile("mc3d_slash");
+  assert.equal(validateVfxFile({ ...base, pipeline: "bogus" }, registry).ok, false);
+  assert.equal(validateVfxFile({ ...base, stage: { ...base.stage, viewMode: "vr" } }, registry).ok, false);
+  assert.equal(validateVfxFile({ ...base, stage: { ...base.stage, cameraMode: "orbit" } }, registry).ok, false);
+  assert.equal(validateVfxFile({ ...base, stage: { ...base.stage, mcEnv: "nether" } }, registry).ok, false);
+  assert.equal(validateVfxFile({ ...base, stage: { ...base.stage, debugPass: "wireframe" } }, registry).ok, false);
+
+  const badPort = structuredClone(base);
+  badPort.graph.wires.find(w => w.port === "shader").port = "palette";
+  assert.equal(validateVfxFile(badPort, registry).ok, false);
+
+  const badTarget = structuredClone(base);
+  badTarget.graph.wires.push({ id: "w_bad_pp", from: "n_pp_1", to: "n_rib_1", port: "shader" });
+  assert.equal(validateVfxFile(badTarget, registry).ok, false);
+});
+
+test("all 3 mc3d_*.vfx.json templates pass validateVfxFile, compileVfxFile, and compileMc3dScene", () => {
+  const registry = createRegistry();
+  const templatesDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "templates");
+  const templateNames = [
+    "mc3d_hex_aegis_beam.vfx.json",
+    "mc3d_ink_gold_crescent.vfx.json",
+    "mc3d_molten_slash.vfx.json"
+  ];
+  for (const name of templateNames) {
+    const raw = JSON.parse(fs.readFileSync(path.join(templatesDir, name), "utf8"));
+    const v = validateVfxFile(raw, registry);
+    assert.equal(v.ok, true, `${name} failed validateVfxFile: ${v.errors.join("; ")}`);
+    const compiled2d = compileVfxFile(raw, registry);
+    assert.ok(compiled2d.layers.length >= 1, `${name} should compile layers`);
+    const scene3d = compileMc3dScene(raw, registry);
+    assert.equal(scene3d.pipeline, "mc3d");
+    assert.equal(scene3d.layers.length, compiled2d.layers.length);
+    assert.equal(scene3d.postfx.hasExplicitPostFx, true);
+    assert.ok(scene3d.durationSec > 0);
+  }
+});
+
+test("noise-baker and media-encode produce deterministic opaque textures and safe PNG/WAV buffers", () => {
+  const noiseA = bakeSeamlessNoiseRgba(32, 1337);
+  const noiseB = bakeSeamlessNoiseRgba(32, 1337);
+  assert.equal(noiseA.length, 32 * 32 * 4);
+  assert.deepEqual(noiseA, noiseB);
+  for (let i = 3; i < noiseA.length; i += 4) {
+    assert.equal(noiseA[i], 255, "noise alpha must be 255 (K-114)");
+  }
+
+  const flowA = bakeSeamlessCurlFlowmapRgba(32, 2048);
+  const flowB = bakeSeamlessCurlFlowmapRgba(32, 2048);
+  assert.equal(flowA.length, 32 * 32 * 4);
+  assert.deepEqual(flowA, flowB);
+  for (let i = 3; i < flowA.length; i += 4) {
+    assert.equal(flowA[i], 255, "flowmap alpha must be 255 (K-114)");
+  }
+
+  assert.throws(() => bakeSeamlessNoiseRgba(0, 1), RangeError);
+  assert.throws(() => bakeSeamlessNoiseRgba(5000, 1), RangeError);
+  assert.throws(() => bakeSeamlessCurlFlowmapRgba(-8, 1), RangeError);
+  assert.doesNotThrow(() => bakeSeamlessNoiseRgba(8, Number.NaN));
+
+  const pngBuf = encodePngRgba(32, 32, noiseA);
+  const decoded = decodePng(pngBuf);
+  assert.equal(decoded.w, 32);
+  assert.equal(decoded.h, 32);
+  assert.equal(decoded.colorType, 6);
+  assert.deepEqual(decoded.rgba, noiseA);
+  assert.throws(() => encodePngRgba(0, 4, new Uint8Array(0)), RangeError);
+  assert.throws(() => encodePngRgba(4, 4, new Uint8Array(8)), RangeError);
+
+  const wavBuf = encodeWavPcm16(
+    new Float32Array([Number.NaN, Number.POSITIVE_INFINITY, -1, 0.5]),
+    new Float32Array([Number.NEGATIVE_INFINITY, 1, 0, -0.5]),
+    44100
+  );
+  assert.equal(wavBuf.toString("ascii", 0, 4), "RIFF");
+  assert.equal(wavBuf.toString("ascii", 8, 12), "WAVE");
+  assert.equal(wavBuf.readInt16LE(44), 0, "NaN L sample must sanitize to 0");
+  assert.equal(wavBuf.readInt16LE(46), 0, "-Inf R sample must sanitize to 0");
+  assert.equal(wavBuf.readInt16LE(48), 0, "+Inf L sample must sanitize to 0");
+  assert.equal(wavBuf.readInt16LE(50), 32767);
+  assert.equal(wavBuf.readInt16LE(52), -32768);
+});
+
+test("mc3d compiler, mesh-builder, glsl-templates, and python-templates handle all layer kinds and edge inputs", () => {
+  const registry = createRegistry();
+  // Null registry & NaN playback resilience
+  const malformed = createVfxFile("blank", { playback: { frames: Number.NaN, fps: Number.POSITIVE_INFINITY } });
+  malformed.anchor.scale = Number.NaN;
+  const fallbackScene = compileMc3dScene(malformed, null);
+  assert.ok(fallbackScene.frameCount >= 1 && fallbackScene.fps >= 1);
+  assert.equal(fallbackScene.postfx.bloom.enabled, true);
+
+  // Build preview meshes across voxel volume and procedural modes (including beam & emitter imports from cc8c89f)
+  for (const preset of ["mc3d_slash", "mc3d_beam", "projectile", "emitter", "impact"]) {
+    const file = createVfxFile(preset);
+    const scene = compileMc3dScene(file, registry);
+    const layer = scene.layers[0];
+    const voxelMesh = buildLayerPreviewMeshes(layer, scene);
+    assert.ok(voxelMesh.vertexCount > 0 && voxelMesh.indexCount > 0);
+    assert.equal(voxelMesh.pixelVolume, true);
+
+    const procMesh = buildLayerPreviewMeshes(layer, scene, { proceduralOnly: true });
+    assert.ok(procMesh.vertexCount > 0 && procMesh.indexCount > 0);
+  }
+
+  // Procedural custom_shape with valid curve should NOT append an extraneous fallback ground disc
+  const customFile = createVfxFile("blank");
+  customFile.graph.nodes.push({
+    id: "cs1",
+    type: "custom_shape",
+    x: 0,
+    y: 0,
+    data: {
+      name: "line",
+      curves: [{ mode: "freehand", points: [[20, 64], [100, 64]], widthPeak: 12, frameStart: 0, frameEnd: 10 }]
+    }
+  });
+  const csScene = compileMc3dScene(customFile, registry);
+  const csMesh = buildLayerPreviewMeshes(csScene.layers[0], csScene, { proceduralOnly: true });
+  assert.equal(csMesh.vertexCount, 4, "2-point polyline should produce exactly 4 vertices without fallback disc");
+  assert.equal(csMesh.indexCount, 6);
+
+  const sparks = buildSparkShardsPreviewMesh(24);
+  assert.equal(sparks.vertexCount, 96);
+  assert.equal(sparks.indexCount, 144);
+
+  const geo = buildBedrockPolyMeshGeo("geometry.test_fx", { width: 12, height: 10 });
+  assert.equal(geo.format_version, "1.12.0");
+  assert.equal(geo["minecraft:geometry"][0].description.identifier, "geometry.test_fx");
+  assert.ok(geo["minecraft:geometry"][0].bones[0].poly_mesh.polys.length > 1000);
+  assert.throws(() => buildBedrockPolyMeshGeo(""), TypeError);
+
+  // Template generators sanitize identifiers and emit valid ES100 / Python 2.7 contracts
+  const commonH = generateCommonHeader("My-NS\n#include");
+  assert.ok(commonH.startsWith("// __multiversion__"));
+  assert.ok(!commonH.includes("\n#include"));
+  const vert = generateEntityVertex("pixvfx", "demo", fallbackScene);
+  assert.ok(vert.includes("WORLDVIEWPROJ") && vert.includes("VFX_TAG"));
+  const pp = generatePostProcessShaders("pixvfx", "demo", fallbackScene);
+  assert.ok(pp.ppMain.includes("0.22") && pp.ppCompose.includes("TEXTURE_3"));
+  const modPy = generateModMainPy("pixvfx", "pixvfx_vfx");
+  assert.ok(modPy.includes("@Mod.Binding"));
+  const profPy = generateEffectProfilesPy([{ slug: 'a"b\nc', entityId: "ns:x", postName: "p", postPassMaterials: [], durationSec: Number.NaN }]);
+  assert.ok(!profPy.includes("NaN"));
+});
+
+test("mc3d exporter and validator pass end-to-end on all 3 mc3d templates and reject unsafe paths/inputs", () => {
+  const registry = createRegistry();
+  const templatesDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "templates");
+  const files = [
+    "mc3d_molten_slash.vfx.json",
+    "mc3d_ink_gold_crescent.vfx.json",
+    "mc3d_hex_aegis_beam.vfx.json"
+  ].map(name => JSON.parse(fs.readFileSync(path.join(templatesDir, name), "utf8")));
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "vfx-mc3d-test-"));
+  const outDir = path.join(tmpRoot, "pack_out");
+  try {
+    const res = exportVfxToMc3d(files, registry, { outDir, namespace: "testpack", allowedRoot: tmpRoot });
+    assert.equal(res.ok, true, `MC3D export validation failed: ${res.validation.errors.join("; ")}`);
+    assert.equal(res.effects.length, 3);
+    assert.equal(res.validation.checks.effectsChecked, 3);
+    assert.equal(res.validation.checks.noisePngsChecked, 6);
+    assert.equal(res.validation.checks.pyFilesChecked, 6);
+    assert.ok(fs.existsSync(res.manifestPath));
+
+    const inkEff = res.effects.find(e => e.slug === "mc3d_ink_gold_crescent");
+    assert.equal(inkEff.isDualInk, true);
+
+    // Corrupt entity.material triggers .bak backup and clean recovery on re-export
+    const entMatPath = path.join(outDir, "RP", "materials", "entity.material");
+    fs.writeFileSync(entMatPath, "{corrupt json", "utf8");
+    const res2 = exportVfxToMc3d([files[0]], registry, { outDir, namespace: "testpack", allowedRoot: tmpRoot });
+    assert.equal(res2.ok, true);
+    assert.equal(fs.readFileSync(`${entMatPath}.bak`, "utf8"), "{corrupt json");
+
+    // Exporter rejects invalid inputs, path traversal, null bytes, reserved names, and allowedRoot escape
+    assert.throws(() => exportVfxToMc3d([], registry, { outDir }), TypeError);
+    assert.throws(() => exportVfxToMc3d([null], registry, { outDir }), TypeError);
+    assert.throws(() => exportVfxToMc3d([files[0]], registry, { outDir: `${tmpRoot}/../escape` }), /traversal/i);
+    assert.throws(() => exportVfxToMc3d([files[0]], registry, { outDir: `${outDir}\0bad` }), /null byte/i);
+    assert.throws(() => exportVfxToMc3d([files[0]], registry, { outDir, namespace: "../evil" }), /Invalid namespace/i);
+    assert.throws(() => exportVfxToMc3d([files[0]], registry, { outDir, namespace: "bad\0ns" }), /Invalid namespace/i);
+    assert.throws(() => exportVfxToMc3d([files[0]], registry, { outDir, namespace: "CON" }), /Invalid namespace/i);
+    assert.throws(() => exportVfxToMc3d([files[0]], registry, { outDir: os.tmpdir(), allowedRoot: tmpRoot }), /escapes allowedRoot/i);
+
+    // Validator rejects invalid exportResult, path traversal, null bytes, out-of-root paths, and symlinks
+    assert.equal(validateMc3dExport(null).ok, false);
+    assert.equal(validateMc3dExport({ effects: [] }).ok, false);
+    assert.equal(validateMc3dExport({ outDir: `${outDir}\0x`, effects: [res.effects[0]], sharedFiles: {} }).ok, false);
+    assert.equal(validateMc3dExport({ outDir: `${tmpRoot}/../bad`, effects: [res.effects[0]], sharedFiles: {} }).ok, false);
+
+    const badTraversalRes = {
+      outDir,
+      effects: [structuredClone(res.effects[0])],
+      sharedFiles: {
+        commonH: path.join(outDir, "RP", "shaders", "glsl", "testpack_vfx_common.h"),
+        ppQuadVertex: path.join(outDir, "RP", "shaders", "glsl", "testpack_pp_quad.vertex"),
+        entityMaterial: entMatPath,
+        postMaterial: path.join(outDir, "RP", "materials", "postprocess.material"),
+        soundDefs: path.join(outDir, "RP", "sounds", "sound_definitions.json"),
+        pyFiles: []
+      }
+    };
+    badTraversalRes.effects[0].files.geo = `${outDir}/../outside.json`;
+    badTraversalRes.effects[0].files.entity = path.join(tmpRoot, "outside_entity.json");
+    badTraversalRes.effects[0].files.noisePng = `${res.effects[0].files.noisePng}\0`;
+    const travCheck = validateMc3dExport(badTraversalRes);
+    assert.equal(travCheck.ok, false);
+    assert.match(travCheck.errors.join("\n"), /Path traversal/);
+    assert.match(travCheck.errors.join("\n"), /escapes export root/);
+    assert.match(travCheck.errors.join("\n"), /Null byte/);
+
+    // Symlink escape inside export directory is rejected by validator
+    const outsideFile = path.join(tmpRoot, "outside_secret.txt");
+    fs.writeFileSync(outsideFile, "// __multiversion__\n", "utf8");
+    const symPath = path.join(outDir, "RP", "shaders", "glsl", "evil_link.h");
+    fs.symlinkSync(outsideFile, symPath);
+    const symCheck = validateMc3dExport({
+      outDir,
+      effects: [res.effects[0]],
+      sharedFiles: { ...badTraversalRes.sharedFiles, commonH: symPath }
+    });
+    assert.equal(symCheck.ok, false);
+    assert.match(symCheck.errors.join("\n"), /Symlink escapes export root/);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
