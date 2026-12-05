@@ -24,8 +24,13 @@ export default {
       let best = null, bestDiff = Infinity;
       for (let k = 0; k < 14; k++) {
         const c = pts[(rng() * pts.length) | 0];
-        const d = Math.hypot(c[0] - a[0], c[1] - a[1]);
-        if (d >= 4 && Math.abs(d - reach) < bestDiff) { bestDiff = Math.abs(d - reach); best = c; }
+        const cdx = c[0] - a[0], cdy = c[1] - a[1];
+        const d2 = cdx * cdx + cdy * cdy;
+        if (d2 >= 16) {
+          const d = Math.sqrt(d2);
+          const diff = d >= reach ? d - reach : reach - d;
+          if (diff < bestDiff) { bestDiff = diff; best = c; }
+        }
       }
       if (!best) continue;
       // 3-segment jagged lightning path

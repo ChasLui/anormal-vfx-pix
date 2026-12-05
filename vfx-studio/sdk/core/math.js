@@ -1,6 +1,7 @@
 /** Shared deterministic math helpers (browser + Node). */
 
 const INV_2_32 = 1 / 4294967296;
+const SD_STEP = Math.imul(17, 982451653);
 
 // @section clamp | 标量区间钳制
 export const clamp = (v, a = 0, b = 1) => (v < a ? a : v > b ? b : v);
@@ -12,11 +13,16 @@ export const smoothstep = (a, b, x) => {
   return t * t * (3 - 2 * t);
 };
 // @section ease_out_cubic | 三次缓出曲线
-export const easeOutCubic = t => 1 - Math.pow(1 - clamp(t), 3);
+export const easeOutCubic = t => {
+  const u = 1 - clamp(t);
+  return 1 - u * u * u;
+};
 // @section ease_in_out_cubic | 三次缓入缓出曲线
 export const easeInOutCubic = t => {
   t = clamp(t);
-  return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  if (t < 0.5) return 4 * t * t * t;
+  const u = -2 * t + 2;
+  return 1 - (u * u * u) * 0.5;
 };
 
 // @section mulberry32 | 确定性伪随机数发生器
@@ -32,83 +38,77 @@ export function mulberry32(seed) {
 
 // @section hash2 | 二维整数坐标确定性哈希
 export function hash2(ix, iy, seed = 0) {
-  let h = (Math.imul(ix | 0, 374761393) + Math.imul(iy | 0, 668265263) + Math.imul(seed | 0, 982451653)) | 0;
+  let h = (Math.imul(ix, 374761393) + Math.imul(iy, 668265263) + Math.imul(seed, 982451653)) | 0;
   h = Math.imul(h ^ (h >>> 13), 1274126177);
   h ^= h >>> 16;
   return (h >>> 0) * INV_2_32;
 }
 
-// @section noise2 | 二维平滑值噪声（内联哈希复用行列项）
+// @section noise2 | 二维平滑值噪声（四路独立哈希与尾部统一缩放）
 export function noise2(x, y, seed = 0) {
   const ix = Math.floor(x), iy = Math.floor(y);
   const fx = x - ix, fy = y - iy;
   const ux = fx * fx * (3 - 2 * fx), uy = fy * fy * (3 - 2 * fy);
-  const hx0 = Math.imul(ix | 0, 374761393);
+  const hx0 = Math.imul(ix, 374761393);
   const hx1 = (hx0 + 374761393) | 0;
-  const hs = Math.imul(seed | 0, 982451653);
-  const hy0 = (Math.imul(iy | 0, 668265263) + hs) | 0;
+  const hy0 = (Math.imul(iy, 668265263) + Math.imul(seed, 982451653)) | 0;
   const hy1 = (hy0 + 668265263) | 0;
 
-  let h = (hx0 + hy0) | 0;
-  h = Math.imul(h ^ (h >>> 13), 1274126177);
-  const a = ((h ^ (h >>> 16)) >>> 0) * INV_2_32;
+  let h0 = (hx0 + hy0) | 0;
+  let h1 = (hx1 + hy0) | 0;
+  let h2 = (hx0 + hy1) | 0;
+  let h3 = (hx1 + hy1) | 0;
+  h0 = Math.imul(h0 ^ (h0 >>> 13), 1274126177);
+  h1 = Math.imul(h1 ^ (h1 >>> 13), 1274126177);
+  h2 = Math.imul(h2 ^ (h2 >>> 13), 1274126177);
+  h3 = Math.imul(h3 ^ (h3 >>> 13), 1274126177);
 
-  h = (hx1 + hy0) | 0;
-  h = Math.imul(h ^ (h >>> 13), 1274126177);
-  const b = ((h ^ (h >>> 16)) >>> 0) * INV_2_32;
-
-  h = (hx0 + hy1) | 0;
-  h = Math.imul(h ^ (h >>> 13), 1274126177);
-  const c = ((h ^ (h >>> 16)) >>> 0) * INV_2_32;
-
-  h = (hx1 + hy1) | 0;
-  h = Math.imul(h ^ (h >>> 13), 1274126177);
-  const d = ((h ^ (h >>> 16)) >>> 0) * INV_2_32;
+  const a = (h0 ^ (h0 >>> 16)) >>> 0;
+  const b = (h1 ^ (h1 >>> 16)) >>> 0;
+  const c = (h2 ^ (h2 >>> 16)) >>> 0;
+  const d = (h3 ^ (h3 >>> 16)) >>> 0;
 
   const ab = a + (b - a) * ux;
   const cd = c + (d - c) * ux;
-  return ab + (cd - ab) * uy;
+  return (ab + (cd - ab) * uy) * INV_2_32;
 }
 
-// @section fbm2 | 二维分形布朗运动噪声（内联展开零函数调用）
+// @section fbm2 | 二维分形布朗运动噪声（四路并行哈希与单次归一化）
 export function fbm2(x, y, seed = 0, octaves = 4) {
-  let sum = 0, amp = 0.5, freq = 1, norm = 0;
-  let sd = seed | 0;
+  let sum = 0, amp = 0.5, freq = 1;
+  let hs = Math.imul(seed, 982451653);
   for (let o = 0; o < octaves; o++) {
     const sx = x * freq, sy = y * freq;
     const ix = Math.floor(sx), iy = Math.floor(sy);
     const fx = sx - ix, fy = sy - iy;
     const ux = fx * fx * (3 - 2 * fx), uy = fy * fy * (3 - 2 * fy);
-    const hx0 = Math.imul(ix | 0, 374761393);
+    const hx0 = Math.imul(ix, 374761393);
     const hx1 = (hx0 + 374761393) | 0;
-    const hy0 = (Math.imul(iy | 0, 668265263) + Math.imul(sd, 982451653)) | 0;
+    const hy0 = (Math.imul(iy, 668265263) + hs) | 0;
     const hy1 = (hy0 + 668265263) | 0;
 
-    let h = (hx0 + hy0) | 0;
-    h = Math.imul(h ^ (h >>> 13), 1274126177);
-    const a = ((h ^ (h >>> 16)) >>> 0) * INV_2_32;
+    let h0 = (hx0 + hy0) | 0;
+    let h1 = (hx1 + hy0) | 0;
+    let h2 = (hx0 + hy1) | 0;
+    let h3 = (hx1 + hy1) | 0;
+    h0 = Math.imul(h0 ^ (h0 >>> 13), 1274126177);
+    h1 = Math.imul(h1 ^ (h1 >>> 13), 1274126177);
+    h2 = Math.imul(h2 ^ (h2 >>> 13), 1274126177);
+    h3 = Math.imul(h3 ^ (h3 >>> 13), 1274126177);
 
-    h = (hx1 + hy0) | 0;
-    h = Math.imul(h ^ (h >>> 13), 1274126177);
-    const b = ((h ^ (h >>> 16)) >>> 0) * INV_2_32;
-
-    h = (hx0 + hy1) | 0;
-    h = Math.imul(h ^ (h >>> 13), 1274126177);
-    const c = ((h ^ (h >>> 16)) >>> 0) * INV_2_32;
-
-    h = (hx1 + hy1) | 0;
-    h = Math.imul(h ^ (h >>> 13), 1274126177);
-    const d = ((h ^ (h >>> 16)) >>> 0) * INV_2_32;
+    const a = (h0 ^ (h0 >>> 16)) >>> 0;
+    const b = (h1 ^ (h1 >>> 16)) >>> 0;
+    const c = (h2 ^ (h2 >>> 16)) >>> 0;
+    const d = (h3 ^ (h3 >>> 16)) >>> 0;
 
     const ab = a + (b - a) * ux;
     const cd = c + (d - c) * ux;
     sum += amp * (ab + (cd - ab) * uy);
-    norm += amp;
     amp *= 0.5;
     freq *= 2.03;
-    sd = (sd + 17) | 0;
+    hs = (hs + SD_STEP) | 0;
   }
-  return sum / norm;
+  return (sum * INV_2_32) / (1 - amp * 2);
 }
 
 export const BAYER4 = new Float64Array([0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5].map(v => (v + 0.5) / 16));

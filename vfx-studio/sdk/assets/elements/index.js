@@ -4,24 +4,65 @@
  */
 import { fbm2 } from "../../core/math.js";
 
+const INV_2_32 = 1 / 4294967296;
 const pick = (pts, rng) => pts[(rng() * pts.length) | 0];
+
+// Precomputed conservative minimum align threshold per edgeDist d = 0..10 for fire early rejection
+const FIRE_MIN_ALIGN = new Float64Array(11);
+const FIRE_MIN_ALIGN_SQ = new Float64Array(11);
+for (let d = 0; d <= 10; d++) {
+  const ma = ((d / 1.9664728) - 1.5) / 5.2 - 0.3 - 1e-6;
+  FIRE_MIN_ALIGN[d] = ma;
+  FIRE_MIN_ALIGN_SQ[d] = ma * ma;
+}
+
+// Reusable scratch grids & 1D separable warp tables for fire.decorate (zero per-frame alloc)
+let _fGrid = new Float64Array(32768);
+let _fxIdx0 = new Int32Array(256), _fxIdx1 = new Int32Array(256), _fxIdx2 = new Int32Array(256), _fxIdx3 = new Int32Array(256);
+let _fxUx0 = new Float64Array(256), _fxUx1 = new Float64Array(256), _fxUx2 = new Float64Array(256), _fxUx3 = new Float64Array(256);
+let _fr0 = new Float64Array(64), _fr1 = new Float64Array(128), _fr2 = new Float64Array(64), _fr3 = new Float64Array(128);
+
+// @section fill_fire_grid | 预计算二维晶格哈希值表以消除内层重复哈希
+function fillFireGrid(buf, off, ix0, wG, iy0, hG, sd) {
+  const hs = Math.imul(sd | 0, 982451653);
+  let p = off;
+  for (let dy = 0; dy < hG; dy++) {
+    const hy = (Math.imul((iy0 + dy) | 0, 668265263) + hs) | 0;
+    let hx = Math.imul(ix0 | 0, 374761393);
+    for (let dx = 0; dx < wG; dx++) {
+      let h = (hx + hy) | 0;
+      h = Math.imul(h ^ (h >>> 13), 1274126177);
+      buf[p++] = ((h ^ (h >>> 16)) >>> 0) * INV_2_32;
+      hx = (hx + 374761393) | 0;
+    }
+  }
+}
 
 export const fire = {
   id: "fire", type: "element", name: "火", audioKit: "fire",
   description: "像素流火 · 顺势平流翻涌的连绵焰浪、负空间火洞与剥离火片",
   palette: ["#1c0710", "#59131e", "#a8241d", "#e3561e", "#ff9524", "#ffe15e", "#fffbe0"],
   motion: { rise: -1.4, jitter: 2.2, breakup: 0.65, hollowCore: false },
+  // @section decorate | 计算平流方向并雕刻流火焰浪与剥离火花
   decorate(surf, pts, ctx) {
     if (!pts.length) return;
     const { w, h, edgeDist, level } = surf;
     const f = ctx.frame || 0;
     const seed = ctx.seed || 7;
 
-    // Average motion flow across silhouette edge so the flame mantle streams cohesively
+    // @section decorate:flow | 统计轮廓流场均值确定顺势平流方向
     let avgFx = 0, avgFy = 0;
-    for (let i = 0; i < pts.length; i++) {
-      const idx = surf.index(pts[i][0], pts[i][1]);
-      if (idx >= 0) { avgFx += surf.flowX[idx]; avgFy += surf.flowY[idx]; }
+    if (surf._wroteFlow || surf._fMaxY >= surf._fMinY) {
+      const flowX = surf.flowX, flowY = surf.flowY;
+      const wm1 = w - 1, hm1 = h - 1;
+      for (let i = 0, len = pts.length; i < len; i++) {
+        const pt = pts[i];
+        const xi = Math.round(pt[0]), yi = Math.round(pt[1]);
+        if (xi >= 1 && yi >= 1 && xi < wm1 && yi < hm1) {
+          const idx = yi * w + xi;
+          avgFx += flowX[idx]; avgFy += flowY[idx];
+        }
+      }
     }
     const fl = Math.hypot(avgFx, avgFy);
     // Flame streams opposite to weapon velocity + upward heat buoyancy
@@ -30,75 +71,232 @@ export const fire = {
     const sl = Math.hypot(streamX, streamY) || 1;
     streamX /= sl; streamY /= sl;
 
-    // @section decorate:flame_mantle | 沿流场边界距离场雕刻平流焰浪（包围盒与上界剪枝）
+    // @section decorate:flame_mantle | 预计算可分离晶格噪声表并沿距离场雕刻平流焰浪
     const tShiftX = -streamX * f * 0.52;
     const tShiftY = -streamY * f * 0.52;
     const maxBand = 10;
-    const b = surf.scanBounds();
-    if (b.minX <= b.maxX) {
-      const y0 = Math.max(1, b.minY - maxBand), y1 = Math.min(h - 2, b.maxY + maxBand);
-      const x0 = Math.max(1, b.minX - maxBand), x1 = Math.min(w - 2, b.maxX + maxBand);
-      const cx = surf.cx, cy = surf.cy;
-      const tShiftX07 = tShiftX * 0.7, tShiftY07 = tShiftY * 0.7;
-      const activeTint = surf.activeTint, activeZone = surf.activeZone;
-      const tint = surf.tint, zone = surf.zone;
-      const s13 = seed + 13, s29 = seed + 29, s3 = seed + 3, s47 = seed + 47;
-      const detailYOff = -f * 0.25;
+    if (surf._wroteEdgeDist) {
+      const b = surf.scanBounds();
+      if (b.minX <= b.maxX) {
+        const y0 = Math.max(1, b.minY - maxBand, surf._edY0);
+        const y1 = Math.min(h - 2, b.maxY + maxBand, surf._edY1);
+        const x0 = Math.max(1, b.minX - maxBand), x1 = Math.min(w - 2, b.maxX + maxBand);
+        if (y0 <= y1 && x0 <= x1) {
+          if (w > _fxIdx0.length) {
+            _fxIdx0 = new Int32Array(w); _fxIdx1 = new Int32Array(w); _fxIdx2 = new Int32Array(w); _fxIdx3 = new Int32Array(w);
+            _fxUx0 = new Float64Array(w); _fxUx1 = new Float64Array(w); _fxUx2 = new Float64Array(w); _fxUx3 = new Float64Array(w);
+          }
+          const cx = surf.cx, cy = surf.cy;
+          const tShiftX07 = tShiftX * 0.7, tShiftY07 = tShiftY * 0.7;
+          const activeTint = surf.activeTint, activeZone = surf.activeZone;
+          const tint = surf.tint, zone = surf.zone;
+          const s13 = seed + 13, s29 = seed + 29, s3 = seed + 3, s47 = seed + 47;
+          const detailYOff = -f * 0.25;
 
-      for (let y = y0; y <= y1; y++) {
-        const row = y * w;
-        const ry = y - cy;
-        const ry2 = ry * ry;
-        const y08 = y * 0.08 + tShiftY07;
-        for (let x = x0; x <= x1; x++) {
-          const i = row + x;
-          const d = edgeDist[i];
-          if (d === 0 || d > maxBand || level[i] > 0) continue;
+          const wxMin0 = Math.floor(x0 * 0.08 + tShiftX07), gw0 = Math.floor(x1 * 0.08 + tShiftX07) - wxMin0 + 2;
+          const wyMin0 = Math.floor(y0 * 0.08 + tShiftY07), gh0 = Math.floor(y1 * 0.08 + tShiftY07) - wyMin0 + 2;
+          const wxMin1 = Math.floor((x0 * 0.08 + tShiftX07) * 2.03), gw1 = Math.floor((x1 * 0.08 + tShiftX07) * 2.03) - wxMin1 + 2;
+          const wyMin1 = Math.floor((y0 * 0.08 + tShiftY07) * 2.03), gh1 = Math.floor((y1 * 0.08 + tShiftY07) * 2.03) - wyMin1 + 2;
+          const wyxMin0 = Math.floor(x0 * 0.08 + tShiftX07 + 19), gw2 = Math.floor(x1 * 0.08 + tShiftX07 + 19) - wyxMin0 + 2;
+          const wyxMin1 = Math.floor((x0 * 0.08 + tShiftX07 + 19) * 2.03), gw3 = Math.floor((x1 * 0.08 + tShiftX07 + 19) * 2.03) - wyxMin1 + 2;
 
-          // Strong contrast between deep troughs (0..1px) and surging flame crests (up to 10px)
-          const rx = x - cx;
-          const rl = Math.sqrt(rx * rx + ry2) || 1;
-          const align = (rx / rl) * streamX + (ry / rl) * streamY; // -1..1
-          const baseReach = 1.5 + Math.max(0, align + 0.3) * 5.2;
-          // Exact upper-bound early rejection before any FBM calls (nBroad <= 1, nDetail <= 1)
-          const maxReach = baseReach * 1.73105;
-          if (1 - d / (maxReach > 1.2 ? maxReach : 1.2) + 0.216 <= 0.08) continue;
+          // Broad & detail lattice bounds (warpX, warpY strictly within [-3.25, +3.25])
+          const bsx0 = (x0 - 3.3) * 0.095 + tShiftX, bsx1 = (x1 + 3.3) * 0.095 + tShiftX;
+          const bsy0 = (y0 - 3.3) * 0.095 + tShiftY, bsy1 = (y1 + 3.3) * 0.095 + tShiftY;
+          const bxMin0 = Math.floor(bsx0), bgw0 = Math.floor(bsx1) - bxMin0 + 2;
+          const byMin0 = Math.floor(bsy0), bgh0 = Math.floor(bsy1) - byMin0 + 2;
+          const bxMin1 = Math.floor(bsx0 * 2.03), bgw1 = Math.floor(bsx1 * 2.03) - bxMin1 + 2;
+          const byMin1 = Math.floor(bsy0 * 2.03), bgh1 = Math.floor(bsy1 * 2.03) - byMin1 + 2;
+          const bxMin2 = Math.floor(bsx0 * 4.1209), bgw2 = Math.floor(bsx1 * 4.1209) - bxMin2 + 2;
+          const byMin2 = Math.floor(bsy0 * 4.1209), bgh2 = Math.floor(bsy1 * 4.1209) - byMin2 + 2;
 
-          // Domain-warped FBM for organic, sweeping pixel flame billows & cutouts
-          const x08 = x * 0.08 + tShiftX07;
-          const warpX = (fbm2(x08, y08, s13, 2) - 0.5) * 6.5;
-          const warpY = (fbm2(x08 + 19, y08, s29, 2) - 0.5) * 6.5;
+          const ddx0 = bsx0 * 2.2 + 7, ddx1 = bsx1 * 2.2 + 7;
+          const ddy0 = bsy0 * 2.2 + detailYOff, ddy1 = bsy1 * 2.2 + detailYOff;
+          const dxMin0 = Math.floor(ddx0), dgw0 = Math.floor(ddx1) - dxMin0 + 2;
+          const dyMin0 = Math.floor(ddy0), dgh0 = Math.floor(ddy1) - dyMin0 + 2;
 
-          // Directional stretch along stream vector makes flames flow cleanly
-          const sx = (x + warpX) * 0.095 + tShiftX;
-          const sy = (y + warpY) * 0.095 + tShiftY;
-          const nBroad = fbm2(sx, sy, s3, 3);
-          const crest = Math.max(0, (nBroad - 0.34) * 1.55);
-          const reach = baseReach * (0.35 + crest * 1.35);
-          const baseHeat = 1 - d / Math.max(1.2, reach);
-          if (baseHeat + 0.216 <= 0.08) continue;
+          let off = 0;
+          const o0 = off; off += gw0 * gh0;
+          const o1 = off; off += gw1 * gh1;
+          const o2 = off; off += gw2 * gh0;
+          const o3 = off; off += gw3 * gh1;
+          const ob0 = off; off += bgw0 * bgh0;
+          const ob1 = off; off += bgw1 * bgh1;
+          const ob2 = off; off += bgw2 * bgh2;
+          const od0 = off; off += dgw0 * dgh0;
+          if (_fGrid.length < off) _fGrid = new Float64Array(off);
+          if (_fr0.length < gw0) _fr0 = new Float64Array(gw0);
+          if (_fr1.length < gw1) _fr1 = new Float64Array(gw1);
+          if (_fr2.length < gw2) _fr2 = new Float64Array(gw2);
+          if (_fr3.length < gw3) _fr3 = new Float64Array(gw3);
 
-          const nDetail = fbm2(sx * 2.2 + 7, sy * 2.2 + detailYOff, s47, 2);
+          const g = _fGrid;
+          fillFireGrid(g, o0, wxMin0, gw0, wyMin0, gh0, s13);
+          fillFireGrid(g, o1, wxMin1, gw1, wyMin1, gh1, (s13 + 17) | 0);
+          fillFireGrid(g, o2, wyxMin0, gw2, wyMin0, gh0, s29);
+          fillFireGrid(g, o3, wyxMin1, gw3, wyMin1, gh1, (s29 + 17) | 0);
+          fillFireGrid(g, ob0, bxMin0, bgw0, byMin0, bgh0, s3);
+          fillFireGrid(g, ob1, bxMin1, bgw1, byMin1, bgh1, (s3 + 17) | 0);
+          fillFireGrid(g, ob2, bxMin2, bgw2, byMin2, bgh2, (s3 + 34) | 0);
+          fillFireGrid(g, od0, dxMin0, dgw0, dyMin0, dgh0, s47);
+          const hs47_1 = Math.imul((s47 + 17) | 0, 982451653);
 
-          // Natural pixel flame cutouts carved by detail turbulence
-          const heat = baseHeat + (nDetail - 0.52) * 0.45;
-          if (heat <= 0.08) continue;
+          const xIdx0 = _fxIdx0, xIdx1 = _fxIdx1, xIdx2 = _fxIdx2, xIdx3 = _fxIdx3;
+          const xUx0 = _fxUx0, xUx1 = _fxUx1, xUx2 = _fxUx2, xUx3 = _fxUx3;
+          for (let x = x0; x <= x1; x++) {
+            const x08 = x * 0.08 + tShiftX07;
+            let ix = Math.floor(x08), fx = x08 - ix;
+            xIdx0[x] = ix - wxMin0; xUx0[x] = fx * fx * (3 - 2 * fx);
+            const x08_1 = x08 * 2.03;
+            ix = Math.floor(x08_1); fx = x08_1 - ix;
+            xIdx1[x] = ix - wxMin1; xUx1[x] = fx * fx * (3 - 2 * fx);
+            const x08p = x08 + 19;
+            ix = Math.floor(x08p); fx = x08p - ix;
+            xIdx2[x] = ix - wyxMin0; xUx2[x] = fx * fx * (3 - 2 * fx);
+            const x08p_1 = x08p * 2.03;
+            ix = Math.floor(x08p_1); fx = x08p_1 - ix;
+            xIdx3[x] = ix - wyxMin1; xUx3[x] = fx * fx * (3 - 2 * fx);
+          }
 
-          let lv;
-          if (heat > 0.72 && d <= 2) lv = 5;
-          else if (heat > 0.50) lv = 4;
-          else if (heat > 0.30) lv = 3;
-          else if (heat > 0.16) lv = 2;
-          else lv = 1;
+          const r0 = _fr0, r1 = _fr1, r2 = _fr2, r3 = _fr3;
+          for (let y = y0; y <= y1; y++) {
+            const row = y * w;
+            let rx0 = -1, rx1 = -1;
+            for (let x = x0; x <= x1; x++) {
+              const d = edgeDist[row + x];
+              if (((d - 1) >>> 0) < maxBand && level[row + x] === 0) {
+                if (rx0 < 0) rx0 = x;
+                rx1 = x;
+              }
+            }
+            if (rx0 < 0) continue;
 
-          level[i] = lv;
-          tint[i] = activeTint;
-          zone[i] = activeZone;
+            const ry = y - cy, ry2 = ry * ry, ryS = ry * streamY;
+            const y08 = y * 0.08 + tShiftY07;
+            const iy0 = Math.floor(y08), fy0 = y08 - iy0, uy0 = fy0 * fy0 * (3 - 2 * fy0);
+            const y08_1 = y08 * 2.03;
+            const iy1 = Math.floor(y08_1), fy1 = y08_1 - iy1, uy1 = fy1 * fy1 * (3 - 2 * fy1);
+            const g0a = o0 + (iy0 - wyMin0) * gw0, g0b = g0a + gw0;
+            for (let k = 0; k < gw0; k++) r0[k] = g[g0a + k] + (g[g0b + k] - g[g0a + k]) * uy0;
+            const g1a = o1 + (iy1 - wyMin1) * gw1, g1b = g1a + gw1;
+            for (let k = 0; k < gw1; k++) r1[k] = g[g1a + k] + (g[g1b + k] - g[g1a + k]) * uy1;
+            const g2a = o2 + (iy0 - wyMin0) * gw2, g2b = g2a + gw2;
+            for (let k = 0; k < gw2; k++) r2[k] = g[g2a + k] + (g[g2b + k] - g[g2a + k]) * uy0;
+            const g3a = o3 + (iy1 - wyMin1) * gw3, g3b = g3a + gw3;
+            for (let k = 0; k < gw3; k++) r3[k] = g[g3a + k] + (g[g3b + k] - g[g3a + k]) * uy1;
+
+            for (let x = rx0; x <= rx1; x++) {
+              const i = row + x;
+              const d = edgeDist[i];
+              if (((d - 1) >>> 0) >= maxBand || level[i] > 0) continue;
+
+              const rx = x - cx, r2p = rx * rx + ry2;
+              const dot = rx * streamX + ryS;
+              if (d >= 3) {
+                const ma = FIRE_MIN_ALIGN[d];
+                if (ma >= 0) {
+                  if (dot <= 0 || dot * dot <= FIRE_MIN_ALIGN_SQ[d] * r2p) continue;
+                } else if (dot < 0 && dot * dot >= FIRE_MIN_ALIGN_SQ[d] * r2p) {
+                  continue;
+                }
+              }
+
+              const rl = Math.sqrt(r2p) || 1;
+              const align = dot / rl;
+              const baseReach = 1.5 + (align + 0.3 > 0 ? (align + 0.3) * 5.2 : 0);
+              if (d >= 3) {
+                const maxReach = baseReach * 1.73105;
+                if (1 - d / (maxReach > 1.2 ? maxReach : 1.2) + 0.216 <= 0.08) continue;
+              }
+
+              const k0 = xIdx0[x], k1 = xIdx1[x], k2 = xIdx2[x], k3 = xIdx3[x];
+              const w0 = r0[k0] + (r0[k0 + 1] - r0[k0]) * xUx0[x];
+              const w1 = r1[k1] + (r1[k1 + 1] - r1[k1]) * xUx1[x];
+              const warpX = ((0.5 * w0 + 0.25 * w1) / 0.75 - 0.5) * 6.5;
+              const w2 = r2[k2] + (r2[k2 + 1] - r2[k2]) * xUx2[x];
+              const w3 = r3[k3] + (r3[k3 + 1] - r3[k3]) * xUx3[x];
+              const warpY = ((0.5 * w2 + 0.25 * w3) / 0.75 - 0.5) * 6.5;
+
+              const sx = (x + warpX) * 0.095 + tShiftX;
+              const sy = (y + warpY) * 0.095 + tShiftY;
+
+              let ix = Math.floor(sx), iy = Math.floor(sy), fx = sx - ix, fy = sy - iy;
+              let ux = fx * fx * (3 - 2 * fx), uy = fy * fy * (3 - 2 * fy);
+              let p = ob0 + (iy - byMin0) * bgw0 + (ix - bxMin0);
+              let ab = g[p] + (g[p + 1] - g[p]) * ux, cd = g[p + bgw0] + (g[p + bgw0 + 1] - g[p + bgw0]) * ux;
+              let bSum = 0.5 * (ab + (cd - ab) * uy);
+
+              const sx1 = sx * 2.03, sy1 = sy * 2.03;
+              ix = Math.floor(sx1); iy = Math.floor(sy1); fx = sx1 - ix; fy = sy1 - iy;
+              ux = fx * fx * (3 - 2 * fx); uy = fy * fy * (3 - 2 * fy);
+              p = ob1 + (iy - byMin1) * bgw1 + (ix - bxMin1);
+              ab = g[p] + (g[p + 1] - g[p]) * ux; cd = g[p + bgw1] + (g[p + bgw1 + 1] - g[p + bgw1]) * ux;
+              bSum += 0.25 * (ab + (cd - ab) * uy);
+
+              const sx2 = sx1 * 2.03, sy2 = sy1 * 2.03;
+              ix = Math.floor(sx2); iy = Math.floor(sy2); fx = sx2 - ix; fy = sy2 - iy;
+              ux = fx * fx * (3 - 2 * fx); uy = fy * fy * (3 - 2 * fy);
+              p = ob2 + (iy - byMin2) * bgw2 + (ix - bxMin2);
+              ab = g[p] + (g[p + 1] - g[p]) * ux; cd = g[p + bgw2] + (g[p + bgw2 + 1] - g[p + bgw2]) * ux;
+              const nBroad = (bSum + 0.125 * (ab + (cd - ab) * uy)) / 0.875;
+
+              const crest = nBroad > 0.34 ? (nBroad - 0.34) * 1.55 : 0;
+              const reach = baseReach * (0.35 + crest * 1.35);
+              const baseHeat = 1 - d / (reach > 1.2 ? reach : 1.2);
+              if (baseHeat + 0.216 <= 0.08) continue;
+
+              const dsx = sx * 2.2 + 7, dsy = sy * 2.2 + detailYOff;
+              ix = Math.floor(dsx); iy = Math.floor(dsy); fx = dsx - ix; fy = dsy - iy;
+              ux = fx * fx * (3 - 2 * fx); uy = fy * fy * (3 - 2 * fy);
+              p = od0 + (iy - dyMin0) * dgw0 + (ix - dxMin0);
+              ab = g[p] + (g[p + 1] - g[p]) * ux; cd = g[p + dgw0] + (g[p + dgw0 + 1] - g[p + dgw0]) * ux;
+              const dSum0 = 0.5 * (ab + (cd - ab) * uy);
+
+              const hLo = baseHeat + (dSum0 / 0.75 - 0.52) * 0.45;
+              const hHi = baseHeat + ((dSum0 + 0.25) / 0.75 - 0.52) * 0.45;
+              let lv;
+              if (hHi <= 0.08 - 1e-9) {
+                continue;
+              } else if (d <= 2 && hLo > 0.72 + 1e-9) {
+                lv = 5;
+              } else if (hLo > 0.50 + 1e-9 && (d > 2 || hHi <= 0.72 - 1e-9)) {
+                lv = 4;
+              } else if (hLo > 0.30 + 1e-9 && hHi <= 0.50 - 1e-9) {
+                lv = 3;
+              } else if (hLo > 0.16 + 1e-9 && hHi <= 0.30 - 1e-9) {
+                lv = 2;
+              } else if (hLo > 0.08 + 1e-9 && hHi <= 0.16 - 1e-9) {
+                lv = 1;
+              } else {
+                const dsx1 = dsx * 2.03, dsy1 = dsy * 2.03;
+                ix = Math.floor(dsx1); iy = Math.floor(dsy1); fx = dsx1 - ix; fy = dsy1 - iy;
+                ux = fx * fx * (3 - 2 * fx); uy = fy * fy * (3 - 2 * fy);
+                const hx0 = Math.imul(ix | 0, 374761393), hx1 = (hx0 + 374761393) | 0;
+                const hy0 = (Math.imul(iy | 0, 668265263) + hs47_1) | 0, hy1 = (hy0 + 668265263) | 0;
+                let h0 = (hx0 + hy0) | 0; h0 = Math.imul(h0 ^ (h0 >>> 13), 1274126177); const a1 = ((h0 ^ (h0 >>> 16)) >>> 0) * INV_2_32;
+                h0 = (hx1 + hy0) | 0; h0 = Math.imul(h0 ^ (h0 >>> 13), 1274126177); const b1 = ((h0 ^ (h0 >>> 16)) >>> 0) * INV_2_32;
+                h0 = (hx0 + hy1) | 0; h0 = Math.imul(h0 ^ (h0 >>> 13), 1274126177); const c1 = ((h0 ^ (h0 >>> 16)) >>> 0) * INV_2_32;
+                h0 = (hx1 + hy1) | 0; h0 = Math.imul(h0 ^ (h0 >>> 13), 1274126177); const d1 = ((h0 ^ (h0 >>> 16)) >>> 0) * INV_2_32;
+                ab = a1 + (b1 - a1) * ux; cd = c1 + (d1 - c1) * ux;
+                const heat = baseHeat + ((dSum0 + 0.25 * (ab + (cd - ab) * uy)) / 0.75 - 0.52) * 0.45;
+                if (heat <= 0.08) continue;
+                if (heat > 0.72 && d <= 2) lv = 5;
+                else if (heat > 0.50) lv = 4;
+                else if (heat > 0.30) lv = 3;
+                else if (heat > 0.16) lv = 2;
+                else lv = 1;
+              }
+
+              level[i] = lv;
+              tint[i] = activeTint;
+              zone[i] = activeZone;
+            }
+          }
         }
       }
     }
 
-    // 2. Crisp detached flame wisps & hot sparks carried downstream
+    // @section decorate:sparks | 生成顺势下游剥离火片与高热火星
     const sparkCount = Math.min(12, Math.max(4, Math.ceil(pts.length * 0.06)));
     for (let k = 0; k < sparkCount; k++) {
       const [bx, by] = pick(pts, ctx.rng);
@@ -127,26 +325,32 @@ export const ice = {
     if (!pts.length) return;
     const f = ctx.frame || 0;
     const n = Math.min(14, Math.max(5, Math.ceil(pts.length * 0.10)));
+    const cx = surf.cx, cy = surf.cy;
     for (let k = 0; k < n; k++) {
       const [x, y] = pick(pts, ctx.rng);
       // Outward crystal growth vector biased away from center
-      const rx = x - surf.cx, ry = y - surf.cy;
-      const rl = Math.hypot(rx, ry) || 1;
+      const rx = x - cx, ry = y - cy;
+      const rl = Math.sqrt(rx * rx + ry * ry) || 1;
       const ang = Math.atan2(ry / rl, rx / rl) + (ctx.rng() - 0.5) * 1.1;
       const ca = Math.cos(ang), sa = Math.sin(ang);
       const nx = -sa, ny = ca;
       const len = 4 + ((ctx.rng() * 5) | 0);
       const wid = 1.2 + ctx.rng() * 1.1;
+      const tipX = x + ca * len, tipY = y + sa * len;
+      const midX = x + ca * (len * 0.38), midY = y + sa * (len * 0.38);
+      const halfLen = len * 0.55;
+      const halfLen2 = halfLen * halfLen;
 
       // Crisp 4-point faceted crystal shard polygon
       surf.poly([
         [x - ca * 1.2, y - sa * 1.2],
-        [x + ca * (len * 0.38) + nx * wid, y + sa * (len * 0.38) + ny * wid],
-        [x + ca * len, y + sa * len],
-        [x + ca * (len * 0.38) - nx * wid, y + sa * (len * 0.38) - ny * wid]
+        [midX + nx * wid, midY + ny * wid],
+        [tipX, tipY],
+        [midX - nx * wid, midY - ny * wid]
       ], (px, py) => {
-        const dTip = Math.hypot(px - (x + ca * len), py - (y + sa * len));
-        return dTip < 2.2 ? 6 : (dTip < len * 0.55 ? 5 : 3);
+        const ddx = px - tipX, ddy = py - tipY;
+        const dTip2 = ddx * ddx + ddy * ddy;
+        return dTip2 < 4.84 ? 6 : (dTip2 < halfLen2 ? 5 : 3);
       }, ca, sa);
 
       // Sharp 4-point frost glint on alternating crystals
@@ -168,10 +372,11 @@ export const thunder = {
   decorate(surf, pts, ctx) {
     if (!pts.length) return;
     const n = Math.min(11, Math.max(4, Math.ceil(pts.length * 0.085)));
+    const cx = surf.cx, cy = surf.cy;
     for (let k = 0; k < n; k++) {
       const [x, y] = pick(pts, ctx.rng);
-      const rx = x - surf.cx, ry = y - surf.cy;
-      const rl = Math.hypot(rx, ry) || 1;
+      const rx = x - cx, ry = y - cy;
+      const rl = Math.sqrt(rx * rx + ry * ry) || 1;
       const dx = rx / rl, dy = ry / rl;
       const reach = 5 + ctx.rng() * 8;
       const m1x = x + dx * reach * 0.45 + (ctx.rng() - 0.5) * 7;
@@ -235,10 +440,11 @@ export const voidElement = {
   decorate(surf, pts, ctx) {
     if (!pts.length) return;
     const n = Math.min(14, Math.max(5, Math.ceil(pts.length * 0.10)));
+    const cx = surf.cx, cy = surf.cy;
     for (let k = 0; k < n; k++) {
       const [x, y] = pick(pts, ctx.rng);
-      const rx = x - surf.cx, ry = y - surf.cy;
-      const rl = Math.hypot(rx, ry) || 1;
+      const rx = x - cx, ry = y - cy;
+      const rl = Math.sqrt(rx * rx + ry * ry) || 1;
       const dist = 3 + ctx.rng() * 9;
       const sx = x + (rx / rl) * dist + (ctx.rng() - 0.5) * 4;
       const sy = y + (ry / rl) * dist + (ctx.rng() - 0.5) * 4;

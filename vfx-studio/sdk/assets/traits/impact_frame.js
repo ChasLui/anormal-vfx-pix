@@ -14,11 +14,19 @@ export default {
     if (ctx.impact < 1 - p.threshold) return;
     const flip = p.invert > 0.5 && ctx.impact < 0.95;
     const { level } = surf;
-    // @section apply:binarize | 将前景白模压平为黑白高反差两级
-    for (let i = 0; i < level.length; i++) {
-      if (!level[i]) continue;
-      const hi = level[i] >= 4;
-      level[i] = flip ? (hi ? 1 : 6) : (hi ? 6 : 1);
+    // @section apply:binarize | 仅在有效包围盒内将前景白模压平为高反差两级
+    const b = surf.scanBounds();
+    if (b.minX <= b.maxX) {
+      const w = surf.w;
+      const hiLv = flip ? 1 : 6;
+      const loLv = flip ? 6 : 1;
+      for (let y = b.minY; y <= b.maxY; y++) {
+        const row = y * w;
+        for (let x = b.minX; x <= b.maxX; x++) {
+          const v = level[row + x];
+          if (v) level[row + x] = v >= 4 ? hiLv : loLv;
+        }
+      }
     }
     // @section apply:spikes | 围绕冲击中心绘制十四道放射集中线
     const rng = ctx.rng;

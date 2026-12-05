@@ -37,50 +37,68 @@ function applyEasing(u, easing) {
   return t;
 }
 
+const _tmpPt = { x: 0, y: 0, tx: 0, ty: 0 };
+const _tmpA = { x: 0, y: 0 };
+const _tmpB = { x: 0, y: 0 };
+
+// @section eval_point_into | 零分配求弹道轨迹位置并写入输出对象
+function evalPointInto(x0, y0, dx, dy, nx, ny, pathKind, arcH, waveAmp, waveCyc, rawU, arcCurve, out) {
+  const u = clamp(rawU, 0, 1);
+  if (arcCurve) {
+    arcCurve.atInto(u, _tmpPt);
+    out.x = _tmpPt.x;
+    out.y = _tmpPt.y;
+    return out;
+  }
+  let x = x0 + dx * u;
+  let y = y0 + dy * u;
+  if (pathKind === "arc") {
+    y -= 4 * u * (1 - u) * arcH;
+  } else if (pathKind === "wave") {
+    const env = Math.sin(u * Math.PI);
+    const off = Math.sin(u * Math.PI * 2 * waveCyc) * waveAmp * env;
+    x += nx * off;
+    y += ny * off;
+  }
+  out.x = x;
+  out.y = y;
+  return out;
+}
+
+// @section eval_point_and_tangent | 零分配同时求弹道位置与单位切向量
+function evalPointAndTangent(x0, y0, dx, dy, nx, ny, pathKind, arcH, waveAmp, waveCyc, rawU, arcCurve, out) {
+  const u = clamp(rawU, 0, 1);
+  if (arcCurve) {
+    arcCurve.atInto(u, out);
+    return out;
+  }
+  evalPointInto(x0, y0, dx, dy, nx, ny, pathKind, arcH, waveAmp, waveCyc, u, null, out);
+  const eps = 0.015;
+  evalPointInto(x0, y0, dx, dy, nx, ny, pathKind, arcH, waveAmp, waveCyc, Math.max(0, u - eps), null, _tmpA);
+  evalPointInto(x0, y0, dx, dy, nx, ny, pathKind, arcH, waveAmp, waveCyc, Math.min(1, u + eps), null, _tmpB);
+  const tdx = _tmpB.x - _tmpA.x;
+  const tdy = _tmpB.y - _tmpA.y;
+  const l = Math.max(1e-4, Math.sqrt(tdx * tdx + tdy * tdy));
+  out.tx = tdx / l;
+  out.ty = tdy / l;
+  return out;
+}
+
 // @section eval_projectile_point | 按直线/弧线/波浪/曲线求弹道位置
 export function evalProjectilePoint(cfg, rawU, arcCurve = null) {
   const u = clamp(rawU, 0, 1);
   if (arcCurve) {
-    const pt = arcCurve.at(u);
+    const pt = arcCurve.atInto(u, _tmpPt);
     return [pt.x, pt.y];
   }
-  const [x0, y0] = cfg.start || PROJECTILE_DEFAULTS.start;
-  const [x1, y1] = cfg.end || PROJECTILE_DEFAULTS.end;
-  let x = lerp(x0, x1, u);
-  let y = lerp(y0, y1, u);
+  const st = cfg.start || PROJECTILE_DEFAULTS.start;
+  const en = cfg.end || PROJECTILE_DEFAULTS.end;
+  const x0 = st[0], y0 = st[1], x1 = en[0], y1 = en[1];
   const dx = x1 - x0;
   const dy = y1 - y0;
-  const len = Math.max(1, Math.hypot(dx, dy));
-  const nx = -dy / len;
-  const ny = dx / len;
-
-  if (cfg.path === "arc") {
-    const h = cfg.arcHeight ?? 18;
-    y -= 4 * u * (1 - u) * h;
-  } else if (cfg.path === "wave") {
-    const amp = cfg.waveAmp ?? 10;
-    const cyc = cfg.waveCycles ?? 2;
-    const env = Math.sin(u * Math.PI);
-    const off = Math.sin(u * Math.PI * 2 * cyc) * amp * env;
-    x += nx * off;
-    y += ny * off;
-  }
-  return [x, y];
-}
-
-// @section eval_tangent | 数值或解析求弹道单位切向量
-function evalTangent(cfg, u, arcCurve = null) {
-  if (arcCurve) {
-    const pt = arcCurve.at(clamp(u, 0, 1));
-    return [pt.tx, pt.ty];
-  }
-  const eps = 0.015;
-  const [ax, ay] = evalProjectilePoint(cfg, Math.max(0, u - eps));
-  const [bx, by] = evalProjectilePoint(cfg, Math.min(1, u + eps));
-  const dx = bx - ax;
-  const dy = by - ay;
-  const l = Math.max(1e-4, Math.hypot(dx, dy));
-  return [dx / l, dy / l];
+  const len = Math.max(1, Math.sqrt(dx * dx + dy * dy));
+  evalPointInto(x0, y0, dx, dy, -dy / len, dx / len, cfg.path, cfg.arcHeight ?? 18, cfg.waveAmp ?? 10, cfg.waveCycles ?? 2, u, null, _tmpA);
+  return [_tmpA.x, _tmpA.y];
 }
 
 // @section draw_warhead | 按造型绘制弹头白模与局域光晕
@@ -193,26 +211,39 @@ function drawWarhead(surf, shape, cx, cy, tx, ty, r, frame, seed) {
   surf.addLight(cx, cy, r * 2.0, 0.78);
 }
 
-// @section render_projectile_frame | 渲染弹道单帧拖尾、弹头与发射闪光
+// @section render_projectile_frame | 渲染弹道单帧拖尾、弹头与发射闪光（零分配采样与内联像素直写）
 export function renderProjectileFrame(surf, layer, tex, frame, motionCurve = null) {
-  const cfg = { ...PROJECTILE_DEFAULTS, ...(layer.projectile || layer) };
-  const fStart = cfg.frameStart ?? 1;
-  const fEnd = Math.max(fStart + 1, cfg.frameEnd ?? 15);
+  const src = layer.projectile || layer;
+  const fStart = src.frameStart ?? PROJECTILE_DEFAULTS.frameStart;
+  const fEnd = Math.max(fStart + 1, src.frameEnd ?? PROJECTILE_DEFAULTS.frameEnd);
   if (frame < fStart || frame > fEnd) return null;
 
-  const validMotionPts = Array.isArray(cfg.motion?.points) && cfg.motion.points.length === 4
-    && cfg.motion.points.every(p => Array.isArray(p) && p.length === 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]));
-  const useCurve = (cfg.path === "curve" || cfg.motion?.enabled) && validMotionPts;
-  const arcCurve = useCurve ? (motionCurve || new ArcCurve(cfg.motion.points)) : null;
+  const motionCfg = src.motion ?? PROJECTILE_DEFAULTS.motion;
+  const pathKind = src.path ?? PROJECTILE_DEFAULTS.path;
+  const validMotionPts = Array.isArray(motionCfg?.points) && motionCfg.points.length === 4
+    && motionCfg.points.every(p => Array.isArray(p) && p.length === 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]));
+  const useCurve = (pathKind === "curve" || motionCfg?.enabled) && validMotionPts;
+  const arcCurve = useCurve ? (motionCurve || new ArcCurve(motionCfg.points)) : null;
 
   const span = Math.max(1, fEnd - fStart);
   const rawU = clamp((frame - fStart) / span, 0, 1);
-  const easing = useCurve ? (cfg.motion?.easing || cfg.easing) : cfg.easing;
+  const baseEasing = src.easing ?? PROJECTILE_DEFAULTS.easing;
+  const easing = useCurve ? (motionCfg?.easing || baseEasing) : baseEasing;
   const uHead = applyEasing(rawU, easing);
-  const trailLen = clamp(cfg.trailLen ?? 0.42, 0.04, 0.9);
+  const trailLen = clamp(src.trailLen ?? PROJECTILE_DEFAULTS.trailLen, 0.04, 0.9);
   const uTail = Math.max(0, uHead - trailLen);
-  const headR = clamp(cfg.headRadius ?? 6, 2.5, 16);
-  const seed = layer.seed || cfg.seed || 203;
+  const headR = clamp(src.headRadius ?? PROJECTILE_DEFAULTS.headRadius, 2.5, 16);
+  const seed = layer.seed || src.seed || PROJECTILE_DEFAULTS.seed;
+
+  const stPt = src.start || PROJECTILE_DEFAULTS.start;
+  const enPt = src.end || PROJECTILE_DEFAULTS.end;
+  const x0 = stPt[0], y0 = stPt[1];
+  const dx0 = enPt[0] - x0, dy0 = enPt[1] - y0;
+  const len0 = Math.max(1, Math.sqrt(dx0 * dx0 + dy0 * dy0));
+  const nx0 = -dy0 / len0, ny0 = dx0 / len0;
+  const arcH = src.arcHeight ?? PROJECTILE_DEFAULTS.arcHeight;
+  const waveAmp = src.waveAmp ?? PROJECTILE_DEFAULTS.waveAmp;
+  const waveCyc = src.waveCycles ?? PROJECTILE_DEFAULTS.waveCycles;
 
   // 1. Render tapered ribbon trail from tail to head
   const samples = Math.max(14, Math.ceil(trailLen * 64));
@@ -221,22 +252,33 @@ export function renderProjectileFrame(surf, layer, tex, frame, motionCurve = nul
   const texCtx = hasTex
     ? { s: 0, v: 0, rel: 0, cross: 0, life: rawU, erode: 0, reveal: 1, seed, frame, u: 0, dist: 0 }
     : null;
+
+  const { w, h, level, tint, zone: zoneArr, flowX, flowY, ucoord, activeTint } = surf;
+  const wm1 = w - 1, hm1 = h - 1;
+  let fMinY = surf._fMinY, fMaxY = surf._fMaxY;
+  let uMinY = surf._uMinY, uMaxY = surf._uMaxY;
+  const f035 = frame * 0.35;
+  const f09 = frame * 0.9;
+  const seed51 = seed + 51;
+  const ptOut = { x: 0, y: 0, tx: 0, ty: 0 };
+
   for (let i = 0; i <= samples; i++) {
     const k = i / samples; // 0 = tail tip, 1 = right behind head
     const u = lerp(uTail, uHead, k);
-    const [px, py] = evalProjectilePoint(cfg, u, arcCurve);
-    const [tx, ty] = evalTangent(cfg, u, arcCurve);
-    const nx = -ty;
-    const ny = tx;
+    evalPointAndTangent(x0, y0, dx0, dy0, nx0, ny0, pathKind, arcH, waveAmp, waveCyc, u, arcCurve, ptOut);
+    const px = ptOut.x, py = ptOut.y, tx = ptOut.tx, ty = ptOut.ty;
+    const nx = -ty, ny = tx;
     const halfW = headR * 0.85 * Math.pow(k, 0.75);
     const wSteps = Math.max(1, Math.ceil(halfW * 1.5));
-    const kNoise = k * 6 - frame * 0.35;
+    const kNoise = k * 6 - f035;
+    const nxW = nx * halfW, nyW = ny * halfW;
+    const hasFlow = Boolean(tx || ty);
 
     for (let j = -wSteps; j <= wSteps; j++) {
-      const vNorm = j / Math.max(1, wSteps); // -1..1
+      const vNorm = j / wSteps; // -1..1
       const v01 = (vNorm + 1) * 0.5;
-      const sx = px + nx * halfW * vNorm;
-      const sy = py + ny * halfW * vNorm;
+      const sx = px + nxW * vNorm;
+      const sy = py + nyW * vNorm;
 
       let lv = 0;
       if (hasTex) {
@@ -245,13 +287,13 @@ export function renderProjectileFrame(surf, layer, tex, frame, motionCurve = nul
         texCtx.rel = k;
         texCtx.cross = halfW * 2;
         texCtx.u = k;
-        texCtx.dist = Math.abs(vNorm);
+        texCtx.dist = vNorm < 0 ? -vNorm : vNorm;
         const sampled = isPositionalTex ? tex.sample(k, v01, texCtx) : tex.sample(texCtx);
         if (sampled > 0) {
           lv = Math.round(clamp(sampled * (0.45 + 0.6 * k), 1, 5));
         }
       } else {
-        const core = 1 - Math.abs(vNorm);
+        const core = 1 - (vNorm < 0 ? -vNorm : vNorm);
         const n = fbm2(kNoise, vNorm * 2.5, seed, 2);
         const density = core * (0.45 + 0.65 * k) - (1 - k) * 0.25 * n;
         if (density > 0.14) {
@@ -260,13 +302,30 @@ export function renderProjectileFrame(surf, layer, tex, frame, motionCurve = nul
       }
 
       if (lv > 0) {
-        surf.put(sx, sy, lv, tx, ty, k, 0);
+        const xi = Math.round(sx), yi = Math.round(sy);
+        if (xi >= 1 && yi >= 1 && xi < wm1 && yi < hm1) {
+          const idx = yi * w + xi;
+          if (lv > level[idx]) {
+            level[idx] = lv;
+            tint[idx] = activeTint;
+            zoneArr[idx] = 0;
+            if (hasFlow) {
+              flowX[idx] = tx;
+              flowY[idx] = ty;
+              if (yi < fMinY) fMinY = yi;
+              if (yi > fMaxY) fMaxY = yi;
+            }
+            ucoord[idx] = k;
+            if (yi < uMinY) uMinY = yi;
+            if (yi > uMaxY) uMaxY = yi;
+          }
+        }
       }
     }
 
     // Occasional spark flecks trailing off the ribbon
     if (i % 4 === 0 && k > 0.12 && k < 0.92) {
-      const rVal = fbm2(i * 1.7, frame * 0.9, seed + 51, 2);
+      const rVal = fbm2(i * 1.7, f09, seed51, 2);
       if (rVal > 0.56) {
         const side = rVal > 0.72 ? 1 : -1;
         const off = halfW * (1.2 + (rVal - 0.5) * 2.4) * side;
@@ -274,18 +333,22 @@ export function renderProjectileFrame(surf, layer, tex, frame, motionCurve = nul
       }
     }
   }
+  surf._fMinY = fMinY;
+  surf._fMaxY = fMaxY;
+  surf._uMinY = uMinY;
+  surf._uMaxY = uMaxY;
 
   // 2. Render warhead on top of trail
-  const [hx, hy] = evalProjectilePoint(cfg, uHead, arcCurve);
-  const [htx, hty] = evalTangent(cfg, uHead, arcCurve);
-  drawWarhead(surf, cfg.shape || "orb", hx, hy, htx, hty, headR, frame, seed);
+  evalPointAndTangent(x0, y0, dx0, dy0, nx0, ny0, pathKind, arcH, waveAmp, waveCyc, uHead, arcCurve, ptOut);
+  const hx = ptOut.x, hy = ptOut.y, htx = ptOut.tx, hty = ptOut.ty;
+  drawWarhead(surf, src.shape || PROJECTILE_DEFAULTS.shape, hx, hy, htx, hty, headR, frame, seed);
 
   // Subtle muzzle flash on launch frames
   if (frame <= fStart + 2) {
-    const [mx, my] = evalProjectilePoint(cfg, 0, arcCurve);
+    evalPointInto(x0, y0, dx0, dy0, nx0, ny0, pathKind, arcH, waveAmp, waveCyc, 0, arcCurve, _tmpA);
     const mScale = 1 - (frame - fStart) / 3;
-    surf.disk(mx, my, headR * 0.95 * mScale, 5, htx, hty);
-    surf.addLight(mx, my, headR * 1.8 * mScale, 0.6 * mScale);
+    surf.disk(_tmpA.x, _tmpA.y, headR * 0.95 * mScale, 5, htx, hty);
+    surf.addLight(_tmpA.x, _tmpA.y, headR * 1.8 * mScale, 0.6 * mScale);
   }
 
   surf.addDarkRim(2);

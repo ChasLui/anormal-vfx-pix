@@ -486,16 +486,19 @@ export function simplifyAndSmoothStroke(rawPts, minStep = 3.2) {
   return finalPts.map(p => [Number(p[0].toFixed(1)), Number(p[1].toFixed(1))]);
 }
 
+// @section build_polyline_arc | 构建折线弧长查找表（含零分配采样方法）
 function buildPolylineArc(points) {
   const n = points.length;
   const dists = new Float32Array(n);
   let acc = 0;
   for (let i = 1; i < n; i++) {
-    acc += Math.hypot(points[i][0] - points[i - 1][0], points[i][1] - points[i - 1][1]);
+    const dx = points[i][0] - points[i - 1][0];
+    const dy = points[i][1] - points[i - 1][1];
+    acc += Math.sqrt(dx * dx + dy * dy);
     dists[i] = acc;
   }
   const total = Math.max(1e-4, acc);
-  const at = s => {
+  const atInto = (s, out) => {
     const target = clamp(s, 0, 1) * total;
     let lo = 0, hi = n - 1;
     while (lo < hi - 1) {
@@ -506,16 +509,22 @@ function buildPolylineArc(points) {
     const f = clamp((target - dists[lo]) / segLen, 0, 1);
     const a = points[lo], b = points[lo + 1];
     const dx = b[0] - a[0], dy = b[1] - a[1];
-    const l = Math.max(1e-4, Math.hypot(dx, dy));
-    return { x: lerp(a[0], b[0], f), y: lerp(a[1], b[1], f), tx: dx / l, ty: dy / l };
+    const l = Math.max(1e-4, Math.sqrt(dx * dx + dy * dy));
+    out.x = a[0] + dx * f;
+    out.y = a[1] + dy * f;
+    out.tx = dx / l;
+    out.ty = dy / l;
+    return out;
   };
-  return { length: total, at };
+  const at = s => atInto(s, { x: 0, y: 0, tx: 0, ty: 0 });
+  return { length: total, at, atInto };
 }
 
+const _tmpArcPt = { x: 0, y: 0, tx: 0, ty: 0 };
 const isFinitePoint = p => Array.isArray(p) && p.length >= 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]);
 const hasFinitePoints = (pts, minLen = 2) => Array.isArray(pts) && pts.length >= minLen && pts.every(isFinitePoint);
 
-// @section rasterize_freehand_curve | 光栅化手绘折线曲线并按纹理契约采样
+// @section rasterize_freehand_curve | 光栅化手绘折线曲线并内联写入白模
 function rasterizeFreehandCurve(surf, curve, tex, tl, seed, frame) {
   const rawPts = curve.points;
   if (!hasFinitePoints(rawPts, 2)) return null;
@@ -534,14 +543,23 @@ function rasterizeFreehandCurve(surf, curve, tex, tl, seed, frame) {
     ? { s: 0, v: 0, rel: 0, cross: 0, life: tl.life ?? 0.5, erode, reveal: tl.reveal ?? 1, seed, frame, u: 0, dist: 0 }
     : null;
 
+  const { w, h, level, tint, zone: zoneArr, flowX, flowY, ucoord, activeTint } = surf;
+  const wm1 = w - 1, hm1 = h - 1;
+  let fMinY = surf._fMinY, fMaxY = surf._fMaxY;
+  let uMinY = surf._uMinY, uMaxY = surf._uMaxY;
+  const f03 = frame * 0.3;
+
   for (let i = 0; i <= samples; i++) {
     const k = i / samples; // 0 = tail, 1 = head
     const s = lerp(tail, head, k);
-    const { x, y, tx, ty } = arc.at(s);
+    const pt = arc.atInto(s, _tmpArcPt);
+    const x = pt.x, y = pt.y, tx = pt.tx, ty = pt.ty;
     const nx = -ty, ny = tx;
     const widthProfile = Math.sin(clamp(s, 0, 1) * Math.PI) * 0.85 + 0.15;
     const halfW = Math.max(1, peakW * 0.5 * widthProfile * (0.35 + 0.65 * k));
     const wSteps = Math.max(1, Math.ceil(halfW * 1.5));
+    const nxW = nx * halfW, nyW = ny * halfW;
+    const hasFlow = Boolean(tx || ty);
     if (texCtx) {
       texCtx.s = s;
       texCtx.rel = k;
@@ -550,27 +568,50 @@ function rasterizeFreehandCurve(surf, curve, tex, tl, seed, frame) {
     }
 
     for (let j = -wSteps; j <= wSteps; j++) {
-      const vNorm = j / Math.max(1, wSteps);
+      const vNorm = j / wSteps;
       const v01 = (vNorm + 1) * 0.5;
-      const px = x + nx * halfW * vNorm;
-      const py = y + ny * halfW * vNorm;
+      const px = x + nxW * vNorm;
+      const py = y + nyW * vNorm;
       let lv = 0;
       if (hasTex) {
         texCtx.v = v01;
-        texCtx.dist = Math.abs(vNorm);
+        texCtx.dist = vNorm < 0 ? -vNorm : vNorm;
         const val = isPositionalTex ? tex.sample(k, v01, texCtx) : tex.sample(texCtx);
         if (val > 0) lv = Math.round(clamp(val * (1 - erode * 0.7), 1, 6));
       } else {
-        const core = 1 - Math.abs(vNorm);
-        const n = fbm2(k * 6 - frame * 0.3, vNorm * 2.5, seed, 2);
+        const core = 1 - (vNorm < 0 ? -vNorm : vNorm);
+        const n = fbm2(k * 6 - f03, vNorm * 2.5, seed, 2);
         const d = core * (0.5 + 0.5 * k) - erode * n * 0.7;
         if (d > 0.14) lv = Math.round(clamp(1 + d * 5.2, 1, 6));
       }
-      if (lv > 0) surf.put(px, py, lv, tx, ty, k, 0);
+      if (lv > 0) {
+        const xi = Math.round(px), yi = Math.round(py);
+        if (xi >= 1 && yi >= 1 && xi < wm1 && yi < hm1) {
+          const idx = yi * w + xi;
+          if (lv > level[idx]) {
+            level[idx] = lv;
+            tint[idx] = activeTint;
+            zoneArr[idx] = 0;
+            if (hasFlow) {
+              flowX[idx] = tx;
+              flowY[idx] = ty;
+              if (yi < fMinY) fMinY = yi;
+              if (yi > fMaxY) fMaxY = yi;
+            }
+            ucoord[idx] = k;
+            if (yi < uMinY) uMinY = yi;
+            if (yi > uMaxY) uMaxY = yi;
+          }
+        }
+      }
     }
   }
+  surf._fMinY = fMinY;
+  surf._fMaxY = fMaxY;
+  surf._uMinY = uMinY;
+  surf._uMaxY = uMaxY;
 
-  const hp = arc.at(head);
+  const hp = arc.atInto(head, _tmpArcPt);
   surf.addLight(hp.x, hp.y, peakW * 1.2, 0.45 * (1 - erode));
   surf.addDarkRim(2);
   return {
@@ -583,7 +624,7 @@ function rasterizeFreehandCurve(surf, curve, tex, tl, seed, frame) {
   };
 }
 
-// @section rasterize_ellipse_region | 光栅化椭圆法阵区域并按纹理契约采样
+// @section rasterize_ellipse_region | 光栅化椭圆法阵区域并内联写入白模
 function rasterizeEllipseRegion(surf, curve, tex, tl, seed, frame) {
   const cx = Number.isFinite(curve.cx) ? curve.cx : 64;
   const cy = Number.isFinite(curve.cy) ? curve.cy : 64;
@@ -603,37 +644,68 @@ function rasterizeEllipseRegion(surf, curve, tex, tl, seed, frame) {
     ? { s: 0, v: 0, rel: 1, cross: 0, life, erode, reveal: tl.reveal ?? 1, seed, frame, u: 0, dist: 0 }
     : null;
 
+  const { w, h, level, tint, zone: zoneArr, flowX, flowY, ucoord, activeTint } = surf;
+  const wm1 = w - 1, hm1 = h - 1;
+  let fMinY = surf._fMinY, fMaxY = surf._fMaxY;
+  let uMinY = surf._uMinY, uMaxY = surf._uMaxY;
+  const halfW = Math.max(1, peakW * 0.5 * (1 - erode * 0.45));
+  const wSteps = Math.max(1, Math.ceil(halfW * 1.4));
+  const f025 = frame * 0.25;
+
   for (let i = 0; i <= samples; i++) {
     const k = i / samples;
-    const { x, y, tx, ty } = arc.at(k);
-    const nx = -ty, ny = tx;
-    const halfW = Math.max(1, peakW * 0.5 * (1 - erode * 0.45));
-    const wSteps = Math.max(1, Math.ceil(halfW * 1.4));
+    const pt = arc.atInto(k, _tmpArcPt);
+    const x = pt.x, y = pt.y, tx = pt.tx, ty = pt.ty;
+    const nxW = -ty * halfW, nyW = tx * halfW;
+    const hasFlow = Boolean(tx || ty);
     if (texCtx) {
       texCtx.s = k;
       texCtx.cross = halfW * 2;
       texCtx.u = k;
     }
     for (let j = -wSteps; j <= wSteps; j++) {
-      const vNorm = j / Math.max(1, wSteps);
+      const vNorm = j / wSteps;
       const v01 = (vNorm + 1) * 0.5;
-      const px = x + nx * halfW * vNorm;
-      const py = y + ny * halfW * vNorm;
+      const px = x + nxW * vNorm;
+      const py = y + nyW * vNorm;
       let lv = 0;
       if (hasTex) {
         texCtx.v = v01;
-        texCtx.dist = Math.abs(vNorm);
+        texCtx.dist = vNorm < 0 ? -vNorm : vNorm;
         const val = isPositionalTex ? tex.sample(k, v01, texCtx) : tex.sample(texCtx);
         if (val > 0) lv = Math.round(clamp(val * (1 - erode * 0.65), 1, 6));
       } else {
-        const core = 1 - Math.abs(vNorm);
-        const n = fbm2(k * 8 - frame * 0.25, vNorm * 2.2, seed, 2);
+        const core = 1 - (vNorm < 0 ? -vNorm : vNorm);
+        const n = fbm2(k * 8 - f025, vNorm * 2.2, seed, 2);
         const d = core - erode * n * 0.7;
         if (d > 0.14) lv = Math.round(clamp(1 + d * 5.2, 1, 6));
       }
-      if (lv > 0) surf.put(px, py, lv, tx, ty, k, 0);
+      if (lv > 0) {
+        const xi = Math.round(px), yi = Math.round(py);
+        if (xi >= 1 && yi >= 1 && xi < wm1 && yi < hm1) {
+          const idx = yi * w + xi;
+          if (lv > level[idx]) {
+            level[idx] = lv;
+            tint[idx] = activeTint;
+            zoneArr[idx] = 0;
+            if (hasFlow) {
+              flowX[idx] = tx;
+              flowY[idx] = ty;
+              if (yi < fMinY) fMinY = yi;
+              if (yi > fMaxY) fMaxY = yi;
+            }
+            ucoord[idx] = k;
+            if (yi < uMinY) uMinY = yi;
+            if (yi > uMaxY) uMaxY = yi;
+          }
+        }
+      }
     }
   }
+  surf._fMinY = fMinY;
+  surf._fMaxY = fMaxY;
+  surf._uMinY = uMinY;
+  surf._uMaxY = uMaxY;
   surf.addLight(cx, cy, Math.max(rx, ry) * 0.9, 0.35 * (1 - erode));
   surf.addDarkRim(2);
   return {

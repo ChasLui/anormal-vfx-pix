@@ -7,9 +7,8 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { createRegistry } from "../assets/registry.js";
 import { compileVfxFile, validateVfxFile, VFX_FILE_FORMAT } from "../core/vfx-file.js";
-import { renderClip } from "../core/pipeline.js";
+import { renderClip, renderClipFrames } from "../core/pipeline.js";
 import { bakeClipAudio } from "../audio/clip-audio.js";
-import { clamp } from "../core/math.js";
 
 const IS_LE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 const PNG_SIG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -27,76 +26,170 @@ if (!HAS_NATIVE_CRC32) {
   }
 }
 
-// Reusable 512-slot open-addressed palette hash table for fast lossless indexed PNG
+// Reusable 512-slot open-addressed palette hash table & scratch buffers for lossless indexed PNG
 const _htKeys = new Uint32Array(512);
 const _htVals = new Int16Array(512);
 const _pal = new Uint32Array(256);
-const _emptyIdatCache = new Map();
+const _plteScratch = Buffer.allocUnsafe(256 * 3);
+const _trnsScratch = Buffer.allocUnsafe(256);
+const _emptyPngCache = new Map();
+let _zeroBuf = Buffer.alloc(0);
 let _pngRaw = Buffer.alloc(0);
 let _pngRaw4 = Buffer.alloc(0);
+let _pngIdx = Buffer.alloc(0);
+let _rowDirty = new Uint8Array(0);
+let _frameNonZero = new Uint8Array(0);
+let _defaultRegistry = null;
+
+// @section get_default_registry | 惰性获取只读内置资产默认注册表单例
+function getDefaultRegistry() {
+  if (!_defaultRegistry) _defaultRegistry = createRegistry();
+  return _defaultRegistry;
+}
+
+// @section get_zero_slice | 获取指定长度的静态全零缓冲视图用于 SIMD 判空
+function getZeroSlice(len) {
+  if (_zeroBuf.length < len) _zeroBuf = Buffer.alloc(len);
+  return _zeroBuf.subarray(0, len);
+}
 
 // @section crc32_buf | 计算 PNG 块 CRC32 校验（优先使用原生硬件加速）
 function crc32Buf(buf) {
-  if (HAS_NATIVE_CRC32) return zlib.crc32(buf);
+  if (HAS_NATIVE_CRC32) return zlib.crc32(buf) >>> 0;
   let c = 0xffffffff;
   const tbl = CRC32_TABLE;
   for (let i = 0; i < buf.length; i++) c = tbl[(c ^ buf[i]) & 255] ^ (c >>> 8);
   return (c ^ 0xffffffff) >>> 0;
 }
 
-// @section png_chunk | 组装单个带长度与 CRC 的 PNG 数据块
-function pngChunk(typeStr, data) {
-  const len = data.length;
-  const out = Buffer.allocUnsafe(12 + len);
-  out.writeUInt32BE(len, 0);
-  out.write(typeStr, 4, 4, "ascii");
-  if (len > 0) data.copy(out, 8);
-  out.writeUInt32BE(crc32Buf(out.subarray(4, 8 + len)), 8 + len);
+// @section write_chunk_inplace | 在单块输出缓冲指定偏移原地写入 PNG 数据块与 CRC
+function writeChunkInplace(out, off, t0, t1, t2, t3, payload, payloadLen) {
+  out.writeUInt32BE(payloadLen, off);
+  out[off + 4] = t0;
+  out[off + 5] = t1;
+  out[off + 6] = t2;
+  out[off + 7] = t3;
+  if (payloadLen > 0) payload.copy(out, off + 8, 0, payloadLen);
+  out.writeUInt32BE(crc32Buf(out.subarray(off + 4, off + 8 + payloadLen)), off + 8 + payloadLen);
+  return off + 12 + payloadLen;
+}
+
+// @section assemble_indexed_png | 单缓冲零拼接组装索引色板无损 PNG
+function assembleIndexedPng(w, h, bitDepth, plteLen, trnsLen, idat) {
+  const idatLen = idat.length;
+  const totalLen = 8 + 25 + (12 + plteLen) + (trnsLen > 0 ? 12 + trnsLen : 0) + (12 + idatLen) + 12;
+  const out = Buffer.allocUnsafe(totalLen);
+  PNG_SIG.copy(out, 0);
+
+  out.writeUInt32BE(13, 8);
+  out[12] = 73; out[13] = 72; out[14] = 68; out[15] = 82; // "IHDR"
+  out.writeUInt32BE(w, 16);
+  out.writeUInt32BE(h, 20);
+  out[24] = bitDepth;
+  out[25] = 3;
+  out[26] = 0; out[27] = 0; out[28] = 0;
+  out.writeUInt32BE(crc32Buf(out.subarray(12, 29)), 29);
+
+  let off = 33;
+  off = writeChunkInplace(out, off, 80, 76, 84, 69, _plteScratch, plteLen); // "PLTE"
+  if (trnsLen > 0) {
+    off = writeChunkInplace(out, off, 116, 82, 78, 83, _trnsScratch, trnsLen); // "tRNS"
+  }
+  off = writeChunkInplace(out, off, 73, 68, 65, 84, idat, idatLen); // "IDAT"
+  IEND_CHUNK.copy(out, off);
   return out;
 }
 
-// @section encode_png | 无损 PNG 编码（自动启用 1/8 位索引色板与快速压缩）
+// @section assemble_rgba_png | 单缓冲零拼接组装 32 位 RGBA 无损 PNG
+function assembleRgbaPng(w, h, idat) {
+  const idatLen = idat.length;
+  const out = Buffer.allocUnsafe(57 + idatLen);
+  PNG_SIG.copy(out, 0);
+  out.writeUInt32BE(13, 8);
+  out[12] = 73; out[13] = 72; out[14] = 68; out[15] = 82; // "IHDR"
+  out.writeUInt32BE(w, 16);
+  out.writeUInt32BE(h, 20);
+  out[24] = 8;
+  out[25] = 6;
+  out[26] = 0; out[27] = 0; out[28] = 0;
+  out.writeUInt32BE(crc32Buf(out.subarray(12, 29)), 29);
+  const off = writeChunkInplace(out, 33, 73, 68, 65, 84, idat, idatLen); // "IDAT"
+  IEND_CHUNK.copy(out, off);
+  return out;
+}
+
+// @section get_empty_png | 按尺寸缓存并复用全透明 1 位索引 PNG 缓冲
+function getEmptyPng(w, h) {
+  const dimKey = `${w}x${h}`;
+  let cached = _emptyPngCache.get(dimKey);
+  if (!cached) {
+    const bStride = ((w + 7) >> 3) + 1;
+    const idat = zlib.deflateSync(Buffer.alloc(h * bStride), { level: 1 });
+    _plteScratch[0] = 0; _plteScratch[1] = 0; _plteScratch[2] = 0;
+    _trnsScratch[0] = 0;
+    cached = assembleIndexedPng(w, h, 1, 3, 1, idat);
+    if (_emptyPngCache.size >= 64) _emptyPngCache.clear();
+    _emptyPngCache.set(dimKey, cached);
+  }
+  return Buffer.from(cached);
+}
+
+// @section fill_palette_chunks | 将色板颜色表填充至 PLTE 与 tRNS 复用缓冲
+function fillPaletteChunks(palCount) {
+  const pal = _pal;
+  const plte = _plteScratch;
+  const trns = _trnsScratch;
+  let lastNonOpaque = -1;
+  for (let i = 0; i < palCount; i++) {
+    const c = pal[i];
+    const o = i * 3;
+    plte[o] = c & 255;
+    plte[o + 1] = (c >>> 8) & 255;
+    plte[o + 2] = (c >>> 16) & 255;
+    const a = c >>> 24;
+    trns[i] = a;
+    if (a < 255) lastNonOpaque = i;
+  }
+  return lastNonOpaque + 1;
+}
+
+// @section encode_rgba_sheet_direct | 零中间拷贝直接将多帧写入 32 位 RGBA PNG 缓冲
+function encodeRgbaSheetDirect(frames, W, H, N, frameNonZero) {
+  const totalW = W * N;
+  const frameRowBytes = W * 4;
+  const frameBytes = frameRowBytes * H;
+  const rowStride = 1 + totalW * 4;
+  const rawLen = H * rowStride;
+  if (_pngRaw.length < rawLen) _pngRaw = Buffer.allocUnsafe(rawLen);
+  const raw = _pngRaw.subarray(0, rawLen);
+  raw.fill(0);
+  for (let f = 0; f < N; f++) {
+    if (frameNonZero && !frameNonZero[f]) continue;
+    const src = frames[f];
+    const srcBuf = Buffer.from(src.buffer, src.byteOffset, frameBytes);
+    const xOff = 1 + f * frameRowBytes;
+    for (let y = 0, sOff = 0, dOff = xOff; y < H; y++, sOff += frameRowBytes, dOff += rowStride) {
+      srcBuf.copy(raw, dOff, sOff, sOff + frameRowBytes);
+    }
+  }
+  return assembleRgbaPng(totalW, H, zlib.deflateSync(raw, { level: 1 }));
+}
+
+// @section encode_png | 无损 PNG 编码（自动启用 1/4/8 位索引色板与单缓冲组装）
 export function encodePng(w, h, rgba) {
   if (!Number.isInteger(w) || !Number.isInteger(h) || w <= 0 || h <= 0) {
     throw new RangeError(`encodePng requires positive integer dimensions, got ${w}x${h}`);
   }
   const n = w * h;
-  if (!rgba || rgba.length < n * 4) {
-    throw new RangeError(`encodePng buffer too small: need ${n * 4} bytes, got ${rgba?.length ?? 0}`);
+  const byteLen = n * 4;
+  if (!rgba || rgba.length < byteLen) {
+    throw new RangeError(`encodePng buffer too small: need ${byteLen} bytes, got ${rgba?.length ?? 0}`);
   }
+  const srcBuf = Buffer.from(rgba.buffer, rgba.byteOffset, byteLen);
+  if (srcBuf.equals(getZeroSlice(byteLen))) return getEmptyPng(w, h);
+
   if (IS_LE && (rgba.byteOffset & 3) === 0) {
     const u32 = new Uint32Array(rgba.buffer, rgba.byteOffset, n);
-
-    // Fast 4-pixel-at-a-time all-zero probe before touching raw buffer or hash table
-    let allZero = true;
-    const n4 = n & ~3;
-    let probe = 0;
-    for (; probe < n4; probe += 4) {
-      if ((u32[probe] | u32[probe + 1] | u32[probe + 2] | u32[probe + 3]) !== 0) { allZero = false; break; }
-    }
-    if (allZero) {
-      for (; probe < n; probe++) {
-        if (u32[probe] !== 0) { allZero = false; break; }
-      }
-    }
-
-    if (allZero) {
-      // 1-bit indexed all-transparent PNG (32x smaller raw stream + cached IDAT per dimension)
-      const ihdr = Buffer.alloc(13);
-      ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 1; ihdr[9] = 3;
-      const plte = Buffer.alloc(3);
-      const trns = Buffer.alloc(1);
-      const dimKey = `${w}x${h}`;
-      let idat = _emptyIdatCache.get(dimKey);
-      if (!idat) {
-        const bStride = ((w + 7) >> 3) + 1;
-        idat = zlib.deflateSync(Buffer.alloc(h * bStride), { level: 1 });
-        if (_emptyIdatCache.size > 64) _emptyIdatCache.clear();
-        _emptyIdatCache.set(dimKey, idat);
-      }
-      return Buffer.concat([PNG_SIG, pngChunk("IHDR", ihdr), pngChunk("PLTE", plte), pngChunk("tRNS", trns), pngChunk("IDAT", idat), IEND_CHUNK]);
-    }
-
     const htKeys = _htKeys, htVals = _htVals, pal = _pal;
     htVals.fill(-1);
     htKeys[0] = 0;
@@ -110,17 +203,21 @@ export function encodePng(w, h, rgba) {
     if (_pngRaw.length < rawLen) _pngRaw = Buffer.allocUnsafe(rawLen);
     const raw = _pngRaw.subarray(0, rawLen);
     raw.fill(0);
+    if (_rowDirty.length < h) _rowDirty = new Uint8Array(h);
+    const rowDirty = _rowDirty;
     let lastC = 0, lastIdx = 0;
     const w4 = w & ~3;
 
     for (let y = 0; y < h; y++) {
       const srcRow = y * w;
       const dOff = y * rawStride + 1;
+      let dirty = 0;
       let x = 0;
       for (; x < w4; x += 4) {
         const p = srcRow + x;
         const c0 = u32[p], c1 = u32[p + 1], c2 = u32[p + 2], c3 = u32[p + 3];
         if ((c0 | c1 | c2 | c3) === 0) continue;
+        dirty = 1;
         for (let k = 0; k < 4; k++) {
           const c = u32[p + k];
           if (c === 0) continue;
@@ -150,6 +247,7 @@ export function encodePng(w, h, rgba) {
       for (; x < w; x++) {
         const c = u32[srcRow + x];
         if (c === 0) continue;
+        dirty = 1;
         if (c === lastC) { raw[dOff + x] = lastIdx; continue; }
         let slot = Math.imul(c, 2654435761) >>> 23;
         let idx = -1;
@@ -171,26 +269,12 @@ export function encodePng(w, h, rgba) {
         raw[dOff + x] = idx;
       }
       if (tooMany) break;
+      rowDirty[y] = dirty;
     }
 
     if (!tooMany) {
-      // Lossless 4-bit (<=16 colors, 8x smaller) or 8-bit (<=256 colors, 4x smaller) indexed PNG
       const use4Bit = palCount <= 16;
-      const ihdr = Buffer.alloc(13);
-      ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = use4Bit ? 4 : 8; ihdr[9] = 3;
-      const plte = Buffer.allocUnsafe(palCount * 3);
-      const trns = Buffer.allocUnsafe(palCount);
-      let lastNonOpaque = -1;
-      for (let i = 0; i < palCount; i++) {
-        const c = pal[i];
-        const o = i * 3;
-        plte[o] = c & 255;
-        plte[o + 1] = (c >>> 8) & 255;
-        plte[o + 2] = (c >>> 16) & 255;
-        const a = c >>> 24;
-        trns[i] = a;
-        if (a < 255) lastNonOpaque = i;
-      }
+      const trnsLen = fillPaletteChunks(palCount);
       let idat;
       if (use4Bit) {
         const stride4 = ((w + 1) >> 1) + 1;
@@ -200,8 +284,12 @@ export function encodePng(w, h, rgba) {
         const pairs = w >> 1;
         const hasOdd = (w & 1) !== 0;
         for (let y = 0; y < h; y++) {
-          const sOff = y * rawStride + 1;
           const dOff = y * stride4;
+          if (!rowDirty[y]) {
+            raw4.fill(0, dOff, dOff + stride4);
+            continue;
+          }
+          const sOff = y * rawStride + 1;
           raw4[dOff] = 0;
           const pOff = dOff + 1;
           for (let px = 0, sx = 0; px < pairs; px++, sx += 2) {
@@ -213,32 +301,21 @@ export function encodePng(w, h, rgba) {
       } else {
         idat = zlib.deflateSync(raw, { level: 1 });
       }
-      if (lastNonOpaque >= 0) {
-        return Buffer.concat([
-          PNG_SIG,
-          pngChunk("IHDR", ihdr),
-          pngChunk("PLTE", plte),
-          pngChunk("tRNS", trns.subarray(0, lastNonOpaque + 1)),
-          pngChunk("IDAT", idat),
-          IEND_CHUNK
-        ]);
-      }
-      return Buffer.concat([PNG_SIG, pngChunk("IHDR", ihdr), pngChunk("PLTE", plte), pngChunk("IDAT", idat), IEND_CHUNK]);
+      return assembleIndexedPng(w, h, use4Bit ? 4 : 8, palCount * 3, trnsLen, idat);
     }
   }
 
   // Lossless 32-bit RGBA fallback when image has > 256 unique colors
   const stride = w * 4;
   const rowStride = 1 + stride;
-  const raw = Buffer.allocUnsafe(h * rowStride);
-  for (let y = 0; y < h; y++) {
-    const off = y * rowStride;
-    raw[off] = 0;
-    raw.set(rgba.subarray(y * stride, (y + 1) * stride), off + 1);
+  const rawLen = h * rowStride;
+  if (_pngRaw.length < rawLen) _pngRaw = Buffer.allocUnsafe(rawLen);
+  const raw = _pngRaw.subarray(0, rawLen);
+  for (let y = 0, sOff = 0, dOff = 0; y < h; y++, sOff += stride, dOff += rowStride) {
+    raw[dOff] = 0;
+    srcBuf.copy(raw, dOff + 1, sOff, sOff + stride);
   }
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 6;
-  return Buffer.concat([PNG_SIG, pngChunk("IHDR", ihdr), pngChunk("IDAT", zlib.deflateSync(raw, { level: 1 })), IEND_CHUNK]);
+  return assembleRgbaPng(w, h, zlib.deflateSync(raw, { level: 1 }));
 }
 
 // @section encode_wav | 立体声 16-bit PCM WAV 快速编码（ArrayBuffer 对齐直写与精确位取整）
@@ -256,21 +333,20 @@ export function encodeWav(L, R, sr = 44100) {
     const pcm = new Int16Array(ab, 44, n * 2);
     for (let i = 0, o = 0; i < n; i++, o += 2) {
       let sl = L[i];
-      if (!(sl >= -1)) sl = sl < -1 ? -1 : 0; else if (sl > 1) sl = 1;
+      if (!(sl >= -1 && sl <= 1)) sl = sl < -1 ? -1 : sl > 1 ? 1 : 0;
       let sr0 = R[i];
-      if (!(sr0 >= -1)) sr0 = sr0 < -1 ? -1 : 0; else if (sr0 > 1) sr0 = 1;
+      if (!(sr0 >= -1 && sr0 <= 1)) sr0 = sr0 < -1 ? -1 : sr0 > 1 ? 1 : 0;
       const vl = sl < 0 ? sl * 32768 : sl * 32767;
       const vr = sr0 < 0 ? sr0 * 32768 : sr0 * 32767;
-      // Bit-exact with Math.round for all v in [-32768, 32767]: floor(v + 0.5)
       pcm[o] = ((vl + 32768.5) | 0) - 32768;
       pcm[o + 1] = ((vr + 32768.5) | 0) - 32768;
     }
   } else {
     for (let i = 0, o = 44; i < n; i++, o += 4) {
       let sl = L[i];
-      if (!(sl >= -1)) sl = sl < -1 ? -1 : 0; else if (sl > 1) sl = 1;
+      if (!(sl >= -1 && sl <= 1)) sl = sl < -1 ? -1 : sl > 1 ? 1 : 0;
       let sr0 = R[i];
-      if (!(sr0 >= -1)) sr0 = sr0 < -1 ? -1 : 0; else if (sr0 > 1) sr0 = 1;
+      if (!(sr0 >= -1 && sr0 <= 1)) sr0 = sr0 < -1 ? -1 : sr0 > 1 ? 1 : 0;
       buf.writeInt16LE(Math.round(sl < 0 ? sl * 32768 : sl * 32767), o);
       buf.writeInt16LE(Math.round(sr0 < 0 ? sr0 * 32768 : sr0 * 32767), o + 2);
     }
@@ -381,54 +457,27 @@ function upscaleNearest(rgba, w, h, scale) {
   return { rgba: out, width: nw, height: nh };
 }
 
-// @section encode_png_sheet | 融合帧序列拼接与无损 PNG 编码（零中间精灵图拷贝）
-export function encodePngSheet(frames, W, H, N) {
-  if (!Number.isInteger(W) || !Number.isInteger(H) || !Number.isInteger(N) || W <= 0 || H <= 0 || N <= 0) {
-    throw new RangeError(`encodePngSheet requires positive integer W, H, N; got ${W}x${H}x${N}`);
-  }
-  if (!Array.isArray(frames) || frames.length < N) {
-    throw new RangeError(`encodePngSheet expected at least ${N} frames, got ${frames?.length ?? 0}`);
-  }
-  const frameBytes = W * H * 4;
-  for (let f = 0; f < N; f++) {
-    if (!frames[f] || frames[f].length < frameBytes) {
-      throw new RangeError(`encodePngSheet frame ${f} too small: need ${frameBytes} bytes`);
-    }
-  }
+// @section encode_png_sheet_1x | 单倍精灵图无损 PNG 融合编码（SIMD 判空、跳过空帧与零拷贝 RGBA 回退）
+function encodePngSheet1x(frames, W, H, N) {
   const w = W * N;
-  if (!IS_LE || (W & 3) !== 0) {
-    return encodePng(w, H, stitchSheet(frames, W, H, N));
-  }
-  const f32 = new Array(N);
-  let allZero = true;
   const framePixels = W * H;
-  const fp4 = framePixels & ~3;
+  const frameBytes = framePixels * 4;
+
+  if (_frameNonZero.length < N) _frameNonZero = new Uint8Array(N);
+  const frameNonZero = _frameNonZero;
+  const zeroSlice = getZeroSlice(frameBytes);
+
+  let anyNonZero = false;
+  let aligned = IS_LE;
   for (let f = 0; f < N; f++) {
     const src = frames[f];
-    if ((src.byteOffset & 3) !== 0) return encodePng(w, H, stitchSheet(frames, W, H, N));
-    const u32 = new Uint32Array(src.buffer, src.byteOffset, framePixels);
-    f32[f] = u32;
-    if (allZero) {
-      for (let p = 0; p < fp4; p += 4) {
-        if ((u32[p] | u32[p + 1] | u32[p + 2] | u32[p + 3]) !== 0) { allZero = false; break; }
-      }
-    }
+    if ((src.byteOffset & 3) !== 0) aligned = false;
+    const nz = Buffer.from(src.buffer, src.byteOffset, frameBytes).equals(zeroSlice) ? 0 : 1;
+    frameNonZero[f] = nz;
+    if (nz) anyNonZero = true;
   }
-  if (allZero) {
-    const ihdr = Buffer.alloc(13);
-    ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(H, 4); ihdr[8] = 1; ihdr[9] = 3;
-    const plte = Buffer.alloc(3);
-    const trns = Buffer.alloc(1);
-    const dimKey = `${w}x${H}`;
-    let idat = _emptyIdatCache.get(dimKey);
-    if (!idat) {
-      const bStride = ((w + 7) >> 3) + 1;
-      idat = zlib.deflateSync(Buffer.alloc(H * bStride), { level: 1 });
-      if (_emptyIdatCache.size > 64) _emptyIdatCache.clear();
-      _emptyIdatCache.set(dimKey, idat);
-    }
-    return Buffer.concat([PNG_SIG, pngChunk("IHDR", ihdr), pngChunk("PLTE", plte), pngChunk("tRNS", trns), pngChunk("IDAT", idat), IEND_CHUNK]);
-  }
+  if (!anyNonZero) return getEmptyPng(w, H);
+  if (!aligned) return encodeRgbaSheetDirect(frames, W, H, N, frameNonZero);
 
   const htKeys = _htKeys, htVals = _htVals, pal = _pal;
   htVals.fill(-1);
@@ -441,18 +490,29 @@ export function encodePngSheet(frames, W, H, N) {
   if (_pngRaw.length < rawLen) _pngRaw = Buffer.allocUnsafe(rawLen);
   const raw = _pngRaw.subarray(0, rawLen);
   raw.fill(0);
+
+  if (_rowDirty.length < H) _rowDirty = new Uint8Array(H);
+  const rowDirty = _rowDirty;
+  rowDirty.fill(0, 0, H);
+
   let lastC = 0, lastIdx = 0;
+  const w4 = W & ~3;
 
   for (let f = 0; f < N && !tooMany; f++) {
-    const u32 = f32[f];
+    if (!frameNonZero[f]) continue;
+    const src = frames[f];
+    const u32 = new Uint32Array(src.buffer, src.byteOffset, framePixels);
     const xBase = f * W + 1;
     for (let y = 0; y < H; y++) {
       const srcRow = y * W;
       const dOff = y * rawStride + xBase;
-      for (let x = 0; x < W; x += 4) {
+      let dirty = 0;
+      let x = 0;
+      for (; x < w4; x += 4) {
         const p = srcRow + x;
         const c0 = u32[p], c1 = u32[p + 1], c2 = u32[p + 2], c3 = u32[p + 3];
         if ((c0 | c1 | c2 | c3) === 0) continue;
+        dirty = 1;
         for (let k = 0; k < 4; k++) {
           const c = u32[p + k];
           if (c === 0) continue;
@@ -477,24 +537,36 @@ export function encodePngSheet(frames, W, H, N) {
         if (tooMany) break;
       }
       if (tooMany) break;
+      for (; x < W; x++) {
+        const c = u32[srcRow + x];
+        if (c === 0) continue;
+        dirty = 1;
+        if (c === lastC) { raw[dOff + x] = lastIdx; continue; }
+        let slot = Math.imul(c, 2654435761) >>> 23;
+        let idx = -1;
+        while (true) {
+          const v = htVals[slot];
+          if (v < 0) {
+            if (palCount >= 256) { tooMany = true; break; }
+            idx = palCount++;
+            htKeys[slot] = c; htVals[slot] = idx; pal[idx] = c;
+            break;
+          }
+          if (htKeys[slot] === c) { idx = v; break; }
+          slot = (slot + 1) & 511;
+        }
+        if (tooMany) break;
+        lastC = c; lastIdx = idx;
+        raw[dOff + x] = idx;
+      }
+      if (tooMany) break;
+      if (dirty) rowDirty[y] = 1;
     }
   }
 
   if (!tooMany) {
     const use4Bit = palCount <= 16;
-    const ihdr = Buffer.alloc(13);
-    ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(H, 4); ihdr[8] = use4Bit ? 4 : 8; ihdr[9] = 3;
-    const plte = Buffer.allocUnsafe(palCount * 3);
-    const trns = Buffer.allocUnsafe(palCount);
-    let lastNonOpaque = -1;
-    for (let i = 0; i < palCount; i++) {
-      const c = pal[i];
-      const o = i * 3;
-      plte[o] = c & 255; plte[o + 1] = (c >>> 8) & 255; plte[o + 2] = (c >>> 16) & 255;
-      const a = c >>> 24;
-      trns[i] = a;
-      if (a < 255) lastNonOpaque = i;
-    }
+    const trnsLen = fillPaletteChunks(palCount);
     let idat;
     if (use4Bit) {
       const stride4 = ((w + 1) >> 1) + 1;
@@ -504,8 +576,12 @@ export function encodePngSheet(frames, W, H, N) {
       const pairs = w >> 1;
       const hasOdd = (w & 1) !== 0;
       for (let y = 0; y < H; y++) {
-        const sOff = y * rawStride + 1;
         const dOff = y * stride4;
+        if (!rowDirty[y]) {
+          raw4.fill(0, dOff, dOff + stride4);
+          continue;
+        }
+        const sOff = y * rawStride + 1;
         raw4[dOff] = 0;
         const pOff = dOff + 1;
         for (let px = 0, sx = 0; px < pairs; px++, sx += 2) {
@@ -517,19 +593,289 @@ export function encodePngSheet(frames, W, H, N) {
     } else {
       idat = zlib.deflateSync(raw, { level: 1 });
     }
-    if (lastNonOpaque >= 0) {
-      return Buffer.concat([PNG_SIG, pngChunk("IHDR", ihdr), pngChunk("PLTE", plte), pngChunk("tRNS", trns.subarray(0, lastNonOpaque + 1)), pngChunk("IDAT", idat), IEND_CHUNK]);
-    }
-    return Buffer.concat([PNG_SIG, pngChunk("IHDR", ihdr), pngChunk("PLTE", plte), pngChunk("IDAT", idat), IEND_CHUNK]);
+    return assembleIndexedPng(w, H, use4Bit ? 4 : 8, palCount * 3, trnsLen, idat);
   }
-  return encodePng(w, H, stitchSheet(frames, W, H, N));
+  // UKL Zero-Copy Fallback: stream frames directly into 32-bit RGBA PNG without stitchSheet
+  return encodeRgbaSheetDirect(frames, W, H, N, frameNonZero);
+}
+
+// @section encode_png_sheet_scaled | UKL 深层捷径融合帧拼接、整数倍放大与索引 PNG 编码
+function encodePngSheetScaled(frames, W, H, N, scaleK) {
+  if (scaleK === 1) return encodePngSheet1x(frames, W, H, N);
+  const baseW = W * N;
+  const outW = baseW * scaleK;
+  const outH = H * scaleK;
+  const framePixels = W * H;
+  const frameBytes = framePixels * 4;
+
+  if (_frameNonZero.length < N) _frameNonZero = new Uint8Array(N);
+  const frameNonZero = _frameNonZero;
+  const zeroSlice = getZeroSlice(frameBytes);
+
+  let anyNonZero = false;
+  let aligned = IS_LE;
+  for (let f = 0; f < N; f++) {
+    const src = frames[f];
+    if ((src.byteOffset & 3) !== 0) aligned = false;
+    const nz = Buffer.from(src.buffer, src.byteOffset, frameBytes).equals(zeroSlice) ? 0 : 1;
+    frameNonZero[f] = nz;
+    if (nz) anyNonZero = true;
+  }
+  if (!anyNonZero) return getEmptyPng(outW, outH);
+  if (!aligned) {
+    const up = upscaleNearest(stitchSheet(frames, W, H, N), baseW, H, scaleK);
+    return encodePng(up.width, up.height, up.rgba);
+  }
+
+  // Build palette + 1x indexed sheet once (16x fewer hash lookups when scaleK === 4)
+  const htKeys = _htKeys, htVals = _htVals, pal = _pal;
+  htVals.fill(-1);
+  htKeys[0] = 0; htVals[0] = 0; pal[0] = 0;
+  let palCount = 1;
+  let tooMany = false;
+
+  if (_rowDirty.length < H) _rowDirty = new Uint8Array(H);
+  const rowDirty = _rowDirty;
+  rowDirty.fill(0, 0, H);
+
+  const idxLen = H * baseW;
+  if (_pngIdx.length < idxLen) _pngIdx = Buffer.allocUnsafe(idxLen);
+  const idxBuf = _pngIdx.subarray(0, idxLen);
+  idxBuf.fill(0);
+
+  let lastC = 0, lastIdx = 0;
+  const w4 = W & ~3;
+
+  for (let f = 0; f < N && !tooMany; f++) {
+    if (!frameNonZero[f]) continue;
+    const src = frames[f];
+    const u32 = new Uint32Array(src.buffer, src.byteOffset, framePixels);
+    const xBase = f * W;
+    for (let y = 0; y < H; y++) {
+      const srcRow = y * W;
+      const dOff = y * baseW + xBase;
+      let dirty = 0;
+      let x = 0;
+      for (; x < w4; x += 4) {
+        const p = srcRow + x;
+        const c0 = u32[p], c1 = u32[p + 1], c2 = u32[p + 2], c3 = u32[p + 3];
+        if ((c0 | c1 | c2 | c3) === 0) continue;
+        dirty = 1;
+        for (let k = 0; k < 4; k++) {
+          const c = u32[p + k];
+          if (c === 0) continue;
+          if (c === lastC) { idxBuf[dOff + x + k] = lastIdx; continue; }
+          let slot = Math.imul(c, 2654435761) >>> 23;
+          let idx = -1;
+          while (true) {
+            const v = htVals[slot];
+            if (v < 0) {
+              if (palCount >= 256) { tooMany = true; break; }
+              idx = palCount++;
+              htKeys[slot] = c; htVals[slot] = idx; pal[idx] = c;
+              break;
+            }
+            if (htKeys[slot] === c) { idx = v; break; }
+            slot = (slot + 1) & 511;
+          }
+          if (tooMany) break;
+          lastC = c; lastIdx = idx;
+          idxBuf[dOff + x + k] = idx;
+        }
+        if (tooMany) break;
+      }
+      if (tooMany) break;
+      for (; x < W; x++) {
+        const c = u32[srcRow + x];
+        if (c === 0) continue;
+        dirty = 1;
+        if (c === lastC) { idxBuf[dOff + x] = lastIdx; continue; }
+        let slot = Math.imul(c, 2654435761) >>> 23;
+        let idx = -1;
+        while (true) {
+          const v = htVals[slot];
+          if (v < 0) {
+            if (palCount >= 256) { tooMany = true; break; }
+            idx = palCount++;
+            htKeys[slot] = c; htVals[slot] = idx; pal[idx] = c;
+            break;
+          }
+          if (htKeys[slot] === c) { idx = v; break; }
+          slot = (slot + 1) & 511;
+        }
+        if (tooMany) break;
+        lastC = c; lastIdx = idx;
+        idxBuf[dOff + x] = idx;
+      }
+      if (tooMany) break;
+      if (dirty) rowDirty[y] = 1;
+    }
+  }
+
+  if (!tooMany) {
+    const use4Bit = palCount <= 16;
+    const trnsLen = fillPaletteChunks(palCount);
+    let idat;
+
+    if (use4Bit) {
+      const stride4 = ((outW + 1) >> 1) + 1;
+      const len4 = outH * stride4;
+      if (_pngRaw4.length < len4) _pngRaw4 = Buffer.allocUnsafe(len4);
+      const raw4 = _pngRaw4.subarray(0, len4);
+
+      for (let sy = 0; sy < H; sy++) {
+        const baseOut = sy * scaleK * stride4;
+        if (!rowDirty[sy]) {
+          raw4.fill(0, baseOut, baseOut + scaleK * stride4);
+          continue;
+        }
+        const sOff = sy * baseW;
+        raw4[baseOut] = 0;
+        const pOff = baseOut + 1;
+        if (scaleK === 4) {
+          for (let sx = 0, dp = pOff; sx < baseW; sx++, dp += 2) {
+            const v = idxBuf[sOff + sx];
+            const b = (v << 4) | v;
+            raw4[dp] = b;
+            raw4[dp + 1] = b;
+          }
+        } else if (scaleK === 2) {
+          for (let sx = 0; sx < baseW; sx++) {
+            const v = idxBuf[sOff + sx];
+            raw4[pOff + sx] = (v << 4) | v;
+          }
+        } else if ((scaleK & 1) === 0) {
+          const reps = scaleK >> 1;
+          let dp = pOff;
+          for (let sx = 0; sx < baseW; sx++) {
+            const v = idxBuf[sOff + sx];
+            const b = (v << 4) | v;
+            for (let r = 0; r < reps; r++) raw4[dp++] = b;
+          }
+        } else {
+          let dp = pOff;
+          let hasHi = false;
+          let hi = 0;
+          for (let sx = 0; sx < baseW; sx++) {
+            const v = idxBuf[sOff + sx];
+            for (let k = 0; k < scaleK; k++) {
+              if (!hasHi) { hi = v << 4; hasHi = true; }
+              else { raw4[dp++] = hi | v; hasHi = false; }
+            }
+          }
+          if (hasHi) raw4[dp] = hi;
+        }
+        const rowEnd = baseOut + stride4;
+        for (let ky = 1; ky < scaleK; ky++) {
+          raw4.copy(raw4, baseOut + ky * stride4, baseOut, rowEnd);
+        }
+      }
+      idat = zlib.deflateSync(raw4, { level: 1 });
+    } else {
+      const stride8 = outW + 1;
+      const len8 = outH * stride8;
+      if (_pngRaw.length < len8) _pngRaw = Buffer.allocUnsafe(len8);
+      const raw8 = _pngRaw.subarray(0, len8);
+
+      for (let sy = 0; sy < H; sy++) {
+        const baseOut = sy * scaleK * stride8;
+        if (!rowDirty[sy]) {
+          raw8.fill(0, baseOut, baseOut + scaleK * stride8);
+          continue;
+        }
+        const sOff = sy * baseW;
+        raw8[baseOut] = 0;
+        const pOff = baseOut + 1;
+        if (scaleK === 4) {
+          for (let sx = 0, dp = pOff; sx < baseW; sx++, dp += 4) {
+            const v = idxBuf[sOff + sx];
+            raw8[dp] = v; raw8[dp + 1] = v; raw8[dp + 2] = v; raw8[dp + 3] = v;
+          }
+        } else {
+          let dp = pOff;
+          for (let sx = 0; sx < baseW; sx++) {
+            const v = idxBuf[sOff + sx];
+            for (let k = 0; k < scaleK; k++) raw8[dp++] = v;
+          }
+        }
+        const rowEnd = baseOut + stride8;
+        for (let ky = 1; ky < scaleK; ky++) {
+          raw8.copy(raw8, baseOut + ky * stride8, baseOut, rowEnd);
+        }
+      }
+      idat = zlib.deflateSync(raw8, { level: 1 });
+    }
+    return assembleIndexedPng(outW, outH, use4Bit ? 4 : 8, palCount * 3, trnsLen, idat);
+  }
+
+  // Fallback (> 256 unique colors): fused nearest-neighbor upscale straight into 32-bit RGBA scanlines
+  const rowStride = 1 + outW * 4;
+  const rawLen = outH * rowStride;
+  if (_pngRaw.length < rawLen) _pngRaw = Buffer.allocUnsafe(rawLen);
+  const raw = _pngRaw.subarray(0, rawLen);
+  raw.fill(0);
+  const f32 = new Array(N);
+  for (let f = 0; f < N; f++) {
+    f32[f] = frameNonZero[f] ? new Uint32Array(frames[f].buffer, frames[f].byteOffset, framePixels) : null;
+  }
+  const dBuf = raw;
+  for (let sy = 0; sy < H; sy++) {
+    const baseOut = sy * scaleK * rowStride;
+    let rowHasPx = false;
+    for (let f = 0; f < N; f++) {
+      const u32 = f32[f];
+      if (!u32) continue;
+      const sRow = sy * W;
+      const frameDstBase = baseOut + 1 + f * W * scaleK * 4;
+      for (let sx = 0; sx < W; sx++) {
+        const px = u32[sRow + sx];
+        if (px === 0) continue;
+        rowHasPx = true;
+        const r = px & 255, g = (px >>> 8) & 255, b = (px >>> 16) & 255, a = px >>> 24;
+        let dp = frameDstBase + sx * scaleK * 4;
+        for (let k = 0; k < scaleK; k++, dp += 4) {
+          dBuf[dp] = r; dBuf[dp + 1] = g; dBuf[dp + 2] = b; dBuf[dp + 3] = a;
+        }
+      }
+    }
+    if (rowHasPx) {
+      const rowEnd = baseOut + rowStride;
+      for (let ky = 1; ky < scaleK; ky++) {
+        dBuf.copy(dBuf, baseOut + ky * rowStride, baseOut, rowEnd);
+      }
+    }
+  }
+  return assembleRgbaPng(outW, outH, zlib.deflateSync(raw, { level: 1 }));
+}
+
+// @section encode_png_sheet | 融合帧序列拼接与无损 PNG 编码（零中间精灵图拷贝）
+export function encodePngSheet(frames, W, H, N) {
+  if (!Number.isInteger(W) || !Number.isInteger(H) || !Number.isInteger(N) || W <= 0 || H <= 0 || N <= 0) {
+    throw new RangeError(`encodePngSheet requires positive integer W, H, N; got ${W}x${H}x${N}`);
+  }
+  if (!Array.isArray(frames) || frames.length < N) {
+    throw new RangeError(`encodePngSheet expected at least ${N} frames, got ${frames?.length ?? 0}`);
+  }
+  const frameBytes = W * H * 4;
+  for (let f = 0; f < N; f++) {
+    if (!frames[f] || frames[f].length < frameBytes) {
+      throw new RangeError(`encodePngSheet frame ${f} too small: need ${frameBytes} bytes`);
+    }
+  }
+  return encodePngSheet1x(frames, W, H, N);
 }
 
 // @section render_to_dir | 离线渲染序列图、音频与元数据到输出目录
 export function renderToDir(input, outDir, { prefix = "", customPalettes = [], extraAssets = [] } = {}) {
   if (!outDir) throw new Error("renderToDir requires an outDir");
   const absOut = path.resolve(outDir);
-  const { project, registry } = prepareProject(input, { customPalettes, extraAssets });
+  const raw = loadVfxInput(input);
+  const useDefaultReg = customPalettes.length === 0 && extraAssets.length === 0 && !(Array.isArray(raw.customPalettes) && raw.customPalettes.length > 0);
+  const { project, registry } = prepareProject(raw, {
+    registry: useDefaultReg ? getDefaultRegistry() : null,
+    customPalettes,
+    extraAssets
+  });
   fs.mkdirSync(absOut, { recursive: true });
 
   const res = renderClip(project, registry);
@@ -570,12 +916,22 @@ export function renderToDir(input, outDir, { prefix = "", customPalettes = [], e
   };
 }
 
-// @section render_preview | 生成等距抽帧预览联系表 PNG
+// @section render_preview | 生成等距抽帧预览联系表 PNG（融合抽帧直渲与整数倍索引编码）
 export function renderPreview(input, { frameLimit = 8, scale = 1, layer = "front", customPalettes = [], extraAssets = [] } = {}) {
   const targetLayer = layer === "back" ? "back" : "front";
-  const { project, registry } = prepareProject(input, { customPalettes, extraAssets });
-  const res = renderClip(project, registry);
-  const { width: W, height: H, frameCount: N, fps } = res;
+  const raw = loadVfxInput(input);
+  const useDefaultReg = customPalettes.length === 0 && extraAssets.length === 0 && !(Array.isArray(raw.customPalettes) && raw.customPalettes.length > 0);
+  const { project, registry } = prepareProject(raw, {
+    registry: useDefaultReg ? getDefaultRegistry() : null,
+    customPalettes,
+    extraAssets
+  });
+
+  const W = project.stage.width;
+  const H = project.stage.height;
+  const N = project.clip.frameCount;
+  const rawFps = project.clip.fps;
+  const fps = Number.isFinite(rawFps) && rawFps > 0 ? rawFps : 24;
   const limit = Math.max(1, Math.min(24, Math.floor(Number(frameLimit) || 8)));
   const scaleK = Math.max(1, Math.min(8, Math.floor(Number(scale) || 1)));
   const indices = N <= limit
@@ -583,14 +939,20 @@ export function renderPreview(input, { frameLimit = 8, scale = 1, layer = "front
     : (limit === 1
       ? [0]
       : [...new Set(Array.from({ length: limit }, (_, i) => Math.round((i * (N - 1)) / (limit - 1))))]);
-  const frames = indices.map(i => res.frames[i][targetLayer]);
+
+  // UKL Deep Shortcut 1: render ONLY the sampled frames directly via renderClipFrames (stateless + stateful windowed warmup)
+  let frames;
+  if (indices.length < N) {
+    const sub = renderClipFrames(project, registry, indices);
+    frames = sub.frames.map(fr => fr[targetLayer]);
+  } else {
+    const res = renderClip(project, registry);
+    frames = indices.map(i => res.frames[i][targetLayer]);
+  }
+
+  // UKL Deep Shortcut 2: fuse nearest-neighbor scaling straight into indexed PNG encoding
   const sheetW = W * indices.length;
-  const pngBuf = scaleK === 1
-    ? encodePngSheet(frames, W, H, indices.length)
-    : (() => {
-        const up = upscaleNearest(stitchSheet(frames, W, H, indices.length), sheetW, H, scaleK);
-        return encodePng(up.width, up.height, up.rgba);
-      })();
+  const pngBuf = encodePngSheetScaled(frames, W, H, indices.length, scaleK);
   return {
     png: pngBuf.toString("base64"),
     width: sheetW * scaleK,

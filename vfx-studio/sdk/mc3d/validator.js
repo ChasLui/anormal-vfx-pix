@@ -7,12 +7,29 @@ import path from "node:path";
 import zlib from "node:zlib";
 
 const PNG_SIG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+const IDAT_TAG = 0x49444154;
+const IEND_TAG = 0x49454e44;
+const RE_PATH_SPLIT = /[\\/]+/;
+const RE_BLOCK_COMMENT = /\/\*[\s\S]*?\*\//g;
+const RE_LINE_COMMENT = /\/\/[^\n]*/g;
+const RE_VER300 = /#if\s+__VERSION__\s*>=\s*300[\s\S]*?#else/g;
+const RE_UINT = /\buint\b/;
+const RE_TEXEL_FETCH = /\btexelFetch\b/;
+const RE_VERTEX_ID = /\bgl_VertexID\b/;
+const RE_TEXTURE_CALL = /\btexture\s*\(/;
+const RE_SAFE_POW = /float\s+vfxSafePow\s*\([^)]*\)\s*\{[^}]*\}/g;
+const RE_POW_CALL = /\bpow\s*\(/;
+const RE_WORLDVIEW = /\bWORLDVIEW\b/;
+const RE_PY_FSTRING = /(^|[^A-Za-z0-9_])f["']/;
+const RE_PY_ASYNC = /\basync\s+def\b/;
+const RE_PY_BARE_EXCEPT = /^\s*except\s*:/m;
+const RE_PY_EXTRA_VEC4 = /SetParameter\s*\([^)]*["']EXTRA_VECTOR4["']/;
 
 // @section has_unsafe_path_tokens | 检测路径中的空字节与父目录穿越片段
 function hasUnsafePathTokens(rawPath) {
   if (typeof rawPath !== "string" || !rawPath.trim()) return true;
   if (rawPath.includes("\0")) return true;
-  return rawPath.split(/[\\/]+/).includes("..");
+  return rawPath.split(RE_PATH_SPLIT).includes("..");
 }
 
 // @section validate_export_path | 校验导出文件路径安全性与目录边界约束
@@ -23,7 +40,7 @@ function validateExportPath(filePath, baseRoot, realBaseRoot, label) {
   if (filePath.includes("\0")) {
     return { ok: false, error: `Null byte rejected in path (${label})` };
   }
-  if (filePath.split(/[\\/]+/).includes("..")) {
+  if (filePath.split(RE_PATH_SPLIT).includes("..")) {
     return { ok: false, error: `Path traversal segment '..' rejected (${label}): ${filePath}` };
   }
   const resolved = path.resolve(filePath);
@@ -33,15 +50,15 @@ function validateExportPath(filePath, baseRoot, realBaseRoot, label) {
       return { ok: false, error: `Path escapes export root (${label}): ${filePath}` };
     }
   }
-  if (!fs.existsSync(resolved)) {
-    return { ok: false, missing: true, resolved, error: `Missing ${label} file: ${filePath}` };
-  }
   let realPath;
   let stat;
   try {
     realPath = fs.realpathSync(resolved);
     stat = fs.statSync(realPath);
   } catch (err) {
+    if (err && err.code === "ENOENT") {
+      return { ok: false, missing: true, resolved, error: `Missing ${label} file: ${filePath}` };
+    }
     return { ok: false, error: `Unreadable ${label} file: ${err.message}` };
   }
   if (realBaseRoot) {
@@ -59,9 +76,9 @@ function validateExportPath(filePath, baseRoot, realBaseRoot, label) {
 // @section strip_comments_and_version300 | 剥离注释与 GLSL ES300 分支以校验 ES100 兼容
 function stripCommentsAndVersion300(src) {
   // Remove // and /* */ comments and `#if __VERSION__ >= 300 ... #else` branches
-  let s = src.replace(/\/\*[\s\S]*?\*\//g, "");
-  s = s.replace(/\/\/[^\n]*/g, "");
-  s = s.replace(/#if\s+__VERSION__\s*>=\s*300[\s\S]*?#else/g, "");
+  let s = src.replace(RE_BLOCK_COMMENT, "");
+  s = s.replace(RE_LINE_COMMENT, "");
+  s = s.replace(RE_VER300, "");
   return s;
 }
 
@@ -84,24 +101,29 @@ function checkPngFileAndAlpha(filePath, expectedOpaqueAlpha, baseRoot, realBaseR
   }
   if (!expectedOpaqueAlpha) return issues;
 
-  // Collect IDAT chunks and verify every pixel has A === 255
-  const idats = [];
+  // Collect IDAT chunks using integer tag comparison (zero string alloc)
+  let firstIdat = null;
+  let idats = null;
   let off = 8;
   while (off + 12 <= buf.length) {
     const len = buf.readUInt32BE(off);
     if (off + 12 + len > buf.length) {
       return [`Corrupt PNG chunk length (${len}) in ${filePath}`];
     }
-    const type = buf.subarray(off + 4, off + 8).toString("ascii");
-    if (type === "IDAT") {
-      idats.push(buf.subarray(off + 8, off + 8 + len));
+    const tag = buf.readUInt32BE(off + 4);
+    if (tag === IDAT_TAG) {
+      const slice = buf.subarray(off + 8, off + 8 + len);
+      if (!firstIdat) firstIdat = slice;
+      else if (!idats) idats = [firstIdat, slice];
+      else idats.push(slice);
     }
     off += 12 + len;
-    if (type === "IEND") break;
+    if (tag === IEND_TAG) break;
   }
   let raw;
   try {
-    raw = zlib.inflateSync(Buffer.concat(idats));
+    const payload = idats ? Buffer.concat(idats) : (firstIdat || Buffer.alloc(0));
+    raw = zlib.inflateSync(payload);
   } catch (err) {
     return [`Corrupt PNG IDAT stream in ${filePath}: ${err.message}`];
   }
@@ -110,14 +132,24 @@ function checkPngFileAndAlpha(filePath, expectedOpaqueAlpha, baseRoot, realBaseR
     return [`Truncated PNG IDAT payload in ${filePath}`];
   }
   let badAlpha = 0;
+  const w4 = width & ~3;
   for (let y = 0; y < height; y++) {
     const base = y * rowBytes;
-    const filter = raw[base];
-    if (filter !== 0) continue; // Our encoder always writes filter 0
-    for (let x = 0; x < width; x++) {
-      if (raw[base + 1 + x * 4 + 3] !== 255) {
+    if (raw[base] !== 0) continue; // Our encoder always writes filter 0
+    let p = base + 4; // first pixel's alpha byte
+    let x = 0;
+    for (; x < w4; x += 4, p += 16) {
+      if ((raw[p] & raw[p + 4] & raw[p + 8] & raw[p + 12]) !== 255) {
         badAlpha++;
         break;
+      }
+    }
+    if (!badAlpha) {
+      for (; x < width; x++, p += 4) {
+        if (raw[p] !== 255) {
+          badAlpha++;
+          break;
+        }
       }
     }
     if (badAlpha) break;
@@ -135,7 +167,8 @@ function checkGlslFile(filePath, role, baseRoot, realBaseRoot) {
 
   const errs = [];
   const src = fs.readFileSync(pathCheck.resolved, "utf8");
-  const firstLine = src.split(/\r?\n/, 1)[0] || "";
+  const nl = src.indexOf("\n");
+  const firstLine = nl >= 0 ? src.slice(0, nl) : src;
   if (!firstLine.includes("// __multiversion__")) {
     errs.push(`GLSL (${role}) missing '// __multiversion__' header: ${filePath}`);
   }
@@ -147,14 +180,14 @@ function checkGlslFile(filePath, role, baseRoot, realBaseRoot) {
   }
 
   const es100Body = stripCommentsAndVersion300(src);
-  if (/\buint\b/.test(es100Body)) errs.push(`ES100 forbidden token 'uint' in ${filePath}`);
-  if (/\btexelFetch\b/.test(es100Body)) errs.push(`ES100 forbidden token 'texelFetch' in ${filePath}`);
-  if (/\bgl_VertexID\b/.test(es100Body)) errs.push(`ES100 forbidden token 'gl_VertexID' in ${filePath}`);
-  if (/\btexture\s*\(/.test(es100Body)) errs.push(`ES100 forbidden bare 'texture(' in ${filePath}`);
+  if (RE_UINT.test(es100Body)) errs.push(`ES100 forbidden token 'uint' in ${filePath}`);
+  if (RE_TEXEL_FETCH.test(es100Body)) errs.push(`ES100 forbidden token 'texelFetch' in ${filePath}`);
+  if (RE_VERTEX_ID.test(es100Body)) errs.push(`ES100 forbidden token 'gl_VertexID' in ${filePath}`);
+  if (RE_TEXTURE_CALL.test(es100Body)) errs.push(`ES100 forbidden bare 'texture(' in ${filePath}`);
 
   // Forbid raw pow( outside vfxSafePow definition
-  const withoutSafePow = es100Body.replace(/float\s+vfxSafePow\s*\([^)]*\)\s*\{[^}]*\}/g, "");
-  if (/\bpow\s*\(/.test(withoutSafePow)) {
+  const withoutSafePow = es100Body.replace(RE_SAFE_POW, "");
+  if (RE_POW_CALL.test(withoutSafePow)) {
     errs.push(`Unguarded pow() found outside vfxSafePow in ${filePath} (K-17)`);
   }
 
@@ -165,7 +198,7 @@ function checkGlslFile(filePath, role, baseRoot, realBaseRoot) {
     if (!src.includes("WORLDVIEWPROJ")) {
       errs.push(`Entity vertex shader missing WORLDVIEWPROJ projection (K-12): ${filePath}`);
     }
-    if (/\bWORLDVIEW\b/.test(es100Body)) {
+    if (RE_WORLDVIEW.test(es100Body)) {
       errs.push(`Entity vertex shader must not use unavailable WORLDVIEW matrix (K-12): ${filePath}`);
     }
   }
@@ -204,16 +237,16 @@ function checkPythonFiles(pyFiles, baseRoot, realBaseRoot) {
     const src = fs.readFileSync(pathCheck.resolved, "utf8");
     combined += "\n" + src;
     // Reject Python 3 f-strings, async def, bare except:
-    if (/(^|[^A-Za-z0-9_])f["']/.test(src)) {
+    if (RE_PY_FSTRING.test(src)) {
       errs.push(`Python 3 f-string detected in ${fp}`);
     }
-    if (/\basync\s+def\b/.test(src)) {
+    if (RE_PY_ASYNC.test(src)) {
       errs.push(`Python 3 async def detected in ${fp}`);
     }
-    if (/^\s*except\s*:/m.test(src)) {
+    if (RE_PY_BARE_EXCEPT.test(src)) {
       errs.push(`Bare 'except:' detected in ${fp}`);
     }
-    if (/SetParameter\s*\([^)]*["']EXTRA_VECTOR4["']/.test(src)) {
+    if (RE_PY_EXTRA_VEC4.test(src)) {
       errs.push(`Python must NEVER write engine-owned EXTRA_VECTOR4 in ${fp}`);
     }
   }

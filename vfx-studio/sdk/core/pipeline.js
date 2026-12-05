@@ -1,20 +1,20 @@
 /**
- * Unified Multi-Layer VFX Pipeline (V6.3 — Performance Optimized)
- * - Hoists Bézier ribbon construction outside the frame loop
+ * Unified Multi-Layer VFX Pipeline (UKL-Optimized)
+ * - Hoists Bézier ribbon construction and layer palettes outside the frame loop
  * - Reuses pooled scratch IndexSurfaces (zero per-clip alloc)
- * - Lazy BFS distance-field computation (skips unnecessary computeFields / chamfer passes)
- * - Single-layer direct compositing & Uint32 fast alpha blending
+ * - Lazy distance-field & field-mask computation (skips unneeded chamfer/edgePoints/hotPoints)
+ * - Direct-blend multi-layer compositing (`composeSurfaceOver`, zero scratch RGBA buffers)
+ * - Exact stateful warmup shortcuts for `renderClipFrame()` and `renderClipFrames()`
  * - Optional per-layer LRU frame cache (changing Layer A skips re-baking Layer B/C)
- * - Fast single-frame preview `renderClipFrame()` for 60fps interactive dragging
  */
 import { IndexSurface } from "./index-surface.js";
 import { ArcCurve } from "./bezier.js";
-import { buildRibbon, rasterizeRibbon } from "./ribbon.js";
-import { renderProjectileFrame } from "./projectile.js";
-import { renderBeamFrame } from "./beam.js";
+import { buildRibbon, edgesAt, rasterizeRibbon } from "./ribbon.js";
+import { evalProjectilePoint, PROJECTILE_DEFAULTS, renderProjectileFrame } from "./projectile.js";
+import { BEAM_DEFAULTS, renderBeamFrame } from "./beam.js";
 import { renderEmitterFrame } from "./emitter.js";
 import { renderCustomShapeFrame } from "./custom-shape.js";
-import { composeSurface } from "./compositor.js";
+import { composeSurface, composeSurfaceOver } from "./compositor.js";
 import { clamp, easeOutCubic, easeInOutCubic, mulberry32 } from "./math.js";
 
 export const TRAIT_STAGES = ["trail", "surface", "deform", "overlay"];
@@ -135,11 +135,17 @@ function blendOver(dst, src) {
   }
 }
 
-// @section prepare_layer | 预解析图层资产、曲线几何与场依赖标记
+// @section prepare_layer | 预解析图层资产、色板槽、曲线几何与场依赖标记
 function prepareLayer(layer, registry) {
   const basePal = resolveLayerPalette(layer, registry);
   const baseElement = layer.elementId ? registry.get("element", layer.elementId) : null;
   const baseElementPal = layer.elementPaletteId ? (registry.get("palette", layer.elementPaletteId)?.rgb || null) : null;
+  const palettes = [basePal];
+  let baseElTint = 0;
+  if (baseElement && baseElementPal) {
+    baseElTint = palettes.length;
+    palettes.push(baseElementPal);
+  }
   const sorted = sortedTraitSlots(layer, registry);
   const anyTraitNeedsDistElem = sorted.some(({ slot }) => {
     const el = slot.elementId ? registry.get("element", slot.elementId) : baseElement;
@@ -148,41 +154,61 @@ function prepareLayer(layer, registry) {
   const baseNeedsDist = Boolean(
     baseElement && (!NO_DIST_ELEMENTS.has(baseElement.id) || baseElement.aiGenerated || anyTraitNeedsDistElem)
   );
+  const baseFieldsMask = baseElement ? (baseElement.aiGenerated ? 3 : 1) : 3;
+
   const traits = sorted.map(({ slot, def }, idx) => {
     const bound = slot.elementId ? registry.get("element", slot.elementId) : null;
     const effElem = bound || baseElement;
+    const boundPal = slot.paletteId ? (registry.get("palette", slot.paletteId)?.rgb || null) : null;
+    let tintSlot = 0;
+    if (boundPal) {
+      tintSlot = palettes.length;
+      palettes.push(boundPal);
+    }
     const isFbmErosion = def.id === "fbm_erosion" && !def.aiGenerated;
     const isCrossFlare = def.id === "cross_flare" && !def.aiGenerated;
     let needsFields = NEEDS_FIELDS_TRAITS.has(def.id) || Boolean(def.aiGenerated);
     let needsDist = true;
+    let fieldsMask = 3;
     if (isFbmErosion) {
       // fbm_erosion does not read surf.edgeDist/edgePoints/hotPoints itself;
       // only preserve computeFields if a later trait could read them without refreshing
       let laterReads = false;
+      let laterMask = 0;
       for (let j = idx + 1; j < sorted.length; j++) {
         const nid = sorted[j].def.id;
         if (NEEDS_FIELDS_TRAITS.has(nid) || sorted[j].def.aiGenerated) break;
-        if (READS_GEOM_TRAITS.has(nid)) { laterReads = true; break; }
+        if (READS_GEOM_TRAITS.has(nid)) {
+          laterReads = true;
+          if (nid === "cross_flare") laterMask |= 2;
+          else if (nid === "edge_crackle") laterMask |= 1;
+        }
       }
       needsFields = laterReads;
       needsDist = false;
+      fieldsMask = laterMask;
     } else if (isCrossFlare) {
-      // cross_flare only reads surf.hotPoints; skip chamfer distance transform
+      // cross_flare only reads surf.hotPoints; skip chamfer distance transform & edgePoints
       needsFields = true;
       needsDist = false;
+      fieldsMask = 2;
     } else if (def.id === "edge_crackle" && !def.aiGenerated) {
       needsDist = Boolean(effElem && (!NO_DIST_ELEMENTS.has(effElem.id) || effElem.aiGenerated));
+      fieldsMask = 1;
     }
     return {
       slot,
       def,
       params: traitParams(def, slot),
       bound,
-      boundPal: slot.paletteId ? (registry.get("palette", slot.paletteId)?.rgb || null) : null,
+      boundPal,
+      tintSlot,
       needsFields,
-      needsDist
+      needsDist,
+      fieldsMask
     };
   });
+
   const kind = layer.kind || "ribbon";
   const isBody = kind === "body";
   const isRibbon = kind === "ribbon" || kind === "curve";
@@ -195,15 +221,40 @@ function prepareLayer(layer, registry) {
   const motionCurve = (motionObj && isCubicPoints(motionObj.points) && (motionObj.enabled || layer.projectile?.path === "curve"))
     ? new ArcCurve(motionObj.points)
     : null;
-  const warmupFromStart = traits.some(t => t.def.id === "shock_rings" || Boolean(t.def.aiGenerated));
+
+  let hasAiTrait = false;
+  let hasAfterimage = false;
+  let hasShockRings = false;
   let warmupFrames = 0;
-  for (const t of traits) {
+  let shockRingsWindow = 0;
+  let afterimageIdx = -1;
+  for (let i = 0; i < traits.length; i++) {
+    const t = traits[i];
+    if (t.def.aiGenerated) hasAiTrait = true;
     if (t.def.id === "afterimage") {
+      hasAfterimage = true;
+      afterimageIdx = i;
       warmupFrames = Math.max(warmupFrames, Math.max(1, Math.round(t.params.ghosts ?? 4)));
     }
+    if (t.def.id === "shock_rings") {
+      hasShockRings = true;
+      const cnt = Math.round(t.params.rings ?? 2);
+      const kMax = Math.max(0, cnt - 1);
+      // Max age of ring k is 8 + 2k starting at -2k (lifetime 7 + 4k frames), +1 frame for prevImp
+      shockRingsWindow = Math.max(shockRingsWindow, 8 + 4 * kMax);
+    }
   }
+  const warmupFromStart = hasShockRings || hasAiTrait;
   const hasStateful = warmupFromStart || warmupFrames > 0 || traits.some(t => STATEFUL_TRAITS.has(t.def.id));
-  return { layer, kind, isBody, isRibbon, body, tex, ribbon, motionObj, motionCurve, basePal, baseElement, baseElementPal, baseNeedsDist, traits, hasStateful, warmupFromStart, warmupFrames };
+  const shockRingsOnlyWarmup = !hasAiTrait && !hasAfterimage && hasShockRings;
+  const afterimageOnlyWarmup = !hasAiTrait && !hasShockRings && hasAfterimage;
+
+  return {
+    layer, kind, isBody, isRibbon, body, tex, ribbon, motionObj, motionCurve,
+    basePal, palettes, baseElTint, baseElement, baseElementPal, baseNeedsDist, baseFieldsMask,
+    traits, hasStateful, warmupFromStart, warmupFrames,
+    shockRingsOnlyWarmup, shockRingsWindow, afterimageOnlyWarmup, afterimageIdx
+  };
 }
 
 // @section apply_motion_easing | 计算运动曲线缓动进度
@@ -215,36 +266,87 @@ function applyMotionEasing(u, easing) {
   return t;
 }
 
-// @section render_prepared_layer_frame | 渲染预解析图层的单帧并按需合成
-function renderPreparedLayerFrame(prep, f, project, surf, tmpSurf, layerStates, outFront, outBack, registry) {
-  const { layer, kind, isBody, body, tex, ribbon, motionObj, motionCurve, basePal, baseElement, baseElementPal, baseNeedsDist, traits } = prep;
+// @section compute_layer_start | 计算图层的起始活跃帧号
+function computeLayerStart(prep) {
+  const { layer, kind } = prep;
+  if (kind === "custom_shape") {
+    const curves = layer.curves || layer.customShape?.curves || [];
+    let minS = Infinity;
+    for (let i = 0; i < curves.length; i++) {
+      const c = curves[i];
+      if (c && Number.isFinite(c.frameStart) && c.frameStart < minS) minS = c.frameStart;
+    }
+    return Number.isFinite(minS) ? Math.max(0, minS) : 0;
+  }
+  if (kind === "emitter") return 0;
+  if (kind === "projectile") {
+    const fs = layer.projectile?.frameStart ?? layer.frameStart;
+    return Math.max(0, Number.isFinite(fs) ? Math.floor(fs) : 1);
+  }
+  if (kind === "beam") {
+    const fs = layer.beam?.frameStart ?? layer.frameStart;
+    return Math.max(0, Number.isFinite(fs) ? Math.floor(fs) : 1);
+  }
+  return Math.max(0, Number.isFinite(layer.frameStart) ? Math.floor(layer.frameStart) : 0);
+}
+
+// @section compute_warmup_start | 计算单帧渲染所需的精确热身起始帧
+function computeWarmupStart(prep, fTarget) {
+  const layerStart = computeLayerStart(prep);
+  if (prep.shockRingsOnlyWarmup && prep.kind !== "custom_shape") {
+    return Math.max(layerStart, fTarget - prep.shockRingsWindow);
+  }
+  if (prep.afterimageOnlyWarmup) {
+    return Math.max(layerStart, fTarget - prep.warmupFrames);
+  }
+  return prep.warmupFromStart
+    ? layerStart
+    : Math.max(layerStart, fTarget - Math.max(3, prep.warmupFrames));
+}
+
+// @section render_base_shape | 渲染图层基础形体到画布并返回遥测与生命进度
+function renderBaseShape(prep, f, project, surf, tmpSurf, registry) {
+  const { layer, kind, isBody, body, tex, ribbon, motionObj, motionCurve } = prep;
   const { width: W, height: H } = project.stage;
   const fps = project.clip.fps || 24;
   let tele = null;
   let impact = 0;
   let life = 0;
 
-  surf.clear();
   if (kind === "custom_shape") {
+    const curves = layer.curves || layer.customShape?.curves || [];
+    if (!curves.length) return null;
+    surf.clear();
     tele = renderCustomShapeFrame(surf, layer, registry, f);
     if (!tele) return null;
     life = clamp(f / Math.max(1, project.clip.frameCount - 1));
     impact = tele.impact || 0;
   } else if (kind === "projectile") {
+    const pSrc = layer.projectile || layer;
+    const fS = pSrc.frameStart ?? 1;
+    const fE = Math.max(fS + 1, pSrc.frameEnd ?? 15);
+    if (f < fS || f > fE) return null;
+    surf.clear();
     tele = renderProjectileFrame(surf, layer, tex, f, motionCurve);
     if (!tele) return null;
-    const fS = layer.frameStart ?? 1;
-    const fE = Math.max(fS + 1, layer.frameEnd ?? 15);
     life = clamp((f - fS) / Math.max(1, fE - fS));
     impact = tele.impact || 0;
   } else if (kind === "beam") {
+    const bSrc = layer.beam || layer;
+    const fS = bSrc.frameStart ?? 1;
+    const cF = Math.max(0, bSrc.chargeFrames ?? 4);
+    const hF = Math.max(1, bSrc.holdFrames ?? 8);
+    const fdF = Math.max(1, bSrc.fadeFrames ?? 5);
+    const localF = f - fS;
+    if (localF < 0 || localF >= cF + hF + fdF) return null;
+    surf.clear();
     tele = renderBeamFrame(surf, layer, tex, f);
     if (!tele) return null;
-    const fS = layer.frameStart ?? 1;
     const tot = Math.max(4, (layer.chargeFrames ?? 4) + (layer.holdFrames ?? 8) + (layer.fadeFrames ?? 5));
     life = clamp((f - fS) / tot);
     impact = tele.impact || 0;
   } else if (kind === "emitter") {
+    surf.clear();
     tele = renderEmitterFrame(surf, layer, f, project.clip.frameCount, motionCurve);
     if (!tele) return null;
     life = ((f % Math.max(1, project.clip.frameCount)) / Math.max(1, project.clip.frameCount));
@@ -263,6 +365,7 @@ function renderPreparedLayerFrame(prep, f, project, surf, tmpSurf, layerStates, 
       oy += mp.y - H * 0.5;
     }
     const sc = clamp(layer.scale ?? 1, 0.25, 2.5);
+    surf.clear();
     if (ox === 0 && oy === 0 && Math.abs(sc - 1) < 0.01) {
       tele = body.draw(surf, localT) || null;
     } else {
@@ -272,25 +375,66 @@ function renderPreparedLayerFrame(prep, f, project, surf, tmpSurf, layerStates, 
         const cx = W * 0.5, cy = H * 0.5;
         const inv = 1 / sc;
         const tLevel = tmpSurf.level, tFlowX = tmpSurf.flowX, tFlowY = tmpSurf.flowY, tZone = tmpSurf.zone, tLight = tmpSurf.light, tLightTint = tmpSurf.lightTint;
-        const dLight = surf.light, dLightTint = surf.lightTint;
-        for (let y = 1; y < H - 1; y++) {
-          const sy = Math.round((y - cy - oy) * inv + cy);
-          if (sy < 1 || sy >= H - 1) continue;
-          const sRow = sy * W, dRow = y * W;
-          for (let x = 1; x < W - 1; x++) {
-            const sx = Math.round((x - cx - ox) * inv + cx);
-            if (sx < 1 || sx >= W - 1) continue;
-            const si = sRow + sx;
-            const lv = tLevel[si];
-            if (lv > 0) surf.put(x, y, lv, tFlowX[si], tFlowY[si], -1, tZone[si]);
-            if (tLight[si] > 0.05) {
+        const dLevel = surf.level, dTint = surf.tint, dZone = surf.zone, dFlowX = surf.flowX, dFlowY = surf.flowY, dLight = surf.light, dLightTint = surf.lightTint;
+        const activeTint = surf.activeTint;
+        const tb = tmpSurf.scanBounds();
+        const hasLv = tb.minX <= tb.maxX;
+        const hasLt = tmpSurf._lMaxY >= tmpSurf._lMinY;
+        if (hasLv || hasLt) {
+          let syMin = hasLv ? tb.minY : H;
+          let syMax = hasLv ? tb.maxY : -1;
+          if (hasLt) {
+            if (tmpSurf._lMinY < syMin) syMin = tmpSurf._lMinY;
+            if (tmpSurf._lMaxY > syMax) syMax = tmpSurf._lMaxY;
+          }
+          const dy0 = Math.max(1, Math.floor((syMin - cy) * sc + cy + oy) - 1);
+          const dy1 = Math.min(H - 2, Math.ceil((syMax - cy) * sc + cy + oy) + 1);
+          const rx0 = hasLt ? 1 : Math.max(1, Math.floor((tb.minX - cx) * sc + cx + ox) - 1);
+          const rx1 = hasLt ? (W - 2) : Math.min(W - 2, Math.ceil((tb.maxX - cx) * sc + cx + ox) + 1);
+          let fMinY = surf._fMinY, fMaxY = surf._fMaxY;
+          let lMinY = surf._lMinY, lMaxY = surf._lMaxY;
+          for (let y = dy0; y <= dy1; y++) {
+            const sy = Math.round((y - cy - oy) * inv + cy);
+            if (sy < 1 || sy >= H - 1) continue;
+            const rowHasLv = hasLv && sy >= tb.minY && sy <= tb.maxY;
+            const rowHasLt = hasLt && sy >= tmpSurf._lMinY && sy <= tmpSurf._lMaxY;
+            if (!rowHasLv && !rowHasLt) continue;
+            const sRow = sy * W, dRow = y * W;
+            const xStart = rowHasLt ? 1 : rx0;
+            const xEnd = rowHasLt ? (W - 2) : rx1;
+            for (let x = xStart; x <= xEnd; x++) {
+              const sx = Math.round((x - cx - ox) * inv + cx);
+              if (sx < 1 || sx >= W - 1) continue;
+              const si = sRow + sx;
+              const lv = rowHasLv ? tLevel[si] : 0;
               const di = dRow + x;
-              if (tLight[si] > dLight[di] * 0.5) dLightTint[di] = tLightTint[si];
-              dLight[di] += tLight[si];
-              if (y < surf._lMinY) surf._lMinY = y;
-              if (y > surf._lMaxY) surf._lMaxY = y;
+              if (lv > 0) {
+                const ilv = lv > 6 ? 6 : lv;
+                if (ilv > dLevel[di]) {
+                  dLevel[di] = ilv;
+                  dTint[di] = activeTint;
+                  dZone[di] = tZone[si];
+                  const fx = tFlowX[si], fy = tFlowY[si];
+                  if (fx || fy) {
+                    dFlowX[di] = fx;
+                    dFlowY[di] = fy;
+                    if (y < fMinY) fMinY = y;
+                    if (y > fMaxY) fMaxY = y;
+                  }
+                }
+              }
+              if (rowHasLt && tLight[si] > 0.05) {
+                if (tLight[si] > dLight[di] * 0.5) dLightTint[di] = tLightTint[si];
+                dLight[di] += tLight[si];
+                if (y < lMinY) lMinY = y;
+                if (y > lMaxY) lMaxY = y;
+              }
             }
           }
+          surf._fMinY = fMinY;
+          surf._fMaxY = fMaxY;
+          surf._lMinY = lMinY;
+          surf._lMaxY = lMaxY;
         }
         tele = {
           ...tele,
@@ -306,24 +450,205 @@ function renderPreparedLayerFrame(prep, f, project, surf, tmpSurf, layerStates, 
     const ll = layerLife(layer, f);
     life = ll.life;
     const tl = tex.timeline(life, ll.revealFrac);
+    if (tl.head - tl.tail < 0.004) return null;
+    surf.clear();
     tele = rasterizeRibbon(surf, ribbon, tex, tl, { seed: layer.seed, zSplit: layer.zSplit });
     if (!tele) return null;
     impact = f === layer.peakFrame ? 1 : (f === layer.peakFrame + 1 ? 0.65 : 0);
   }
+  return { tele, impact, life };
+}
 
-  const palettes = [basePal];
-  const ctxBase = { frame: f, life, impact, seed: layer.seed || 101, tele, stage: project.stage };
+// @section advance_shock_rings_state | 推进冲击波纹状态机（热身期免像素光栅化）
+function advanceShockRingsState(traits, layerStates, impact, headX, headY, surf) {
+  for (let ti = 0; ti < traits.length; ti++) {
+    const t = traits[ti];
+    if (t.def.id !== "shock_rings") continue;
+    const st = layerStates[t.slot.instanceId] || (layerStates[t.slot.instanceId] = {});
+    if (!st.rings) { st.rings = []; st.prevImp = 0; }
+    if (impact >= 0.7 && st.prevImp < 0.7) {
+      const cx = headX ?? surf.cx;
+      const cy = headY ?? surf.cy;
+      const cnt = Math.round(t.params.rings);
+      for (let k = 0; k < cnt; k++) {
+        st.rings.push({ age: -k * 2, maxAge: 8 + k * 2, x: cx, y: cy, maxR: (26 - k * 5) * t.params.power });
+      }
+    }
+    st.prevImp = impact;
+    const next = [];
+    for (let ri = 0; ri < st.rings.length; ri++) {
+      const rg = st.rings[ri];
+      rg.age++;
+      if (rg.age <= rg.maxAge) next.push(rg);
+    }
+    st.rings = next;
+  }
+}
+
+// @section warmup_layer_frame | 有状态特性精确热身捷径（跳过无关像素与合成）
+function warmupLayerFrame(prep, f, project, surf, tmpSurf, layerStates, registry) {
+  const { layer, kind, isBody, body, tex, ribbon, motionObj, motionCurve, baseElement, baseNeedsDist, baseFieldsMask, baseElTint, traits } = prep;
+
+  // @section warmup_layer_frame:shock_rings | 仅推进冲击波状态机与触发点坐标
+  if (prep.shockRingsOnlyWarmup && kind !== "custom_shape") {
+    const { width: W, height: H } = project.stage;
+    const fps = project.clip.fps || 24;
+    let impact = 0;
+    let headX = null, headY = null;
+
+    if (kind === "beam") {
+      const bSrc = layer.beam || layer;
+      const fS = bSrc.frameStart ?? BEAM_DEFAULTS.frameStart;
+      const cF = Math.max(0, bSrc.chargeFrames ?? BEAM_DEFAULTS.chargeFrames);
+      const hF = Math.max(1, bSrc.holdFrames ?? BEAM_DEFAULTS.holdFrames);
+      const fdF = Math.max(1, bSrc.fadeFrames ?? BEAM_DEFAULTS.fadeFrames);
+      const localF = f - fS;
+      if (localF < 0 || localF >= cF + hF + fdF) return;
+      if (localF >= cF && localF < cF + hF) {
+        impact = localF === cF ? 1.0 : 0.35;
+      }
+      const endPt = bSrc.end || BEAM_DEFAULTS.end;
+      headX = endPt[0];
+      headY = endPt[1];
+    } else if (kind === "projectile") {
+      const pSrc = layer.projectile || layer;
+      const fS = pSrc.frameStart ?? PROJECTILE_DEFAULTS.frameStart;
+      const fE = Math.max(fS + 1, pSrc.frameEnd ?? PROJECTILE_DEFAULTS.frameEnd);
+      if (f < fS || f > fE) return;
+      impact = f === fE ? 1 : (f === fE - 1 ? 0.45 : 0);
+      if (impact >= 0.7) {
+        const cfg = { ...PROJECTILE_DEFAULTS, ...pSrc };
+        const useCurve = (cfg.path === "curve" || cfg.motion?.enabled) && isCubicPoints(cfg.motion?.points);
+        const arc = useCurve ? (motionCurve || new ArcCurve(cfg.motion.points)) : null;
+        const rawU = clamp((f - fS) / Math.max(1, fE - fS), 0, 1);
+        const uHead = applyMotionEasing(rawU, useCurve ? (cfg.motion?.easing || cfg.easing) : cfg.easing);
+        const pt = evalProjectilePoint(cfg, uHead, arc);
+        headX = pt[0];
+        headY = pt[1];
+      }
+    } else if (kind === "emitter") {
+      impact = 0;
+    } else if (isBody) {
+      if (!body) return;
+      const localT = (f - (layer.frameStart || 0)) / fps;
+      if (localT < 0 || localT > body.durationSec) return;
+      surf.clear();
+      const tele = body.draw(surf, localT) || null;
+      if (!tele) return;
+      impact = tele.impact || 0;
+      headX = tele.headX;
+      headY = tele.headY;
+      if (impact >= 0.7) {
+        if (headX == null || headY == null) surf.computeFields(10, false, 0);
+        let ox = layer.offsetX || 0;
+        let oy = layer.offsetY || 0;
+        if (motionCurve && motionObj?.enabled) {
+          const life = clamp(localT / Math.max(0.01, body.durationSec));
+          const mp = motionCurve.at(applyMotionEasing(life, motionObj.easing));
+          ox += mp.x - W * 0.5;
+          oy += mp.y - H * 0.5;
+        }
+        const sc = clamp(layer.scale ?? 1, 0.25, 2.5);
+        if (ox !== 0 || oy !== 0 || Math.abs(sc - 1) >= 0.01) {
+          const cx = W * 0.5, cy = H * 0.5;
+          if (headX != null) headX = clamp((headX - cx) * sc + cx + ox, 0, W);
+          if (headY != null) headY = clamp((headY - cy) * sc + cy + oy, 0, H);
+        }
+      }
+    } else {
+      // ribbon
+      if (f < layer.frameStart || f > layer.frameEnd) return;
+      const ll = layerLife(layer, f);
+      const tl = tex.timeline(ll.life, ll.revealFrac);
+      if (tl.head - tl.tail < 0.004) return;
+      impact = f === layer.peakFrame ? 1 : (f === layer.peakFrame + 1 ? 0.65 : 0);
+      if (impact >= 0.7) {
+        const h = edgesAt(ribbon, clamp(tl.head), tl.thin);
+        headX = h.ox;
+        headY = h.oy;
+      }
+    }
+    advanceShockRingsState(traits, layerStates, impact, headX, headY, surf);
+    return;
+  }
+
+  // @section warmup_layer_frame:afterimage | 仅采集残影历史快照并跳过残影与后续特性绘制
+  if (prep.afterimageOnlyWarmup) {
+    const base = renderBaseShape(prep, f, project, surf, tmpSurf, registry);
+    if (!base) return;
+    const { tele, impact, life } = base;
+    const seed = layer.seed || 101;
+    const stage = project.stage;
+    let fieldsDirty = true;
+    let distValid = false;
+
+    if (baseElement) {
+      surf.computeFields(10, baseNeedsDist, baseFieldsMask);
+      fieldsDirty = false;
+      distValid = baseNeedsDist;
+      surf.activeTint = baseElTint;
+      baseElement.decorate(surf, surf.edgePoints, {
+        frame: f, life, impact, seed, tele, stage,
+        rng: mulberry32((layer.seed || 7) * 31 + f * 977)
+      });
+      fieldsDirty = true;
+      distValid = false;
+    }
+
+    const stopIdx = prep.afterimageIdx;
+    for (let ti = 0; ti <= stopIdx; ti++) {
+      const t = traits[ti];
+      if (t.def.id === "afterimage") {
+        const st = layerStates[t.slot.instanceId] || (layerStates[t.slot.instanceId] = {});
+        if (!st.hist) st.hist = [];
+        st.hist.push(surf.snapshot());
+        const maxG = Math.round(t.params.ghosts);
+        while (st.hist.length > maxG) st.hist.shift();
+        continue;
+      }
+      if (t.needsFields && (fieldsDirty || (t.needsDist && !distValid))) {
+        surf.computeFields(10, t.needsDist, t.fieldsMask);
+        fieldsDirty = false;
+        distValid = t.needsDist;
+      }
+      surf.activeTint = t.tintSlot;
+      surf.activeZone = 0;
+      t.def.apply(surf, {
+        frame: f, life, impact, seed, tele, stage,
+        element: t.bound || baseElement,
+        state: layerStates[t.slot.instanceId] || (layerStates[t.slot.instanceId] = {}),
+        rng: mulberry32((layer.seed || 7) * 131 + f * 7919 + t.tintSlot * 17)
+      }, t.params);
+      fieldsDirty = true;
+      distValid = false;
+    }
+    return;
+  }
+
+  // Fallback full warmup (e.g. combined stateful traits or AI traits)
+  renderPreparedLayerFrame(prep, f, project, surf, tmpSurf, layerStates, null, null, registry, false);
+}
+
+// @section render_prepared_layer_frame | 渲染预解析图层的单帧并按需合成
+function renderPreparedLayerFrame(prep, f, project, surf, tmpSurf, layerStates, outFront, outBack, registry, blendOverMode = false) {
+  const { layer, palettes, baseElTint, baseElement, baseNeedsDist, baseFieldsMask, traits } = prep;
+  const base = renderBaseShape(prep, f, project, surf, tmpSurf, registry);
+  if (!base) return null;
+  const { tele, impact, life } = base;
+  const seed = layer.seed || 101;
+  const stage = project.stage;
   let fieldsDirty = true;
   let distValid = false;
 
   if (baseElement) {
-    surf.computeFields(10, baseNeedsDist);
+    surf.computeFields(10, baseNeedsDist, baseFieldsMask);
     fieldsDirty = false;
     distValid = baseNeedsDist;
-    let elTint = 0;
-    if (baseElementPal) { elTint = palettes.length; palettes.push(baseElementPal); }
-    surf.activeTint = elTint;
-    baseElement.decorate(surf, surf.edgePoints, { ...ctxBase, rng: mulberry32((layer.seed || 7) * 31 + f * 977) });
+    surf.activeTint = baseElTint;
+    baseElement.decorate(surf, surf.edgePoints, {
+      frame: f, life, impact, seed, tele, stage,
+      rng: mulberry32((layer.seed || 7) * 31 + f * 977)
+    });
     fieldsDirty = true;
     distValid = false;
   }
@@ -331,17 +656,16 @@ function renderPreparedLayerFrame(prep, f, project, surf, tmpSurf, layerStates, 
   for (let ti = 0; ti < traits.length; ti++) {
     const t = traits[ti];
     if (t.needsFields && (fieldsDirty || (t.needsDist && !distValid))) {
-      surf.computeFields(10, t.needsDist);
+      surf.computeFields(10, t.needsDist, t.fieldsMask);
       fieldsDirty = false;
       distValid = t.needsDist;
     }
     const element = t.bound || baseElement;
-    let tintSlot = 0;
-    if (t.boundPal) { tintSlot = palettes.length; palettes.push(t.boundPal); }
+    const tintSlot = t.tintSlot;
     surf.activeTint = tintSlot;
     surf.activeZone = 0;
     t.def.apply(surf, {
-      ...ctxBase,
+      frame: f, life, impact, seed, tele, stage,
       element,
       state: layerStates[t.slot.instanceId] || (layerStates[t.slot.instanceId] = {}),
       rng: mulberry32((layer.seed || 7) * 131 + f * 7919 + tintSlot * 17)
@@ -352,7 +676,9 @@ function renderPreparedLayerFrame(prep, f, project, surf, tmpSurf, layerStates, 
 
   let wroteBack = false;
   if (outFront) {
-    wroteBack = composeSurface(surf, palettes, outFront, outBack, 0.85);
+    wroteBack = blendOverMode
+      ? composeSurfaceOver(surf, palettes, outFront, outBack, 0.85)
+      : composeSurface(surf, palettes, outFront, outBack, 0.85);
   }
   return { tele: { layerId: layer.id, frame: f, impact, ...tele }, wroteBack };
 }
@@ -383,7 +709,7 @@ function validateRenderDims(project) {
   return { W, H, N };
 }
 
-// @section render_clip | 全片确定性多图层渲染（支持单层直写与 LRU 缓存）
+// @section render_clip | 全片确定性多图层渲染（单层直写、多层零中间缓冲直混与 LRU 缓存）
 /**
  * Full-clip deterministic render. Pass an optional `layerCache` Map to reuse
  * unchanged sibling layers across edits (LRU bounded to 48 entries).
@@ -407,51 +733,24 @@ export function renderClip(project, registry, layerCache = null) {
   const telemetry = [];
 
   try {
-    // Fast path: single uncached layer renders directly into output frames (zero intermediate alloc / blendOver)
-    if (layers.length === 1 && !layerCache) {
-      const prep = prepareLayer(layers[0], registry);
-      const layerStates = {};
-      for (let f = 0; f < N; f++) {
-        const res = renderPreparedLayerFrame(prep, f, project, surf, tmpSurf, layerStates, frames[f].front, frames[f].back, registry);
-        if (res) telemetry.push(res.tele);
+    // Fast path: uncached layers composite directly onto output frames (zero scratch RGBA alloc / blendOver)
+    if (!layerCache) {
+      for (let li = 0; li < layers.length; li++) {
+        const prep = prepareLayer(layers[li], registry);
+        const layerStates = {};
+        const blendOverMode = li > 0;
+        for (let f = 0; f < N; f++) {
+          const res = renderPreparedLayerFrame(prep, f, project, surf, tmpSurf, layerStates, frames[f].front, frames[f].back, registry, blendOverMode);
+          if (res) telemetry.push(res.tele);
+        }
       }
       return { width: W, height: H, frameCount: N, fps, frames, telemetry };
     }
 
-    // Scratch buffers for uncached multi-layer path
-    let scratchF = null, scratchB = null;
-    if (!layerCache && layers.length > 1) {
-      scratchF = new Uint8ClampedArray(bufBytes);
-      scratchB = new Uint8ClampedArray(bufBytes);
-    }
-
     for (let li = 0; li < layers.length; li++) {
       const layer = layers[li];
-      const key = layerCache ? layerCacheKey(layer, W, H, N, fps, registry) : null;
-      let cached = key ? layerCache.get(key) : null;
-
-      if (!layerCache) {
-        const prep = prepareLayer(layer, registry);
-        const layerStates = {};
-        if (li === 0) {
-          // First layer writes directly into output frames
-          for (let f = 0; f < N; f++) {
-            const res = renderPreparedLayerFrame(prep, f, project, surf, tmpSurf, layerStates, frames[f].front, frames[f].back, registry);
-            if (res) telemetry.push(res.tele);
-          }
-        } else {
-          for (let f = 0; f < N; f++) {
-            scratchF.fill(0);
-            scratchB.fill(0);
-            const res = renderPreparedLayerFrame(prep, f, project, surf, tmpSurf, layerStates, scratchF, scratchB, registry);
-            if (!res) continue;
-            blendOver(frames[f].front, scratchF);
-            if (res.wroteBack) blendOver(frames[f].back, scratchB);
-            telemetry.push(res.tele);
-          }
-        }
-        continue;
-      }
+      const key = layerCacheKey(layer, W, H, N, fps, registry);
+      let cached = layerCache.get(key);
 
       if (!cached) {
         const prep = prepareLayer(layer, registry);
@@ -461,7 +760,7 @@ export function renderClip(project, registry, layerCache = null) {
         for (let f = 0; f < N; f++) {
           const lf = new Uint8ClampedArray(bufBytes);
           const lb = new Uint8ClampedArray(bufBytes);
-          const res = renderPreparedLayerFrame(prep, f, project, surf, tmpSurf, layerStates, lf, lb, registry);
+          const res = renderPreparedLayerFrame(prep, f, project, surf, tmpSurf, layerStates, lf, lb, registry, false);
           if (res) {
             lFrames[f] = { front: lf, back: res.wroteBack ? lb : null };
             lTele.push(res.tele);
@@ -496,10 +795,10 @@ export function renderClip(project, registry, layerCache = null) {
   return { width: W, height: H, frameCount: N, fps, frames, telemetry };
 }
 
-// @section render_clip_frame | 交互式单帧快速预览渲染
+// @section render_clip_frame | 交互式单帧快速预览渲染（含精确状态热身与零缓冲直混）
 /**
  * Ultra-fast single-frame preview for interactive curve/target/slider dragging.
- * Only renders `targetFrame` (plus warm-up frames for stateful traits such as afterimage / shock_rings).
+ * Only renders `targetFrame` (plus minimal exact warm-up for stateful traits).
  */
 export function renderClipFrame(project, registry, targetFrame) {
   const { W, H, N } = validateRenderDims(project);
@@ -512,41 +811,82 @@ export function renderClipFrame(project, registry, targetFrame) {
   const back = new Uint8ClampedArray(bufBytes);
 
   try {
-    let lf = null, lb = null;
-    if (layers.length > 1) {
-      lf = new Uint8ClampedArray(bufBytes);
-      lb = new Uint8ClampedArray(bufBytes);
-    }
     for (let li = 0; li < layers.length; li++) {
-      const layer = layers[li];
-      const prep = prepareLayer(layer, registry);
+      const prep = prepareLayer(layers[li], registry);
       const layerStates = {};
       if (prep.hasStateful) {
-        let layerStart = 0;
-        if (prep.kind === "custom_shape") {
-          const curves = layer.curves || layer.customShape?.curves || [];
-          const starts = curves.filter(c => c && Number.isFinite(c.frameStart)).map(c => c.frameStart);
-          layerStart = starts.length ? Math.max(0, Math.min(...starts)) : 0;
-        } else if (prep.kind !== "emitter") {
-          layerStart = Math.max(0, Number.isFinite(layer.frameStart) ? Math.floor(layer.frameStart) : 0);
-        }
-        const startF = prep.warmupFromStart
-          ? layerStart
-          : Math.max(layerStart, fTarget - Math.max(3, prep.warmupFrames));
+        const startF = computeWarmupStart(prep, fTarget);
         for (let f = startF; f < fTarget; f++) {
-          // Warmup frames only update trait state; skip RGBA compositing
-          renderPreparedLayerFrame(prep, f, project, surf, tmpSurf, layerStates, null, null, registry);
+          warmupLayerFrame(prep, f, project, surf, tmpSurf, layerStates, registry);
         }
       }
-      if (li === 0) {
-        renderPreparedLayerFrame(prep, fTarget, project, surf, tmpSurf, layerStates, front, back, registry);
+      renderPreparedLayerFrame(prep, fTarget, project, surf, tmpSurf, layerStates, front, back, registry, li > 0);
+    }
+  } finally {
+    releaseSurfaces(pair);
+  }
+
+  return { front, back };
+}
+
+// @section render_clip_frames | 稀疏帧子集确定性快速渲染（UKL 捷径，增量热身零重复准备）
+/**
+ * UKL shortcut: render only the requested `frameIndices` subset with single layer
+ * preparation and minimal monotonic stateful warmup across sorted unique target frames.
+ */
+export function renderClipFrames(project, registry, frameIndices) {
+  const { W, H, N } = validateRenderDims(project);
+  const rawFps = project.clip.fps;
+  const fps = Number.isFinite(rawFps) && rawFps > 0 ? rawFps : 24;
+  const rawList = Array.isArray(frameIndices) ? frameIndices : [];
+  const normalized = rawList.map(idx => clamp(Math.floor(Number.isFinite(idx) ? idx : 0), 0, N - 1));
+  const uniqueSorted = [...new Set(normalized)].sort((a, b) => a - b);
+  const layers = (project.layers || []).filter(l => !l.hidden);
+
+  const pair = acquireSurfaces(W, H);
+  const { surf, tmpSurf } = pair;
+  const bufBytes = W * H * 4;
+  const byFrame = new Map();
+  for (let i = 0; i < uniqueSorted.length; i++) {
+    byFrame.set(uniqueSorted[i], {
+      front: new Uint8ClampedArray(bufBytes),
+      back: new Uint8ClampedArray(bufBytes)
+    });
+  }
+  const telemetry = [];
+
+  try {
+    for (let li = 0; li < layers.length; li++) {
+      const prep = prepareLayer(layers[li], registry);
+      const blendOverMode = li > 0;
+      if (!prep.hasStateful) {
+        const layerStates = {};
+        for (let i = 0; i < uniqueSorted.length; i++) {
+          const f = uniqueSorted[i];
+          const slot = byFrame.get(f);
+          const res = renderPreparedLayerFrame(prep, f, project, surf, tmpSurf, layerStates, slot.front, slot.back, registry, blendOverMode);
+          if (res) telemetry.push(res.tele);
+        }
       } else {
-        lf.fill(0);
-        lb.fill(0);
-        const res = renderPreparedLayerFrame(prep, fTarget, project, surf, tmpSurf, layerStates, lf, lb, registry);
-        if (res) {
-          blendOver(front, lf);
-          if (res.wroteBack) blendOver(back, lb);
+        let layerStates = {};
+        let lastFrame = -1;
+        for (let i = 0; i < uniqueSorted.length; i++) {
+          const fTarget = uniqueSorted[i];
+          const neededStart = computeWarmupStart(prep, fTarget);
+          let fCursor;
+          if (lastFrame < 0 || neededStart > lastFrame + 1) {
+            layerStates = {};
+            fCursor = neededStart;
+          } else {
+            fCursor = lastFrame + 1;
+          }
+          for (let f = fCursor; f < fTarget; f++) {
+            warmupLayerFrame(prep, f, project, surf, tmpSurf, layerStates, registry);
+          }
+          const slot = byFrame.get(fTarget);
+          const res = renderPreparedLayerFrame(prep, fTarget, project, surf, tmpSurf, layerStates, slot.front, slot.back, registry, blendOverMode);
+          if (res) telemetry.push(res.tele);
+          lastFrame = fTarget;
         }
       }
     }
@@ -554,5 +894,6 @@ export function renderClipFrame(project, registry, targetFrame) {
     releaseSurfaces(pair);
   }
 
-  return { front, back };
+  const frames = normalized.map(f => byFrame.get(f));
+  return { width: W, height: H, frameCount: N, fps, frameIndices: normalized, frames, telemetry };
 }
