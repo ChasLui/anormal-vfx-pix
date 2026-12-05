@@ -4,7 +4,60 @@
 
 ---
 
+## 2026-12-05
+
+### 20:20 — 合入 PR #2（Codex 自定义 Provider HTTP/SSE 兼容）并完成校验与重试边界加固
+- **新增（PR #2 by [@ZYM-GAME](https://github.com/ZYM-GAME)）**：在「AI 配置 → 本机 CLI → Codex」中新增可选的 **Codex HTTP/SSE 自定义 provider**（`codexHttpProvider`）；当自定义 WebSocket provider 断流重连超时时，工作室仅在单次 `codex exec` 调用中注入 `-c model_providers.<id>.supports_websockets=false` 改走 HTTP/SSE，不改动用户本机 `~/.codex/config.toml`。同步在 Codex 超时检测到 `stream disconnected` / `sampling_error=request timed out` 时展示明确中文排查指引，并修正 `testAiConnection()` 中 Codex 回显模型为 `"default"`。
+- **加固**：`vfx-studio/ai/generator.mjs` 为 `parseCodexHttpProvider()` 的非法 ID 校验错误补充 `status = 400` 与 `nonRetryable = true`；在 `saveAiConfig()` 中确保切换保存 `claude` / `OpenAI` / `Anthropic` 等非 Codex 通道时不被隐藏输入框的残留非法值拦截；对未配置 `codexHttpProvider` 且命中 Codex 流断连超时的请求标记 `nonRetryable = true`，避免外层重复 3 轮 150s 等待。
+- **文档**：更新 `README.md` 最新更新说明、Codex 提示块与贡献者表（新增 **[@ZYM-GAME](https://github.com/ZYM-GAME)**）。
+
+### GitHub 工程化、安全 CI/CD 与纯 ESM 在线演练台（GitHub Pages）
+- **新增**：完善 Git 规范与 `.githooks`，搭建安全加固的 GitHub Actions 工作流（`ci.yml` 跨平台测试与契约校验、`codeql.yml` 静态安全分析、`pages.yml` 自动构建部署）。
+- **新增**：纯浏览器 ESM 在线演练台与 SDK 完整音画验收台（`scripts/build-pages.mjs`），发布至 GitHub Pages（`https://chaslui.github.io/anormal-vfx-pix/`），并修复架构卡片代码标签、暗色滚动条与内联 SVG favicon 404 问题。
+- **修复**：兼容 Windows 下 `SIGTERM` 终止预览子进程的退出信号断言。
+
+### 引擎性能优化与全链路安全 / 渲染 / 前端 / Agent 工程加固
+- **优化**：显著优化像素渲染管线、DSP 音频合成与 PNG/WAV 导出性能，减少热路径临时分配与重复计算。
+- **修复**：修复渲染管线、纹理采样契约、音频边界、导出编码与契约校验缺陷；统一 `graph-state.js` 复用 `sdk/core/vfx-file.js` 单一图编译器，打通 Node 侧生成资产安全加载。
+- **加固**：全面加固 Studio 服务端、AI 生成器、受限沙箱与代码索引器安全边界；加固 MCP 消息分帧、Agent API、Worker 隔离与 CLI 参数校验。
+- **加固**：解耦预览器内联脚本以符合严格 CSP，系统性加固 Studio 前端与预览器 XSS 防护、Worker/Audio 生命周期清理、竞态条件与键盘可访问性。
+
+---
+
 ## 2026-12-04
+
+### 23:34 — 打破 AI 生成黑盒：可展开实时详情抽屉、手动切入出代码、思考草稿接续与 Claude 配置直连
+- **新增**：`vfx-studio/app/ai-trace-panel.js` 并在右键文生弹窗（`gen-popover.js`）与多曲线画板弹窗（`sketch-shape-modal.js`）全量接入可展开「详情 ▾」实时抽屉，支持在生成中及结束后随时查看实时滚动的 **思考过程**、**生成代码**、**阶段日志（含耗时与重试原因）** 并一键复制，且展开时自动约束弹窗留在视口内。
+- **新增**：思考阶段实时接管与断点续跑机制：
+  - 后端 `/api/generate` 首帧下发 `meta.jobId`，新增 `POST /api/generate/handoff` 实时接管接口；思考进行中前端状态条出现「立即出代码」按钮，点击即可立刻保留已有思路并切入禁思考代码直出轮次，无需被动等待。
+  - 无论手动取消、超时还是沙箱重试失败，前后端都会保留本次已捕获的思考方案（`resumeDraft`），状态条自动展示「基于已思考继续生成」按钮，且详情抽屉内的思考方案支持直接查看与微调后再跳过思考直出代码。
+- **修复**：`vfx-studio/ai/generator.mjs` 将 `readClaudeDirectChannel()` 从仅限 DeepSeek 扩展至 `~/.claude/settings.json` 中配置的任意第三方 Anthropic 兼容端点（如 `https://api.minimax.cn/anthropic`，自动剥离 Claude Code 的 `[1M]`/`[200k]` 后缀并明确标注为 `模型名 (Claude配置直连)`），解决选用 `本机 CLI (claude)` 通道时绕过思考预算与接力保护导致 `150s` 硬超时强杀的问题；同时将原生 `claude CLI` 升级为 `--output-format stream-json --verbose --include-partial-messages` 实时流式解析（不兼容旧版自动回退 `text`）。
+- **优化**：收紧慢推理模型的自动思考接力阈值（深度模式 `5500 字符 / 55s`，快速模式 `2400 字符 / 25s`），并修复 Node 24 下中止流读取时 `reader.cancel()` 返回已拒绝 Promise 的潜在未捕获异常。
+
+### 22:42 — 修复 Anthropic 兼容通道无止境思考卡顿，新增「零浪费思考接力」与预算控制
+- **修复**：`vfx-studio/ai/generator.mjs` 为 Anthropic 兼容通道补齐 `thinking` 思考预算控制：快速模式、连通性测试与思考接力轮次自动下发 `thinking: { type: "disabled" }`；深度模式针对推理模型下发 `thinking: { type: "enabled", budget_tokens: 2048 }`（自动满足 `max_tokens > budget_tokens` 并按 Anthropic 规范省略 `temperature`），遇到不兼容中转站返回 `HTTP 400` 时自动解析上下限或剔除 `thinking` 字段无缝重试。
+- **修复**：扩展 `isReasoningModelName()`，将 `MiniMax-M2/M4`（`minimax-m\d`）与 `Kimi-K2` 纳入推理模型识别。
+- **新增**：OpenAI 与 Anthropic 兼容通道全链路实装「零浪费思考接力（Thinking-to-Code Handoff）」与超时内容抢救机制：当模型纯思考超长（深度模式约 7000 字符 / 75s，快速模式约 3500 字符 / 35s）、思考耗尽 `max_tokens` 或流式超时断连时，不再直接取消并丢弃已等待的推理过程，而是保留已生成的思考笔记（`<finalized_design_notes>`）自动切入禁思考代码直出轮次（若已收到部分代码则自动断点续写），并在前端进度条实时提示「已保留思考方案，正在直接生成代码」。
+- **修复**：`singleAnthropicTurn` 与 `singleOpenAiChatTurn` 不再在内层网络重试循环中对单轮总超时（`AbortError`）或流式空闲超时静默重复 3 次（此前会将单轮 240s 放大为 500s–720s 假死），同时将单轮默认上限收敛至 `150s`。
+
+### 16:03 — 修复 Windows 端口 EACCES 启动失败、Claude CLI 证书警告刷屏与 AI 弹窗撑爆
+- **修复**：`vfx-studio/server.mjs` 新增 `listenWithFallback()` 自动端口顺延机制；当默认端口 `4180` 遇到 Windows Hyper-V / WSL2 / Docker 排除端口段报错（`EACCES`）或端口占用（`EADDRINUSE`）时，不再直接崩溃，而是自动跨段切换至可用端口（`4181/4182 → 14180+ → 18080+ → 24180 → 随机空闲端口`）并打印实际访问地址。
+- **增强**：`vfx-studio/sdk/cli/doctor.mjs`（通过 `npm run skill:sync` 同步至 Skill 副本）显式识别端口 `EACCES` 保留状态并给出 Windows 专项提示。
+- **修复**：`vfx-studio/ai/generator.mjs` 新增 `formatCliFailureMessage()`，自动折叠去重 Claude Code CLI 因 `NODE_EXTRA_CA_CERTS` 输出的重复自签证书警告、保留真正导致退出的错误行并附带中文排查引导，同时对任意超长 `stderr` 进行头尾截断。
+- **修复**：`vfx-studio/app/styles.css` 为 `.aic-dialog`（`max-height: min(88vh, 720px)`）、`.aic-body`、`.aic-probe-meta`（`max-height: 150px`）与 `.gp-status-text` 补齐最大高度与内部滚动限制，杜绝超长报错将弹窗顶部/底部操作栏顶出屏幕外。
+
+### 15:18 — 新增旗舰 2D 与 MC 3D 展示动图、修复 3D 节点样式与缺失导入、标明贡献者
+- **修复**：`vfx-studio/sdk/mc3d/mesh-builder.js` 补齐 `BEAM_DEFAULTS` 与 `EMITTER_DEFAULTS` 导入，修复打开含 `beam` / `emitter` 层的 3D 模板（如 `mc3d_hex_aegis_beam.vfx.json`）时报错的问题。
+- **修复**：`vfx-studio/app/styles.css` 补齐 `.gnode-mc_shader`（`252px`）与 `.gnode-mc_postfx`（`238px`）节点卡片宽度定义，修复 MC 3D 节点标题中文竖排折行问题。
+- **新增**：生成并收录 6 套全新展示动图与 1 张 3D 工作室全界面截图至 `docs/assets/`（旗舰 2D：`celestial_sword_array.gif` / `heavenly_thunder_dragon.gif` / `singularity_eclipse.gif`；MC 3D WebGL1 实时录制：`mc3d_molten_slash.gif` / `mc3d_ink_gold_crescent.gif` / `mc3d_hex_aegis_beam.gif` + `studio_mc3d_preview.png`）。
+- **文档**：在 `README.md` 新增「最新更新说明 (What's New)」与「贡献者 (Contributors)」专栏，标明核心作者 **[@AlanUncommon](https://github.com/AlanUncommon)** 与 PR #1 贡献者 **[@Moki-fit](https://github.com/Moki-fit)**。
+
+### 15:05 — 合入 PR #1（Minecraft 2D/3D 桥接管线）并完成体验与安全加固
+- **新增（PR #1 by [@Moki-fit](https://github.com/Moki-fit)）**：集成我的世界（NetEase / 基岩版）2D 翻转书粒子导出（`vfx.mjs mc`）与 3D 参数化网格 + ES100/ES300 GLSL + 5-Pass 深度后处理 + Python 2.7 ModSDK 导出管线（`vfx.mjs mc3d` 与 Studio `3D MC` WebGL1 实时预览）。
+- **修复**：将 VFX Studio 默认预览舞台恢复为 **2D 像素** 视图，仅在打开 `pipeline: "mc3d"` 模板或手动切换 `3D MC` 时惰性初始化 WebGL 渲染器并展示「导出 MC 3D (RP+BP)」按钮；若浏览器不支持 WebGL 则自动回退至 2D 像素预览并给出提示。
+- **修复**：加固 `POST /api/export/mc3d`，统一使用跨平台 `isSubPath()` 校验导出路径边界，并动态加载用户自定义色板与 AI 生成资产，避免导出 AI 新主体时缺失资产。
+- **清理**：脱敏 `vfx-studio/docs/minecraft-bridge.md`、`SKILL.md` 及相关注释中的私有本机磁盘路径与外部工程名称。
+- **新增**：在 `README.md` 底部添加社区微信交流群二维码展示区。
 
 ### Agent 工程化：MCP server、Code Mode API、CLI 扩展与 Skill 同步
 - **新增**：零依赖 MCP stdio server `vfx-studio/agent/mcp.mjs`，暴露 `vfx_catalog / vfx_validate / vfx_create / vfx_render / vfx_preview / vfx_check_asset / vfx_install_asset / vfx_install_palette / vfx_generate / vfx_job / vfx_run` 十一个工具，以及 `vfx://skill`、5 个子 Skill、`vfx-file/1` schema、postfx 文档资源；`vfx_preview` 直接返回 contact sheet PNG 供 agent 看图验收。仓库根新增 `.mcp.json`。
@@ -22,6 +75,8 @@
 - **加固**：Studio 静态文件只允许 `/app/` 与 `/sdk/`，拒绝 dotfile、路径穿越与符号链接；新增 Host / Origin 校验、CSP、`nosniff`、`X-Frame-Options`，畸形 URL 返回 400 不再崩溃；请求体接收超时恢复为 60s。
 - **加固**：生成资产 manifest 的读改写统一走跨进程文件锁；`deleteGeneratedAsset` 校验 kind / id；CLI 拒绝未知 flag 与缺失参数值；测试套件新增 server / CLI 覆盖并用跨进程锁串行化共享 runtime 状态。
 - **加固**：生成资产沙箱改为权限受限 Node 子进程（只读 SDK/ai 目录、空 env、无 worker/child_process 权限），结果用 nonce 校验；静态扫描补充 constructor / prototype / Reflect / WebAssembly / import.meta / worker API 拦截。
+
+---
 
 ## 2026-12-03
 

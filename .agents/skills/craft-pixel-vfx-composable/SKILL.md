@@ -96,7 +96,7 @@ Step 6 离线渲染 / 内置预览器交付（严禁自写 HTML）
 - **视觉遥测驱动音效引擎**：`sdk/audio/dsp_core.js` · `sdk/audio/element_kits.js` · `sdk/audio/trait_fx.js` · `sdk/audio/clip-audio.js`
 - **可执行命令行工具**：
   ```bash
-  # 1. 列出框架内已注册的全部节点类型与资产（5 笔触 / 9 主体 / 7 修饰 / 6 元素 / 13 色板）
+  # 1. 列出框架内已注册的全部节点类型与资产（5 笔触 / 9 主体 / 7 修饰 / 6 元素 / 13 色板，另含 6 种 MC 3D 着色器与 6 种 MC 深度后处理）
   node sdk/cli/vfx.mjs list
 
   # 2. 自动化架构解耦、色阶单调性、音画齐备性与全部 .vfx.json 校验
@@ -107,7 +107,18 @@ Step 6 离线渲染 / 内置预览器交付（严禁自写 HTML）
 
   # 4. 一键启动内置零依赖音画预览台（http://127.0.0.1:4190/preview/viewer.html）
   node sdk/cli/vfx.mjs preview
+
+  # 5. 导出为我的世界（NetEase/基岩）2D 翻转书粒子：垂直条带图集 + particles/*.particle.json + WAV + sound_definitions
+  #    参数：--pack <RP 根> 直接部署 / --ns 命名空间 / --frame 单帧边长 / --anchor auto|head|centroid|none / --size / --fps / --material / --split
+  node sdk/cli/vfx.mjs mc <file.vfx.json|目录> <outDir> [--pack <RP>] [--ns pixvfx] [--frame 64]
+
+  # 6. 导出为我的世界（NetEase/基岩）3D 网格 + ES100/ES300 GLSL + 5-Pass 深度后处理 + Python 2.7 ModSDK 完整 RP + BP
+  node sdk/cli/vfx.mjs mc3d <file.vfx.json|目录> <outDir> [--ns pixvfx]
   ```
+
+> 路径约定：Skill 内的 `sdk/` 是「部署到项目后」的生成副本；**在本仓库里引擎实际位于 `vfx-studio/sdk/`**，从仓库根执行时把命令里的 `sdk/` 换成 `vfx-studio/sdk/`（改完 `vfx-studio/sdk` 后运行 `npm run skill:sync` 同步副本）。
+>
+> Minecraft 目标工程验收与 2D/3D 桥接规范见 [vfx-studio/docs/minecraft-bridge.md](../../../vfx-studio/docs/minecraft-bridge.md)：2D 翻转书按网易 / 基岩版实机工程规范校准（`max_frame` 取帧总数、贴图为垂直条带、材质 `particles_alpha`），3D 链路支持 `mc_shader` / `mc_postfx` 节点与完整 RP + BP 静态校验导出。
 
 ---
 
