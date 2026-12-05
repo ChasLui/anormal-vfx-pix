@@ -38,14 +38,19 @@ export default {
       const thick = Math.max(0.85, lerp(3.2, 0.75, u));
       const x0 = Math.max(2, Math.floor(rg.x - rad - 4)), x1 = Math.min(w - 3, Math.ceil(rg.x + rad + 4));
       const y0 = Math.max(2, Math.floor(rg.y - rad - 4)), y1 = Math.min(h - 3, Math.ceil(rg.y + rad + 4));
+      const rMin = rad - thick - 0.5, rMin2 = rMin > 0 ? rMin * rMin : 0;
+      const rMax = rad + thick + 0.5, rMax2 = rMax * rMax;
+      const u32 = u * 3.2, thU = (u - 0.22) * 1.28;
       const deco = [];
       for (let y = y0; y <= y1; y++) {
+        const dy = y - rg.y, dy2 = dy * dy;
         for (let x = x0; x <= x1; x++) {
-          const dx = x - rg.x, dy = y - rg.y;
+          const dx = x - rg.x, d2 = dx * dx + dy2;
+          if (d2 < rMin2 || d2 > rMax2) continue;
           const d = Math.hypot(dx, dy);
           const diff = d - rad;
           if (Math.abs(diff) <= thick) {
-            if (u > 0.22 && fbm2(x * 0.17 + u * 3.2, y * 0.17, ctx.seed) < (u - 0.22) * 1.28) continue;
+            if (u > 0.22 && fbm2(x * 0.17 + u32, y * 0.17, ctx.seed) < thU) continue;
             // Leading outer edge burns hottest (lv 6), inner trailing wake cools smoothly (lv 3..2)
             const isLip = diff > 0 && diff < thick * 0.55;
             const lv = isLip && u < 0.45 ? 6 : (u < 0.3 ? 5 : (u < 0.65 ? 4 : 2));

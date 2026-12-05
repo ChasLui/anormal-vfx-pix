@@ -4,6 +4,7 @@
  * 2D velocity fields, dark-core vs hot-edge contrast, surf.addDarkRim(2) at end, and bespoke DSP audioFx().
  */
 import { clamp, easeOutCubic, fbm2, lerp, mulberry32, smoothstep } from "../../core/math.js";
+import { fastSin, fastTanh } from "../../audio/dsp_core.js";
 import { sampleCatmullRom } from "../../core/custom-shape.js";
 
 const outExpo = t => (t >= 1 ? 1 : 1 - Math.pow(2, -10 * clamp(t)));
@@ -361,62 +362,99 @@ export const celestialSwordArray = {
     const energy = clamp((t < 1.98 ? 0.72 : 0.12) + impact * 0.8);
     return { impact, energy, headX, headY, width: 28, maxWidth: 42, erode: clamp((t - 1.65) / 0.52), length: 112, head: clamp(t / 1.19) };
   },
+  // @section audio_fx | 太虚万剑归宗全阶段音效合成（阻尼振荡器与几何衰减）
   audioFx(L, R, ctx) {
     const sr = ctx.sr, N = L.length;
     const TWO_PI = Math.PI * 2;
+    const twoPiOverSr = TWO_PI / sr;
     const scale = [587.3, 659.3, 784.0, 880.0, 1046.5, 1174.7, 1318.5, 1568.0];
     // 1. 16 ascending steel sword-sings sweeping upward left/right into the sky!
     for (let side = 0; side < 2; side++) {
       for (let k = 0; k < 8; k++) {
         const t0 = 0.02 + k * 0.048 + side * 0.024;
         const pan = (side === 0 ? -0.78 : 0.78) * (1 - k * 0.09);
-        const gL = Math.cos(((pan + 1) * Math.PI) / 4), gR = Math.sin(((pan + 1) * Math.PI) / 4);
+        const ang = ((pan + 1) * Math.PI) * 0.25;
+        const gL = Math.cos(ang) * 0.095, gR = Math.sin(ang) * 0.095;
         const hz = scale[k] * (side ? 1.0 : 1.5);
         const s0 = Math.floor(t0 * sr), len = Math.floor(0.32 * sr);
-        let ph = 0;
-        for (let i = 0; i < len && s0 + i < N; i++) {
-          const u = i / len;
-          const env = Math.min(1, i / 70) * Math.exp(-u * 5.8);
-          const f = hz * lerp(0.88, 1.24, u);
-          ph += (TWO_PI * f) / sr;
-          const v = (Math.sin(ph) * 0.62 + Math.sin(ph * 2.38) * 0.25 + Math.sin(ph * 3.89) * 0.13) * env * 0.095;
+        const iEnd = s0 + len < N ? len : N - s0;
+        if (iEnd <= 0) continue;
+        const envMul = Math.exp(-5.8 / len);
+        const fBase = hz * 0.88, fStep = (hz * 0.36) / len;
+        let fCur = fBase, envDec = 1, ph = 0;
+        const inv70 = 1 / 70;
+        for (let i = 0; i < iEnd; i++) {
+          const env = (i < 70 ? i * inv70 : 1) * envDec;
+          envDec *= envMul;
+          ph += twoPiOverSr * fCur;
+          fCur += fStep;
+          const v = (fastSin(ph) * 0.62 + fastSin(ph * 2.38) * 0.25 + fastSin(ph * 3.89) * 0.13) * env;
           L[s0 + i] += v * gL; R[s0 + i] += v * gR;
         }
       }
     }
-    // 2. Sky convergence choir shimmer (0.52..0.98s)
+    // 2. Sky convergence choir shimmer (0.52..0.98s) — exact oscillators
     const f0 = Math.floor(0.52 * sr), fLen = Math.floor(0.46 * sr);
-    for (let i = 0; i < fLen && f0 + i < N; i++) {
-      const u = i / fLen, dt = i / sr;
-      const env = Math.sin(u * Math.PI) * 0.20;
-      const v = (Math.sin(TWO_PI * 587.3 * dt) + Math.sin(TWO_PI * 880 * dt) * 0.8 + Math.sin(TWO_PI * 1174.7 * dt) * 0.6) * env * 0.4;
-      L[f0 + i] += v * 0.96; R[f0 + i] += v * 1.04;
+    const fEnd = f0 + fLen < N ? fLen : N - f0;
+    if (fEnd > 0) {
+      const wE = Math.PI / fLen, ceD = Math.cos(wE), seD = Math.sin(wE);
+      const w1 = twoPiOverSr * 587.3, c1D = Math.cos(w1), s1D = Math.sin(w1);
+      const w2 = twoPiOverSr * 880, c2D = Math.cos(w2), s2D = Math.sin(w2);
+      const w3 = twoPiOverSr * 1174.7, c3D = Math.cos(w3), s3D = Math.sin(w3);
+      let ce = 1, se = 0, c1 = 1, s1 = 0, c2 = 1, s2 = 0, c3 = 1, s3 = 0;
+      for (let i = 0; i < fEnd; i++) {
+        const v = (s1 + s2 * 0.8 + s3 * 0.6) * se * 0.08;
+        L[f0 + i] += v * 0.96; R[f0 + i] += v * 1.04;
+        let n = ce * ceD - se * seD; se = se * ceD + ce * seD; ce = n;
+        n = c1 * c1D - s1 * s1D; s1 = s1 * c1D + c1 * s1D; c1 = n;
+        n = c2 * c2D - s2 * s2D; s2 = s2 * c2D + c2 * s2D; c2 = n;
+        n = c3 * c3D - s3 * s3D; s3 = s3 * c3D + c3 * s3D; c3 = n;
+      }
     }
     // 3. Giant blade whistling cleave (1.09..1.20s) + cataclysmic ground impact & cathedral bell (1.19..2.12s)
     const c0 = Math.floor(1.09 * sr), cLen = Math.floor(0.12 * sr);
+    const cEnd = c0 + cLen < N ? cLen : N - c0;
     let cLp = 0;
-    for (let i = 0; i < cLen && c0 + i < N; i++) {
-      const u = i / cLen;
-      const wn = ctx.rng() * 2 - 1;
-      cLp += (wn - cLp) * lerp(0.08, 0.42, u);
-      const v = cLp * Math.sin(u * Math.PI) * 0.55;
-      L[c0 + i] += v; R[c0 + i] += v;
+    if (cEnd > 0) {
+      const wC = Math.PI / cLen, ccD = Math.cos(wC), scD = Math.sin(wC);
+      let cc = 1, sc = 0;
+      const cutStep = 0.34 / cLen;
+      let cut = 0.08;
+      for (let i = 0; i < cEnd; i++) {
+        const wn = ctx.rng() * 2 - 1;
+        cLp += (wn - cLp) * cut;
+        cut += cutStep;
+        const v = cLp * sc * 0.55;
+        L[c0 + i] += v; R[c0 + i] += v;
+        const n = cc * ccD - sc * scD; sc = sc * ccD + cc * scD; cc = n;
+      }
     }
     const slamS = Math.floor(1.19 * sr), slamLen = Math.floor(0.95 * sr);
-    let subPh = 0;
-    for (let i = 0; i < slamLen && slamS + i < N; i++) {
-      const dt = i / sr;
-      const subHz = 112 * Math.exp(-dt * 9.5) + 32;
-      subPh += (TWO_PI * subHz) / sr;
-      const sub = Math.tanh(Math.sin(subPh) * 2.0) * Math.min(1, i / 35) * Math.exp(-dt * 3.6) * 0.68;
-      const bell = (
-        Math.sin(TWO_PI * 293.66 * dt) * Math.exp(-dt * 3.4) * 0.26 +
-        Math.sin(TWO_PI * 587.33 * dt) * Math.exp(-dt * 4.8) * 0.24 +
-        Math.sin(TWO_PI * 1174.7 * dt) * Math.exp(-dt * 7.2) * 0.18 +
-        Math.sin(TWO_PI * 2349.3 * dt) * Math.exp(-dt * 10.5) * 0.11
-      ) * Math.min(1, i / 25);
-      L[slamS + i] += sub + bell * 0.94;
-      R[slamS + i] += sub + bell * 1.06;
+    const slamEnd = slamS + slamLen < N ? slamLen : N - slamS;
+    if (slamEnd > 0) {
+      let subPh = 0;
+      const hzMul = Math.exp(-9.5 / sr), subEnvMul = Math.exp(-3.6 / sr);
+      let hzDec = 112, subEnv = 0.68;
+      // 4 damped cathedral bell oscillators
+      const wb1 = twoPiOverSr * 293.66, db1 = Math.exp(-3.4 / sr), dr1 = Math.cos(wb1) * db1, di1 = Math.sin(wb1) * db1;
+      const wb2 = twoPiOverSr * 587.33, db2 = Math.exp(-4.8 / sr), dr2 = Math.cos(wb2) * db2, di2 = Math.sin(wb2) * db2;
+      const wb3 = twoPiOverSr * 1174.7, db3 = Math.exp(-7.2 / sr), dr3 = Math.cos(wb3) * db3, di3 = Math.sin(wb3) * db3;
+      const wb4 = twoPiOverSr * 2349.3, db4 = Math.exp(-10.5 / sr), dr4 = Math.cos(wb4) * db4, di4 = Math.sin(wb4) * db4;
+      let r1 = 0.26, m1 = 0, r2 = 0.24, m2 = 0, r3 = 0.18, m3 = 0, r4 = 0.11, m4 = 0;
+      const inv35 = 1 / 35, inv25 = 1 / 25;
+      for (let i = 0; i < slamEnd; i++) {
+        subPh += twoPiOverSr * (hzDec + 32);
+        hzDec *= hzMul;
+        const sub = fastTanh(fastSin(subPh) * 2.0) * (i < 35 ? i * inv35 : 1) * subEnv;
+        subEnv *= subEnvMul;
+        const bell = (m1 + m2 + m3 + m4) * (i < 25 ? i * inv25 : 1);
+        L[slamS + i] += sub + bell * 0.94;
+        R[slamS + i] += sub + bell * 1.06;
+        let nr = r1 * dr1 - m1 * di1; m1 = r1 * di1 + m1 * dr1; r1 = nr;
+        nr = r2 * dr2 - m2 * di2; m2 = r2 * di2 + m2 * dr2; r2 = nr;
+        nr = r3 * dr3 - m3 * di3; m3 = r3 * di3 + m3 * dr3; r3 = nr;
+        nr = r4 * dr4 - m4 * di4; m4 = r4 * di4 + m4 * dr4; r4 = nr;
+      }
     }
   }
 };
@@ -591,40 +629,63 @@ export const heavenlyThunderDragon = {
     const energy = clamp((t < 1.52 ? 0.78 : 0.14) + impact * 0.85);
     return { impact, energy, headX, headY, width: 28, maxWidth: 44, erode: clamp((t - 1.15) / 0.5), length: 118, head: clamp(t / 0.78) };
   },
+  // @section audio_fx | 天雷降世龙吟与雷轰合成（分阶段振荡器加速）
   audioFx(L, R, ctx) {
     const sr = ctx.sr, N = L.length;
     const TWO_PI = Math.PI * 2;
+    const twoPiOverSr = TWO_PI / sr;
+    const invSr = 1 / sr;
     let ph = 0, lp = 0;
-    for (let i = 0; i < N; i++) {
-      const t = i / sr;
-      if (t < 0.66) {
-        // Descending thunder dragon roar + crackling air ionization
-        const u = t / 0.66;
-        const hz = lerp(260, 68, Math.pow(u, 1.3));
-        ph += (TWO_PI * hz) / sr;
-        const wn = ctx.rng() * 2 - 1;
-        lp += (wn - lp) * lerp(0.06, 0.26, u);
-        const env = Math.sin(u * Math.PI * 0.92) * 0.45;
-        const v = (Math.tanh(Math.sin(ph) * 2.2) * 0.48 + lp * 0.62) * env;
-        const pan = Math.sin(u * Math.PI * 2.5) * 0.65;
-        L[i] += v * Math.cos(((pan + 1) * Math.PI) / 4);
-        R[i] += v * Math.sin(((pan + 1) * Math.PI) / 4);
-      } else if (t < 0.78) {
-        // 120ms tense high-voltage vacuum freeze!
-        const v = Math.sin(TWO_PI * 3200 * t) * 0.035;
-        L[i] += v; R[i] += v;
-      } else {
-        // Cataclysmic thunderclap + sub pressure wave
-        const dt = t - 0.78;
-        const subHz = 138 * Math.exp(-dt * 10.5) + 30;
-        ph += (TWO_PI * subHz) / sr;
-        const sub = Math.tanh(Math.sin(ph) * 2.2) * Math.min(1, dt * 140) * Math.exp(-dt * 3.8) * 0.74;
-        const wn = ctx.rng() * 2 - 1;
-        lp += (wn - lp) * lerp(0.55, 0.04, clamp(dt / 0.55));
-        const clap = lp * Math.exp(-dt * 5.2) * 0.58;
-        L[i] += sub + clap * 0.96;
-        R[i] += sub + clap * 1.04;
-      }
+    const i1 = Math.min(N, Math.ceil(0.66 * sr));
+    const i2 = Math.min(N, Math.ceil(0.78 * sr));
+    // Phase 1: Descending thunder dragon roar (t < 0.66)
+    const wEnv = (Math.PI * 0.92) / (0.66 * sr), ceD = Math.cos(wEnv), seD = Math.sin(wEnv);
+    const wPan = (Math.PI * 2.5) / (0.66 * sr), cpD = Math.cos(wPan), spD = Math.sin(wPan);
+    let ce = 1, se = 0, cp = 1, sp = 0;
+    const inv066Sr = 1 / (0.66 * sr);
+    for (let i = 0; i < i1; i++) {
+      const u = i * inv066Sr;
+      const hz = 260 - 192 * Math.pow(u, 1.3);
+      ph += twoPiOverSr * hz;
+      const wn = ctx.rng() * 2 - 1;
+      lp += (wn - lp) * (0.06 + 0.20 * u);
+      const v = (fastTanh(fastSin(ph) * 2.2) * 0.48 + lp * 0.62) * se * 0.45;
+      const pan = sp * 0.65;
+      const ang = ((pan + 1) * Math.PI) * 0.25;
+      L[i] += v * fastSin(ang + Math.PI * 0.5);
+      R[i] += v * fastSin(ang);
+      let n = ce * ceD - se * seD; se = se * ceD + ce * seD; ce = n;
+      n = cp * cpD - sp * spD; sp = sp * cpD + cp * spD; cp = n;
+    }
+    // Phase 2: 120ms tense high-voltage vacuum freeze (0.66 <= t < 0.78)
+    const wHum = twoPiOverSr * 3200;
+    const chD = Math.cos(wHum), shD = Math.sin(wHum);
+    let ch = Math.cos(wHum * i1), sh = Math.sin(wHum * i1);
+    for (let i = i1; i < i2; i++) {
+      const v = sh * 0.035;
+      L[i] += v; R[i] += v;
+      const n = ch * chD - sh * shD; sh = sh * chD + ch * shD; ch = n;
+    }
+    // Phase 3: Cataclysmic thunderclap + sub pressure wave (t >= 0.78)
+    const hzMul = Math.exp(-10.5 * invSr), subMul = Math.exp(-3.8 * invSr), clapMul = Math.exp(-5.2 * invSr);
+    const dt0 = i2 * invSr - 0.78;
+    let hzDec = 138 * Math.exp(-dt0 * 10.5);
+    let subDec = 0.74 * Math.exp(-dt0 * 3.8);
+    let clapDec = 0.58 * Math.exp(-dt0 * 5.2);
+    for (let i = i2; i < N; i++) {
+      const dt = i * invSr - 0.78;
+      ph += twoPiOverSr * (hzDec + 30);
+      hzDec *= hzMul;
+      const atk = dt * 140;
+      const sub = fastTanh(fastSin(ph) * 2.2) * (atk < 1 ? atk : 1) * subDec;
+      subDec *= subMul;
+      const wn = ctx.rng() * 2 - 1;
+      const du = dt / 0.55;
+      lp += (wn - lp) * (0.55 - 0.51 * (du < 0 ? 0 : (du > 1 ? 1 : du)));
+      const clap = lp * clapDec;
+      clapDec *= clapMul;
+      L[i] += sub + clap * 0.96;
+      R[i] += sub + clap * 1.04;
     }
   }
 };
@@ -785,29 +846,73 @@ export const dragonFlameCleave = {
   defaultPalette: "elem_fire",
   audio: { material: "flame" },
   draw(surf, t) { return renderDragonCleaveCore(surf, t, false); },
+  // @section audio_fx | 炎龙烈空斩火焰轰鸣与重击合成（递推加速）
   audioFx(L, R, ctx) {
     const sr = ctx.sr, N = L.length;
     const TWO_PI = Math.PI * 2;
+    const invSr = 1 / sr, twoPiOverSr = TWO_PI / sr;
     let b0 = 0, lpL = 0, lpR = 0, subPh = 0;
+    const panLeftAng = ((-0.75 + 1) * Math.PI) * 0.25;
+    const panRightAng = ((0.78 + 1) * Math.PI) * 0.25;
+    const gLLeft = Math.cos(panLeftAng), gRLeft = Math.sin(panLeftAng);
+    const gLRight = Math.cos(panRightAng), gRRight = Math.sin(panRightAng);
+    const dPanAng = ((1.53 * Math.PI) * 0.25) / (0.45 * sr);
+    const cpD = Math.cos(dPanAng), spD = Math.sin(dPanAng);
+    let gL = gLLeft, gR = gRLeft;
+    const iPan0 = Math.ceil(0.14 * sr), iPan1 = Math.floor(0.59 * sr);
+    const iSub0 = Math.ceil(0.24 * sr), iSub1 = Math.ceil(0.98 * sr);
+    const iSw1 = Math.ceil(1.28 * sr);
+    const hzMul = Math.exp(-8.5 * invSr), subMul = Math.exp(-4.4 * invSr);
+    let hzDec = 0, subDec = 0;
+    const wSw = Math.PI / (1.14 * sr), csD = Math.cos(wSw), ssD = Math.sin(wSw);
+    let cs = 1, ss = 0;
     for (let i = 0; i < N; i++) {
-      const t = i / sr;
-      const sweep = t >= 0.14 && t < 1.28 ? Math.sin(clamp((t - 0.14) / 1.14) * Math.PI) : 0;
-      const pan = lerp(-0.75, 0.78, clamp((t - 0.14) / 0.45));
-      const gL = Math.cos(((pan + 1) * Math.PI) / 4), gR = Math.sin(((pan + 1) * Math.PI) / 4);
+      const t = i * invSr;
       const wn = ctx.rng() * 2 - 1;
       b0 = 0.96 * b0 + wn * 0.18;
-      const cut = lerp(0.04, 0.28, Math.pow(sweep, 0.75));
+
+      let sweep = 0;
+      if (i >= iPan0 && i < iSw1) {
+        if (i === iPan0) {
+          const su = (t - 0.14) / 1.14;
+          cs = Math.cos(su * Math.PI); ss = Math.sin(su * Math.PI);
+          const pa = ((-0.75 + 1.53 * ((t - 0.14) / 0.45) + 1) * Math.PI) * 0.25;
+          gL = Math.cos(pa); gR = Math.sin(pa);
+        }
+        sweep = ss > 0 ? ss : 0;
+        const nc = cs * csD - ss * ssD; ss = ss * csD + cs * ssD; cs = nc;
+      }
+      if (i < iPan0) { gL = gLLeft; gR = gRLeft; }
+      else if (i > iPan1) { gL = gLRight; gR = gRRight; }
+      else if (i > iPan0) {
+        const ng = gL * cpD - gR * spD; gR = gR * cpD + gL * spD; gL = ng;
+      }
+
+      const cut = sweep > 0 ? 0.04 + 0.24 * (Math.sqrt(sweep) * Math.sqrt(Math.sqrt(sweep))) : 0.04;
       lpL += (b0 * gL - lpL) * cut;
       lpR += (b0 * gR - lpR) * cut;
+
       let sub = 0;
-      if (t >= 0.24 && t < 0.98) {
+      if (i >= iSub0 && i < iSub1) {
         const dt = t - 0.24;
-        const hz = 115 * Math.exp(-dt * 8.5) + 38;
-        subPh += (TWO_PI * hz) / sr;
-        sub = Math.tanh(Math.sin(subPh) * 1.9) * Math.min(1, dt * 80) * Math.exp(-dt * 4.4) * 0.52;
+        if (i === iSub0) {
+          hzDec = 115 * Math.exp(-dt * 8.5);
+          subDec = 0.52 * Math.exp(-dt * 4.4);
+        }
+        subPh += twoPiOverSr * (hzDec + 38);
+        hzDec *= hzMul;
+        const atk = dt * 80;
+        sub = fastTanh(fastSin(subPh) * 1.9) * (atk < 1 ? atk : 1) * subDec;
+        subDec *= subMul;
       }
-      L[i] += lpL * Math.pow(sweep, 0.65) * 0.72 + sub;
-      R[i] += lpR * Math.pow(sweep, 0.65) * 0.72 + sub;
+      if (sweep > 0) {
+        const swG = Math.pow(sweep, 0.65) * 0.72;
+        L[i] += lpL * swG + sub;
+        R[i] += lpR * swG + sub;
+      } else if (sub !== 0) {
+        L[i] += sub;
+        R[i] += sub;
+      }
     }
   }
 };
@@ -822,20 +927,26 @@ export const dragonFlameCleavePro = {
   defaultPalette: "elem_fire",
   audio: { material: "flame" },
   draw(surf, t) { return renderDragonCleaveCore(surf, t, true); },
+  // @section audio_fx | 炎龙烈空斩增强版金属共鸣尾音（阻尼振荡器）
   audioFx(L, R, ctx) {
     dragonFlameCleave.audioFx(L, R, ctx);
     // Surgical Audio Upgrade: fiery metallic chime resonance on impact (t=0.32s)
-    const sr = ctx.sr, N = L.length, TWO_PI = Math.PI * 2;
+    const sr = ctx.sr, N = L.length, twoPiOverSr = (Math.PI * 2) / sr;
     const s0 = Math.floor(0.32 * sr), len = Math.floor(0.75 * sr);
-    for (let i = 0; i < len && s0 + i < N; i++) {
-      const dt = i / sr;
-      const v = (
-        Math.sin(TWO_PI * 523.25 * dt) * Math.exp(-dt * 4.5) * 0.22 +
-        Math.sin(TWO_PI * 1046.5 * dt) * Math.exp(-dt * 7.0) * 0.16 +
-        Math.sin(TWO_PI * 1568.0 * dt) * Math.exp(-dt * 9.5) * 0.12
-      ) * Math.min(1, i / 25);
+    const iEnd = s0 + len < N ? len : N - s0;
+    if (iEnd <= 0) return;
+    const w1 = twoPiOverSr * 523.25, d1 = Math.exp(-4.5 / sr), dr1 = Math.cos(w1) * d1, di1 = Math.sin(w1) * d1;
+    const w2 = twoPiOverSr * 1046.5, d2 = Math.exp(-7.0 / sr), dr2 = Math.cos(w2) * d2, di2 = Math.sin(w2) * d2;
+    const w3 = twoPiOverSr * 1568.0, d3 = Math.exp(-9.5 / sr), dr3 = Math.cos(w3) * d3, di3 = Math.sin(w3) * d3;
+    let r1 = 0.22, m1 = 0, r2 = 0.16, m2 = 0, r3 = 0.12, m3 = 0;
+    const inv25 = 1 / 25;
+    for (let i = 0; i < iEnd; i++) {
+      const v = (m1 + m2 + m3) * (i < 25 ? i * inv25 : 1);
       L[s0 + i] += v * 0.94;
       R[s0 + i] += v * 1.06;
+      let nr = r1 * dr1 - m1 * di1; m1 = r1 * di1 + m1 * dr1; r1 = nr;
+      nr = r2 * dr2 - m2 * di2; m2 = r2 * di2 + m2 * dr2; r2 = nr;
+      nr = r3 * dr3 - m3 * di3; m3 = r3 * di3 + m3 * dr3; r3 = nr;
     }
   }
 };
@@ -946,39 +1057,83 @@ export const singularityEclipse = {
     const energy = clamp((t < 0.48 ? 0.6 : (t < 0.62 ? 0.15 : (t < 1.42 ? 0.92 : 0.1))) + impact * 0.65);
     return { impact, energy, headX: CX, headY: CY, width: 28, maxWidth: 46, erode: clamp((t - 1.05) / 0.55), length: 112, head: clamp(t / 0.62) };
   },
+  // @section audio_fx | 奇点日蚀引力坍缩与晶碎共鸣合成（五模态阻尼振荡器）
   audioFx(L, R, ctx) {
     const sr = ctx.sr, N = L.length, TWO_PI = Math.PI * 2;
+    const invSr = 1 / sr, twoPiOverSr = TWO_PI / sr;
     let ph1 = 0, ph2 = 0, lp = 0;
-    const glassRatios = [1, 1.57, 2.29, 3.41, 4.78];
-    for (let i = 0; i < N; i++) {
-      const t = i / sr;
-      if (t < 0.48) {
-        const u = t / 0.48;
-        const hz = lerp(210, 44, Math.pow(u, 1.6));
-        const shimmer = lerp(420, 1680, Math.pow(u, 2.0));
-        ph1 += (TWO_PI * hz) / sr;
-        ph2 += (TWO_PI * shimmer) / sr;
-        const env = Math.sin(u * Math.PI * 0.92) * 0.45;
-        const v = (Math.sin(ph1) * 0.70 + Math.sin(ph2) * 0.30) * env;
+    const i1 = Math.min(N, Math.ceil(0.48 * sr));
+    const i2 = Math.min(N, Math.ceil(0.62 * sr));
+    // Phase 1: Gravitational implosion swell (t < 0.48)
+    const inv048 = 1 / (0.48 * sr);
+    const wEnv = (Math.PI * 0.92) * inv048, ceD = Math.cos(wEnv), seD = Math.sin(wEnv);
+    let ce = 1, se = 0;
+    for (let i = 0; i < i1; i++) {
+      const u = i * inv048;
+      const hz = 210 - 166 * Math.pow(u, 1.6);
+      const shimmer = 420 + 1260 * (u * u);
+      ph1 += twoPiOverSr * hz;
+      ph2 += twoPiOverSr * shimmer;
+      const v = (fastSin(ph1) * 0.70 + fastSin(ph2) * 0.30) * se * 0.45;
+      L[i] += v; R[i] += v;
+      const n = ce * ceD - se * seD; se = se * ceD + ce * seD; ce = n;
+    }
+    // Phase 2: Singularity freeze hum (0.48 <= t < 0.62)
+    if (i2 > i1) {
+      const wTone = twoPiOverSr * 2640, ctD = Math.cos(wTone), stD = Math.sin(wTone);
+      let ct = Math.cos(wTone * i1), st = Math.sin(wTone * i1);
+      const wE2 = Math.PI / (0.14 * sr), c2D = Math.cos(wE2), s2D = Math.sin(wE2);
+      const u0 = (i1 * invSr - 0.48) / 0.14;
+      let c2 = Math.cos(u0 * Math.PI), s2 = Math.sin(u0 * Math.PI);
+      for (let i = i1; i < i2; i++) {
+        const v = st * s2 * 0.035;
         L[i] += v; R[i] += v;
-      } else if (t < 0.62) {
-        const u = (t - 0.48) / 0.14;
-        const v = Math.sin(TWO_PI * 2640 * t) * Math.sin(u * Math.PI) * 0.035;
-        L[i] += v; R[i] += v;
-      } else {
-        const dt = t - 0.62;
-        const subHz = 134 * Math.exp(-dt * 10.5) + 30;
-        ph1 += (TWO_PI * subHz) / sr;
-        const sub = Math.tanh(Math.sin(ph1) * 2.2) * Math.min(1, dt * 130) * Math.exp(-dt * 3.6) * 0.75;
+        let n = ct * ctD - st * stD; st = st * ctD + ct * stD; ct = n;
+        n = c2 * c2D - s2 * s2D; s2 = s2 * c2D + c2 * s2D; c2 = n;
+      }
+    }
+    // Phase 3: Eclipse burst + 5-mode crystalline shatter (t >= 0.62)
+    if (i2 < N) {
+      const dt0 = i2 * invSr - 0.62;
+      const hzMul = Math.exp(-10.5 * invSr), subMul = Math.exp(-3.6 * invSr), crackMul = Math.exp(-8.8 * invSr);
+      let hzDec = 134 * Math.exp(-dt0 * 10.5);
+      let subDec = 0.75 * Math.exp(-dt0 * 3.6);
+      let crackDec = 0.52 * Math.exp(-dt0 * 8.8);
+      const ratios = [1, 1.57, 2.29, 3.41, 4.78];
+      const dr = new Float64Array(5), di = new Float64Array(5), gr = new Float64Array(5), gm = new Float64Array(5);
+      for (let r = 0; r < 5; r++) {
+        const w = twoPiOverSr * 1760 * ratios[r];
+        const decRate = 6.2 + r * 2.1;
+        const ds = Math.exp(-decRate * invSr);
+        dr[r] = Math.cos(w) * ds;
+        di[r] = Math.sin(w) * ds;
+        const amp = (0.15 / (1 + r * 0.68)) * Math.exp(-dt0 * decRate);
+        const ph0 = TWO_PI * 1760 * ratios[r] * dt0;
+        gr[r] = Math.cos(ph0) * amp;
+        gm[r] = Math.sin(ph0) * amp;
+      }
+      let r0 = gr[0], m0 = gm[0], r1 = gr[1], m1 = gm[1], r2 = gr[2], m2 = gm[2], r3 = gr[3], m3 = gm[3], r4 = gr[4], m4 = gm[4];
+      const dr0 = dr[0], di0 = di[0], dr1 = dr[1], di1 = di[1], dr2 = dr[2], di2 = di[2], dr3 = dr[3], di3 = di[3], dr4 = dr[4], di4 = di[4];
+      for (let i = i2; i < N; i++) {
+        const dt = i * invSr - 0.62;
+        ph1 += twoPiOverSr * (hzDec + 30);
+        hzDec *= hzMul;
+        const atk = dt * 130;
+        const sub = fastTanh(fastSin(ph1) * 2.2) * (atk < 1 ? atk : 1) * subDec;
+        subDec *= subMul;
         const wn = ctx.rng() * 2 - 1;
-        lp += (wn - lp) * lerp(0.48, 0.04, clamp(dt / 0.48));
-        const crack = lp * Math.exp(-dt * 8.8) * 0.52;
-        let glass = 0;
-        for (let r = 0; r < glassRatios.length; r++) {
-          glass += Math.sin(TWO_PI * 1760 * glassRatios[r] * dt) * Math.exp(-dt * (6.2 + r * 2.1)) * (0.15 / (1 + r * 0.68));
-        }
+        const du = dt / 0.48;
+        lp += (wn - lp) * (0.48 - 0.44 * (du < 0 ? 0 : (du > 1 ? 1 : du)));
+        const crack = lp * crackDec;
+        crackDec *= crackMul;
+        const glass = m0 + m1 + m2 + m3 + m4;
         L[i] += sub + crack * 0.95 + glass * 0.9;
         R[i] += sub + crack * 1.05 + glass * 1.1;
+        let nr = r0 * dr0 - m0 * di0; m0 = r0 * di0 + m0 * dr0; r0 = nr;
+        nr = r1 * dr1 - m1 * di1; m1 = r1 * di1 + m1 * dr1; r1 = nr;
+        nr = r2 * dr2 - m2 * di2; m2 = r2 * di2 + m2 * dr2; r2 = nr;
+        nr = r3 * dr3 - m3 * di3; m3 = r3 * di3 + m3 * dr3; r3 = nr;
+        nr = r4 * dr4 - m4 * di4; m4 = r4 * di4 + m4 * dr4; r4 = nr;
       }
     }
   }

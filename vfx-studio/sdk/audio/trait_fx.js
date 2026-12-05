@@ -19,6 +19,7 @@ import {
   biquadStereo,
   clamp,
   duckRegion,
+  fastTanh,
   fbm1,
   lerp,
   mixStamp,
@@ -132,12 +133,18 @@ export const TRAIT_AUDIO_FX = {
         const gL = env * (pan < 0 ? 0.95 : 0.35);
         const gR = env * (pan > 0 ? 0.95 : 0.35);
         const hz = lerp(1800, 5600, rng());
+        const wStep = (TWO_PI * hz) / SR;
+        const dStep = Math.exp(-6.5 / sparkLen);
+        const dr = Math.cos(wStep), di = Math.sin(wStep);
+        let re = 1, im = 0, dec = 1;
         for (let k = 0; k < sparkLen; k++) {
-          const u = k / sparkLen;
-          const decay = Math.exp(-u * 6.5);
-          const zap = Math.tanh(((rng() * 2 - 1) * 0.75 + Math.sin(TWO_PI * hz * k / SR) * 0.45) * 2.4) * decay;
+          const zap = fastTanh(((rng() * 2 - 1) * 0.75 + im * 0.45) * 2.4) * dec;
           outL[pos + k] += zap * gL;
           outR[pos + k] += zap * gR;
+          dec *= dStep;
+          const nre = re * dr - im * di;
+          im = re * di + im * dr;
+          re = nre;
         }
       }
       let res = biquadStereo(outL, outR, "highpass", 1500, 0.8);
@@ -427,12 +434,32 @@ export const TRAIT_AUDIO_FX = {
           const pan = (k % 2 === 0 ? -0.42 : 0.42) * (k === 0 ? 0.3 : 1.0);
           const gL = (k === 0 ? 0.42 : 0.24) * im.strength * (1 - Math.max(0, pan) * 0.4);
           const gR = (k === 0 ? 0.42 : 0.24) * im.strength * (1 + Math.min(0, pan) * 0.4);
-          for (let i = 0; i < len && s0 + i < n; i++) {
-            const t = i / SR;
-            const env = Math.min(1, i / 55) * Math.exp(-t * (7.5 / Math.max(0.25, decay * 2)));
-            const shimmer = Math.sin(TWO_PI * base * t) + 0.45 * Math.sin(TWO_PI * base * 1.5 * t) + 0.25 * Math.sin(TWO_PI * base * 2.005 * t);
-            outL[s0 + i] += shimmer * env * gL;
-            outR[s0 + i] += shimmer * env * gR;
+          const iEnd = s0 + len < n ? len : n - s0;
+          if (iEnd <= 0) continue;
+          const decRate = 7.5 / Math.max(0.25, decay * 2);
+          const dStep = Math.exp(-decRate / SR);
+          const w1 = (TWO_PI * base) / SR, w2 = w1 * 1.5, w3 = w1 * 2.005;
+          const dr1 = Math.cos(w1) * dStep, di1 = Math.sin(w1) * dStep;
+          const dr2 = Math.cos(w2) * dStep, di2 = Math.sin(w2) * dStep;
+          const dr3 = Math.cos(w3) * dStep, di3 = Math.sin(w3) * dStep;
+          let r1 = 1, m1 = 0, r2 = 1, m2 = 0, r3 = 1, m3 = 0;
+          const atkEnd = iEnd < 55 ? iEnd : 55;
+          const inv55 = 1 / 55;
+          for (let i = 0; i < atkEnd; i++) {
+            const shimmer = (m1 + 0.45 * m2 + 0.25 * m3) * (i * inv55);
+            outL[s0 + i] += shimmer * gL;
+            outR[s0 + i] += shimmer * gR;
+            let nr = r1 * dr1 - m1 * di1; m1 = r1 * di1 + m1 * dr1; r1 = nr;
+            nr = r2 * dr2 - m2 * di2; m2 = r2 * di2 + m2 * dr2; r2 = nr;
+            nr = r3 * dr3 - m3 * di3; m3 = r3 * di3 + m3 * dr3; r3 = nr;
+          }
+          for (let i = atkEnd; i < iEnd; i++) {
+            const shimmer = m1 + 0.45 * m2 + 0.25 * m3;
+            outL[s0 + i] += shimmer * gL;
+            outR[s0 + i] += shimmer * gR;
+            let nr = r1 * dr1 - m1 * di1; m1 = r1 * di1 + m1 * dr1; r1 = nr;
+            nr = r2 * dr2 - m2 * di2; m2 = r2 * di2 + m2 * dr2; r2 = nr;
+            nr = r3 * dr3 - m3 * di3; m3 = r3 * di3 + m3 * dr3; r3 = nr;
           }
         }
       }

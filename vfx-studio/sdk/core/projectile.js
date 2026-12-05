@@ -209,6 +209,8 @@ export function renderProjectileFrame(surf, layer, tex, frame, motionCurve = nul
 
   // 1. Render tapered ribbon trail from tail to head
   const samples = Math.max(14, Math.ceil(trailLen * 64));
+  const hasTex = Boolean(tex && typeof tex.sample === "function");
+  const texCtx = hasTex ? { life: rawU, frame, seed, u: 0, v: 0, dist: 0 } : null;
   for (let i = 0; i <= samples; i++) {
     const k = i / samples; // 0 = tail tip, 1 = right behind head
     const u = lerp(uTail, uHead, k);
@@ -218,29 +220,26 @@ export function renderProjectileFrame(surf, layer, tex, frame, motionCurve = nul
     const ny = tx;
     const halfW = headR * 0.85 * Math.pow(k, 0.75);
     const wSteps = Math.max(1, Math.ceil(halfW * 1.5));
+    const kNoise = k * 6 - frame * 0.35;
 
     for (let j = -wSteps; j <= wSteps; j++) {
       const vNorm = j / Math.max(1, wSteps); // -1..1
       const v01 = (vNorm + 1) * 0.5;
       const sx = px + nx * halfW * vNorm;
       const sy = py + ny * halfW * vNorm;
-      const n = fbm2(k * 6 - frame * 0.35, vNorm * 2.5, seed, 2);
 
       let lv = 0;
-      if (tex && typeof tex.sample === "function") {
-        const sampled = tex.sample(k, v01, {
-          life: rawU,
-          frame,
-          seed,
-          u: k,
-          v: v01,
-          dist: Math.abs(vNorm)
-        });
+      if (hasTex) {
+        texCtx.u = k;
+        texCtx.v = v01;
+        texCtx.dist = Math.abs(vNorm);
+        const sampled = tex.sample(k, v01, texCtx);
         if (sampled > 0) {
           lv = Math.round(clamp(sampled * (0.45 + 0.6 * k), 1, 5));
         }
       } else {
         const core = 1 - Math.abs(vNorm);
+        const n = fbm2(kNoise, vNorm * 2.5, seed, 2);
         const density = core * (0.45 + 0.65 * k) - (1 - k) * 0.25 * n;
         if (density > 0.14) {
           lv = Math.round(clamp(1 + density * 4.5, 1, 5));

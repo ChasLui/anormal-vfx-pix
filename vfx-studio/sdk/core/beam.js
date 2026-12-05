@@ -116,34 +116,36 @@ export function renderBeamFrame(surf, layer, tex, frame) {
     const localHalfW = Math.max(1, halfW * endTaper);
     const wSteps = Math.max(1, Math.ceil(localHalfW * 1.4));
 
+    const coreCut = 0.32 * coreBoost;
+    const hasTex = Boolean(tex && typeof tex.sample === "function");
+    const texCtx = hasTex ? { life: localF / totalF, frame, seed, u, v: 0, dist: 0 } : null;
+    const uStreak = u * 10 - frame * 1.1;
+
     for (let j = -wSteps; j <= wSteps; j++) {
       const vNorm = j / Math.max(1, wSteps);
       const dist = Math.abs(vNorm);
       const px = cx + nx * localHalfW * vNorm;
       const py = cy + ny * localHalfW * vNorm;
 
-      // Fast traveling energy streaks along beam
-      const streak = fbm2(u * 10 - frame * 1.1, vNorm * 2.2, seed + 19, 2);
+      // Fast traveling energy streaks along beam (skip fbm2 inside solid hot core)
       let lv = 0;
-      if (dist < 0.32 * coreBoost) {
+      if (dist < coreCut) {
         lv = 6;
-      } else if (dist < 0.62) {
-        lv = streak > 0.55 ? 6 : 5;
-      } else if (dist < 0.88) {
-        lv = streak > 0.45 ? 4 : 3;
-      } else if (streak > 0.38) {
-        lv = 2;
+      } else {
+        const streak = fbm2(uStreak, vNorm * 2.2, seed + 19, 2);
+        if (dist < 0.62) {
+          lv = streak > 0.55 ? 6 : 5;
+        } else if (dist < 0.88) {
+          lv = streak > 0.45 ? 4 : 3;
+        } else if (streak > 0.38) {
+          lv = 2;
+        }
       }
 
-      if (tex && typeof tex.sample === "function" && dist > 0.3) {
-        const ts = tex.sample((u * 2 + frame * 0.15) % 1, (vNorm + 1) * 0.5, {
-          life: localF / totalF,
-          frame,
-          seed,
-          u,
-          v: (vNorm + 1) * 0.5,
-          dist
-        });
+      if (hasTex && dist > 0.3) {
+        texCtx.v = (vNorm + 1) * 0.5;
+        texCtx.dist = dist;
+        const ts = tex.sample((u * 2 + frame * 0.15) % 1, texCtx.v, texCtx);
         if (ts > 0) lv = Math.max(lv, Math.min(5, Math.round(ts)));
       }
 

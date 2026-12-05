@@ -4,6 +4,8 @@
 import { fbm2, hash2 } from "../../core/math.js";
 import { standardTimeline } from "../../core/timeline.js";
 
+let _seS = NaN, _seSeed = NaN, _sePos = 0, _seSeg = 0, _seLocal = 0, _seH = 0;
+
 export default {
   id: "shard_edge",
   type: "texture",
@@ -12,11 +14,19 @@ export default {
   darkRim: true,
   audio: { material: "glass" },
   timeline: (life, revealFrac) => standardTimeline(life, revealFrac, { headPow: 2.9, hold: 0.12, thinOut: 0.22 }),
+  // @section sample | 采样晶刃锯齿切面（沿弧段缓存复用）
   sample({ s, v, rel, erode, seed }) {
-    const pos = s * 15 + fbm2(s * 3.5, 0.5, seed) * 1.6;
-    const seg = Math.floor(pos);
-    const local = pos - seg;
-    const h = hash2(seg, 7, seed);
+    let local, h;
+    if (s === _seS && seed === _seSeed) {
+      local = _seLocal;
+      h = _seH;
+    } else {
+      const pos = s * 15 + fbm2(s * 3.5, 0.5, seed) * 1.6;
+      const seg = Math.floor(pos);
+      local = pos - seg;
+      h = hash2(seg, 7, seed);
+      _seS = s; _seSeed = seed; _sePos = pos; _seSeg = seg; _seLocal = local; _seH = h;
+    }
     if (h < erode * 1.15 - rel * 0.18) return 0;
 
     // Asymmetric jagged crystal tooth pointing outward toward v = 1

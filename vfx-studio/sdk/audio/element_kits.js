@@ -11,12 +11,17 @@
  */
 import {
   SR,
+  POW078_LUT,
   biquadStereo,
   clamp,
   combStereo,
   createStereo,
+  fastSin,
+  fastSinSmall,
+  fastTanh,
   fbm1,
   lerp,
+  lutPowFromSqrt,
   masterLimit,
   mixStamp,
   mulberry32,
@@ -113,14 +118,19 @@ const KIT_BUILDERS = {
         // Warm low-mid flame saturation + smoky high-mid sizzle
         const n = L.length;
         const warm = biquadStereo(L, R, "peaking", 420, 0.9, 5.5 * intensity);
+        const wL = warm.L, wR = warm.R;
         const outL = new Float32Array(n), outR = new Float32Array(n);
         const drive = 1 + 2.6 * intensity;
+        const bias = 0.06 * intensity;
+        const biasTanh = Math.tanh(bias * drive);
+        const mix = clamp(intensity * 0.85);
+        const oneMinusMix = 1 - mix;
+        const wetScale = 0.82 * mix;
         for (let i = 0; i < n; i++) {
-          // Asymmetric warm overdrive
-          const sL = Math.tanh((warm.L[i] + 0.06 * intensity) * drive) - Math.tanh(0.06 * intensity * drive);
-          const sR = Math.tanh((warm.R[i] + 0.06 * intensity) * drive) - Math.tanh(0.06 * intensity * drive);
-          outL[i] = lerp(L[i], sL * 0.82, clamp(intensity * 0.85));
-          outR[i] = lerp(R[i], sR * 0.82, clamp(intensity * 0.85));
+          const sL = fastTanh((wL[i] + bias) * drive) - biasTanh;
+          const sR = fastTanh((wR[i] + bias) * drive) - biasTanh;
+          outL[i] = L[i] * oneMinusMix + sL * wetScale;
+          outR[i] = R[i] * oneMinusMix + sR * wetScale;
         }
         return { L: outL, R: outR };
       }
@@ -144,18 +154,34 @@ const KIT_BUILDERS = {
       raw.R[i] = brR * shimmer * 0.42;
     }
     let f = biquadStereo(raw.L, raw.R, "bandpass", 3100, 1.8);
-    // Add twinkling frozen glass micro-chimes
+    // Add twinkling frozen glass micro-chimes (damped oscillators — zero Math.sin/exp in inner loop)
     const crystalHz = [2637, 3136, 3951, 4698, 5274, 6271];
+    const twoPiOverSr = TWO_PI / SR;
     for (let c = 0; c < 42; c++) {
       const pos = Math.floor(rng() * (raw.len - 2600));
       const hz = crystalHz[Math.floor(rng() * crystalHz.length)] * lerp(0.96, 1.04, rng());
       const pan = rng() * 2 - 1;
       const dur = 1200 + Math.floor(rng() * 1400);
-      for (let k = 0; k < dur; k++) {
-        const env = Math.min(1, k / 25) * Math.exp(-k / (dur * 0.25));
-        const s = (Math.sin(TWO_PI * hz * k / SR) + 0.4 * Math.sin(TWO_PI * hz * 1.414 * k / SR)) * env * 0.34;
-        f.L[pos + k] += s * (pan < 0 ? 1 : 0.4);
-        f.R[pos + k] += s * (pan > 0 ? 1 : 0.4);
+      const gL = (pan < 0 ? 1 : 0.4) * 0.34, gR = (pan > 0 ? 1 : 0.4) * 0.34;
+      const dStep = Math.exp(-1 / (dur * 0.25));
+      const w1 = twoPiOverSr * hz, w2 = w1 * 1.414;
+      const dr1 = Math.cos(w1) * dStep, di1 = Math.sin(w1) * dStep;
+      const dr2 = Math.cos(w2) * dStep, di2 = Math.sin(w2) * dStep;
+      let r1 = 1, m1 = 0, r2 = 0.4, m2 = 0;
+      const atkEnd = dur < 25 ? dur : 25;
+      for (let k = 0; k < atkEnd; k++) {
+        const s = (m1 + m2) * (k / 25);
+        f.L[pos + k] += s * gL;
+        f.R[pos + k] += s * gR;
+        let nr = r1 * dr1 - m1 * di1; m1 = r1 * di1 + m1 * dr1; r1 = nr;
+        nr = r2 * dr2 - m2 * di2; m2 = r2 * di2 + m2 * dr2; r2 = nr;
+      }
+      for (let k = atkEnd; k < dur; k++) {
+        const s = m1 + m2;
+        f.L[pos + k] += s * gL;
+        f.R[pos + k] += s * gR;
+        let nr = r1 * dr1 - m1 * di1; m1 = r1 * di1 + m1 * dr1; r1 = nr;
+        nr = r2 * dr2 - m2 * di2; m2 = r2 * di2 + m2 * dr2; r2 = nr;
       }
     }
     const loop = makeSeamlessLoop(f.L, f.R);
@@ -164,17 +190,31 @@ const KIT_BUILDERS = {
     const hits = [0, 1, 2].map(v => {
       const h = createStereo(0.32);
       const hr = mulberry32(2200 + v * 53);
+      const nDecMul = Math.exp(-1 / 45);
       // Sharp shard burst
       for (let sh = 0; sh < 14; sh++) {
         const delay = Math.floor(hr() * 0.065 * SR);
         const hz = lerp(2100, 7800, hr());
         const dur = Math.floor(lerp(0.035, 0.16, hr()) * SR);
         const pan = hr() * 2 - 1;
-        for (let k = 0; k < dur && delay + k < h.len; k++) {
-          const env = Math.min(1, k / 12) * Math.exp(-k / (dur * 0.24));
-          const sig = (Math.sin(TWO_PI * hz * k / SR) + 0.55 * Math.sin(TWO_PI * hz * 1.58 * k / SR) + (hr() * 2 - 1) * 0.35 * Math.exp(-k / 45)) * env * 0.42;
-          h.L[delay + k] += sig * (1 - Math.max(0, pan) * 0.5);
-          h.R[delay + k] += sig * (1 + Math.min(0, pan) * 0.5);
+        const kEnd = delay + dur < h.len ? dur : h.len - delay;
+        const gL = (1 - Math.max(0, pan) * 0.5) * 0.42;
+        const gR = (1 + Math.min(0, pan) * 0.5) * 0.42;
+        const dStep = Math.exp(-1 / (dur * 0.24));
+        const w1 = twoPiOverSr * hz, w2 = w1 * 1.58;
+        const dr1 = Math.cos(w1) * dStep, di1 = Math.sin(w1) * dStep;
+        const dr2 = Math.cos(w2) * dStep, di2 = Math.sin(w2) * dStep;
+        let r1 = 1, m1 = 0, r2 = 0.55, m2 = 0;
+        let eTot = 1, nEnv = 0.35;
+        for (let k = 0; k < kEnd; k++) {
+          const atk = k < 12 ? k / 12 : 1;
+          const sig = ((m1 + m2) + (hr() * 2 - 1) * nEnv * eTot) * atk;
+          h.L[delay + k] += sig * gL;
+          h.R[delay + k] += sig * gR;
+          eTot *= dStep;
+          nEnv *= nDecMul;
+          let nr = r1 * dr1 - m1 * di1; m1 = r1 * di1 + m1 * dr1; r1 = nr;
+          nr = r2 * dr2 - m2 * di2; m2 = r2 * di2 + m2 * dr2; r2 = nr;
         }
       }
       const hp = biquadStereo(h.L, h.R, "highpass", 1400, 0.8);
@@ -203,15 +243,22 @@ const KIT_BUILDERS = {
   thunder() {
     const rng = mulberry32(3003);
     const raw = createStereo(2.0);
-    // 100Hz/150Hz erratic high-voltage arc buzz + crisp static zaps
+    // 100Hz/150Hz erratic high-voltage arc buzz + crisp static zaps (oscillators + fastTanh)
+    const w120 = (TWO_PI * 120) / SR, c1D = Math.cos(w120), s1D = Math.sin(w120);
+    const w240 = (TWO_PI * 240) / SR, c2D = Math.cos(w240), s2D = Math.sin(w240);
+    const w660 = (TWO_PI * 660) / SR, c3D = Math.cos(w660), s3D = Math.sin(w660);
+    let c1 = 1, s1 = 0, c2 = 1, s2 = 0, c3 = 1, s3 = 0;
+    const invSr = 1 / SR;
     for (let i = 0; i < raw.len; i++) {
-      const t = i / SR;
-      const gate = fbm1(t * 28) > 0.36 ? 1 : 0.18;
-      const buzz = Math.tanh((Math.sin(TWO_PI * 120 * t) + 0.6 * Math.sin(TWO_PI * 240 * t) + 0.5 * Math.sin(TWO_PI * 660 * t)) * 3.2);
+      const gate = fbm1((i * invSr) * 28) > 0.36 ? 1 : 0.18;
+      const buzz = fastTanh((s1 + 0.6 * s2 + 0.5 * s3) * 3.2);
       const staticL = (rng() * 2 - 1) * 0.65;
       const staticR = (rng() * 2 - 1) * 0.65;
       raw.L[i] = (buzz * 0.35 + staticL) * gate;
       raw.R[i] = (buzz * 0.35 + staticR) * gate;
+      let n = c1 * c1D - s1 * s1D; s1 = s1 * c1D + c1 * s1D; c1 = n;
+      n = c2 * c2D - s2 * s2D; s2 = s2 * c2D + c2 * s2D; c2 = n;
+      n = c3 * c3D - s3 * s3D; s3 = s3 * c3D + c3 * s3D; c3 = n;
     }
     let f = biquadStereo(raw.L, raw.R, "bandpass", 2600, 1.15);
     // Random ultra-sharp lightning arc snaps
@@ -254,16 +301,24 @@ const KIT_BUILDERS = {
         // Hard electrical edge + rapid jagged AM chopper (65Hz arc stutter)
         const n = L.length;
         const bite = biquadStereo(L, R, "peaking", 3100, 1.3, 6.5 * intensity);
+        const bL = bite.L, bR = bite.R;
         const outL = new Float32Array(n), outR = new Float32Array(n);
-        let amNoise = 0.5;
+        const drv = 1 + 2.4 * intensity;
+        const mix = clamp(intensity * 0.82);
+        const oneMinusMix = 1 - mix;
+        const amDepth = 0.36 * intensity;
+        const invSr = 1 / SR;
+        const w72 = (TWO_PI * 72) * invSr;
+        let amNoise5 = 2.5;
         for (let i = 0; i < n; i++) {
-          const t = i / SR;
-          if ((i & 15) === 0) amNoise = fbm1(t * 24);
-          const am = 1 - 0.36 * intensity * (0.5 + 0.5 * Math.sin(TWO_PI * 72 * t + amNoise * 5));
-          const cL = clamp(bite.L[i] * (1 + 2.4 * intensity), -0.82, 0.82) * am;
-          const cR = clamp(bite.R[i] * (1 + 2.4 * intensity), -0.82, 0.82) * am;
-          outL[i] = lerp(L[i], cL, clamp(intensity * 0.82));
-          outR[i] = lerp(R[i], cR, clamp(intensity * 0.82));
+          if ((i & 15) === 0) amNoise5 = fbm1((i * invSr) * 24) * 5;
+          const am = 1 - amDepth * (0.5 + 0.5 * fastSin(w72 * i + amNoise5));
+          let cL = bL[i] * drv;
+          cL = (cL < -0.82 ? -0.82 : (cL > 0.82 ? 0.82 : cL)) * am;
+          let cR = bR[i] * drv;
+          cR = (cR < -0.82 ? -0.82 : (cR > 0.82 ? 0.82 : cR)) * am;
+          outL[i] = L[i] * oneMinusMix + cL * mix;
+          outR[i] = R[i] * oneMinusMix + cR * mix;
         }
         return { L: outL, R: outR };
       }
@@ -346,16 +401,25 @@ const KIT_BUILDERS = {
         const n = L.length;
         const outL = new Float32Array(n), outR = new Float32Array(n);
         let lpL = 0, bpL = 0, lpR = 0, bpR = 0;
+        const mix = clamp(intensity * 0.85);
+        const oneMinusMix = 1 - mix;
+        const piOverSr = Math.PI / SR;
+        const wLfo = (TWO_PI * 7.5) / SR;
+        const cD = Math.cos(wLfo), sD = Math.sin(wLfo);
+        let cLfo = 1, sLfo = 0;
         for (let i = 0; i < n; i++) {
-          const t = i / SR;
-          const lfo = 0.5 + 0.5 * Math.sin(TWO_PI * 7.5 * t);
-          const freq = lerp(420, 2150, lfo);
-          const fc = clamp(2 * Math.sin(Math.PI * freq / SR), 0.02, 1.2);
-          const damp = 0.34;
-          const hpL = L[i] - lpL - damp * bpL; bpL += fc * hpL; lpL += fc * bpL;
-          const hpR = R[i] - lpR - damp * bpR; bpR += fc * hpR; lpR += fc * bpR;
-          outL[i] = lerp(L[i], bpL * 1.35 + L[i] * 0.32, clamp(intensity * 0.85));
-          outR[i] = lerp(R[i], bpR * 1.35 + R[i] * 0.32, clamp(intensity * 0.85));
+          const lfo = 0.5 + 0.5 * sLfo;
+          const nc = cLfo * cD - sLfo * sD;
+          sLfo = sLfo * cD + cLfo * sD;
+          cLfo = nc;
+          const freq = 420 + 1730 * lfo;
+          let fc = 2 * fastSinSmall(piOverSr * freq);
+          if (fc < 0.02) fc = 0.02; else if (fc > 1.2) fc = 1.2;
+          const xL = L[i], xR = R[i];
+          const hpL = xL - lpL - 0.34 * bpL; bpL += fc * hpL; lpL += fc * bpL;
+          const hpR = xR - lpR - 0.34 * bpR; bpR += fc * hpR; lpR += fc * bpR;
+          outL[i] = xL * oneMinusMix + (bpL * 1.35 + xL * 0.32) * mix;
+          outR[i] = xR * oneMinusMix + (bpR * 1.35 + xR * 0.32) * mix;
         }
         return { L: outL, R: outR };
       }
@@ -410,15 +474,28 @@ const KIT_BUILDERS = {
         // Eerie ring modulation + hollow mid-scoop + downward ghost octave
         const n = L.length;
         const outL = new Float32Array(n), outR = new Float32Array(n);
+        const mix = clamp(intensity * 0.85);
+        const oneMinusMix = 1 - mix;
+        const invSr = 1 / SR;
+        const twoPiOverSr = TWO_PI * invSr;
+        const wLfo = (TWO_PI * 2.1) * invSr;
+        const cD = Math.cos(wLfo), sD = Math.sin(wLfo);
+        let cLfo = 1, sLfo = 0;
+        const maxIdx = n - 1;
         for (let i = 0; i < n; i++) {
-          const t = i / SR;
-          const rmL = Math.sin(TWO_PI * (76 + 18 * Math.sin(TWO_PI * 2.1 * t)) * t);
-          const rmR = Math.sin(TWO_PI * (81 + 18 * Math.cos(TWO_PI * 2.1 * t)) * t);
-          const downIdx = Math.min(n - 1, Math.floor(i * 0.78));
-          const vL = L[i] * (0.45 + 0.65 * rmL) + L[downIdx] * 0.45;
-          const vR = R[i] * (0.45 + 0.65 * rmR) + R[downIdx] * 0.45;
-          outL[i] = lerp(L[i], vL, clamp(intensity * 0.85));
-          outR[i] = lerp(R[i], vR, clamp(intensity * 0.85));
+          const ti = i * twoPiOverSr;
+          const rmL = fastSin((76 + 18 * sLfo) * ti);
+          const rmR = fastSin((81 + 18 * cLfo) * ti);
+          const nc = cLfo * cD - sLfo * sD;
+          sLfo = sLfo * cD + cLfo * sD;
+          cLfo = nc;
+          let downIdx = (i * 0.78) | 0;
+          if (downIdx > maxIdx) downIdx = maxIdx;
+          const xL = L[i], xR = R[i];
+          const vL = xL * (0.45 + 0.65 * rmL) + L[downIdx] * 0.45;
+          const vR = xR * (0.45 + 0.65 * rmR) + R[downIdx] * 0.45;
+          outL[i] = xL * oneMinusMix + vL * mix;
+          outR[i] = xR * oneMinusMix + vR * mix;
         }
         return biquadStereo(outL, outR, "peaking", 680, 1.1, -4.5 * intensity);
       }
@@ -431,16 +508,35 @@ const KIT_BUILDERS = {
   holy() {
     const rng = mulberry32(6006);
     const raw = createStereo(2.0);
-    // Radiant airy celestial chord bed (D5-A5-E6-F#6)
+    // Radiant airy celestial chord bed (D5-A5-E6-F#6) — pure oscillators (zero Math.sin in loop)
     const freqs = [587.33, 880.0, 1318.51, 1479.98, 2349.32];
+    const twoPiOverSr = TWO_PI / SR;
+    const nF = freqs.length;
+    const rc = new Float64Array(nF), rs = new Float64Array(nF), drc = new Float64Array(nF), drs = new Float64Array(nF);
+    const pc = new Float64Array(nF), ps = new Float64Array(nF), dpc = new Float64Array(nF), dps = new Float64Array(nF);
+    for (let k = 0; k < nF; k++) {
+      const amp = 0.28 / (k * 0.35 + 1);
+      rc[k] = Math.cos(k * 0.9) * amp;
+      rs[k] = Math.sin(k * 0.9) * amp;
+      const wf = twoPiOverSr * freqs[k];
+      drc[k] = Math.cos(wf); drs[k] = Math.sin(wf);
+      pc[k] = 1; ps[k] = 0;
+      const wp = twoPiOverSr * (0.8 + k * 0.3);
+      dpc[k] = Math.cos(wp); dps[k] = Math.sin(wp);
+    }
     for (let i = 0; i < raw.len; i++) {
-      const t = i / SR;
       let sL = 0, sR = 0;
-      for (let k = 0; k < freqs.length; k++) {
-        const w = Math.sin(TWO_PI * freqs[k] * t + k * 0.9) * (0.28 / (k * 0.35 + 1));
-        const pan = Math.sin(TWO_PI * (0.8 + k * 0.3) * t);
-        sL += w * (0.65 - pan * 0.35);
-        sR += w * (0.65 + pan * 0.35);
+      for (let k = 0; k < nF; k++) {
+        const w = rs[k];
+        const pan35 = ps[k] * 0.35;
+        sL += w * (0.65 - pan35);
+        sR += w * (0.65 + pan35);
+        let nr = rc[k] * drc[k] - rs[k] * drs[k];
+        rs[k] = rs[k] * drc[k] + rc[k] * drs[k];
+        rc[k] = nr;
+        nr = pc[k] * dpc[k] - ps[k] * dps[k];
+        ps[k] = ps[k] * dpc[k] + pc[k] * dps[k];
+        pc[k] = nr;
       }
       const air = (rng() * 2 - 1) * 0.08;
       raw.L[i] = sL + air;
@@ -449,23 +545,29 @@ const KIT_BUILDERS = {
     const f = biquadStereo(raw.L, raw.R, "highpass", 450, 0.7);
     const loop = makeSeamlessLoop(f.L, f.R);
 
-    // 3 Golden Cathedral Bell-Chord Sparkle one-shots
+    // 3 Golden Cathedral Bell-Chord Sparkle one-shots — damped oscillators
     const hits = [0, 1, 2].map(v => {
       const h = createStereo(0.36);
       const base = [880, 1174.66, 1318.51][v];
       const chord = [1, 1.5, 2.0, 2.5];
+      const cr = new Float64Array(4), cm = new Float64Array(4), cdr = new Float64Array(4), cdi = new Float64Array(4);
+      for (let c = 0; c < 4; c++) {
+        const amp = 0.42 / (c * 0.3 + 1);
+        const w = twoPiOverSr * base * chord[c];
+        const dec = Math.exp(-(6.5 + c * 2.2) / SR);
+        cr[c] = amp; cm[c] = 0;
+        cdr[c] = Math.cos(w) * dec; cdi[c] = Math.sin(w) * dec;
+      }
       for (let i = 0; i < h.len; i++) {
-        const t = i / SR;
-        const att = Math.min(1, i / 90);
-        let sL = 0, sR = 0;
-        for (let c = 0; c < chord.length; c++) {
-          const env = Math.exp(-t * (6.5 + c * 2.2));
-          const tone = Math.sin(TWO_PI * base * chord[c] * t) * env * (0.42 / (c * 0.3 + 1));
-          sL += tone * (c % 2 === 0 ? 1.0 : 0.55);
-          sR += tone * (c % 2 === 1 ? 1.0 : 0.55);
+        const att = i < 90 ? i / 90 : 1;
+        const t0 = cm[0], t1 = cm[1], t2 = cm[2], t3 = cm[3];
+        h.L[i] = (t0 + t1 * 0.55 + t2 + t3 * 0.55) * att;
+        h.R[i] = (t0 * 0.55 + t1 + t2 * 0.55 + t3) * att;
+        for (let c = 0; c < 4; c++) {
+          const nr = cr[c] * cdr[c] - cm[c] * cdi[c];
+          cm[c] = cr[c] * cdi[c] + cm[c] * cdr[c];
+          cr[c] = nr;
         }
-        h.L[i] = sL * att;
-        h.R[i] = sR * att;
       }
       return h;
     });
@@ -512,15 +614,37 @@ export function getElementKit(elemId) {
 export function addEnvelopeFollowedBed(dstL, dstR, kit, envObj, gain = 0.35, phaseOffsetSec = 0) {
   if (!kit) return;
   const n = dstL.length;
-  const loopLen = kit.loopL.length;
+  const loopL = kit.loopL, loopR = kit.loopR;
+  const loopLen = loopL.length;
+  const envData = envObj.data;
+  const envLen = envData.length;
+  const hop = envObj.hop;
+  const invHop = 1 / hop;
   const off = Math.floor(phaseOffsetSec * SR) % loopLen;
-  for (let i = 0; i < n; i++) {
-    const e = sampleEnvelope(envObj, i);
-    if (e < 0.03) continue;
-    const shape = Math.pow(e, 0.78) * gain;
-    const li = (i + off) % loopLen;
-    dstL[i] += kit.loopL[li] * shape;
-    dstR[i] += kit.loopR[li] * shape;
+  let li = off;
+
+  for (let f = 0; f < envLen; f++) {
+    const s0 = f * hop;
+    if (s0 >= n) break;
+    const s1 = s0 + hop < n ? s0 + hop : n;
+    const e0 = envData[f];
+    const e1 = f + 1 < envLen ? envData[f + 1] : e0;
+    // Fast skip completely silent hop chunks
+    if (e0 < 0.03 && e1 < 0.03) {
+      li = (li + (s1 - s0)) % loopLen;
+      continue;
+    }
+    const de = (e1 - e0) * invHop;
+    let e = e0;
+    for (let i = s0; i < s1; i++) {
+      if (e >= 0.03) {
+        const shape = lutPowFromSqrt(POW078_LUT, Math.sqrt(e)) * gain;
+        dstL[i] += loopL[li] * shape;
+        dstR[i] += loopR[li] * shape;
+      }
+      e += de;
+      if (++li === loopLen) li = 0;
+    }
   }
 }
 
