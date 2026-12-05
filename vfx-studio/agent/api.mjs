@@ -56,7 +56,9 @@ const VALID_ID_RE = /^[a-z0-9_-]{1,64}$/i;
 
 export const GENERATED_ASSET_KINDS = ["texture", "body", "trait", "element"];
 export const PRESETS = ["curve", "blank", "projectile", "beam", "emitter", "status", "body", "impact", "aoe"];
-export const CATALOG_TYPES = ["all", "node", "texture", "body", "trait", "element", "palette", "template", "generated"];
+export const CATALOG_TYPES = [
+  "all", "node", "texture", "body", "trait", "element", "palette", "template", "generated", "mc_shader", "mc_postfx"
+];
 
 // @section get_paths | 返回仓库与 SDK 核心路径配置
 export function getPaths() {
@@ -241,6 +243,29 @@ export function getCatalog(type = "all", { extraAssets = [] } = {}) {
   }
   if (pick("palette")) {
     catalog.palettes = reg.list("palette").map(p => ({ id: p.id, name: p.name, colors: p.palette || p.colors, custom: Boolean(p.custom) }));
+  }
+  if (pick("mc_shader")) {
+    catalog.mcShaders = (reg.list?.("mc_shader") || []).map(s => ({
+      id: s.id,
+      name: s.name,
+      tag: s.tag,
+      shaderKind: s.shaderKind,
+      blendMode: s.blendMode,
+      description: s.description,
+      params: s.params,
+      ...(s.aiGenerated ? { aiGenerated: true } : {})
+    }));
+  }
+  if (pick("mc_postfx")) {
+    catalog.mcPostfx = (reg.list?.("mc_postfx") || []).map(p => ({
+      id: p.id,
+      name: p.name,
+      tag: p.tag,
+      stage: p.stage,
+      description: p.description,
+      params: p.params,
+      ...(p.aiGenerated ? { aiGenerated: true } : {})
+    }));
   }
   if (pick("template")) catalog.templates = listTemplates();
   if (pick("generated")) catalog.generated = readGeneratedManifest().assets;

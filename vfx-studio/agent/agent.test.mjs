@@ -147,13 +147,42 @@ async function startFakeOpenAi(code) {
   };
 }
 
-test("catalog exposes built-in assets and templates", () => {
+test("catalog exposes built-in assets, templates, and backward-compatible MC3D arrays", async () => {
   const catalog = api.getCatalog("all");
   assert.ok(catalog.bodies.some(b => b.id === "hit_burst"));
   assert.ok(catalog.palettes.length >= 13);
   assert.ok(catalog.templates.length >= 14);
   assert.ok(catalog.nodeTypes.length >= 10);
   assert.equal(catalog.format, "vfx-file/1");
+  assert.ok(Array.isArray(catalog.mcShaders));
+  assert.ok(Array.isArray(catalog.mcPostfx));
+
+  for (const legacyType of ["all", "node", "texture", "body", "trait", "element", "palette", "template", "generated"]) {
+    assert.ok(api.CATALOG_TYPES.includes(legacyType));
+  }
+  const shaderOnly = api.getCatalog("mc_shader");
+  assert.ok(Array.isArray(shaderOnly.mcShaders));
+  assert.equal(shaderOnly.bodies, undefined);
+
+  const postfxOnly = api.getCatalog("mc_postfx");
+  assert.ok(Array.isArray(postfxOnly.mcPostfx));
+  assert.equal(postfxOnly.bodies, undefined);
+
+  const mcpShaders = await handleRequest({
+    jsonrpc: "2.0",
+    id: "cat-mc-shader",
+    method: "tools/call",
+    params: { name: "vfx_catalog", arguments: { type: "mc_shader" } }
+  });
+  assert.ok(Array.isArray(mcpShaders.result.structuredContent.mcShaders));
+
+  const mcpPostfx = await handleRequest({
+    jsonrpc: "2.0",
+    id: "cat-mc-postfx",
+    method: "tools/call",
+    params: { name: "vfx_catalog", arguments: { type: "mc_postfx" } }
+  });
+  assert.ok(Array.isArray(mcpPostfx.result.structuredContent.mcPostfx));
 });
 
 test("custom palettes install and drive validation + preview", () => {
@@ -290,6 +319,8 @@ test("CLI create and list are machine-readable", () => {
   const catalog = JSON.parse(listed.stdout);
   assert.ok(catalog.bodies.some(b => b.id === "hit_burst"));
   assert.ok(catalog.templates.length >= 14);
+  assert.ok(Array.isArray(catalog.mcShaders));
+  assert.ok(Array.isArray(catalog.mcPostFx));
 });
 
 test("MCP handshake, resources, tools, and image content", async () => {

@@ -189,7 +189,7 @@ function parseValidPort(raw) {
 }
 
 // @section check_port_available | 探测本机回环地址端口是否空闲可用
-function checkPortAvailable(port) {
+export function checkPortAvailable(port) {
   return new Promise(resolve => {
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
       resolve({ free: false, code: "ERR_SOCKET_BAD_PORT" });
@@ -207,6 +207,41 @@ function checkPortAvailable(port) {
       resolve({ free: false, code: err?.code || "ERR" });
     }
   });
+}
+
+// @section classify_port_check | 分类端口探测结果并生成跨平台诊断建议
+export function classifyPortCheck(port, portCheck, platform = process.platform) {
+  const isWin = platform === "win32";
+  if (portCheck?.free) {
+    return { status: "OK", detail: `127.0.0.1:${port} 空闲可用` };
+  }
+  const code = portCheck?.code || "ERR";
+  if (code === "EADDRINUSE") {
+    return {
+      status: "OK",
+      detail: `127.0.0.1:${port} 已有服务监听（若已是 VFX Studio 可直接访问 http://127.0.0.1:${port}/app/，否则 npm start 会自动切换可用端口）`
+    };
+  }
+  if (code === "EACCES") {
+    if (isWin) {
+      return {
+        status: "WARN",
+        detail: `127.0.0.1:${port} 被系统保留 (EACCES，常见于 Windows Hyper-V / WSL2 / Docker 排除端口段)`,
+        hint: "直接运行 npm start 会自动切换至高位可用端口；也可手动指定（PowerShell: $env:PORT=14180; npm start）"
+      };
+    }
+    const privNote = Number.isInteger(port) && port < 1024 ? "，1024 以下特权端口需管理员权限" : "";
+    return {
+      status: "WARN",
+      detail: `127.0.0.1:${port} 权限受限 (EACCES${privNote})`,
+      hint: "直接运行 npm start 会自动切换至高位可用端口；也可手动指定（PORT=14180 npm start）"
+    };
+  }
+  return {
+    status: "WARN",
+    detail: `端口探测返回 ${code}，可通过 PORT=14180 指定其他端口`,
+    hint: isWin ? "PowerShell: $env:PORT=14180; npm start" : "PORT=14180 npm start"
+  };
 }
 
 // @section write_json_atomic | 临时文件原子写入 JSON 并在异常时清理残留
@@ -389,13 +424,18 @@ export async function runDoctor(argv = []) {
       textures: reg.list("texture").length,
       traits: reg.list("trait").length,
       elements: reg.list("element").length,
-      palettes: reg.list("palette").length
+      palettes: reg.list("palette").length,
+      mcShaders: (reg.list?.("mc_shader") || []).length,
+      mcPostfx: (reg.list?.("mc_postfx") || []).length
     };
+    const mcSummary = counts.mcShaders || counts.mcPostfx
+      ? ` / ${counts.mcShaders} MC着色器 / ${counts.mcPostfx} MC后处理`
+      : "";
     add(
       "sdk_registry",
       "核心引擎资产库",
       "OK",
-      `零外部依赖就绪 (${counts.bodies} 主体 / ${counts.textures} 笔触 / ${counts.traits} 修饰 / ${counts.elements} 元素 / ${counts.palettes} 色板)`
+      `零外部依赖就绪 (${counts.bodies} 主体 / ${counts.textures} 笔触 / ${counts.traits} 修饰 / ${counts.elements} 元素 / ${counts.palettes} 色板${mcSummary})`
     );
   } catch (err) {
     add("sdk_registry", "核心引擎资产库", "FAIL", `加载失败: ${err.message}`);
@@ -542,18 +582,8 @@ export async function runDoctor(argv = []) {
     add("port", "工作室端口", "FAIL", opts.portError, "请使用 1-65535 范围内的端口号，例如 --port=4180");
   } else {
     const portCheck = await checkPortAvailable(opts.port);
-    if (portCheck.free) {
-      add("port", `工作室端口 (${opts.port})`, "OK", `127.0.0.1:${opts.port} 空闲可用`);
-    } else if (portCheck.code === "EADDRINUSE") {
-      add(
-        "port",
-        `工作室端口 (${opts.port})`,
-        "OK",
-        `127.0.0.1:${opts.port} 已有服务监听（若已是 VFX Studio 可直接访问 http://127.0.0.1:${opts.port}/app/）`
-      );
-    } else {
-      add("port", `工作室端口 (${opts.port})`, "WARN", `端口探测返回 ${portCheck.code}，可通过 PORT=4181 指定其他端口`);
-    }
+    const diag = classifyPortCheck(opts.port, portCheck);
+    add("port", `工作室端口 (${opts.port})`, diag.status, diag.detail, diag.hint || "");
   }
 
   const failed = checks.filter(c => c.status === "FAIL").length;

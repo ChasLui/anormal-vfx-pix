@@ -51,7 +51,7 @@ const FILE_INPUT_PROPS = {
 const TOOLS = [
   {
     name: "vfx_catalog",
-    description: "List VFX assets, node types, palettes, elements, templates, presets, and generated assets. Call this before composing or authoring.",
+    description: "List VFX assets, node types, palettes, elements, Minecraft 3D shaders/postfx, templates, presets, and generated assets. Call this before composing or authoring.",
     inputSchema: {
       type: "object",
       properties: {
@@ -243,6 +243,7 @@ function resourceDefs() {
     { uri: "vfx://skill/audio-design", name: "audio-design subskill", mimeType: "text/markdown", file: path.join(skill, "subskills", "audio-design", "SKILL.md") },
     { uri: "vfx://schema/vfx-file", name: "vfx-file/1 JSON Schema", mimeType: "application/json", file: schema },
     { uri: "vfx://docs/postfx", name: "Fullscreen post-FX principles", mimeType: "text/markdown", file: path.join(repoRoot, "vfx-studio", "docs", "fullscreen_postfx_principles.md") },
+    { uri: "vfx://docs/minecraft-bridge", name: "Minecraft 2D/3D bridge guide", mimeType: "text/markdown", file: path.join(repoRoot, "vfx-studio", "docs", "minecraft-bridge.md") },
     { uri: "vfx://agent-api", name: "Agent API (code mode)", mimeType: "text/markdown", file: path.join(repoRoot, "vfx-studio", "agent", "README.md") },
     { uri: "vfx://agents", name: "AGENTS.md project contract", mimeType: "text/markdown", file: path.join(repoRoot, "AGENTS.md") }
   ].filter(r => fs.existsSync(r.file));
