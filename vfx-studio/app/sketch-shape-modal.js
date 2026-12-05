@@ -21,6 +21,7 @@ import {
   summarizeCurveGeometry
 } from "../sdk/core/custom-shape.js";
 import { renderClipFrame } from "../sdk/core/pipeline.js";
+import { esc, safeHex } from "./html.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 function svgEl(tag, attrs = {}) {
@@ -984,9 +985,14 @@ export class SketchShapeModal {
       }
     });
 
-    // Modal-scoped keyboard shortcuts: Ctrl/Cmd+Z undo, Ctrl/Cmd+Shift+Z or Ctrl+Y redo, Delete selected curve
+    // Modal-scoped keyboard shortcuts: Escape close, Ctrl/Cmd+Z undo, Ctrl/Cmd+Shift+Z or Ctrl+Y redo, Delete selected curve
     window.addEventListener("keydown", e => {
       if (!this.isOpen || this.busy) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        this.close();
+        return;
+      }
       const tag = document.activeElement?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       const mod = e.metaKey || e.ctrlKey;
@@ -1302,8 +1308,8 @@ export class SketchShapeModal {
         ? (c.note?.trim() ? c.note.trim() : `${kindLbl} · ${c.frameStart}-${c.frameEnd}帧 · 未写备注`)
         : `${kindLbl} · ${c.frameStart}-${c.frameEnd}帧`;
       row.innerHTML = `
-        <span class="sk-cnum" style="background:${c.color}">#${c.index}</span>
-        <span class="sk-csub">${sub}</span>
+        <span class="sk-cnum" style="background:${safeHex(c.color)}">#${esc(c.index)}</span>
+        <span class="sk-csub">${esc(sub)}</span>
         <button type="button" class="sk-cdel" title="删除">×</button>
       `;
       row.addEventListener("click", () => {
@@ -1359,10 +1365,10 @@ export class SketchShapeModal {
 
     if (this.workMode === "brush") {
       const brushes = this.getRegistry().list("texture");
-      const brushOpts = brushes.map(t => `<option value="${t.id}" ${sel.brushId === t.id ? "selected" : ""}>${t.name}</option>`).join("");
+      const brushOpts = brushes.map(t => `<option value="${esc(t.id)}" ${sel.brushId === t.id ? "selected" : ""}>${esc(t.name)}</option>`).join("");
       propBox.innerHTML = `
         <div class="sk-prop-head">
-          <span class="sk-cnum" style="background:${sel.color}">#${sel.index}</span>
+          <span class="sk-cnum" style="background:${safeHex(sel.color)}">#${esc(sel.index)}</span>
           <span>${isEllipse ? "范围笔触属性" : "轨迹笔触属性"}</span>
         </div>
         ${refineRowHtml}
@@ -1371,8 +1377,8 @@ export class SketchShapeModal {
           <select class="gn-select" id="sk-p-brush">${brushOpts}</select>
         </div>
         <div class="field-row">
-          <div class="field-top"><span>峰宽</span><span id="sk-p-wval">${sel.widthPeak ?? 12}px</span></div>
-          <input type="range" id="sk-p-width" min="3" max="28" step="1" value="${sel.widthPeak ?? 12}" />
+          <div class="field-top"><span>峰宽</span><span id="sk-p-wval">${esc(sel.widthPeak ?? 12)}px</span></div>
+          <input type="range" id="sk-p-width" min="3" max="28" step="1" value="${esc(sel.widthPeak ?? 12)}" />
         </div>
       `;
       propBox.querySelector("#sk-p-brush").addEventListener("change", e => {
@@ -1393,13 +1399,13 @@ export class SketchShapeModal {
         : `描述轨迹 #${sel.index} 的视觉与动态意图，例如：无数飞剑沿着这个方向汇聚 / 从左下向右上撕裂的次元刃...`;
       propBox.innerHTML = `
         <div class="sk-prop-head">
-          <span class="sk-cnum" style="background:${sel.color}">#${sel.index}</span>
+          <span class="sk-cnum" style="background:${safeHex(sel.color)}">#${esc(sel.index)}</span>
           <span>${isEllipse ? "范围意图备注" : "轨迹意图备注"}</span>
-          <span class="sk-geo-meta">${metaText}</span>
+          <span class="sk-geo-meta">${esc(metaText)}</span>
         </div>
         ${refineRowHtml}
         <div class="field-row">
-          <textarea id="sk-p-note" class="sk-note-ta" rows="3" placeholder="${ph}">${sel.note || ""}</textarea>
+          <textarea id="sk-p-note" class="sk-note-ta" rows="3" placeholder="${esc(ph)}">${esc(sel.note || "")}</textarea>
         </div>
       `;
       propBox.querySelector("#sk-p-note").addEventListener("input", e => {
@@ -1478,9 +1484,9 @@ export class SketchShapeModal {
       const row = document.createElement("div");
       row.className = `sk-tl-row ${c.id === this.selectedId ? "active" : ""}`;
       row.innerHTML = `
-        <div class="sk-tl-lbl"><span class="sk-cnum" style="background:${c.color}">#${c.index}</span><span>${c.frameStart}-${c.frameEnd}f</span></div>
+        <div class="sk-tl-lbl"><span class="sk-cnum" style="background:${safeHex(c.color)}">#${esc(c.index)}</span><span>${esc(c.frameStart)}-${esc(c.frameEnd)}f</span></div>
         <div class="sk-tl-lane">
-          <div class="sk-tl-span" style="left:${(c.frameStart / N) * 100}%;width:${((c.frameEnd - c.frameStart + 1) / N) * 100}%;background:${c.color}40;border-color:${c.color}">
+          <div class="sk-tl-span" style="left:${(c.frameStart / N) * 100}%;width:${((c.frameEnd - c.frameStart + 1) / N) * 100}%;background:${safeHex(c.color)}40;border-color:${safeHex(c.color)}">
             <div class="sk-tl-h left"></div>
             <div class="sk-tl-h right"></div>
           </div>

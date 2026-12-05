@@ -1,15 +1,13 @@
 /**
- * Isolated Node Worker Thread sandbox for validating AI-generated Pixel VFX ESM plugins.
- * Imports the candidate module from a base64 data URI, runs 3 real render frames on IndexSurface,
+ * Isolated Node sandbox (permissioned child process, Worker fallback) for validating AI-generated Pixel VFX ESM plugins.
+ * Imports the candidate module from a base64 data URI, runs 5 real render frames on IndexSurface,
  * and verifies zero runtime errors, valid pixel output, and valid contract fields.
  */
 import { parentPort, workerData } from "node:worker_threads";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-const { code, kind, sdkCoreDir, customAudio = false } = workerData;
-
-function rewriteImportsForSandbox(src) {
+function rewriteImportsForSandbox(src, sdkCoreDir) {
   const baseUrl = pathToFileURL(sdkCoreDir + path.sep).href;
   return src.replace(
     /(from\s+["'])(?:\/sdk\/core\/|\.\.\/\.\.\/sdk\/core\/|\.\.\/\.\.\/core\/)([a-zA-Z0-9_-]+\.js)(["'])/g,
@@ -17,12 +15,15 @@ function rewriteImportsForSandbox(src) {
   );
 }
 
-async function run() {
+export async function runSandbox({ code, kind, sdkCoreDir, customAudio = false }) {
   const { IndexSurface } = await import(pathToFileURL(path.join(sdkCoreDir, "index-surface.js")).href);
   const { mulberry32 } = await import(pathToFileURL(path.join(sdkCoreDir, "math.js")).href);
 
-  const rewritten = rewriteImportsForSandbox(code);
+  const rewritten = rewriteImportsForSandbox(code, sdkCoreDir);
   const dataUrl = `data:text/javascript;base64,${Buffer.from(rewritten, "utf8").toString("base64")}`;
+  for (const key of ["process", "global", "require", "module", "exports", "Buffer"]) {
+    try { delete globalThis[key]; } catch {}
+  }
   const mod = await import(dataUrl);
   const asset = mod.default;
 
@@ -200,7 +201,7 @@ async function run() {
     }
   }
 
-  parentPort.postMessage({
+  return {
     ok: true,
     meta: {
       id: asset.id,
@@ -217,10 +218,12 @@ async function run() {
       audioPeak: Number(audioPeak.toFixed(3)),
       maxPixels
     }
-  });
+  };
 }
 
-run().catch(err => {
-  const msg = err?.name && err?.message ? `${err.name}: ${err.message}` : String(err?.message || err);
-  parentPort.postMessage({ ok: false, error: msg });
-});
+if (parentPort) {
+  runSandbox(workerData).then(result => parentPort.postMessage(result)).catch(err => {
+    const msg = err?.name && err?.message ? `${err.name}: ${err.message}` : String(err?.message || err);
+    parentPort.postMessage({ ok: false, error: msg });
+  });
+}

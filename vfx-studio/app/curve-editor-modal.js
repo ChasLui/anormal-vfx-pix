@@ -11,6 +11,7 @@ import { buildRibbon, edgesAt, ribbonOutline } from "../sdk/core/ribbon.js";
 import { clamp, lerp } from "../sdk/core/math.js";
 import { makeDefaultMotion } from "../sdk/core/vfx-file.js";
 import { alphaBlend } from "./graph-canvas.js";
+import { esc } from "./html.js";
 
 const isRibbonNode = n => n && (n.type === "ribbon" || n.type === "curve");
 const isMotionNode = n => n && (n.type === "body" || n.type === "projectile" || n.type === "emitter");
@@ -345,7 +346,7 @@ export class CurveEditorModal {
       const btn = document.createElement("button");
       const isAct = layer.id === this.store.editingLayerNodeId;
       btn.className = `cm-layer-chip ${layer.type === "body" ? "body-chip" : ""} ${isAct ? "active" : ""} ${layer.bypass ? "bypassed" : ""}`;
-      btn.innerHTML = `<i class="cm-layer-dot"></i><span>${this._layerLabel(layer)}</span>`;
+      btn.innerHTML = `<i class="cm-layer-dot"></i><span>${esc(this._layerLabel(layer))}</span>`;
       btn.addEventListener("click", () => this.selectLayer(layer.id));
       this.layerBarEl.appendChild(btn);
     }
@@ -591,7 +592,7 @@ export class CurveEditorModal {
       for (const s of sliders) {
         const row = document.createElement("div");
         row.className = "field-row";
-        row.innerHTML = `<div class="field-top"><span>${s.label}</span><span>${s.val}</span></div><input type="range" min="${s.min}" max="${s.max}" step="${s.step}" value="${s.val}" />`;
+        row.innerHTML = `<div class="field-top"><span>${esc(s.label)}</span><span>${esc(s.val)}</span></div><input type="range" min="${esc(s.min)}" max="${esc(s.max)}" step="${esc(s.step)}" value="${esc(s.val)}" />`;
         const sp = row.querySelector(".field-top span:last-child");
         const inp = row.querySelector("input");
         inp.addEventListener("pointerdown", () => this.store.pushHistory());
@@ -620,7 +621,7 @@ export class CurveEditorModal {
       if (z.enabled) {
         const zr = document.createElement("div");
         zr.className = "field-row";
-        zr.innerHTML = `<div class="field-top"><span>穿插切点</span><span>${Math.round(z.at * 100)}%</span></div><input type="range" min="0.05" max="0.95" step="0.01" value="${z.at}" />`;
+        zr.innerHTML = `<div class="field-top"><span>穿插切点</span><span>${Math.round(z.at * 100)}%</span></div><input type="range" min="0.05" max="0.95" step="0.01" value="${esc(z.at)}" />`;
         const zsp = zr.querySelector(".field-top span:last-child");
         const zinp = zr.querySelector("input");
         zinp.addEventListener("pointerdown", () => this.store.pushHistory());
@@ -713,7 +714,7 @@ export class CurveEditorModal {
         for (const s of bodySliders) {
           const row = document.createElement("div");
           row.className = "field-row";
-          row.innerHTML = `<div class="field-top"><span>${s.label}</span><span>${s.val}</span></div><input type="range" min="${s.min}" max="${s.max}" step="${s.step}" value="${s.val}" />`;
+          row.innerHTML = `<div class="field-top"><span>${esc(s.label)}</span><span>${esc(s.val)}</span></div><input type="range" min="${esc(s.min)}" max="${esc(s.max)}" step="${esc(s.step)}" value="${esc(s.val)}" />`;
           const sp = row.querySelector(".field-top span:last-child");
           const inp = row.querySelector("input");
           inp.addEventListener("pointerdown", () => this.store.pushHistory());
@@ -781,7 +782,7 @@ export class CurveEditorModal {
       const isAct = layer.id === this.store.editingLayerNodeId;
       const row = document.createElement("div");
       row.className = `tl-row ${isAct ? "active-layer" : ""} ${layer.bypass ? "bypassed" : ""}`;
-      row.innerHTML = `<span class="tl-row-label" title="${this._layerLabel(layer)}">${this._layerLabel(layer)}</span><div class="tl-bar-track"></div>`;
+      row.innerHTML = `<span class="tl-row-label" title="${esc(this._layerLabel(layer))}">${esc(this._layerLabel(layer))}</span><div class="tl-bar-track"></div>`;
       row.addEventListener("click", () => { if (!isAct) this.selectLayer(layer.id); });
 
       const track = row.querySelector(".tl-bar-track");

@@ -237,6 +237,9 @@ export class ProjectFS {
   }
 
   async remove(relPath) {
+    this.cancelSave(relPath);
+    const pending = this._inFlight.get(relPath);
+    if (pending) await pending.catch(() => {});
     return this._json(`/api/fs/entry?path=${encodeURIComponent(relPath)}`, {
       method: "DELETE"
     });

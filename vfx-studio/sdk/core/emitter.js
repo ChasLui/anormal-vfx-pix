@@ -256,7 +256,7 @@ function renderHeal(surf, cfg, phase) {
 export function renderEmitterFrame(surf, layer, frame, frameCount, motionCurve = null) {
   const cfg = { ...EMITTER_DEFAULTS, ...(layer.emitter || layer) };
   cfg.seed = layer.seed || cfg.seed || 409;
-  const N = Math.max(4, frameCount || 24);
+  const N = Math.max(1, frameCount || 24);
   const phase = ((frame % N) + N) % N / N;
 
   // Seamless ping-pong patrol along custom motion curve when enabled

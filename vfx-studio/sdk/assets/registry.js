@@ -39,12 +39,17 @@ export const BUILTIN = {
   palette: palettes.map(prepareAsset)
 };
 
+let registrySeq = 0;
+
 export function createRegistry(customPalettes = [], extraAssets = []) {
   const maps = {};
+  const registryId = ++registrySeq;
+  let revision = 0;
   for (const type of ASSET_TYPES) maps[type] = new Map(BUILTIN[type].map(a => [a.id, a]));
   const register = (type, asset) => {
     if (!maps[type] || !asset?.id) return;
     maps[type].set(asset.id, prepareAsset({ ...asset, type }));
+    revision += 1;
   };
   for (const cp of customPalettes) {
     register("palette", { ...cp, custom: true });
@@ -55,6 +60,7 @@ export function createRegistry(customPalettes = [], extraAssets = []) {
   return {
     get: (type, id) => (id ? maps[type]?.get(id) || null : null),
     list: type => [...(maps[type]?.values() || [])],
-    register
+    register,
+    get cacheKey() { return `${registryId}:${revision}`; }
   };
 }

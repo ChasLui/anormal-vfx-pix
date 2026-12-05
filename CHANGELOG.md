@@ -4,6 +4,25 @@
 
 ---
 
+## 2026-12-04
+
+### Agent 工程化：MCP server、Code Mode API、CLI 扩展与 Skill 同步
+- **新增**：零依赖 MCP stdio server `vfx-studio/agent/mcp.mjs`，暴露 `vfx_catalog / vfx_validate / vfx_create / vfx_render / vfx_preview / vfx_check_asset / vfx_install_asset / vfx_install_palette / vfx_generate / vfx_job / vfx_run` 十一个工具，以及 `vfx://skill`、5 个子 Skill、`vfx-file/1` schema、postfx 文档资源；`vfx_preview` 直接返回 contact sheet PNG 供 agent 看图验收。仓库根新增 `.mcp.json`。
+- **新增**：`vfx_install_palette` 将生成的 7 阶色板写入 `projects/.catalog.json`；agent API / CLI / MCP 在 validate / compile / render 时自动加载自定义色板；`vfx_preview` 新增 `layer: front|back`。
+- **增强**：MCP 支持 `notifications/cancelled` 中止进行中的 `vfx_generate`；stdin 断开时自动 abort 全部在途生成。
+- **增强**：`vfx_generate` 在客户端提供 `progressToken` 时发送 `notifications/progress`（250ms 节流；重试、安全扫描与沙箱阶段强制发送）。
+- **新增**：`vfx_generate` 支持 `background:true` + `vfx_job` 轮询/取消，长生成不再受单次 tool call 超时约束。
+- **加固**：`.catalog.json` 读写走跨进程文件锁（agent API 与 Studio server 共用）；agent 测试快照并恢复 manifest 与 catalog，避免污染 runtime 数据。
+- **新增**：Code Mode API `vfx-studio/agent/api.mjs`，把 catalog / create / validate / compile / render / preview / checkAsset / installAsset / generate / runCode 收口为 JSON-in / JSON-out 函数；`vfx_run` 在独立 Worker 中执行并绑定该 API，带 512MB 内存与超时限制。
+- **重构**：`compileVfxFile` 从 CLI 迁入 `sdk/core/vfx-file.js`；PNG/WAV 编码与离线渲染迁入 `sdk/node/render.mjs`，CLI 与 agent 入口共用同一管线。`persistGeneratedAsset` 统一生成资产的落盘与 manifest 更新。
+- **新增**：CLI `create` / `check` / `generate` / `palette install` / `mcp` 命令与 `--prefix` / `--out` / `--sketch` / `--edit-*` 参数；`generate` 对 palette 结果可直接 `--out` 为 JSON；`package.json` 增加 `bin: vfx` 与 `mcp` / `test` / `skill:sync` / `skill:check` 脚本。
+- **新增**：`AGENTS.md` 工程契约（三层 agent 入口、标准工作流与硬门禁）、`CLAUDE.md` 导入、`vfx-studio/agent/README.md` API 参考；主 Skill 增加「Agent 集成入口」章节。
+- **新增**：`sync-skill.mjs` 将 `vfx-studio/sdk` 同步到 `.agents` 与 `.claude` Skill 副本；doctor 新增 `skill_sdk` 完整性检查；新增 `node --test` agent / server / CLI / core 自检套件。
+- **加固**：MCP 后台生成最多 4 个并行 job，超出返回 `ok:false`；JSON-RPC `id` 仅接受 string / number / null；`vfx_job` 的取消与终态语义有端到端测试。
+- **加固**：Studio 静态文件只允许 `/app/` 与 `/sdk/`，拒绝 dotfile、路径穿越与符号链接；新增 Host / Origin 校验、CSP、`nosniff`、`X-Frame-Options`，畸形 URL 返回 400 不再崩溃；请求体接收超时恢复为 60s。
+- **加固**：生成资产 manifest 的读改写统一走跨进程文件锁；`deleteGeneratedAsset` 校验 kind / id；CLI 拒绝未知 flag 与缺失参数值；测试套件新增 server / CLI 覆盖并用跨进程锁串行化共享 runtime 状态。
+- **加固**：生成资产沙箱改为权限受限 Node 子进程（只读 SDK/ai 目录、空 env、无 worker/child_process 权限），结果用 nonce 校验；静态扫描补充 constructor / prototype / Reflect / WebAssembly / import.meta / worker API 拦截。
+
 ## 2026-12-03
 
 ### 15:55 — 沙箱视觉质量门禁、一键取消与多厂商快速思考加速

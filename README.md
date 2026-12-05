@@ -23,7 +23,7 @@
 
 ![Multi-Curve Sketch Studio](docs/assets/sketch_studio.png)
 
-**右键画布文生特效节点**（按类型自动加载对应子 Skill + 静态安全门禁 + 3 帧沙箱验收 + 零刷新热加载 + 局部精准修改与一键撤销）：
+**右键画布文生特效节点**（按类型自动加载对应子 Skill + 静态安全门禁 + 5 帧沙箱验收 + 零刷新热加载 + 局部精准修改与一键撤销）：
 
 ![Text-to-VFX Popover](docs/assets/text_to_vfx.png)
 
@@ -44,7 +44,7 @@
    - 支持 **本机 CLI**（`claude` / `codex` / `gemini`）与 **OpenAI 兼容 HTTP API** 双通道。
    - 支持 **快速 / 深度** 两档生成模式、可选联读 `audio-design` Skill 生成专属 `audioFx()` 程序化 DSP 音效。
    - 内置 `// @section` 代码区块索引与 `SEARCH/REPLACE` 局部补丁修改引擎，修改后自动备份支持一键撤销回退。
-   - 所有生成代码均经静态安全扫描 + 独立 Node `worker_threads` 3 帧沙箱实跑验收，通过后零刷新热加载至节点库与画布。
+   - 所有生成代码均经静态安全扫描 + 独立受限 Node 子进程 5 帧沙箱实跑验收，通过后零刷新热加载至节点库与画布。
 4. **遥测驱动三层程序化音效 (DSP)**
    - 由视觉渲染帧自动输出 `impact / energy / headX / headY` 遥测曲线，实时烘焙 44.1kHz 立体声 WAV 音效，并在导出透明高清 MP4 时自动封装音画同步轨道。
 
@@ -103,6 +103,35 @@ http://127.0.0.1:4180/app/
 node vfx-studio/sdk/cli/vfx.mjs validate --all
 ```
 
+### Agent 集成（MCP / CLI / Code Mode）
+
+项目内置三层零依赖 agent 入口：
+
+```bash
+# MCP stdio server（仓库根 .mcp.json 已为 Claude Code 注册）
+node vfx-studio/agent/mcp.mjs
+
+# CLI：创建 / 校验 / 渲染 / 资产门禁 / 文生特效
+node vfx-studio/sdk/cli/vfx.mjs create impact out/thunder.vfx.json --name="雷霆坠击"
+node vfx-studio/sdk/cli/vfx.mjs validate --all
+node vfx-studio/sdk/cli/vfx.mjs render out/thunder.vfx.json out/thunder
+node vfx-studio/sdk/cli/vfx.mjs check body assets/thunder.js
+node vfx-studio/sdk/cli/vfx.mjs generate palette "赤金余烬" --out=palette.json
+node vfx-studio/sdk/cli/vfx.mjs palette install palette.json
+```
+
+```js
+// Code Mode：在任意 Node 进程中直接调用
+import * as vfx from "./vfx-studio/agent/api.mjs";
+const { file } = vfx.createFile({ preset: "impact", name: "雷霆坠击" });
+const preview = vfx.renderPreviewFile(file);
+const out = vfx.renderFile(file, { outDir: "out/thunder" });
+```
+
+MCP 工具：`vfx_catalog` / `vfx_validate` / `vfx_create` / `vfx_render` / `vfx_preview` / `vfx_check_asset` / `vfx_install_asset` / `vfx_install_palette` / `vfx_generate` / `vfx_job` / `vfx_run`。
+Agent 契约见 [AGENTS.md](AGENTS.md)，API 参考见 [vfx-studio/agent/README.md](vfx-studio/agent/README.md)。修改 `vfx-studio/sdk` 后运行 `npm run skill:sync` 同步 Skill 副本。
+
+
 更多版本迭代与 Bug 修复记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
@@ -113,16 +142,20 @@ node vfx-studio/sdk/cli/vfx.mjs validate --all
 .
 ├── vfx-studio/                     # VFX Studio 工作室与核心零依赖引擎
 │   ├── server.mjs                  # 本地 HTTP + 文件系统 + AI 生成 + MP4 导出服务
-│   ├── ai/                         # AI 文生特效管道、代码区块索引与 3 帧沙箱 Worker
+│   ├── ai/                         # AI 文生特效管道、代码区块索引与 5 帧受限沙箱
 │   ├── app/                        # 前端可视化节点画布、多曲线画板、舞台预览与 Web Worker
 │   ├── sdk/                        # 零依赖纯 ESM 四层像素特效与 DSP 音效 SDK
 │   │   ├── core/                   # IndexSurface、贝塞尔/样条、管线、合成器、自定义形态引擎
 │   │   ├── assets/                 # 内置色板、元素粒子、动态修饰、条带笔触与爆发主体
 │   │   ├── audio/                  # 遥测驱动三层程序化 DSP 音频合成引擎
 │   │   ├── templates/              # 14 套内置战斗特效工程模板
-│   │   └── cli/                    # CLI 批量校验与渲染工具
+│   │   ├── cli/                    # CLI 批量校验、渲染、资产门禁与 doctor
+│   │   └── node/                   # Node 渲染与 PNG / WAV 编码
+│   ├── agent/                      # Agent API、MCP server 与 Code Mode worker
 │   └── docs/                       # 像素特效设计原则文档
 ├── .agents/skills/                 # AI 锻造配套子 Skill（body/texture/trait/element/audio-design）
+├── .mcp.json                       # Claude Code 项目级 MCP 注册
+├── AGENTS.md                       # Agent 工程契约（MCP / CLI / Code Mode）
 └── docs/assets/                    # README 展示用动图与界面截图
 ```
 

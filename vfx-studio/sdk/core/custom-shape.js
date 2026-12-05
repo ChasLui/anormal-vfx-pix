@@ -630,6 +630,7 @@ export function renderCustomShapeFrame(surf, layer, registry, frame) {
 
   for (let idx = 0; idx < curves.length; idx++) {
     const c = curves[idx];
+    if (!c || typeof c !== "object") continue;
     const fStart = c.frameStart ?? 0;
     const fEnd = Math.max(fStart + 1, c.frameEnd ?? 12);
     if (frame < fStart || frame > fEnd) continue;
