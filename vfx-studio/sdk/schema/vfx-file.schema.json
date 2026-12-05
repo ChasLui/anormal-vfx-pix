@@ -18,7 +18,7 @@
         "enum": ["fire", "ice", "lightning", "dark", "holy", "poison", "physical", "arcane"]
       }
     },
-    "pipeline": { "const": "pixel" },
+    "pipeline": { "type": "string", "enum": ["pixel", "mc3d"] },
     "playback": {
       "type": "object",
       "required": ["mode", "frames", "fps"],
@@ -60,7 +60,7 @@
                 "type": "string",
                 "enum": [
                   "custom_shape", "ribbon", "curve", "body", "projectile", "beam", "emitter",
-                  "texture", "trait", "element", "palette"
+                  "texture", "trait", "element", "palette", "mc_shader", "mc_postfx"
                 ]
               },
               "x": { "type": "number" },
@@ -91,7 +91,11 @@
         "scene": { "type": "string", "enum": ["cathedral", "plains", "dungeon", "dark"] },
         "target": { "type": "string" },
         "zoom": { "type": "number", "minimum": 1, "maximum": 4 },
-        "triggerFrame": { "type": "integer", "minimum": 0, "maximum": 120 }
+        "triggerFrame": { "type": "integer", "minimum": 0, "maximum": 120 },
+        "viewMode": { "type": "string", "enum": ["3d", "2d"] },
+        "cameraMode": { "type": "string", "enum": ["third", "first", "top", "free"] },
+        "mcEnv": { "type": "string", "enum": ["day_plains", "dusk_ruins", "night_arena", "dark_lab"] },
+        "debugPass": { "type": "string", "enum": ["final", "mesh_only", "bloom_extract", "depth"] }
       }
     },
     "meta": {

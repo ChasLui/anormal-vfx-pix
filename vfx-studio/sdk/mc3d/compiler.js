@@ -1,0 +1,376 @@
+/**
+ * Unified 3D MC Scene Compiler (Single Source of Truth for WebGL 3D Preview & MC 3D Export).
+ * Compiles any `vfx-file/1` graph (both legacy 2D pixel files and mc3d files) into a
+ * normalized 3D scene specification with resolved shaders, palettes, traits, and 5-pass post-fx.
+ */
+import { clamp, hexToRgb } from "../core/math.js";
+import { LAYER_NODE_TYPES } from "../core/categories.js";
+import { PROJECTILE_DEFAULTS } from "../core/projectile.js";
+import { BEAM_DEFAULTS, beamTotalFrames } from "../core/beam.js";
+import { EMITTER_DEFAULTS } from "../core/emitter.js";
+
+const ELEMENT_PALETTE_MAP = {
+  fire: "elem_fire",
+  ice: "elem_ice",
+  lightning: "elem_thunder",
+  thunder: "elem_thunder",
+  venom: "elem_venom",
+  poison: "elem_venom",
+  void: "elem_void",
+  dark: "elem_void",
+  holy: "elem_holy",
+  arcane: "amethyst",
+  physical: "azure"
+};
+
+const FALLBACK_SHADER_DEF = {
+  id: "mc_energy_mesh",
+  name: "能量流光网格",
+  shaderKind: "mc_energy_mesh",
+  blendMode: "dual_body_glow",
+  params: {}
+};
+
+// @section safe_num | 提取有限数值并在非有限时返回默认值
+function safeNum(v, fallback) {
+  return Number.isFinite(v) ? v : fallback;
+}
+
+// @section norm_rgb | 将 0..255 RGB 通道归一化到 0..1 区间
+function normRgb(rgb255) {
+  const c = Array.isArray(rgb255) ? rgb255 : [255, 255, 255];
+  return [
+    +(clamp(safeNum(c[0], 255) / 255, 0, 1)).toFixed(4),
+    +(clamp(safeNum(c[1], 255) / 255, 0, 1)).toFixed(4),
+    +(clamp(safeNum(c[2], 255) / 255, 0, 1)).toFixed(4)
+  ];
+}
+
+// @section resolve_palette_obj | 解析图层色板并计算泛光主色
+function resolvePaletteObj(paletteId, elementId, fileElements, registry) {
+  let pid = paletteId;
+  if (!pid && elementId) pid = ELEMENT_PALETTE_MAP[elementId];
+  if (!pid && Array.isArray(fileElements) && fileElements.length) {
+    pid = ELEMENT_PALETTE_MAP[fileElements[0]];
+  }
+  const pal = registry?.get?.("palette", pid)
+    || registry?.get?.("palette", "azure")
+    || registry?.get?.("palette", "mono");
+  const rgb = (pal?.rgb || []).map(normRgb);
+  while (rgb.length < 7) rgb.push([1, 1, 1]);
+  return {
+    id: pal?.id || "azure",
+    name: pal?.name || "霁蓝",
+    colorsHex: pal?.colors || [],
+    rgb,
+    rimRgb: rgb[1],
+    midRgb: rgb[3],
+    hotRgb: rgb[4],
+    coreRgb: rgb[6],
+    // Saturated bloom tint prevents additive white washout (K-01)
+    bloomTint: [
+      +(clamp(rgb[4][0] * 0.72 + rgb[3][0] * 0.28, 0.08, 1)).toFixed(4),
+      +(clamp(rgb[4][1] * 0.72 + rgb[3][1] * 0.28, 0.08, 1)).toFixed(4),
+      +(clamp(rgb[4][2] * 0.72 + rgb[3][2] * 0.28, 0.08, 1)).toFixed(4)
+    ]
+  };
+}
+
+// @section resolve_shader_params | 按着色器参数定义合并默认与覆写参数
+function resolveShaderParams(def, rawParams = {}) {
+  const out = {};
+  const src = rawParams && typeof rawParams === "object" ? rawParams : {};
+  if (def?.params) {
+    for (const [k, spec] of Object.entries(def.params)) {
+      const val = src[k];
+      if (val === undefined) {
+        out[k] = spec.value;
+      } else if (spec.type === "range") {
+        out[k] = Number.isFinite(val) ? val : spec.value;
+      } else {
+        out[k] = val;
+      }
+    }
+  }
+  return out;
+}
+
+// @section infer_default_shader_id | 按图层类型与笔触自动推断默认 MC 着色器
+function inferDefaultShaderId(node, textureId, elementId) {
+  if (textureId === "ink_brush") return "mc_ink_gold";
+  if (node.type === "emitter") {
+    const pat = node.data?.pattern || "orbit";
+    if (pat === "shield") return "mc_hex_shield";
+    if (pat === "heal") return "mc_magic_sigil";
+    return "mc_energy_mesh";
+  }
+  if (node.type === "body") {
+    const bid = node.data?.assetId || "hit_burst";
+    if (bid === "black_hole") return "mc_plasma_volumetric";
+    if (!["dimensional_slash", "black_hole", "nuclear_plume", "hit_burst"].includes(bid)) {
+      return "mc_pixel_relief";
+    }
+    return "mc_energy_mesh";
+  }
+  if (node.type === "custom_shape") {
+    const curves = Array.isArray(node.data?.curves) ? node.data.curves.filter(c => c && typeof c === "object") : [];
+    const hasEllipse = curves.some(c => c.mode === "ellipse");
+    if (hasEllipse && curves.length <= 2) return "mc_magic_sigil";
+    return "mc_energy_mesh";
+  }
+  if (elementId === "void") return "mc_plasma_volumetric";
+  return "mc_energy_mesh";
+}
+
+// @section infer_concrete_mesh_mode | 根据图层类型和锚点推导具体 3D 网格形态
+function inferConcreteMeshMode(layerKind, layerData, requestedMode, anchorType) {
+  if (requestedMode && requestedMode !== "auto") return requestedMode;
+  if (layerKind === "ribbon" || layerKind === "curve") return "ribbon3d";
+  if (layerKind === "beam") return "beam3d";
+  if (layerKind === "projectile") return "projectile3d";
+  if (layerKind === "emitter") {
+    const pat = layerData?.pattern || "orbit";
+    if (pat === "shield") return "sphere";
+    if (pat === "rise") return "cylinder";
+    if (pat === "heal") return "ground_ring";
+    return "orbit3d";
+  }
+  if (layerKind === "body") {
+    const bid = layerData?.assetId || "hit_burst";
+    if (bid === "black_hole") return "sphere";
+    if (bid === "nuclear_plume") return "dome";
+    if (bid === "hit_burst") return "burst3d";
+    if (bid === "dimensional_slash") return "ribbon3d";
+    return "relief3d";
+  }
+  if (layerKind === "custom_shape") {
+    const curves = Array.isArray(layerData?.curves) ? layerData.curves.filter(c => c && typeof c === "object") : [];
+    if (curves.length && curves.every(c => c.mode === "ellipse")) return "ground_ring";
+    return anchorType === "ground" ? "ground_ring" : "ribbon3d";
+  }
+  return "ribbon3d";
+}
+
+// @section extract_postfx_config | 从节点图提取 5-Pass MC 后处理管线配置
+function extractPostFxConfig(nodes, registry, hasInk) {
+  const postNodes = nodes.filter(n => n && !n.bypass && n.type === "mc_postfx");
+  const hasExplicitPostFx = postNodes.length > 0;
+
+  // Defaults follow NetEase standard: moderate clean bloom + local depth light when no explicit node is wired
+  const cfg = {
+    hasExplicitPostFx,
+    bloom: { enabled: true, gain: hasInk ? 1.2 : 1.5, threshold: 0.36, spread: 1.25, tintMix: 0.82, softShoulder: 0.72 },
+    depthLight: { enabled: true, radiusBlocks: 5.5, intensity: 0.75, scorch: 0.25, groundRing: 0.2, nearFade: 1.8 },
+    depthOutline: { enabled: false, strength: 0.8, edgeThreshold: 0.48, waveSpeed: 4.0, rangeBlocks: 18.0, desaturate: 0.45 },
+    envDarken: { enabled: false, darken: 0.48, pocketRadius: 3.0, affectSky: 0.75, edgeSoftness: 0.45 },
+    spaceWarp: { enabled: false, warpMode: "heat", strength: 0.45, radiusBlocks: 7.0, chromatic: 0.3 },
+    impactFrame: { enabled: false, strength: 0.85, threshold: 0.52, radialLines: 0.7 }
+  };
+
+  if (hasExplicitPostFx) {
+    // When user explicitly places mc_postfx nodes, only enable the stages they added
+    cfg.bloom.enabled = false;
+    cfg.depthLight.enabled = false;
+  }
+
+  for (const pn of postNodes) {
+    const id = pn.data?.assetId;
+    const def = registry?.get?.("mc_postfx", id);
+    const p = resolveShaderParams(def, pn.data?.params || {});
+    if (id === "mc_bloom") {
+      cfg.bloom = { enabled: true, ...p };
+    } else if (id === "mc_depth_light") {
+      cfg.depthLight = { enabled: true, ...p };
+    } else if (id === "mc_depth_outline") {
+      cfg.depthOutline = { enabled: true, ...p };
+    } else if (id === "mc_env_darken") {
+      cfg.envDarken = { enabled: true, ...p };
+    } else if (id === "mc_space_warp") {
+      cfg.spaceWarp = { enabled: true, ...p };
+    } else if (id === "mc_impact_frame") {
+      cfg.impactFrame = { enabled: true, ...p };
+    }
+  }
+  return cfg;
+}
+
+// @section compile_mc3d_scene | 编译 vfx-file/1 节点图为统一 3D 场景规格
+export function compileMc3dScene(fileObj, registry, renderRes = null) {
+  const graph = fileObj?.graph || { nodes: [], wires: [] };
+  const nodes = Array.isArray(graph.nodes) ? graph.nodes.filter(n => n && typeof n === "object") : [];
+  const wires = Array.isArray(graph.wires) ? graph.wires.filter(w => w && typeof w === "object") : [];
+  const byId = new Map(nodes.filter(n => typeof n.id === "string").map(n => [n.id, n]));
+  const fps = Math.round(clamp(safeNum(fileObj?.playback?.fps, 24), 1, 60));
+  let frameCount = Math.round(clamp(safeNum(fileObj?.playback?.frames, 20), 1, 240));
+  const anchorType = fileObj?.anchor?.type || "weapon";
+  const anchorScale = clamp(safeNum(fileObj?.anchor?.scale, 1), 0.25, 4);
+
+  const layers = [];
+  let maxRadiusBlocks = 3.0;
+  let hasInk = false;
+
+  for (const n of nodes) {
+    if (n.bypass || !LAYER_NODE_TYPES.has(n.type)) continue;
+    const incoming = wires.filter(w => w.to === n.id);
+    let textureId = (n.type === "ribbon" || n.type === "curve") ? (n.data?.brushId || "crescent_blade") : null;
+    let paletteId = null;
+    let elementId = null;
+    let shaderNode = null;
+    const traits = {};
+    const traitList = [];
+
+    for (const w of incoming) {
+      const src = byId.get(w.from);
+      if (!src || src.bypass) continue;
+      if (w.port === "texture" && src.type === "texture") {
+        textureId = src.data?.assetId || textureId;
+      } else if (w.port === "palette" && src.type === "palette") {
+        paletteId = src.data?.assetId || null;
+      } else if (w.port === "element" && src.type === "element") {
+        elementId = src.data?.assetId || null;
+        if (!paletteId) {
+          const epw = wires.find(x => x.to === src.id && x.port === "palette");
+          const epn = epw ? byId.get(epw.from) : null;
+          if (epn && !epn.bypass && epn.type === "palette") paletteId = epn.data?.assetId || null;
+        }
+      } else if (w.port === "shader" && src.type === "mc_shader") {
+        shaderNode = src;
+      } else if (w.port === "trait" && src.type === "trait") {
+        const tid = src.data?.assetId;
+        if (tid) {
+          traits[tid] = { ...(src.data?.params || {}) };
+          traitList.push({ traitId: tid, params: { ...(src.data?.params || {}) } });
+        }
+      }
+    }
+
+    const palette = resolvePaletteObj(paletteId, elementId, fileObj?.elements, registry);
+    const elemDef = elementId ? registry?.get?.("element", elementId) : null;
+    const shaderId = shaderNode?.data?.assetId || inferDefaultShaderId(n, textureId, elementId);
+    const shaderDef = registry?.get?.("mc_shader", shaderId)
+      || registry?.get?.("mc_shader", "mc_energy_mesh")
+      || FALLBACK_SHADER_DEF;
+    const shaderParams = resolveShaderParams(shaderDef, shaderNode?.data?.params || {});
+    if (shaderDef.id === "mc_ink_gold") hasInk = true;
+
+    shaderParams.scaleBlocks = +(clamp(safeNum(shaderParams.scaleBlocks, 3.2) * anchorScale, 0.5, 16.0)).toFixed(3);
+    if (anchorType === "ground" && !shaderNode) {
+      shaderParams.elevation = 0.05;
+    }
+
+    const d = (n.data && typeof n.data === "object") ? n.data : {};
+    let frameStart = safeNum(d.frameStart, 0);
+    let frameEnd = safeNum(d.frameEnd, Math.max(12, frameCount - 1));
+    let peakFrame = safeNum(d.peakFrame, Math.round((frameStart + frameEnd) * 0.5));
+
+    if (n.type === "ribbon" || n.type === "curve") {
+      frameStart = safeNum(d.frameStart, 5);
+      frameEnd = safeNum(d.frameEnd, 15);
+      peakFrame = safeNum(d.peakFrame, 10);
+      frameCount = Math.max(frameCount, Math.round(frameEnd) + 3);
+    } else if (n.type === "projectile") {
+      frameStart = safeNum(d.frameStart, PROJECTILE_DEFAULTS.frameStart);
+      frameEnd = safeNum(d.frameEnd, PROJECTILE_DEFAULTS.frameEnd);
+      peakFrame = frameEnd;
+      frameCount = Math.max(frameCount, Math.round(frameEnd) + 4);
+    } else if (n.type === "beam") {
+      frameStart = safeNum(d.frameStart, BEAM_DEFAULTS.frameStart);
+      const tot = beamTotalFrames(d);
+      frameEnd = frameStart + (Number.isFinite(tot) && tot > 0 ? tot : 17);
+      peakFrame = frameStart + safeNum(d.chargeFrames, BEAM_DEFAULTS.chargeFrames);
+      frameCount = Math.max(frameCount, Math.round(frameEnd) + 2);
+    } else if (n.type === "emitter") {
+      frameStart = 0;
+      frameEnd = frameCount - 1;
+      peakFrame = Math.floor(frameCount * 0.5);
+    } else if (n.type === "body") {
+      const bdef = registry?.get?.("body", d.assetId || "hit_burst");
+      const durSec = Number.isFinite(bdef?.durationSec) && bdef.durationSec > 0 ? bdef.durationSec : 0.8;
+      const bFrames = Math.max(12, Math.round(durSec * fps));
+      frameStart = safeNum(d.frameStart, 0);
+      frameEnd = frameStart + bFrames;
+      peakFrame = frameStart + Math.round(bFrames * 0.35);
+      frameCount = Math.max(frameCount, Math.round(frameEnd));
+    } else if (n.type === "custom_shape") {
+      const curves = Array.isArray(d.curves) ? d.curves.filter(c => c && typeof c === "object") : [];
+      frameStart = curves.length ? Math.min(...curves.map(c => safeNum(c.frameStart, 0))) : 0;
+      frameEnd = curves.length ? Math.max(...curves.map(c => safeNum(c.frameEnd, 12))) : 12;
+      peakFrame = curves.length ? safeNum(curves[0].peakFrame, Math.round((frameStart + frameEnd) * 0.5)) : 6;
+      frameCount = Math.max(frameCount, Math.round(frameEnd) + 3);
+    }
+
+    const meshMode = inferConcreteMeshMode(n.type, d, shaderParams.meshMode, anchorType);
+    maxRadiusBlocks = Math.max(maxRadiusBlocks, shaderParams.scaleBlocks * 1.45);
+
+    layers.push({
+      id: n.id,
+      kind: n.type === "curve" ? "ribbon" : n.type,
+      name: d.name || n.type,
+      seed: safeNum(d.seed, 101) || 101,
+      textureId,
+      palette,
+      element: elemDef ? {
+        id: elemDef.id,
+        name: elemDef.name,
+        rise: safeNum(elemDef.motion?.rise, 0),
+        jitter: safeNum(elemDef.motion?.jitter, 0.5),
+        breakup: safeNum(elemDef.motion?.breakup, 0.35),
+        hollowCore: Boolean(elemDef.motion?.hollowCore),
+        rgb: (elemDef.palette || []).map(x => normRgb(hexToRgb(x)))
+      } : null,
+      traits,
+      traitList,
+      mcShader: {
+        id: shaderDef.id,
+        name: shaderDef.name,
+        shaderKind: shaderDef.shaderKind,
+        blendMode: shaderDef.blendMode,
+        params: shaderParams
+      },
+      meshMode,
+      frameStart,
+      frameEnd,
+      peakFrame,
+      data: d
+    });
+  }
+
+  frameCount = Math.round(clamp(frameCount, 1, 96));
+  const durationSec = +(frameCount / fps).toFixed(4);
+  const postfx = extractPostFxConfig(nodes, registry, hasInk);
+
+  // Pick dominant palette & center/peak times for lighting and post-fx
+  const primaryLayer = layers[0] || null;
+  const primaryPalette = primaryLayer ? primaryLayer.palette : resolvePaletteObj(null, null, fileObj?.elements, registry);
+  const peakFrames = [...new Set(layers.map(l => Math.round(clamp(safeNum(l.peakFrame, 0), 0, frameCount - 1))))];
+  if (Array.isArray(renderRes?.telemetry)) {
+    for (const t of renderRes.telemetry) {
+      if ((t?.impact || 0) >= 0.72 && Number.isFinite(t.frame)) {
+        peakFrames.push(Math.round(clamp(t.frame, 0, frameCount - 1)));
+      }
+    }
+  }
+  const uniquePeakFrames = [...new Set(peakFrames)].sort((a, b) => a - b);
+  const peakTimes = uniquePeakFrames.map(f => +((f / fps)).toFixed(4));
+
+  return {
+    id: fileObj?.id || "vfx_mc3d",
+    name: fileObj?.name || "未命名特效",
+    pipeline: fileObj?.pipeline || "pixel",
+    anchorType,
+    anchorScale,
+    fps,
+    frameCount,
+    durationSec,
+    palette: primaryPalette,
+    layers,
+    postfx,
+    peakFrames: uniquePeakFrames,
+    peakTimes,
+    boundsBlocks: {
+      width: Math.ceil(Math.max(6, maxRadiusBlocks * 2.2)),
+      height: Math.ceil(Math.max(6, maxRadiusBlocks * 2.0)),
+      radius: +maxRadiusBlocks.toFixed(2)
+    }
+  };
+}

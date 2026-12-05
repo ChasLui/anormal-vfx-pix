@@ -2,17 +2,20 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
+  buildFlipbookParticle,
   createPreviewServer,
   loadCatalogPalettes,
   parseArgs,
-  resolvePreviewPort
+  resolvePreviewPort,
+  validateSafeSegment
 } from "./vfx.mjs";
-import { ensurePackageJsonEsm, tryInstallLocalCli } from "./doctor.mjs";
+import { classifyPortCheck, ensurePackageJsonEsm, tryInstallLocalCli } from "./doctor.mjs";
 import { skillSyncState, syncSkill } from "./sync-skill.mjs";
 
 const CLI_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -368,5 +371,190 @@ test("build-pages produces a CSP-clean subpath-safe bundle and check-repo catche
     assert.match(badCheck.issues[0], /Math\.random/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("CLI mc and mc3d subcommands support help, strict flag validation, and path-traversal rejection", () => {
+  const mcHelp = run(["mc", "--help"]);
+  assert.equal(mcHelp.status, 0);
+  assert.match(mcHelp.stdout, /VFX Studio SDK CLI — mc/);
+  assert.match(mcHelp.stdout, /--pack=/);
+  assert.match(mcHelp.stdout, /--split/);
+
+  const mc3dHelp = run(["help", "mc3d"]);
+  assert.equal(mc3dHelp.status, 0);
+  assert.match(mc3dHelp.stdout, /VFX Studio SDK CLI — mc3d/);
+  assert.match(mc3dHelp.stdout, /--no-manifest/);
+
+  const splitParsed = parseArgs(["mc", "--split", "in.vfx.json", "out"]);
+  assert.equal(splitParsed.flags.split, true);
+  assert.deepEqual(splitParsed.rest, ["mc", "in.vfx.json", "out"]);
+
+  const noManifestParsed = parseArgs(["mc3d", "--no-manifest", "in.vfx.json", "out"]);
+  assert.equal(noManifestParsed.flags["no-manifest"], true);
+  assert.deepEqual(noManifestParsed.rest, ["mc3d", "in.vfx.json", "out"]);
+
+  const unknownMcFlag = run(["mc", "in.vfx.json", "out", "--bogus"]);
+  assert.equal(unknownMcFlag.status, 1);
+  assert.match(unknownMcFlag.stderr, /Unknown option: --bogus/);
+
+  const unknownMc3dFlag = run(["mc3d", "in.vfx.json", "out", "--split"]);
+  assert.equal(unknownMc3dFlag.status, 1);
+  assert.match(unknownMc3dFlag.stderr, /Unknown option: --split/);
+
+  const missingFrameVal = run(["mc", "in.vfx.json", "out", "--frame"]);
+  assert.equal(missingFrameVal.status, 1);
+  assert.match(missingFrameVal.stderr, /requires a value/);
+
+  const boolWithVal = run(["mc3d", "in.vfx.json", "out", "--no-manifest=true"]);
+  assert.equal(boolWithVal.status, 1);
+  assert.match(boolWithVal.stderr, /does not take a value/);
+
+  // Path-traversal & null-byte segment checks
+  assert.ok(validateSafeSegment("../evil", "ns"));
+  assert.ok(validateSafeSegment("a/b", "ns"));
+  assert.ok(validateSafeSegment("a\\b", "ns"));
+  assert.ok(validateSafeSegment("bad\0id", "ns"));
+  assert.ok(validateSafeSegment("..", "name"));
+  assert.equal(validateSafeSegment("pixvfx_01", "ns"), "");
+
+  const badMcNs = run(["mc", "in.vfx.json", "out", "--ns=../escape"]);
+  assert.equal(badMcNs.status, 1);
+  assert.equal(JSON.parse(badMcNs.stderr).ok, false);
+
+  const badMcName = run(["mc", "in.vfx.json", "out", "--name=sub/evil"]);
+  assert.equal(badMcName.status, 1);
+  assert.equal(JSON.parse(badMcName.stderr).ok, false);
+
+  const badMc3dNs = run(["mc3d", "in.vfx.json", "out", "--ns=../escape"]);
+  assert.equal(badMc3dNs.status, 1);
+  assert.equal(JSON.parse(badMc3dNs.stderr).ok, false);
+
+  const badFrameRange = run(["mc", "in.vfx.json", "out", "--frame=512"]);
+  assert.equal(badFrameRange.status, 1);
+  assert.equal(JSON.parse(badFrameRange.stderr).ok, false);
+
+  const badAnchor = run(["mc", "in.vfx.json", "out", "--anchor=invalid"]);
+  assert.equal(badAnchor.status, 1);
+  assert.equal(JSON.parse(badAnchor.stderr).ok, false);
+
+  const badGenOut = run(["generate", "body", "fire", "--out="]);
+  assert.equal(badGenOut.status, 1);
+  assert.equal(JSON.parse(badGenOut.stderr).ok, false);
+});
+
+test("CLI mc exports 2D flipbook RP package and mc3d lazily loads exporter", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vfx-mc-cli-"));
+  const vfxFile = path.join(dir, "burst.vfx.json");
+  const rpDir = path.join(dir, "rp");
+  const mc3dOut = path.join(dir, "mc3d_out");
+  try {
+    assert.equal(run(["create", "impact", vfxFile, "--name=MC Test"]).status, 0);
+
+    // Seed existing sound_definitions.json to verify incremental merge
+    fs.mkdirSync(path.join(rpDir, "sounds"), { recursive: true });
+    fs.writeFileSync(
+      path.join(rpDir, "sounds", "sound_definitions.json"),
+      JSON.stringify({ format_version: "1.14.0", sound_definitions: { "keep.existing": { category: "player", sounds: [] } } }),
+      "utf8"
+    );
+
+    const exported = run([
+      "mc", vfxFile, rpDir,
+      "--ns=pixtest", "--name=hit_demo", "--frame=32", "--size=1.5", "--fps=20", "--split"
+    ]);
+    assert.equal(exported.status, 0, exported.stderr);
+    const payload = JSON.parse(exported.stdout);
+    assert.equal(payload.ok, true);
+    assert.equal(payload.namespace, "pixtest");
+    assert.equal(payload.converted, 1);
+    assert.equal(payload.items[0].id, "pixtest:hit_demo");
+
+    const texPath = path.join(rpDir, "textures", "particle", "pixtest", "hit_demo.png");
+    const png = fs.readFileSync(texPath);
+    assert.deepEqual([...png.subarray(1, 4)], [0x50, 0x4e, 0x47]);
+
+    const split0 = path.join(rpDir, "textures", "particle", "pixtest", "hit_demo_frames", "frame_00.png");
+    assert.ok(fs.existsSync(split0));
+
+    const particleJson = JSON.parse(fs.readFileSync(path.join(rpDir, "particles", "pixtest_hit_demo.particle.json"), "utf8"));
+    assert.equal(particleJson.format_version, "1.10.0");
+    assert.equal(particleJson.particle_effect.description.identifier, "pixtest:hit_demo");
+    assert.equal(particleJson.particle_effect.components["minecraft:particle_appearance_billboard"].uv.texture_width, 32);
+
+    const wav = fs.readFileSync(path.join(rpDir, "sounds", "pixtest", "hit_demo.wav"));
+    assert.equal(wav.subarray(0, 4).toString("ascii"), "RIFF");
+    assert.ok(wav.length > 44);
+
+    const soundDefs = JSON.parse(fs.readFileSync(path.join(rpDir, "sounds", "sound_definitions.json"), "utf8"));
+    assert.ok(soundDefs.sound_definitions["keep.existing"]);
+    assert.ok(soundDefs.sound_definitions["pixtest.hit_demo"]);
+
+    assert.ok(fs.existsSync(path.join(rpDir, "mc-manifest.json")));
+
+    // Verify flipbook index mode helper
+    const idxParticle = buildFlipbookParticle({
+      ns: "pixtest", name: "idx", frameSize: 16, frameCount: 10, fps: 20,
+      size: 1, material: "particles_alpha", texturePath: "textures/particle/pixtest/idx", maxFrameMode: "index"
+    });
+    assert.equal(idxParticle.particle_effect.components["minecraft:particle_appearance_billboard"].uv.flipbook.max_frame, 9);
+
+    // Verify mc3d lazy import behavior (graceful JSON error when exporter absent, clean execution when present)
+    const exporterPath = path.join(CLI_DIR, "..", "mc3d", "exporter.js");
+    const mc3dRes = run(["mc3d", vfxFile, mc3dOut, "--ns=pixvfx"]);
+    if (fs.existsSync(exporterPath)) {
+      assert.equal(mc3dRes.status, 0, mc3dRes.stderr);
+      assert.equal(JSON.parse(mc3dRes.stdout).ok, true);
+    } else {
+      assert.equal(mc3dRes.status, 1);
+      const errObj = JSON.parse(mc3dRes.stderr);
+      assert.equal(errObj.ok, false);
+      assert.match(errObj.error, /exporter\.js/);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("doctor classifies free, EADDRINUSE, Windows/POSIX EACCES, and probes occupied ports cleanly", async () => {
+  const freeDiag = classifyPortCheck(4180, { free: true, code: "" }, "win32");
+  assert.equal(freeDiag.status, "OK");
+
+  const inUseDiag = classifyPortCheck(4180, { free: false, code: "EADDRINUSE" }, "win32");
+  assert.equal(inUseDiag.status, "OK");
+  assert.match(inUseDiag.detail, /npm start/);
+
+  const winEacces = classifyPortCheck(4180, { free: false, code: "EACCES" }, "win32");
+  assert.equal(winEacces.status, "WARN");
+  assert.match(winEacces.detail, /EACCES/);
+  assert.match(winEacces.detail, /Hyper-V|WSL2|Docker/);
+  assert.match(winEacces.hint, /\$env:PORT=14180/);
+
+  const macPrivEacces = classifyPortCheck(80, { free: false, code: "EACCES" }, "darwin");
+  assert.equal(macPrivEacces.status, "WARN");
+  assert.match(macPrivEacces.detail, /1024/);
+  assert.match(macPrivEacces.hint, /PORT=14180 npm start/);
+
+  const linuxOther = classifyPortCheck(4180, { free: false, code: "EADDRNOTAVAIL" }, "linux");
+  assert.equal(linuxOther.status, "WARN");
+  assert.match(linuxOther.detail, /EADDRNOTAVAIL/);
+  assert.match(linuxOther.detail, /14180/);
+
+  // Live EADDRINUSE probe via doctor --json --port=<boundPort>
+  const occupied = net.createServer();
+  await new Promise(resolve => occupied.listen(0, "127.0.0.1", resolve));
+  const occupiedPort = occupied.address().port;
+  try {
+    const res = run(["doctor", "--json", `--port=${occupiedPort}`]);
+    assert.equal(res.status, 0, res.stderr);
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.ok, true);
+    const portItem = report.checks.find(c => c.id === "port");
+    assert.ok(portItem);
+    assert.equal(portItem.status, "OK");
+    assert.match(portItem.detail, /已有服务监听/);
+    assert.match(portItem.detail, /自动切换可用端口/);
+  } finally {
+    await new Promise(resolve => occupied.close(resolve));
   }
 });

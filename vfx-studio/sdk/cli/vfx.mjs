@@ -9,6 +9,9 @@
  *   vfx validate [file.vfx.json | --all]                            — Verify SDK audio-visual parity & .vfx.json files
  *   vfx create <preset> <out.vfx.json> [--name=<name>]              — Scaffold a valid vfx-file/1 graph
  *   vfx render <file.vfx.json|proj.json> <outDir> [--prefix=<p>]    — Headless render to PNG sheets + WAV + meta.json
+ *   vfx mc <file.vfx.json|dir> <outDir> [--pack=<RP>] [--ns=<ns>]   — Export 2D flipbook particles + WAV to MC RP
+ *   vfx mc3d <file.vfx.json|dir> <outDir> [--ns=<ns>] [--no-manifest]
+ *                                                                   — Export 3D Mesh + ES100 GLSL + 5-Pass PostProcess RP+BP
  *   vfx check <kind> <asset.js> [--audio]                           — Static safety scan + permissioned child sandbox (Worker fallback)
  *   vfx generate <kind> "<prompt>" [--mode=fast|deep] [--audio] [--out=<file>] [--sketch=<req.json>] [--edit-kind=<k> --edit-id=<id>] [--regenerate]
  *                                                                   — Text-to-VFX through the configured AI channel
@@ -16,6 +19,7 @@
  *   vfx preview [port]                                              — Built-in zero-dependency loopback live preview server
  *   vfx mcp                                                         — Start the MCP stdio server (agent tool surface)
  */
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -23,17 +27,21 @@ import { fileURLToPath } from "node:url";
 import { createRegistry } from "../assets/registry.js";
 import { PIXEL_NODE_TYPES } from "../core/categories.js";
 import { createVfxFile, validateVfxFile } from "../core/vfx-file.js";
-import { MATERIALS } from "../audio/clip-audio.js";
+import { renderClip } from "../core/pipeline.js";
+import { bakeClipAudio, MATERIALS } from "../audio/clip-audio.js";
 import { TRAIT_AUDIO_FX } from "../audio/trait_fx.js";
 import { getElementKit } from "../audio/element_kits.js";
-import { renderToDir } from "../node/render.mjs";
+import { encodePng, encodeWav, prepareProject, renderToDir } from "../node/render.mjs";
 import { runDoctor } from "./doctor.mjs";
 
 const PRESETS = ["curve", "blank", "projectile", "beam", "emitter", "status", "body", "impact", "aoe"];
 const CHECK_KINDS = ["texture", "body", "trait", "element"];
 const GENERATE_KINDS = ["body", "texture", "trait", "element", "palette"];
+const MC_ANCHOR_MODES = ["auto", "head", "centroid", "none"];
+const MC_MAX_FRAME_MODES = ["count", "index"];
 const HEX_COLOR_RE = /^#[0-9a-f]{6}$/i;
 const VALID_ID_RE = /^[a-z0-9_-]{1,64}$/i;
+const VALID_MATERIAL_RE = /^[A-Za-z0-9_.-]{1,64}$/;
 
 const USAGE = [
   "VFX Studio SDK CLI",
@@ -43,6 +51,8 @@ const USAGE = [
   "  validate [file.vfx.json | --all]",
   "  create <preset> <out.vfx.json> [--name=<name>]",
   "  render <file.vfx.json|proj.json> <outDir> [--prefix=<p>]",
+  "  mc <file.vfx.json|dir> <outDir> [--pack=<RP>] [--ns=<ns>] [--name=<n>] [--frame=<8..128>] [--size=<num>] [--fps=<num>] [--material=<m>] [--anchor=auto|head|centroid|none] [--max-frame=count|index] [--split]",
+  "  mc3d <file.vfx.json|dir> <outDir> [--ns=<ns>] [--no-manifest]",
   "  check <texture|body|trait|element> <asset.js> [--audio]",
   "  generate <body|texture|trait|element|palette> \"<prompt>\" [--mode=fast|deep] [--audio] [--out=<file>] [--sketch=<req.json>] [--edit-kind=<k> --edit-id=<id>] [--regenerate]",
   "  palette install <palette.json>",
@@ -92,6 +102,30 @@ const COMMAND_HELP = {
     "Options:",
     "  --prefix=<name>              Output filename prefix (no path separators)"
   ].join("\n"),
+  mc: [
+    "VFX Studio SDK CLI — mc",
+    "Usage: vfx mc <file.vfx.json|dir> <outDir> [options]",
+    "Export 2D flipbook particles (vertical PNG strip, particle JSON, WAV, sound_definitions) to a Minecraft RP.",
+    "Options:",
+    "  --pack=<RP dir>              Target Resource Pack root (overrides <outDir>)",
+    "  --ns=<namespace>             Particle/texture/sound namespace (default: pixel)",
+    "  --name=<name>                Override output short name (single-file export only)",
+    "  --frame=<8..128>             Square frame side in pixels (default: 64)",
+    "  --size=<0.05..64>            Billboard size in blocks (default: 1.0)",
+    "  --fps=<1..120>               Flipbook playback FPS (default: project fps)",
+    "  --material=<name>            Bedrock particle material (default: particles_alpha)",
+    "  --anchor=<mode>              Frame alignment: auto | head | centroid | none (default: auto)",
+    "  --max-frame=<mode>           Flipbook max_frame semantics: count | index (default: count)",
+    "  --split                      Also export individual PNG frames under <name>_frames/"
+  ].join("\n"),
+  mc3d: [
+    "VFX Studio SDK CLI — mc3d",
+    "Usage: vfx mc3d <file.vfx.json|dir> <outDir> [--ns=<namespace>] [--no-manifest]",
+    "Export 3D Mesh + ES100 GLSL + 5-Pass PostProcess RP+BP package for Minecraft / NetEase.",
+    "Options:",
+    "  --ns=<namespace>             Resource/behavior pack namespace (default: pixvfx)",
+    "  --no-manifest                Skip generating pack manifest.json files"
+  ].join("\n"),
   check: [
     "VFX Studio SDK CLI — check",
     "Usage: vfx check <texture|body|trait|element> <asset.js> [--audio]",
@@ -134,6 +168,8 @@ const COMMAND_FLAGS = {
   validate: new Set(["all"]),
   create: new Set(["name"]),
   render: new Set(["prefix"]),
+  mc: new Set(["pack", "ns", "name", "frame", "size", "fps", "material", "anchor", "max-frame", "split"]),
+  mc3d: new Set(["ns", "no-manifest"]),
   check: new Set(["audio"]),
   generate: new Set(["mode", "audio", "out", "sketch", "edit-kind", "edit-id", "regenerate"]),
   palette: new Set(),
@@ -141,8 +177,11 @@ const COMMAND_FLAGS = {
   mcp: new Set(),
   help: new Set()
 };
-const VALUE_FLAGS = new Set(["name", "prefix", "mode", "out", "sketch", "edit-kind", "edit-id", "install-cli", "port"]);
-const BOOLEAN_FLAGS = new Set(["all", "audio", "fix", "json", "install", "regenerate", "y", "help"]);
+const VALUE_FLAGS = new Set([
+  "name", "prefix", "mode", "out", "sketch", "edit-kind", "edit-id", "install-cli", "port",
+  "pack", "ns", "frame", "size", "fps", "material", "anchor", "max-frame"
+]);
+const BOOLEAN_FLAGS = new Set(["all", "audio", "fix", "json", "install", "regenerate", "y", "help", "split", "no-manifest"]);
 
 // @section parse_args | 解析 CLI 位置参数与长短选项并防止布尔选项吞噬参数
 export function parseArgs(args) {
@@ -218,7 +257,7 @@ async function loadStudioAgent() {
     return await import("../../agent/api.mjs");
   } catch (err) {
     console.error(`This command requires the full repository checkout (vfx-studio/agent): ${err.message}`);
-    console.error("Standalone SDK bundles support: list / validate / create / render / preview.");
+    console.error("Standalone SDK bundles support: list / validate / create / render / mc / mc3d / preview.");
     process.exit(1);
   }
 }
@@ -231,6 +270,369 @@ async function loadOptionalGeneratedAssets() {
   } catch {
     return [];
   }
+}
+
+// @section load_mc3d_exporter | 按需懒加载 MC3D 导出模块以保持 CLI 独立可用
+async function loadMc3dExporter() {
+  try {
+    const mod = await import("../mc3d/exporter.js");
+    if (typeof mod?.exportVfxToMc3d !== "function") {
+      throw new Error("exportVfxToMc3d export missing");
+    }
+    return mod.exportVfxToMc3d;
+  } catch (err) {
+    throw new Error(`MC3D exporter module (sdk/mc3d/exporter.js) is unavailable: ${err.message}`);
+  }
+}
+
+// @section validate_path_arg | 校验命令行文件路径参数不含空字节或空白
+function validatePathArg(raw, label) {
+  if (typeof raw !== "string" || !raw.trim() || raw.includes("\0")) {
+    return `${label} must be a valid non-empty path without null bytes`;
+  }
+  return "";
+}
+
+// @section validate_safe_segment | 校验名称或命名空间参数不含路径分隔与穿越段
+export function validateSafeSegment(raw, optName) {
+  if (typeof raw !== "string" || !raw.trim()) {
+    return `Option --${optName} must be a non-empty identifier`;
+  }
+  if (/[\\/\0]/.test(raw) || raw === "." || raw === ".." || raw.includes("..")) {
+    return `Option --${optName} must not contain path separators or traversal segments`;
+  }
+  return "";
+}
+
+// @section sanitize_mc_identifier | 清洗并校验 Minecraft 命名空间与短名标识
+function sanitizeMcIdentifier(raw, optName) {
+  const err = validateSafeSegment(raw, optName);
+  if (err) return { ok: false, error: err };
+  const cleaned = raw.trim().replace(/[^A-Za-z0-9_]/g, "_");
+  if (!cleaned || !/[A-Za-z0-9]/.test(cleaned) || cleaned.length > 64) {
+    return { ok: false, error: `Option --${optName} must contain 1-64 valid identifier characters` };
+  }
+  return { ok: true, value: cleaned };
+}
+
+// @section mc_composite | 前后双图层直通透明度合成（back 在下、front 在上）
+export function compositeOver(front, back, W, H) {
+  const out = new Uint8Array(W * H * 4);
+  const total = W * H;
+  for (let i = 0; i < total; i++) {
+    const o = i * 4;
+    const fa = front[o + 3] / 255;
+    const ba = back[o + 3] / 255;
+    const a = fa + ba * (1 - fa);
+    out[o + 3] = Math.round(a * 255);
+    if (a <= 0) continue;
+    const bWeight = ba * (1 - fa);
+    const invA = 1 / a;
+    out[o] = Math.round((front[o] * fa + back[o] * bWeight) * invA);
+    out[o + 1] = Math.round((front[o + 1] * fa + back[o + 1] * bWeight) * invA);
+    out[o + 2] = Math.round((front[o + 2] * fa + back[o + 2] * bWeight) * invA);
+  }
+  return out;
+}
+
+// @section mc_downsample | 预乘透明度盒式降采样以避免边缘黑晕
+export function downsampleBox(src, W, H, outW, outH) {
+  if (outW === W && outH === H) return src;
+  const out = new Uint8Array(outW * outH * 4);
+  const sx = W / outW;
+  const sy = H / outH;
+  for (let y = 0; y < outH; y++) {
+    const y0 = Math.floor(y * sy);
+    const y1 = Math.max(y0 + 1, Math.floor((y + 1) * sy));
+    for (let x = 0; x < outW; x++) {
+      const x0 = Math.floor(x * sx);
+      const x1 = Math.max(x0 + 1, Math.floor((x + 1) * sx));
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      let a = 0;
+      let n = 0;
+      for (let yy = y0; yy < y1; yy++) {
+        for (let xx = x0; xx < x1; xx++) {
+          const o = (yy * W + xx) * 4;
+          const sa = src[o + 3] / 255;
+          r += src[o] * sa;
+          g += src[o + 1] * sa;
+          b += src[o + 2] * sa;
+          a += sa;
+          n++;
+        }
+      }
+      const o = (y * outW + x) * 4;
+      out[o + 3] = n ? Math.round((a / n) * 255) : 0;
+      if (a > 0) {
+        out[o] = Math.round(r / a);
+        out[o + 1] = Math.round(g / a);
+        out[o + 2] = Math.round(b / a);
+      }
+    }
+  }
+  return out;
+}
+
+// @section mc_stack_vertical | 将方帧序列纵向拼接为垂直条带图集
+function stackVertical(frames, F) {
+  const out = new Uint8Array(F * (F * frames.length) * 4);
+  const frameBytes = F * F * 4;
+  for (let i = 0; i < frames.length; i++) out.set(frames[i], i * frameBytes);
+  return out;
+}
+
+// @section mc_alpha_centroid | 计算图像透明度质心作为无遥测时的兜底锚点
+function alphaCentroid(rgba, W, H) {
+  let sx = 0;
+  let sy = 0;
+  let sw = 0;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const a = rgba[(y * W + x) * 4 + 3];
+      if (!a) continue;
+      sx += x * a;
+      sy += y * a;
+      sw += a;
+    }
+  }
+  return sw ? { x: sx / sw, y: sy / sw } : null;
+}
+
+// @section mc_translate_frame | 整数像素平移帧图像以保持像素锐利
+function translateFrame(rgba, W, H, dx, dy) {
+  const ix = Math.round(dx);
+  const iy = Math.round(dy);
+  if (!ix && !iy) return rgba;
+  const out = new Uint8Array(W * H * 4);
+  for (let y = 0; y < H; y++) {
+    const sy = y - iy;
+    if (sy < 0 || sy >= H) continue;
+    for (let x = 0; x < W; x++) {
+      const sx = x - ix;
+      if (sx < 0 || sx >= W) continue;
+      const so = (sy * W + sx) * 4;
+      const o = (y * W + x) * 4;
+      out[o] = rgba[so];
+      out[o + 1] = rgba[so + 1];
+      out[o + 2] = rgba[so + 2];
+      out[o + 3] = rgba[so + 3];
+    }
+  }
+  return out;
+}
+
+// @section mc_apply_anchor | 按遥测弹头或质心模式将帧内容对齐到画布中心
+function applyAnchor(mode, frameIdx, comp, W, H, targets) {
+  if (mode === "none") return comp;
+  let target = null;
+  if (mode === "head" || mode === "auto") target = targets[frameIdx] || null;
+  if (!target && (mode === "centroid" || mode === "head")) target = alphaCentroid(comp, W, H);
+  if (!target) return comp;
+  return translateFrame(comp, W, H, W / 2 - target.x, H / 2 - target.y);
+}
+
+// @section mc_build_anchor_targets | 对弹道遥测执行前后填充以生成逐帧锚点
+function buildAnchorTargets(headMap, frameCount) {
+  const raw = new Array(frameCount).fill(null);
+  for (let i = 0; i < frameCount; i++) {
+    const list = headMap.get(i + 1);
+    if (!list || !list.length) continue;
+    raw[i] = {
+      x: list.reduce((s, t) => s + t.headX, 0) / list.length,
+      y: list.reduce((s, t) => s + t.headY, 0) / list.length
+    };
+  }
+  const firstIdx = raw.findIndex(Boolean);
+  if (firstIdx < 0) return raw;
+  const out = new Array(frameCount).fill(null);
+  let last = raw[firstIdx];
+  for (let i = 0; i < frameCount; i++) {
+    if (raw[i]) last = raw[i];
+    out[i] = i < firstIdx ? raw[firstIdx] : last;
+  }
+  return out;
+}
+
+// @section mc_particle_json | 生成基岩与网易版实机规范翻转书粒子定义
+export function buildFlipbookParticle({ ns, name, frameSize, frameCount, fps, size, material, texturePath, maxFrameMode }) {
+  const duration = frameCount / fps;
+  return {
+    format_version: "1.10.0",
+    particle_effect: {
+      description: {
+        identifier: `${ns}:${name}`,
+        basic_render_parameters: { material, texture: texturePath }
+      },
+      components: {
+        "minecraft:emitter_local_space": { position: false, rotation: false, velocity: false },
+        "minecraft:emitter_rate_instant": { num_particles: 1 },
+        "minecraft:emitter_lifetime_once": { active_time: +duration.toFixed(4) },
+        "minecraft:emitter_shape_point": { offset: [0, 0, 0] },
+        "minecraft:particle_lifetime_expression": { max_lifetime: +duration.toFixed(4) },
+        "minecraft:particle_initial_speed": 0,
+        "minecraft:particle_motion_dynamic": { linear_acceleration: [0, 0, 0], linear_drag_coefficient: 0 },
+        "minecraft:particle_appearance_billboard": {
+          size: [size, size],
+          facing_camera_mode: "rotate_xyz",
+          uv: {
+            texture_width: frameSize,
+            texture_height: frameSize * frameCount,
+            flipbook: {
+              base_UV: [0, 0],
+              size_UV: [frameSize, frameSize],
+              step_UV: [0, frameSize],
+              frames_per_second: fps,
+              max_frame: maxFrameMode === "index" ? Math.max(1, frameCount - 1) : frameCount,
+              stretch_to_lifetime: true,
+              loop: false
+            }
+          }
+        },
+        "minecraft:particle_appearance_tinting": { color: [1, 1, 1, 1] }
+      }
+    }
+  };
+}
+
+// @section mc_sound_definitions | 增量合并写入音效定义并在原文件损坏时先行备份
+function mergeSoundDefinition(root, ns, name, durationSec) {
+  const dir = path.join(root, "sounds");
+  fs.mkdirSync(dir, { recursive: true });
+  const fp = path.join(dir, "sound_definitions.json");
+  let doc = { format_version: "1.14.0", sound_definitions: {} };
+  const warnings = [];
+  let existingRaw = null;
+  try {
+    existingRaw = fs.readFileSync(fp, "utf8");
+  } catch (err) {
+    if (err?.code !== "ENOENT") throw err;
+  }
+  if (existingRaw !== null) {
+    const text = existingRaw.replace(/^\uFEFF/, "");
+    try {
+      const cur = JSON.parse(text);
+      if (cur && typeof cur === "object" && !Array.isArray(cur)) {
+        const defs = cur.sound_definitions;
+        if (defs !== undefined && (!defs || typeof defs !== "object" || Array.isArray(defs))) {
+          throw new Error("sound_definitions must be an object");
+        }
+        doc = {
+          format_version: typeof cur.format_version === "string" && cur.format_version ? cur.format_version : "1.14.0",
+          sound_definitions: defs ? { ...defs } : {}
+        };
+      } else {
+        throw new Error("root is not an object");
+      }
+    } catch (err) {
+      const bak = `${fp}.bak-${Date.now()}`;
+      fs.writeFileSync(bak, existingRaw, "utf8");
+      warnings.push(`sound_definitions.json 解析失败（${err.message}），已备份到 ${path.basename(bak)} 后重建`);
+    }
+  }
+  const key = `${ns}.${name}`;
+  doc.sound_definitions[key] = {
+    category: "player",
+    sounds: [{ name: `sounds/${ns}/${name}`, stream: false, volume: 1.0 }]
+  };
+  const tmp = `${fp}.tmp.${process.pid}.${randomUUID()}`;
+  fs.writeFileSync(tmp, JSON.stringify(doc, null, 2) + "\n", "utf8");
+  fs.renameSync(tmp, fp);
+  return { key, path: "sounds/sound_definitions.json", durationSec, warnings };
+}
+
+// @section mc_convert_one | 将单个特效工程渲染并导出为 Minecraft 2D 翻转书资源
+function convertVfxToMc({ srcFile, root, opts, customPalettes, extraAssets }) {
+  const raw = JSON.parse(fs.readFileSync(srcFile, "utf8"));
+  const { project: proj, registry: r2 } = prepareProject(raw, { customPalettes, extraAssets });
+  const res = renderClip(proj, r2);
+
+  const W = res.width;
+  const H = res.height;
+  const N = res.frameCount;
+  const frameSize = opts.frameSize;
+  const fps = opts.fps || res.fps;
+  const rawBase = opts.name || path.basename(srcFile).replace(/\.vfx\.json$/i, "").replace(/\.json$/i, "");
+  const baseName = rawBase.replace(/[^A-Za-z0-9_]/g, "_").replace(/^_+|_+$/g, "") || "vfx";
+  const ns = opts.ns;
+
+  const headKinds = new Set(
+    (proj.layers || []).filter(l => l.kind === "projectile" || l.kind === "beam").map(l => l.id)
+  );
+  const headMap = new Map();
+  for (const t of res.telemetry || []) {
+    if (t.headX == null || t.headY == null) continue;
+    if (!headKinds.has(t.layerId)) continue;
+    if (!headMap.has(t.frame)) headMap.set(t.frame, []);
+    headMap.get(t.frame).push(t);
+  }
+  const anchorTargets = buildAnchorTargets(headMap, N);
+
+  const frames = res.frames.map((f, i) => {
+    let comp = compositeOver(f.front, f.back, W, H);
+    comp = applyAnchor(opts.anchor, i, comp, W, H, anchorTargets);
+    return downsampleBox(comp, W, H, frameSize, frameSize);
+  });
+
+  const texRel = `textures/particle/${ns}/${baseName}`;
+  const texDir = path.join(root, "textures", "particle", ns);
+  fs.mkdirSync(texDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(texDir, `${baseName}.png`),
+    encodePng(frameSize, frameSize * N, stackVertical(frames, frameSize))
+  );
+
+  const splitFiles = [];
+  if (opts.split) {
+    const splitDir = path.join(texDir, `${baseName}_frames`);
+    fs.mkdirSync(splitDir, { recursive: true });
+    frames.forEach((buf, i) => {
+      const fn = `frame_${String(i).padStart(2, "0")}.png`;
+      const framePath = path.join(splitDir, fn);
+      fs.writeFileSync(framePath, encodePng(frameSize, frameSize, buf));
+      splitFiles.push(path.relative(root, framePath).replace(/\\/g, "/"));
+    });
+  }
+
+  const particle = buildFlipbookParticle({
+    ns,
+    name: baseName,
+    frameSize,
+    frameCount: N,
+    fps,
+    size: opts.size,
+    material: opts.material,
+    texturePath: texRel,
+    maxFrameMode: opts.maxFrameMode
+  });
+  const particleDir = path.join(root, "particles");
+  fs.mkdirSync(particleDir, { recursive: true });
+  const particleFile = path.join(particleDir, `${ns}_${baseName}.particle.json`);
+  fs.writeFileSync(particleFile, JSON.stringify(particle, null, 2) + "\n", "utf8");
+
+  const audio = bakeClipAudio(res, proj, r2);
+  const soundDir = path.join(root, "sounds", ns);
+  fs.mkdirSync(soundDir, { recursive: true });
+  fs.writeFileSync(path.join(soundDir, `${baseName}.wav`), encodeWav(audio.wetL, audio.wetR));
+  const sound = mergeSoundDefinition(root, ns, baseName, N / fps);
+
+  return {
+    source: srcFile,
+    particleId: `${ns}:${baseName}`,
+    frameSize,
+    frameCount: N,
+    fps,
+    durationSec: +(N / fps).toFixed(4),
+    texture: `${texRel}.png`,
+    textureSize: [frameSize, frameSize * N],
+    particleFile: path.relative(root, particleFile).replace(/\\/g, "/"),
+    soundFile: `sounds/${ns}/${baseName}.wav`,
+    soundKey: sound.key,
+    splitFrames: splitFiles.length,
+    audioBakeMs: +audio.bakeMs.toFixed(1),
+    warnings: sound.warnings
+  };
 }
 
 // @section load_catalog_palettes | 严格校验并加载项目目录中的自定义七阶色板
@@ -416,6 +818,8 @@ async function runCli(argv) {
       traits: reg.list("trait").map(x => ({ id: x.id, name: x.name, stage: x.stage, ...(x.aiGenerated ? { aiGenerated: true } : {}) })),
       elements: reg.list("element").map(x => ({ id: x.id, name: x.name, motion: x.motion, ...(x.aiGenerated ? { aiGenerated: true } : {}) })),
       palettes: reg.list("palette").map(x => ({ id: x.id, name: x.name, custom: Boolean(x.custom) })),
+      mcShaders: (reg.list?.("mc_shader") || []).map(x => ({ id: x.id, name: x.name, shaderKind: x.shaderKind, blendMode: x.blendMode })),
+      mcPostFx: (reg.list?.("mc_postfx") || []).map(x => ({ id: x.id, name: x.name, stage: x.stage })),
       templates: fs.existsSync(templatesDir)
         ? fs.readdirSync(templatesDir).filter(f => f.endsWith(".vfx.json")).sort()
         : []
@@ -513,6 +917,11 @@ async function runCli(argv) {
       process.exitCode = 1;
       return;
     }
+    const outErr = validatePathArg(outFile, "Output path");
+    if (outErr) {
+      failJson(outErr);
+      return;
+    }
     if (!PRESETS.includes(preset)) {
       failJson(`Invalid preset "${preset}". Expected one of: ${PRESETS.join(", ")}`);
       return;
@@ -539,10 +948,23 @@ async function runCli(argv) {
       process.exitCode = 1;
       return;
     }
-    const prefix = typeof flags.prefix === "string" ? flags.prefix : "";
-    if (prefix && (/[\\/\0]/.test(prefix) || prefix === "." || prefix === "..")) {
-      failJson("Option --prefix must not contain path separators or traversal segments");
+    const srcErr = validatePathArg(rest[1], "Input path");
+    if (srcErr) {
+      failJson(srcErr);
       return;
+    }
+    const outErr = validatePathArg(rest[2], "Output directory");
+    if (outErr) {
+      failJson(outErr);
+      return;
+    }
+    const prefix = typeof flags.prefix === "string" ? flags.prefix : "";
+    if (prefix) {
+      const prefixErr = validateSafeSegment(prefix, "prefix");
+      if (prefixErr) {
+        failJson(prefixErr);
+        return;
+      }
     }
     try {
       const result = renderToDir(rest[1], rest[2], {
@@ -551,6 +973,237 @@ async function runCli(argv) {
         extraAssets: await loadOptionalGeneratedAssets()
       });
       console.log(JSON.stringify(result, null, 2));
+    } catch (err) {
+      failJson(err.message);
+    }
+  } else if (cmd === "mc") {
+    const srcArg = rest[1];
+    const outArg = rest[2];
+    const packArg = typeof flags.pack === "string" ? flags.pack : "";
+    if (!srcArg || (!outArg && !packArg)) {
+      console.error(COMMAND_HELP.mc);
+      process.exitCode = 1;
+      return;
+    }
+    const srcPathErr = validatePathArg(srcArg, "Input path");
+    if (srcPathErr) {
+      failJson(srcPathErr);
+      return;
+    }
+    const rootRaw = packArg || outArg;
+    const outPathErr = validatePathArg(rootRaw, packArg ? "Option --pack" : "Output directory");
+    if (outPathErr) {
+      failJson(outPathErr);
+      return;
+    }
+    const nsRes = sanitizeMcIdentifier(flags.ns ?? "pixel", "ns");
+    if (!nsRes.ok) {
+      failJson(nsRes.error);
+      return;
+    }
+    let customName = null;
+    if (flags.name !== undefined) {
+      const nameRes = sanitizeMcIdentifier(flags.name, "name");
+      if (!nameRes.ok) {
+        failJson(nameRes.error);
+        return;
+      }
+      customName = nameRes.value;
+    }
+    let frameSize = 64;
+    if (flags.frame !== undefined) {
+      const text = String(flags.frame).trim();
+      const parsed = /^\d+$/.test(text) ? Number.parseInt(text, 10) : NaN;
+      if (!Number.isInteger(parsed) || parsed < 8 || parsed > 128) {
+        failJson(`Invalid --frame "${flags.frame}". Expected an integer between 8 and 128`);
+        return;
+      }
+      frameSize = parsed;
+    }
+    let size = 1.0;
+    if (flags.size !== undefined) {
+      const parsed = Number(flags.size);
+      if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 64) {
+        failJson(`Invalid --size "${flags.size}". Expected a finite number between 0 and 64`);
+        return;
+      }
+      size = parsed;
+    }
+    let fps = 0;
+    if (flags.fps !== undefined) {
+      const text = String(flags.fps).trim();
+      const parsed = /^\d+$/.test(text) ? Number.parseInt(text, 10) : NaN;
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 120) {
+        failJson(`Invalid --fps "${flags.fps}". Expected an integer between 1 and 120`);
+        return;
+      }
+      fps = parsed;
+    }
+    const material = flags.material !== undefined ? String(flags.material).trim() : "particles_alpha";
+    if (!VALID_MATERIAL_RE.test(material)) {
+      failJson(`Invalid --material "${flags.material}". Expected 1-64 characters matching /^[A-Za-z0-9_.-]+$/`);
+      return;
+    }
+    const anchor = flags.anchor !== undefined ? String(flags.anchor).trim() : "auto";
+    if (!MC_ANCHOR_MODES.includes(anchor)) {
+      failJson(`Invalid --anchor "${flags.anchor}". Expected one of: ${MC_ANCHOR_MODES.join(", ")}`);
+      return;
+    }
+    const maxFrameMode = flags["max-frame"] !== undefined ? String(flags["max-frame"]).trim() : "count";
+    if (!MC_MAX_FRAME_MODES.includes(maxFrameMode)) {
+      failJson(`Invalid --max-frame "${flags["max-frame"]}". Expected one of: ${MC_MAX_FRAME_MODES.join(", ")}`);
+      return;
+    }
+
+    const srcAbs = path.resolve(srcArg);
+    let stat;
+    try {
+      stat = fs.statSync(srcAbs);
+    } catch (err) {
+      failJson(`Failed to access "${srcArg}": ${err.message}`);
+      return;
+    }
+    const files = stat.isDirectory() ? collectVfxFiles(srcAbs) : [srcAbs];
+    if (!files.length) {
+      failJson(`No .vfx.json found under ${srcAbs}`);
+      return;
+    }
+    if (files.length > 1 && customName) {
+      failJson("Option --name cannot be used when exporting multiple .vfx.json files");
+      return;
+    }
+
+    const root = path.resolve(rootRaw);
+    const customPalettes = loadCatalogPalettes(sdkRoot);
+    const extraAssets = await loadOptionalGeneratedAssets();
+    const opts = {
+      ns: nsRes.value,
+      name: customName,
+      frameSize,
+      size,
+      fps,
+      material,
+      anchor,
+      maxFrameMode,
+      split: Boolean(flags.split)
+    };
+
+    const results = [];
+    const failed = [];
+    for (const f of files) {
+      try {
+        results.push(convertVfxToMc({ srcFile: f, root, opts, customPalettes, extraAssets }));
+      } catch (err) {
+        failed.push({ file: f, error: err.message });
+      }
+    }
+
+    try {
+      fs.mkdirSync(root, { recursive: true });
+      fs.writeFileSync(path.join(root, "mc-manifest.json"), JSON.stringify({
+        generatedBy: "anormal-vfx-pix/vfx.mjs mc",
+        namespace: opts.ns,
+        packRoot: root,
+        converted: results,
+        failed
+      }, null, 2) + "\n", "utf8");
+    } catch (err) {
+      failJson(`Failed to write mc-manifest.json: ${err.message}`);
+      return;
+    }
+
+    console.log(JSON.stringify({
+      ok: failed.length === 0,
+      packRoot: root,
+      namespace: opts.ns,
+      converted: results.length,
+      failed,
+      items: results.map(x => ({
+        id: x.particleId,
+        tex: `${x.texture} (${x.textureSize[0]}x${x.textureSize[1]}, ${x.frameCount}f @ ${x.fps}fps)`,
+        sound: x.soundKey
+      })),
+      spawnHint: results.map(x => `/particle ${x.particleId}`)
+    }, null, 2));
+    if (failed.length) process.exitCode = 1;
+  } else if (cmd === "mc3d") {
+    const srcArg = rest[1];
+    const outArg = rest[2];
+    if (!srcArg || !outArg) {
+      console.error(COMMAND_HELP.mc3d);
+      process.exitCode = 1;
+      return;
+    }
+    const srcPathErr = validatePathArg(srcArg, "Input path");
+    if (srcPathErr) {
+      failJson(srcPathErr);
+      return;
+    }
+    const outPathErr = validatePathArg(outArg, "Output directory");
+    if (outPathErr) {
+      failJson(outPathErr);
+      return;
+    }
+    const nsRes = sanitizeMcIdentifier(flags.ns ?? "pixvfx", "ns");
+    if (!nsRes.ok) {
+      failJson(nsRes.error);
+      return;
+    }
+    const srcAbs = path.resolve(srcArg);
+    let stat;
+    try {
+      stat = fs.statSync(srcAbs);
+    } catch (err) {
+      failJson(`Failed to access "${srcArg}": ${err.message}`);
+      return;
+    }
+    const files = stat.isDirectory() ? collectVfxFiles(srcAbs) : [srcAbs];
+    if (!files.length) {
+      failJson(`No .vfx.json found under ${srcAbs}`);
+      return;
+    }
+    const fileObjs = [];
+    for (const fp of files) {
+      try {
+        fileObjs.push(JSON.parse(fs.readFileSync(fp, "utf8")));
+      } catch (err) {
+        failJson(`Failed to parse "${fp}": ${err.message}`);
+        return;
+      }
+    }
+    let exportVfxToMc3d;
+    try {
+      exportVfxToMc3d = await loadMc3dExporter();
+    } catch (err) {
+      failJson(err.message);
+      return;
+    }
+    try {
+      const extraAssets = await loadOptionalGeneratedAssets();
+      const reg = createRegistry(loadCatalogPalettes(sdkRoot), extraAssets);
+      const res = exportVfxToMc3d(fileObjs, reg, {
+        outDir: path.resolve(outArg),
+        namespace: nsRes.value,
+        includeManifests: !flags["no-manifest"]
+      });
+      console.log(JSON.stringify({
+        ok: res.ok,
+        outDir: res.outDir,
+        namespace: res.namespace,
+        pkgName: res.pkgName,
+        effectCount: res.effects.length,
+        manifestPath: res.manifestPath,
+        validation: res.validation,
+        effects: res.effects.map(e => ({
+          slug: e.slug,
+          entityId: e.entityId,
+          shaderKind: e.shaderKind,
+          meshMode: e.meshMode,
+          postName: e.postName,
+          soundName: e.soundName
+        }))
+      }, null, 2));
+      if (!res.ok) process.exitCode = 1;
     } catch (err) {
       failJson(err.message);
     }
@@ -597,10 +1250,18 @@ async function runCli(argv) {
       failJson(`Invalid --mode "${flags.mode}". Expected "fast" or "deep"`);
       return;
     }
+    if (flags.out !== undefined) {
+      const outErr = validatePathArg(flags.out, "Option --out");
+      if (outErr) {
+        failJson(outErr);
+        return;
+      }
+    }
     let sketchContext = null;
     if (typeof flags.sketch === "string") {
-      if (!flags.sketch.trim()) {
-        failJson("Option --sketch requires a non-empty file path");
+      const sketchErr = validatePathArg(flags.sketch, "Option --sketch");
+      if (sketchErr) {
+        failJson(sketchErr);
         return;
       }
       try {

@@ -21,6 +21,7 @@ import {
   summarizeCurveGeometry
 } from "../sdk/core/custom-shape.js";
 import { renderClipFrame } from "../sdk/core/pipeline.js";
+import { AiTracePanel } from "./ai-trace-panel.js";
 import { esc, safeHex } from "./html.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -217,11 +218,7 @@ export class SketchShapeModal {
                 <button type="button" id="sk-btn-generate" class="tbtn sm primary" style="flex:1;justify-content:center;">AI 生成特效主体</button>
               </div>
 
-              <div class="gp-status hidden" id="sk-status">
-                <span class="gp-spinner" id="sk-spinner"></span>
-                <span class="gp-status-text" id="sk-status-text"></span>
-                <button type="button" id="sk-cancel" class="gp-cancel-btn hidden">取消</button>
-              </div>
+              <div id="sk-trace-host"></div>
             </div>
           </div>
         </div>
@@ -320,17 +317,43 @@ export class SketchShapeModal {
       this.onOpenAiSettings?.();
     });
 
+    this.trace = new AiTracePanel({
+      container: wrap.querySelector("#sk-trace-host"),
+      onCancel: () => {
+        if (this._handoffAbortCtrl) {
+          this._handoffAbortCtrl.abort();
+          this._handoffAbortCtrl = null;
+        }
+        if (this._abortCtrl) {
+          this._abortCtrl.abort();
+          this._abortCtrl = null;
+        }
+      },
+      onHandoff: jobId => {
+        if (this._handoffAbortCtrl) this._handoffAbortCtrl.abort();
+        const ctrl = new AbortController();
+        this._handoffAbortCtrl = ctrl;
+        this.fsClient.requestGenerateHandoff(jobId, { signal: ctrl.signal }).catch(err => {
+          this.trace.resetHandoff();
+          if (!err?.cancelled) this.onToast(`切换失败：${err.message}`);
+        }).finally(() => {
+          if (this._handoffAbortCtrl === ctrl) this._handoffAbortCtrl = null;
+        });
+      },
+      onResume: ({ thinkingText, context }) => {
+        if (context?.action === "edit") {
+          this._runAiSurgicalEdit({ resumeThinking: thinkingText });
+        } else {
+          this._runAiGenerate({ regenerate: Boolean(context?.regenerate), resumeThinking: thinkingText });
+        }
+      }
+    });
+
     // AI actions
     wrap.querySelector("#sk-btn-generate").addEventListener("click", () => this._runAiGenerate({ regenerate: false }));
     wrap.querySelector("#sk-btn-apply-edit").addEventListener("click", () => this._runAiSurgicalEdit());
     wrap.querySelector("#sk-btn-regen").addEventListener("click", () => this._runAiGenerate({ regenerate: true }));
     wrap.querySelector("#sk-btn-revert").addEventListener("click", () => this._runAiRevert());
-    wrap.querySelector("#sk-cancel").addEventListener("click", () => {
-      if (this._abortCtrl) {
-        this._abortCtrl.abort();
-        this._abortCtrl = null;
-      }
-    });
     wrap.querySelector("#sk-edit-prompt").addEventListener("keydown", e => {
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
@@ -461,20 +484,7 @@ export class SketchShapeModal {
   }
 
   _setStatus(text, { loading = false, error = false, cancellable = false } = {}) {
-    const box = this.el.querySelector("#sk-status");
-    const spin = this.el.querySelector("#sk-spinner");
-    const lbl = this.el.querySelector("#sk-status-text");
-    const cancelBtn = this.el.querySelector("#sk-cancel");
-    if (!text) {
-      box.classList.add("hidden");
-      cancelBtn?.classList.add("hidden");
-      return;
-    }
-    box.classList.remove("hidden");
-    box.classList.toggle("error", error);
-    spin.classList.toggle("hidden", !loading);
-    cancelBtn?.classList.toggle("hidden", !(loading && cancellable));
-    lbl.textContent = text;
+    this.trace?.setStatus(text, { loading, error, cancellable });
   }
 
   _setBusy(flag) {
@@ -504,7 +514,7 @@ export class SketchShapeModal {
     };
   }
 
-  async _runAiGenerate({ regenerate = false } = {}) {
+  async _runAiGenerate({ regenerate = false, resumeThinking = "" } = {}) {
     if (this.busy) return;
     if (!this.curves.length) {
       this._setStatus("请先在左侧画板绘制至少一条曲线", { error: true });
@@ -520,10 +530,20 @@ export class SketchShapeModal {
     }
 
     const modeLabel = this.aiMode === "deep" ? "深度模式" : "快速模式";
+    const cleanResume = String(resumeThinking || "").trim();
     this._setBusy(true);
     this._abortCtrl = new AbortController();
     const startMs = Date.now();
-    let liveStage = `[${modeLabel}] 正在打包 ${sketchContext.curves.length} 条曲线蓝图并请求模型...`;
+    let liveStage = cleanResume
+      ? `[${modeLabel}] 已载入思考方案 (${cleanResume.length} 字符)，跳过思考直接生成代码...`
+      : `[${modeLabel}] 正在打包 ${sketchContext.curves.length} 条曲线蓝图并请求模型...`;
+    const resumeCtx = { action: "generate", regenerate };
+    this.trace.startRun({
+      initialText: liveStage,
+      initialThinking: cleanResume,
+      resumeContext: resumeCtx,
+      startMs
+    });
     const renderProgress = () => {
       const sec = Math.floor((Date.now() - startMs) / 1000);
       this._setStatus(`${liveStage} (${sec}s)`, { loading: true, cancellable: true });
@@ -539,8 +559,11 @@ export class SketchShapeModal {
         editAsset: (regenerate && this.linkedAsset) ? { kind: "body", id: this.linkedAsset.id } : null,
         sketchContext,
         regenerateWithSketch: regenerate && Boolean(this.linkedAsset),
+        resumeThinking: cleanResume,
         signal: this._abortCtrl.signal,
+        onMeta: meta => this.trace.setMeta(meta),
         onProgress: ev => {
+          this.trace.pushProgress(ev);
           if (ev?.text) {
             liveStage = ev.text;
             renderProgress();
@@ -560,7 +583,7 @@ export class SketchShapeModal {
       };
       this.previewLayer = "overlay";
       this._setBusy(false);
-      this._setStatus("");
+      this.trace.finishSuccess("验收通过，已热加载至预览");
       this._syncAiPanelUi();
       this._renderCanvas();
       this._renderOverlay();
@@ -568,19 +591,36 @@ export class SketchShapeModal {
         this.onAuditionBody?.(this.linkedAsset.id, this.frameCount, this.fps);
       }
     } catch (err) {
-      this._abortCtrl = null;
-      clearInterval(this._stageTimer);
-      this._stageTimer = null;
-      this._setBusy(false);
       if (err?.cancelled) {
-        this._setStatus("已取消生成", { loading: false, error: false });
+        this.trace.finishError({
+          text: "已取消生成",
+          cancelled: true,
+          resumeDraft: err?.resumeDraft || null,
+          resumeContext: resumeCtx
+        });
       } else {
-        this._setStatus(`生成失败：${err.message}`, { error: true });
+        this.trace.finishError({
+          text: `生成失败：${err.message}`,
+          cancelled: false,
+          resumeDraft: err?.resumeDraft || null,
+          resumeContext: resumeCtx
+        });
       }
+    } finally {
+      this._abortCtrl = null;
+      if (this._handoffAbortCtrl) {
+        this._handoffAbortCtrl.abort();
+        this._handoffAbortCtrl = null;
+      }
+      if (this._stageTimer) {
+        clearInterval(this._stageTimer);
+        this._stageTimer = null;
+      }
+      this._setBusy(false);
     }
   }
 
-  async _runAiSurgicalEdit() {
+  async _runAiSurgicalEdit({ resumeThinking = "" } = {}) {
     if (this.busy || !this.linkedAsset?.id) return;
     const inp = this.el.querySelector("#sk-edit-prompt");
     const editPrompt = inp.value.trim();
@@ -591,10 +631,20 @@ export class SketchShapeModal {
     }
     const sketchContext = this._buildSketchContext();
     const modeLabel = this.aiMode === "deep" ? "深度模式" : "快速模式";
+    const cleanResume = String(resumeThinking || "").trim();
     this._setBusy(true);
     this._abortCtrl = new AbortController();
     const startMs = Date.now();
-    let liveStage = `[${modeLabel}] 正在索引代码区块并请求模型...`;
+    let liveStage = cleanResume
+      ? `[${modeLabel}] 已载入思考方案 (${cleanResume.length} 字符)，跳过思考直接生成补丁...`
+      : `[${modeLabel}] 正在索引代码区块并请求模型...`;
+    const resumeCtx = { action: "edit" };
+    this.trace.startRun({
+      initialText: liveStage,
+      initialThinking: cleanResume,
+      resumeContext: resumeCtx,
+      startMs
+    });
     const renderProgress = () => {
       const sec = Math.floor((Date.now() - startMs) / 1000);
       this._setStatus(`${liveStage} (${sec}s)`, { loading: true, cancellable: true });
@@ -609,8 +659,11 @@ export class SketchShapeModal {
         customAudio: this.customAudio,
         editAsset: { kind: "body", id: this.linkedAsset.id },
         sketchContext,
+        resumeThinking: cleanResume,
         signal: this._abortCtrl.signal,
+        onMeta: meta => this.trace.setMeta(meta),
         onProgress: ev => {
+          this.trace.pushProgress(ev);
           if (ev?.text) {
             liveStage = ev.text;
             renderProgress();
@@ -630,20 +683,37 @@ export class SketchShapeModal {
       };
       inp.value = "";
       this._setBusy(false);
-      this._setStatus("");
+      this.trace.finishSuccess("验收通过，已热更新预览");
       this._syncAiPanelUi();
       this._renderCanvas();
       this._renderOverlay();
     } catch (err) {
-      this._abortCtrl = null;
-      clearInterval(this._stageTimer);
-      this._stageTimer = null;
-      this._setBusy(false);
       if (err?.cancelled) {
-        this._setStatus("已取消修改", { loading: false, error: false });
+        this.trace.finishError({
+          text: "已取消修改",
+          cancelled: true,
+          resumeDraft: err?.resumeDraft || null,
+          resumeContext: resumeCtx
+        });
       } else {
-        this._setStatus(`修改失败：${err.message}`, { error: true });
+        this.trace.finishError({
+          text: `修改失败：${err.message}`,
+          cancelled: false,
+          resumeDraft: err?.resumeDraft || null,
+          resumeContext: resumeCtx
+        });
       }
+    } finally {
+      this._abortCtrl = null;
+      if (this._handoffAbortCtrl) {
+        this._handoffAbortCtrl.abort();
+        this._handoffAbortCtrl = null;
+      }
+      if (this._stageTimer) {
+        clearInterval(this._stageTimer);
+        this._stageTimer = null;
+      }
+      this._setBusy(false);
     }
   }
 
@@ -699,7 +769,7 @@ export class SketchShapeModal {
     this.el.querySelector("#sk-correct-sel").value = this.autoCorrect;
     this.el.querySelectorAll("#sk-tool-seg .seg-btn").forEach(b => b.classList.toggle("active", b.dataset.tool === this.tool));
     this.el.querySelector("#sk-play").textContent = "播放";
-    this._setStatus("");
+    this.trace?.reset();
     this._syncHint();
     this._syncModeUi();
     this.el.classList.remove("hidden");
@@ -713,6 +783,10 @@ export class SketchShapeModal {
     this._cancelTimelineDrag();
     this.drag = null;
     this.draft = null;
+    if (this._handoffAbortCtrl) {
+      this._handoffAbortCtrl.abort();
+      this._handoffAbortCtrl = null;
+    }
     if (this._stageTimer) {
       clearInterval(this._stageTimer);
       this._stageTimer = null;

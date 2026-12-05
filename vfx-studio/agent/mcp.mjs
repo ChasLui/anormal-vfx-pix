@@ -21,6 +21,7 @@ import {
   PRESETS,
   checkAsset,
   createFile,
+  exportMc3dFile,
   generateAsset,
   getCatalog,
   getPaths,
@@ -51,7 +52,7 @@ const FILE_INPUT_PROPS = {
 const TOOLS = [
   {
     name: "vfx_catalog",
-    description: "List VFX assets, node types, palettes, elements, templates, presets, and generated assets. Call this before composing or authoring.",
+    description: "List VFX assets, node types, palettes, elements, Minecraft 3D shaders/postfx, templates, presets, and generated assets. Call this before composing or authoring.",
     inputSchema: {
       type: "object",
       properties: {
@@ -78,7 +79,7 @@ const TOOLS = [
   },
   {
     name: "vfx_create",
-    description: "Create a valid vfx-file/1 graph from a preset (curve/projectile/beam/emitter/status/body/impact/aoe/blank). Optionally write it to a .vfx.json path.",
+    description: "Create a valid vfx-file/1 graph from a preset (curve/projectile/beam/emitter/status/body/impact/aoe/blank/mc3d_slash/mc3d_ink/mc3d_beam). Optionally write it to a .vfx.json path.",
     inputSchema: {
       type: "object",
       properties: {
@@ -104,6 +105,23 @@ const TOOLS = [
         ...FILE_INPUT_PROPS,
         outDir: { type: "string", description: "Output directory (created if missing)." },
         prefix: { type: "string", description: "Output filename prefix." }
+      },
+      required: ["outDir"],
+      anyOf: [{ required: ["file"] }, { required: ["path"] }],
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: false }
+  },
+  {
+    name: "vfx_export_mc3d",
+    description: "Export a vfx-file/1 graph into a validated NetEase Minecraft 3D Mesh + GLSL + 5-pass PostFX + Python 2.7 ModSDK resource/behavior pack.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...FILE_INPUT_PROPS,
+        outDir: { type: "string", description: "Output pack directory (created if missing)." },
+        namespace: { type: "string", default: "pixvfx", description: "Minecraft addon namespace (lowercase a-z, 0-9, _)." },
+        includeManifests: { type: "boolean", default: true }
       },
       required: ["outDir"],
       anyOf: [{ required: ["file"] }, { required: ["path"] }],
@@ -243,6 +261,7 @@ function resourceDefs() {
     { uri: "vfx://skill/audio-design", name: "audio-design subskill", mimeType: "text/markdown", file: path.join(skill, "subskills", "audio-design", "SKILL.md") },
     { uri: "vfx://schema/vfx-file", name: "vfx-file/1 JSON Schema", mimeType: "application/json", file: schema },
     { uri: "vfx://docs/postfx", name: "Fullscreen post-FX principles", mimeType: "text/markdown", file: path.join(repoRoot, "vfx-studio", "docs", "fullscreen_postfx_principles.md") },
+    { uri: "vfx://docs/minecraft-bridge", name: "Minecraft 2D/3D bridge guide", mimeType: "text/markdown", file: path.join(repoRoot, "vfx-studio", "docs", "minecraft-bridge.md") },
     { uri: "vfx://agent-api", name: "Agent API (code mode)", mimeType: "text/markdown", file: path.join(repoRoot, "vfx-studio", "agent", "README.md") },
     { uri: "vfx://agents", name: "AGENTS.md project contract", mimeType: "text/markdown", file: path.join(repoRoot, "AGENTS.md") }
   ].filter(r => fs.existsSync(r.file));
@@ -467,7 +486,7 @@ export function makeProgressNotifier(notify, progressToken) {
     if (closed) return;
     const ev = event && typeof event === "object" ? event : {};
     const now = Date.now();
-    const important = ev.stage === "retry" || ev.stage === "sandbox" || ev.stage === "safety";
+    const important = ev.stage === "retry" || ev.stage === "sandbox" || ev.stage === "safety" || ev.stage === "handoff";
     if (!important && now - lastAt < 250) return;
     lastAt = now;
     step += 1;
@@ -518,6 +537,13 @@ async function callTool(name, args = {}, signal = null, onProgress = null) {
       return jsonResult(renderFile(pickFile(args), {
         outDir: args.outDir,
         prefix: args.prefix || "",
+        extraAssets: await loadGeneratedAssets()
+      }));
+    case "vfx_export_mc3d":
+      return jsonResult(exportMc3dFile(pickFile(args), {
+        outDir: args.outDir,
+        namespace: args.namespace || "pixvfx",
+        includeManifests: args.includeManifests !== false,
         extraAssets: await loadGeneratedAssets()
       }));
     case "vfx_preview": {

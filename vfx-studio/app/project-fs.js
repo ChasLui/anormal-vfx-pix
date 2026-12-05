@@ -20,6 +20,11 @@ export class ProjectFS {
         ...opts
       });
     } catch (err) {
+      if (err?.name === "AbortError" || opts.signal?.aborted) {
+        const ce = new Error("请求已取消");
+        ce.cancelled = true;
+        throw ce;
+      }
       throw new Error(`连接本地 VFX Studio 服务中断（${err?.message || "Failed to fetch"}），请确认服务仍在运行后重试`);
     }
     const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
@@ -132,10 +137,38 @@ export class ProjectFS {
     });
   }
 
+  async requestGenerateHandoff(jobId, { signal = null } = {}) {
+    if (!jobId) return { ok: false };
+    return this._json("/api/generate/handoff", {
+      method: "POST",
+      body: JSON.stringify({ jobId }),
+      signal
+    });
+  }
+
+  async exportMc3d(fileObj, { namespace = "pixvfx", outSubdir = null, signal = null } = {}) {
+    return this._json("/api/export/mc3d", {
+      method: "POST",
+      body: JSON.stringify({ file: fileObj, namespace, outSubdir }),
+      signal
+    });
+  }
+
   async generateAsset(
     targetKind,
     prompt,
-    { mode = "fast", customAudio = false, editAsset = null, sketchContext = null, regenerateWithSketch = false, onProgress = null, signal = null } = {}
+    {
+      mode = "fast",
+      customAudio = false,
+      editAsset = null,
+      sketchContext = null,
+      regenerateWithSketch = false,
+      resumeThinking = "",
+      resumeCode = "",
+      onMeta = null,
+      onProgress = null,
+      signal = null
+    } = {}
   ) {
     let res;
     try {
@@ -145,7 +178,17 @@ export class ProjectFS {
           "Content-Type": "application/json",
           Accept: "application/x-ndjson, application/json"
         },
-        body: JSON.stringify({ targetKind, prompt, mode, customAudio, editAsset, sketchContext, regenerateWithSketch }),
+        body: JSON.stringify({
+          targetKind,
+          prompt,
+          mode,
+          customAudio,
+          editAsset,
+          sketchContext,
+          regenerateWithSketch,
+          resumeThinking,
+          resumeCode
+        }),
         signal
       });
     } catch (err) {
@@ -161,7 +204,9 @@ export class ProjectFS {
     if (!ct.includes("application/x-ndjson") || !res.body?.getReader) {
       const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
       if (!res.ok || data.ok === false) {
-        throw new Error(data.error || (data.errors ? data.errors.join("; ") : `HTTP ${res.status}`));
+        const ge = new Error(data.error || (data.errors ? data.errors.join("; ") : `HTTP ${res.status}`));
+        ge.resumeDraft = data.resumeDraft || null;
+        throw ge;
       }
       return data;
     }
@@ -183,7 +228,9 @@ export class ProjectFS {
           if (!trimmed) continue;
           let msg = null;
           try { msg = JSON.parse(trimmed); } catch { continue; }
-          if (msg.type === "progress") {
+          if (msg.type === "meta") {
+            onMeta?.(msg);
+          } else if (msg.type === "progress") {
             onProgress?.(msg);
           } else if (msg.type === "result") {
             finalResult = msg.data;
@@ -203,7 +250,9 @@ export class ProjectFS {
     if (buf.trim()) {
       try {
         const msg = JSON.parse(buf.trim());
-        if (msg.type === "result") finalResult = msg.data;
+        if (msg.type === "meta") onMeta?.(msg);
+        else if (msg.type === "progress") onProgress?.(msg);
+        else if (msg.type === "result") finalResult = msg.data;
       } catch {}
     }
 
@@ -213,10 +262,13 @@ export class ProjectFS {
     if (finalResult.cancelled) {
       const ce = new Error("已取消生成");
       ce.cancelled = true;
+      ce.resumeDraft = finalResult.resumeDraft || null;
       throw ce;
     }
     if (finalResult.ok === false) {
-      throw new Error(finalResult.error || "生成失败");
+      const ge = new Error(finalResult.error || "生成失败");
+      ge.resumeDraft = finalResult.resumeDraft || null;
+      throw ge;
     }
     return finalResult;
   }

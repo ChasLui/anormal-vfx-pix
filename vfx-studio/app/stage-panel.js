@@ -1,5 +1,8 @@
 /**
- * Right-Side Game Preview Panel (Pure Pixel VFX).
+ * Right-Side Game Preview Panel (2D Pixel VFX + Lazy 3D MC WebGL1 Toggle).
+ * Defaults to native 2D Pixel VFX preview for standard pixel projects,
+ * and lazily loads the real-time 3D Minecraft Voxel Stage + 5-Pass Post-Process
+ * for `mc3d` templates or whenever the user toggles to `3D MC`.
  * Supports selectable preview modes:
  *   weapon           -> Pure pixel VFX over backdrop
  *   target           -> Training dummy with hit-flash & recoil
@@ -13,15 +16,48 @@ import { STAGE_SCENES, drawStageBackdrop } from "../sdk/stage/scenes.js";
 import { drawTrainingDummy } from "../sdk/character/dummy.js";
 import { esc } from "./html.js";
 
+let _mc3dRuntimePromise = null;
+async function loadMc3dRuntime() {
+  if (!_mc3dRuntimePromise) {
+    _mc3dRuntimePromise = Promise.all([
+      import("../sdk/mc3d/compiler.js"),
+      import("./stage-3d.js")
+    ]).then(async ([compilerMod, stage3dMod]) => {
+      const deps = await stage3dMod.loadStage3DDeps();
+      return {
+        compileMc3dScene: compilerMod.compileMc3dScene,
+        Stage3D: stage3dMod.Stage3D,
+        stage3dDeps: deps
+      };
+    }).catch(err => {
+      _mc3dRuntimePromise = null;
+      throw err;
+    });
+  }
+  return _mc3dRuntimePromise;
+}
+
 export class StagePanel {
   constructor(opts) {
     this.el = opts.el;
-    this.cb = opts.cb; // { getStore, getFileRuntime, onPlayAudio, onExportPng, onExportWav, onTogglePlay, isPlaying, isMuted, onToggleMute }
+    this.cb = opts.cb; // { getStore, getFileRuntime, onPlayAudio, onToast, onExportMc3d, onExportPng, onExportWav, onExportMp4, onTogglePlay, isPlaying, isMuted, onToggleMute }
 
+    this.canvas3d = this.el.querySelector("#sp-3d-canvas");
     this.pixelCanvas = this.el.querySelector("#sp-pixel-canvas");
     this.pixelCtx = this.pixelCanvas.getContext("2d");
     this.waveCanvas = this.el.querySelector("#sp-wave-canvas");
     this.waveCtx = this.waveCanvas.getContext("2d");
+
+    this.viewBtn3d = this.el.querySelector("#sp-view-3d");
+    this.viewBtn2d = this.el.querySelector("#sp-view-2d");
+    this.hint3dEl = this.el.querySelector("#sp-3d-hint");
+    this.rows3d = [...this.el.querySelectorAll(".sp-3d-only")];
+    this.rows2d = [...this.el.querySelectorAll(".sp-2d-only")];
+
+    this.camSel3d = this.el.querySelector("#sp-3d-cam");
+    this.envSel3d = this.el.querySelector("#sp-3d-env");
+    this.passSel3d = this.el.querySelector("#sp-3d-pass");
+    this.postChk3d = this.el.querySelector("#sp-3d-postfx");
 
     this.metaAnchorEl = this.el.querySelector("#sp-meta-anchor");
     this.anchorSel = this.el.querySelector("#sp-anchor");
@@ -38,11 +74,130 @@ export class StagePanel {
     this._vfxScratch.height = 128;
     this._vfxScratchCtx = this._vfxScratch.getContext("2d");
 
+    this.viewMode = "2d";
+    this.mc3dScene = null;
+    this.stage3d = null;
+    this._mc3dRuntime = null;
+    this._lastRegistry = null;
+    this._viewSeq = 0;
+    this._destroyed = false;
+
     this._initControls();
+    this._syncViewDom("2d");
+  }
+
+  _syncViewDom(mode) {
+    this.viewMode = mode === "3d" ? "3d" : "2d";
+    const is3d = this.viewMode === "3d";
+    this.viewBtn3d?.classList.toggle("active", is3d);
+    this.viewBtn2d?.classList.toggle("active", !is3d);
+    this.viewBtn3d?.setAttribute("aria-pressed", String(is3d));
+    this.viewBtn2d?.setAttribute("aria-pressed", String(!is3d));
+    this.canvas3d?.classList.toggle("hidden", !is3d);
+    this.pixelCanvas?.classList.toggle("hidden", is3d);
+    this.hint3dEl?.classList.toggle("hidden", !is3d);
+    for (const r of this.rows3d) r.classList.toggle("hidden", !is3d);
+    for (const r of this.rows2d) r.classList.toggle("hidden", is3d);
+  }
+
+  async _ensureStage3d() {
+    if (this._destroyed || !this.canvas3d) return null;
+    if (this.stage3d) return this.stage3d;
+    const runtime = await loadMc3dRuntime();
+    if (this._destroyed) return null;
+    this._mc3dRuntime = runtime;
+    if (!this.stage3d) {
+      this.stage3d = new runtime.Stage3D(this.canvas3d, {
+        ...runtime.stage3dDeps,
+        onContextLost: () => {
+          if (this.viewMode === "3d") {
+            this.cb.onToast?.("WebGL 上下文丢失，正在等待恢复或可切回 2D 像素预览");
+          }
+        }
+      });
+      if (this.mc3dScene && this.stage3d.ok) {
+        this.stage3d.setScene(this.mc3dScene);
+      }
+    }
+    return this.stage3d;
+  }
+
+  async _applyViewMode(mode, persist = true) {
+    const seq = ++this._viewSeq;
+    let target = mode === "3d" ? "3d" : "2d";
+    if (target === "3d") {
+      let s3d = null;
+      let loadErr = null;
+      try {
+        s3d = await this._ensureStage3d();
+      } catch (err) {
+        loadErr = err;
+      }
+      if (this._destroyed || seq !== this._viewSeq) return;
+      if (!s3d || !s3d.ok) {
+        target = "2d";
+        if (persist) {
+          const reason = loadErr
+            ? "MC 3D 预览模块暂不可用，已自动切换回 2D 像素预览"
+            : "当前浏览器不支持 WebGL，已自动切换回 2D 像素预览";
+          this.cb.onToast?.(reason);
+        }
+      } else {
+        this._syncViewDom("3d");
+        if (!this.mc3dScene && this._lastRegistry) {
+          this._compileAndBindMc3dScene(this._lastRegistry, this.cb.getFileRuntime()?.render || null);
+        }
+        s3d.setOptions({
+          cameraMode: this.camSel3d?.value || "third",
+          mcEnv: this.envSel3d?.value || "dusk_ruins",
+          debugPass: this.passSel3d?.value || "final",
+          postfxEnabled: this.postChk3d ? Boolean(this.postChk3d.checked) : true
+        });
+      }
+    }
+    if (this._destroyed || seq !== this._viewSeq) return;
+    this._syncViewDom(target);
+    if (persist) {
+      const store = this.cb.getStore();
+      if (store) store.updateStage({ viewMode: this.viewMode });
+    }
+  }
+
+  _compileAndBindMc3dScene(registry, renderRes = null) {
+    const store = this.cb.getStore();
+    if (!store || !registry || !this._mc3dRuntime?.compileMc3dScene) return;
+    this.mc3dScene = this._mc3dRuntime.compileMc3dScene(store.file, registry, renderRes);
+    this.stage3d?.setScene(this.mc3dScene);
   }
 
   _initControls() {
     this.sceneSel.innerHTML = STAGE_SCENES.map(s => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join("");
+
+    this.viewBtn3d?.addEventListener("click", () => { void this._applyViewMode("3d", true); });
+    this.viewBtn2d?.addEventListener("click", () => { void this._applyViewMode("2d", true); });
+
+    this.camSel3d?.addEventListener("change", () => {
+      const v = this.camSel3d.value;
+      this.stage3d?.setOptions({ cameraMode: v });
+      const store = this.cb.getStore();
+      if (store) store.updateStage({ cameraMode: v });
+    });
+    this.envSel3d?.addEventListener("change", () => {
+      const v = this.envSel3d.value;
+      this.stage3d?.setOptions({ mcEnv: v });
+      const store = this.cb.getStore();
+      if (store) store.updateStage({ mcEnv: v });
+    });
+    this.passSel3d?.addEventListener("change", () => {
+      const v = this.passSel3d.value;
+      this.stage3d?.setOptions({ debugPass: v });
+      const store = this.cb.getStore();
+      if (store) store.updateStage({ debugPass: v });
+    });
+    this.postChk3d?.addEventListener("change", () => {
+      this.stage3d?.setOptions({ postfxEnabled: Boolean(this.postChk3d.checked) });
+    });
+
     this.anchorSel?.addEventListener("change", () => {
       const store = this.cb.getStore();
       if (!store) return;
@@ -74,9 +229,32 @@ export class StagePanel {
       this.syncMeta();
     });
     this.waveCanvas.addEventListener("click", () => this.cb.onPlayAudio());
+    this.el.querySelector("#sp-btn-mc3d")?.addEventListener("click", () => this.cb.onExportMc3d?.());
     this.el.querySelector("#sp-btn-png").addEventListener("click", () => this.cb.onExportPng());
     this.el.querySelector("#sp-btn-wav").addEventListener("click", () => this.cb.onExportWav());
     this.el.querySelector("#sp-btn-mp4")?.addEventListener("click", () => this.cb.onExportMp4?.());
+  }
+
+  refreshMc3dScene(registry, renderRes = null) {
+    const store = this.cb.getStore();
+    if (!store || !registry) return;
+    this._lastRegistry = registry;
+    const shouldCompile = this.viewMode === "3d" || store.file?.pipeline === "mc3d" || store.file?.stage?.viewMode === "3d";
+    if (!shouldCompile) {
+      this.mc3dScene = null;
+      return;
+    }
+    if (this._mc3dRuntime) {
+      this._compileAndBindMc3dScene(registry, renderRes);
+      return;
+    }
+    loadMc3dRuntime().then(runtime => {
+      if (this._destroyed) return;
+      this._mc3dRuntime = runtime;
+      if (this.viewMode === "3d" || this.cb.getStore()?.file?.pipeline === "mc3d" || this.cb.getStore()?.file?.stage?.viewMode === "3d") {
+        this._compileAndBindMc3dScene(this._lastRegistry || registry, this.cb.getFileRuntime()?.render || renderRes);
+      }
+    }).catch(() => {});
   }
 
   syncMeta() {
@@ -97,6 +275,22 @@ export class StagePanel {
     const tf = f.stage?.triggerFrame ?? 6;
     this.triggerInp.value = String(tf);
     this.triggerValEl.textContent = `第 ${tf} 帧`;
+
+    const desiredView = f.stage?.viewMode || (f.pipeline === "mc3d" ? "3d" : "2d");
+    void this._applyViewMode(desiredView, false);
+
+    const camMode = f.stage?.cameraMode || this.camSel3d?.value || "third";
+    const mcEnv = f.stage?.mcEnv || this.envSel3d?.value || "dusk_ruins";
+    const debugPass = f.stage?.debugPass || this.passSel3d?.value || "final";
+    if (this.camSel3d) this.camSel3d.value = camMode;
+    if (this.envSel3d) this.envSel3d.value = mcEnv;
+    if (this.passSel3d) this.passSel3d.value = debugPass;
+    this.stage3d?.setOptions({
+      cameraMode: camMode,
+      mcEnv,
+      debugPass,
+      postfxEnabled: this.postChk3d ? Boolean(this.postChk3d.checked) : true
+    });
   }
 
   _paintWave(peaks, progress, active) {
@@ -212,9 +406,13 @@ export class StagePanel {
   }
 
   tick(dt, nowSec) {
+    if (this._destroyed) return;
     const store = this.cb.getStore();
     const rt = this.cb.getFileRuntime();
-    if (!store || !rt?.render || !rt.render.frameCount) {
+    const has2d = Boolean(rt?.render && rt.render.frameCount);
+    const has3d = this.viewMode === "3d" && Boolean(this.stage3d?.ok);
+
+    if (!store || (!has2d && !has3d)) {
       if (this._hadRender) {
         this._clearPreview();
         this._hadRender = false;
@@ -223,24 +421,41 @@ export class StagePanel {
     }
     this._hadRender = true;
 
-    // Skip expensive pixel redraws when stage drawer is collapsed
+    // Skip expensive pixel/WebGL redraws when stage drawer is collapsed
     if (this.el.closest(".stage-collapsed")) return;
 
-    const { frameCount: N } = rt.render;
+    const N = rt?.render?.frameCount || this.mc3dScene?.frameCount || 20;
+    const fps = rt?.render?.fps || this.mc3dScene?.fps || 24;
     const maxTrig = String(Math.max(1, N - 1));
     if (this.triggerInp && this.triggerInp.max !== maxTrig) {
       this.triggerInp.max = maxTrig;
     }
-    const curF = clamp(rt.frame, 0, N - 1);
+    const curF = has2d
+      ? clamp(rt.frame, 0, N - 1)
+      : (this.cb.isPlaying() ? Math.floor((nowSec * fps) % N) : 0);
 
-    this.renderFrameToCanvas(this.pixelCtx, this.pixelCanvas.width, this.pixelCanvas.height, curF, nowSec);
+    if (has3d) {
+      this.stage3d.render(curF, nowSec, rt?.render || null);
+    } else if (has2d) {
+      this.renderFrameToCanvas(this.pixelCtx, this.pixelCanvas.width, this.pixelCanvas.height, curF, nowSec);
+    }
 
-    if (rt.baked) {
-      const prog = ((curF + 0.5) / (rt.render.fps || 24)) / Math.max(0.01, rt.baked.durationSec);
+    if (rt?.baked) {
+      const prog = ((curF + 0.5) / fps) / Math.max(0.01, rt.baked.durationSec);
       this._paintWave(rt.baked.wetPeaks, prog, this.cb.isPlaying());
     } else {
       this._paintWave(null, 0, false);
     }
-    this.frameReadoutEl.textContent = `帧 ${String(curF + 1).padStart(2, "0")} / ${N} · ${rt.render.fps} fps`;
+    this.frameReadoutEl.textContent = `帧 ${String(curF + 1).padStart(2, "0")} / ${N} · ${fps} fps`;
+  }
+
+  destroy() {
+    this._destroyed = true;
+    this._viewSeq++;
+    if (this.stage3d) {
+      this.stage3d.destroy();
+      this.stage3d = null;
+    }
+    this.mc3dScene = null;
   }
 }

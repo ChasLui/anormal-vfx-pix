@@ -1,0 +1,144 @@
+{
+  "format": "vfx-file/1",
+  "id": "mc3d_hex_aegis_beam",
+  "name": "3D 晶盾法阵与奥术光柱（多形态+扭曲）",
+  "pipeline": "mc3d",
+  "category": "buff_shield",
+  "elements": ["ice"],
+  "anchor": {
+    "type": "body",
+    "scale": 1.05
+  },
+  "playback": {
+    "mode": "loop",
+    "fps": 24,
+    "frames": 24
+  },
+  "stage": {
+    "scene": "cathedral",
+    "zoom": 2,
+    "triggerFrame": 8,
+    "viewMode": "3d",
+    "cameraMode": "third",
+    "mcEnv": "night_arena",
+    "debugPass": "final"
+  },
+  "graph": {
+    "nodes": [
+      {
+        "id": "n_pal",
+        "type": "palette",
+        "x": 40,
+        "y": 70,
+        "data": { "assetId": "azure" }
+      },
+      {
+        "id": "n_sh_hex",
+        "type": "mc_shader",
+        "x": 240,
+        "y": 40,
+        "data": {
+          "assetId": "mc_hex_shield",
+          "params": {
+            "meshMode": "sphere",
+            "scaleBlocks": 2.6,
+            "tiltPitch": 0,
+            "tiltRoll": 0,
+            "elevation": 1.1,
+            "glowWeight": 0.85,
+            "fresnelPower": 2.6,
+            "dissolveSharp": 0.35,
+            "noiseSpeed": 1.1
+          }
+        }
+      },
+      {
+        "id": "n_sh_sigil",
+        "type": "mc_shader",
+        "x": 240,
+        "y": 320,
+        "data": {
+          "assetId": "mc_magic_sigil",
+          "params": {
+            "meshMode": "ground_ring",
+            "scaleBlocks": 4.2,
+            "tiltPitch": 0,
+            "tiltRoll": 0,
+            "elevation": 0.05,
+            "glowWeight": 0.88,
+            "fresnelPower": 1.6,
+            "dissolveSharp": 0.45,
+            "noiseSpeed": 1.2
+          }
+        }
+      },
+      {
+        "id": "n_shield",
+        "type": "emitter",
+        "x": 540,
+        "y": 50,
+        "data": {
+          "name": "六边形晶盾",
+          "seed": 607,
+          "pattern": "shield",
+          "radius": 28,
+          "squash": 0.9,
+          "count": 16,
+          "cycles": 1
+        }
+      },
+      {
+        "id": "n_beam",
+        "type": "beam",
+        "x": 540,
+        "y": 330,
+        "data": {
+          "name": "法阵奥术核心",
+          "seed": 709,
+          "frameStart": 2,
+          "chargeFrames": 4,
+          "holdFrames": 10,
+          "fadeFrames": 6,
+          "width": 14,
+          "jagged": 0.18
+        }
+      },
+      {
+        "id": "n_pp_bloom",
+        "type": "mc_postfx",
+        "x": 850,
+        "y": 40,
+        "data": {
+          "assetId": "mc_bloom",
+          "params": { "gain": 1.55, "threshold": 0.36, "spread": 1.25, "tintMix": 0.82, "softShoulder": 0.72 }
+        }
+      },
+      {
+        "id": "n_pp_light",
+        "type": "mc_postfx",
+        "x": 850,
+        "y": 240,
+        "data": {
+          "assetId": "mc_depth_light",
+          "params": { "radiusBlocks": 6.5, "intensity": 1.05, "scorch": 0.2, "groundRing": 0.55, "nearFade": 1.8 }
+        }
+      },
+      {
+        "id": "n_pp_warp",
+        "type": "mc_postfx",
+        "x": 850,
+        "y": 450,
+        "data": {
+          "assetId": "mc_space_warp",
+          "params": { "warpMode": "shock", "strength": 0.55, "radiusBlocks": 7.5, "chromatic": 0.35 }
+        }
+      }
+    ],
+    "wires": [
+      { "id": "w1", "from": "n_pal", "to": "n_shield", "port": "palette" },
+      { "id": "w2", "from": "n_sh_hex", "to": "n_shield", "port": "shader" },
+      { "id": "w3", "from": "n_pal", "to": "n_beam", "port": "palette" },
+      { "id": "w4", "from": "n_sh_sigil", "to": "n_beam", "port": "shader" }
+    ]
+  }
+}

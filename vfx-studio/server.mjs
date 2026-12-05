@@ -12,6 +12,8 @@ import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { validateVfxFile } from "./sdk/core/vfx-file.js";
+import * as categories from "./sdk/core/categories.js";
+import { createRegistry } from "./sdk/assets/registry.js";
 import { findFfmpegExecutable } from "./sdk/cli/doctor.mjs";
 import { withFileLock } from "./sdk/node/catalog-lock.mjs";
 import {
@@ -22,8 +24,15 @@ import {
   deleteGeneratedAsset,
   revertGeneratedAsset,
   getGeneratedModuleSource,
+  loadGeneratedAssets,
+  activeModelLabel,
+  sanitizeErrorText,
   generateVfxAsset
 } from "./ai/generator.mjs";
+
+const activeGenerateJobs = new Map();
+const MAX_ACTIVE_GENERATE_JOBS = 32;
+const SUPPORTED_PIPELINES = Array.isArray(categories.PIPELINE_MODES) ? categories.PIPELINE_MODES : ["pixel", "mc3d"];
 
 const IS_WIN = process.platform === "win32";
 const DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -38,6 +47,9 @@ const MAX_TREE_DEPTH = 16;
 const VALID_GENERATE_KINDS = new Set(["body", "texture", "trait", "element", "palette", "projectile_cfg", "emitter_cfg"]);
 const GENERATED_MODULE_KINDS = new Set(["body", "texture", "trait", "element"]);
 const ASSET_ID_RX = /^[a-z0-9_-]{1,64}$/i;
+const JOB_ID_RX = /^gen_[a-z0-9_-]{4,64}$/i;
+const MAX_RESUME_THINKING_CHARS = 64 * 1024;
+const MAX_RESUME_CODE_CHARS = 128 * 1024;
 const WIN_RESERVED_NAME_RX = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
 const LOCAL_HOST_HEADER_RX = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$/i;
 
@@ -152,6 +164,82 @@ const STATIC_CSP = [
 
 function ensureProjectsDir() {
   fs.mkdirSync(PROJECTS_DIR, { recursive: true });
+}
+
+// @section read_custom_palettes_disk | 从磁盘目录配置读取合法自定义色板列表
+function readCustomPalettesFromDisk() {
+  const catPath = path.join(PROJECTS_DIR, ".catalog.json");
+  if (!fs.existsSync(catPath)) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(catPath, "utf8"));
+    return Array.isArray(parsed?.customPalettes) ? parsed.customPalettes : [];
+  } catch {
+    return [];
+  }
+}
+
+// @section build_server_registry | 构建包含自定义色板与已校验生成资产的服务端注册表
+async function buildServerRegistry() {
+  const customPalettes = readCustomPalettesFromDisk();
+  const extraAssets = await loadGeneratedAssets();
+  return createRegistry(customPalettes, extraAssets);
+}
+
+// @section resolve_mc3d_export_target | 严格校验并解析 MC3D 导出目录与命名空间
+function resolveMc3dExportTarget(body, fileObj) {
+  const rawNs = body?.namespace;
+  if (rawNs !== undefined && rawNs !== null && rawNs !== "") {
+    if (typeof rawNs !== "string" || /[\x00-\x1f/\\]/.test(rawNs) || rawNs.includes("..")) {
+      throw Object.assign(new Error("非法的导出命名空间"), { status: 400 });
+    }
+  }
+  const ns = String(rawNs || "pixvfx")
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 64) || "pixvfx";
+  if (WIN_RESERVED_NAME_RX.test(ns)) {
+    throw Object.assign(new Error("导出命名空间不能使用系统保留名称"), { status: 400 });
+  }
+
+  const rawSubdir = body?.outSubdir;
+  if (rawSubdir !== undefined && rawSubdir !== null && rawSubdir !== "") {
+    if (typeof rawSubdir !== "string") {
+      throw Object.assign(new Error("非法的导出子目录"), { status: 400 });
+    }
+    const trimmedSub = rawSubdir.trim();
+    if (
+      /[\x00-\x1f/\\]/.test(trimmedSub)
+      || trimmedSub.includes("..")
+      || /^[a-zA-Z]:/.test(trimmedSub)
+      || trimmedSub.startsWith(".")
+      || WIN_RESERVED_NAME_RX.test(trimmedSub)
+    ) {
+      throw Object.assign(new Error("非法导出路径"), { status: 403 });
+    }
+  }
+
+  const slugSource = (typeof rawSubdir === "string" && rawSubdir.trim())
+    ? rawSubdir.trim()
+    : String(fileObj.id || fileObj.name || "mc3d_vfx");
+  const slug = slugSource
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 64) || "mc3d_vfx";
+  if (WIN_RESERVED_NAME_RX.test(slug) || slug.startsWith(".")) {
+    throw Object.assign(new Error("导出目录名不能使用系统保留名称"), { status: 403 });
+  }
+
+  const exportsRoot = path.resolve(PROJECTS_DIR, "_mc3d_exports");
+  const outDir = path.resolve(exportsRoot, slug);
+  if (!isSubPath(PROJECTS_DIR, exportsRoot) || !isSubPath(exportsRoot, outDir)) {
+    throw Object.assign(new Error("非法导出路径"), { status: 403 });
+  }
+  if (hasSymlinkAncestor(exportsRoot) || hasSymlinkAncestor(outDir)) {
+    throw Object.assign(new Error("Symbolic links are not permitted"), { status: 403 });
+  }
+  return { ns, slug, outDir };
 }
 
 function sendJson(res, status, payload, { close = false } = {}) {
@@ -472,7 +560,7 @@ function listTemplates() {
     if (!fname.endsWith(".vfx.json")) continue;
     try {
       const data = JSON.parse(fs.readFileSync(path.join(TEMPLATES_DIR, fname), "utf8"));
-      if (data.pipeline && data.pipeline !== "pixel") continue;
+      if (data.pipeline && !SUPPORTED_PIPELINES.includes(data.pipeline)) continue;
       out.push({
         id: fname.replace(/\.vfx\.json$/, ""),
         fileName: fname,
@@ -884,6 +972,60 @@ async function handleApi(req, res, urlObj) {
       return;
     }
 
+    if (pathname === "/api/export/mc3d" && method === "POST") {
+      const body = await readJsonBody(req, MAX_BODY_BYTES, { requireObject: true });
+      const fileObj = body?.file;
+      if (!fileObj || typeof fileObj !== "object" || Array.isArray(fileObj)) {
+        return sendJson(res, 400, { ok: false, error: "缺少待导出的特效工程数据" });
+      }
+      const { ns, outDir } = resolveMc3dExportTarget(body, fileObj);
+      let exportVfxToMc3d;
+      try {
+        ({ exportVfxToMc3d } = await import("./sdk/mc3d/exporter.js"));
+      } catch (modErr) {
+        if (modErr?.code === "ERR_MODULE_NOT_FOUND" || modErr?.code === "ENOENT") {
+          return sendJson(res, 501, { ok: false, error: "MC3D 导出模块未安装或不可用" });
+        }
+        throw modErr;
+      }
+      if (typeof exportVfxToMc3d !== "function") {
+        return sendJson(res, 501, { ok: false, error: "MC3D 导出模块未安装或不可用" });
+      }
+      const srvRegistry = await buildServerRegistry();
+      const res3d = exportVfxToMc3d([fileObj], srvRegistry, { outDir, namespace: ns, includeManifests: true });
+      const relOutDir = path.relative(DIR, outDir).replace(/\\/g, "/");
+      return sendJson(res, 200, {
+        ok: Boolean(res3d?.ok),
+        outDir: res3d.outDir,
+        relOutDir,
+        namespace: res3d.namespace,
+        pkgName: res3d.pkgName,
+        effects: (res3d.effects || []).map(e => ({
+          slug: e.slug,
+          entityId: e.entityId,
+          shaderKind: e.shaderKind,
+          meshMode: e.meshMode,
+          postName: e.postName,
+          soundName: e.soundName
+        })),
+        validation: res3d.validation
+      });
+    }
+
+    if (pathname === "/api/generate/handoff" && method === "POST") {
+      const body = await readJsonBody(req, MAX_BODY_BYTES, { requireObject: true });
+      const jobId = typeof body?.jobId === "string" ? body.jobId.trim() : "";
+      if (!jobId || !JOB_ID_RX.test(jobId)) {
+        return sendJson(res, 400, { ok: false, error: "Invalid jobId" });
+      }
+      const job = activeGenerateJobs.get(jobId);
+      if (!job) {
+        return sendJson(res, 404, { ok: false, error: "当前没有进行中的生成任务" });
+      }
+      try { job.handoffCtrl.abort(); } catch {}
+      return sendJson(res, 200, { ok: true, jobId });
+    }
+
     if (pathname === "/api/generate" && method === "POST") {
       const body = await readJsonBody(req, MAX_BODY_BYTES, { requireObject: true });
       const prompt = typeof body?.prompt === "string" ? body.prompt.trim() : "";
@@ -897,6 +1039,20 @@ async function handleApi(req, res, urlObj) {
         ? body.sketchContext
         : null;
       const regenerateWithSketch = Boolean(body?.regenerateWithSketch);
+      if (body?.resumeThinking !== undefined && typeof body.resumeThinking !== "string") {
+        return sendJson(res, 400, { ok: false, error: "Invalid resumeThinking" });
+      }
+      if (body?.resumeCode !== undefined && typeof body.resumeCode !== "string") {
+        return sendJson(res, 400, { ok: false, error: "Invalid resumeCode" });
+      }
+      const resumeThinking = typeof body?.resumeThinking === "string" ? body.resumeThinking : "";
+      const resumeCode = typeof body?.resumeCode === "string" ? body.resumeCode : "";
+      if (resumeThinking.length > MAX_RESUME_THINKING_CHARS) {
+        return sendJson(res, 400, { ok: false, error: "resumeThinking exceeds size limit" });
+      }
+      if (resumeCode.length > MAX_RESUME_CODE_CHARS) {
+        return sendJson(res, 400, { ok: false, error: "resumeCode exceeds size limit" });
+      }
       if (!VALID_GENERATE_KINDS.has(targetKind)) {
         return sendJson(res, 400, { ok: false, error: `Unsupported targetKind: ${targetKind}` });
       }
@@ -905,6 +1061,9 @@ async function handleApi(req, res, urlObj) {
       }
       if (!prompt && !sketchContext?.curves?.length) {
         return sendJson(res, 400, { ok: false, error: "请输入特效描述提示词或绘制曲线" });
+      }
+      if (activeGenerateJobs.size >= MAX_ACTIVE_GENERATE_JOBS) {
+        return sendJson(res, 429, { ok: false, error: "并发生成任务过多，请稍后重试" });
       }
       const wantsNdjson = String(req.headers.accept || "").includes("application/x-ndjson");
       const writeNdjson = obj => {
@@ -921,8 +1080,16 @@ async function handleApi(req, res, urlObj) {
         ...SECURITY_HEADERS
       });
       if (!wantsNdjson) res.write(" ");
+      const jobId = `gen_${Date.now().toString(36)}_${randomUUID().slice(0, 8)}`;
       const reqAbort = new AbortController();
+      const handoffCtrl = new AbortController();
+      activeGenerateJobs.set(jobId, { handoffCtrl, abortCtrl: reqAbort, createdAt: Date.now() });
       if (res.destroyed || req.socket?.destroyed) reqAbort.abort();
+      if (wantsNdjson) {
+        let modelLabel = "";
+        try { modelLabel = activeModelLabel(readAiConfig(), mode); } catch {}
+        writeNdjson({ type: "meta", jobId, mode, targetKind, model: modelLabel });
+      }
       const hb = setInterval(() => {
         if (res.writableEnded || res.destroyed) return;
         if (wantsNdjson) writeNdjson({ type: "ping" });
@@ -930,6 +1097,7 @@ async function handleApi(req, res, urlObj) {
       }, 10000);
       const stopStream = () => {
         clearInterval(hb);
+        activeGenerateJobs.delete(jobId);
         if (!res.writableEnded) reqAbort.abort();
       };
       res.on("close", stopStream);
@@ -943,7 +1111,10 @@ async function handleApi(req, res, urlObj) {
           editAsset,
           sketchContext,
           regenerateWithSketch,
+          resumeThinking,
+          resumeCode,
           signal: reqAbort.signal,
+          handoffSignal: handoffCtrl.signal,
           onProgress: wantsNdjson ? ev => writeNdjson({ type: "progress", ...ev }) : null
         });
         if (!res.writableEnded && !res.destroyed) {
@@ -956,7 +1127,7 @@ async function handleApi(req, res, urlObj) {
         }
       } catch (genErr) {
         if (!res.writableEnded && !res.destroyed) {
-          const errObj = { ok: false, error: genErr?.message || "生成服务内部错误" };
+          const errObj = { ok: false, error: sanitizeErrorText(genErr?.message || "生成服务内部错误") };
           if (wantsNdjson) {
             writeNdjson({ type: "result", data: errObj });
             res.end();
@@ -966,6 +1137,7 @@ async function handleApi(req, res, urlObj) {
         }
       } finally {
         clearInterval(hb);
+        activeGenerateJobs.delete(jobId);
       }
       return;
     }
@@ -1110,9 +1282,77 @@ export function createStudioServer() {
   return server;
 }
 
+// @section build_port_candidates | 生成有界端口顺延候选列表（ephemeral 0 不顺延）
+export function buildPortCandidates(preferredPort = PORT) {
+  if (preferredPort === 0 || preferredPort === "0") return [0];
+  const num = Number(preferredPort);
+  const p = Number.isInteger(num) && num > 0 && num <= 65535 ? num : 4180;
+  const raw = [p, p + 1, p + 2, 14180, 14181, 14182, 18080, 18081, 24180, 0];
+  const seen = new Set();
+  const out = [];
+  for (const cand of raw) {
+    if (cand !== 0 && (cand < 1024 || cand > 65535)) continue;
+    if (seen.has(cand)) continue;
+    seen.add(cand);
+    out.push(cand);
+  }
+  return out;
+}
+
+// @section listen_with_fallback | 仅限回环地址的 EACCES/EADDRINUSE 自动端口顺延绑定
+export function listenWithFallback(server, preferredPort = PORT, host = "127.0.0.1") {
+  const cleanHost = String(host || "").trim().toLowerCase();
+  if (!isLocalHostname(cleanHost)) {
+    return Promise.reject(Object.assign(new Error(`Refusing to bind non-loopback host: ${host}`), { code: "ERR_NON_LOOPBACK" }));
+  }
+  const isEphemeral = preferredPort === 0 || preferredPort === "0";
+  const candidates = buildPortCandidates(preferredPort);
+  return new Promise((resolve, reject) => {
+    let idx = 0;
+    let firstErr = null;
+
+    const tryNext = () => {
+      const port = candidates[idx];
+      const onError = err => {
+        server.off("listening", onListening);
+        if (!firstErr) firstErr = { port, code: err?.code || "ERR", message: err?.message || String(err) };
+        const retryable = !isEphemeral && (err?.code === "EACCES" || err?.code === "EADDRINUSE");
+        if (retryable && idx + 1 < candidates.length) {
+          idx += 1;
+          tryNext();
+          return;
+        }
+        reject(err);
+      };
+      const onListening = () => {
+        server.off("error", onError);
+        const addr = server.address();
+        const actualPort = typeof addr === "object" && addr ? addr.port : port;
+        resolve({ port: actualPort, preferredPort: isEphemeral ? 0 : candidates[0], fallbackFrom: firstErr });
+      };
+      server.once("error", onError);
+      server.once("listening", onListening);
+      server.listen(port, host);
+    };
+
+    tryNext();
+  });
+}
+
 const isMain = Boolean(process.argv[1]) && pathsEqual(path.resolve(process.argv[1]), fileURLToPath(import.meta.url));
 if (isMain) {
-  createStudioServer().listen(PORT, "127.0.0.1", () => {
-    console.log(`VFX Studio running at http://127.0.0.1:${PORT}/app/`);
+  const server = createStudioServer();
+  listenWithFallback(server, PORT, "127.0.0.1").then(({ port: actualPort, preferredPort, fallbackFrom }) => {
+    if (fallbackFrom && actualPort !== preferredPort) {
+      const reason = fallbackFrom.code === "EACCES"
+        ? "被系统保留 (EACCES，常见于 Windows WSL2/Hyper-V/Docker 排除端口段)"
+        : `已被占用 (${fallbackFrom.code})`;
+      console.warn(`[VFX Studio] 端口 ${preferredPort} ${reason}，已自动切换至可用端口 ${actualPort}`);
+    }
+    console.log(`VFX Studio running at http://127.0.0.1:${actualPort}/app/`);
+  }).catch(err => {
+    console.error(`[VFX Studio] 启动失败 (${err?.code || "ERR"}): ${err?.message || err}`);
+    console.error("可尝试手动指定高位端口，例如 PowerShell: $env:PORT=14180; npm start");
+    process.exit(1);
   });
 }

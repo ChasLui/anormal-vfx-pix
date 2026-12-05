@@ -14,8 +14,10 @@ const PORT_COLORS = {
   texture: "#a8b3cf",
   palette: "#c4a7e7",
   element: "#e09f67",
-  trait: "#6ca6f8"
+  trait: "#6ca6f8",
+  shader: "#e5b567"
 };
+const isAllowedNodeType = type => PIXEL_NODE_TYPES.has(type) || type === "mc_shader" || type === "mc_postfx";
 const STAGE_LABELS = { trail: "轨迹", surface: "表面", deform: "形变", overlay: "叠加" };
 // Keyed by texture object reference so hot-reloaded AI textures invalidate automatically without leaks
 const texPreviewCache = new WeakMap();
@@ -333,7 +335,7 @@ export class GraphCanvas {
 
   _createNodeEl(node) {
     const reg = this.cb.getRegistry();
-    const isIncompatible = !PIXEL_NODE_TYPES.has(node.type);
+    const isIncompatible = !isAllowedNodeType(node.type);
 
     const safeTypeClass = /^[a-z0-9_-]+$/i.test(String(node.type || "")) ? node.type : "unknown";
     const el = document.createElement("div");
@@ -480,6 +482,11 @@ export class GraphCanvas {
               <span>动态修饰 (${trCount})</span>
               <span style="color:var(--p-vfx)">输出至预览</span>
             </div>
+            <div class="gn-ports-row">
+              <div class="port-dot diamond left ${hasPort("shader") ? "wired" : ""}" data-port="shader" data-dir="in" style="color:${PORT_COLORS.shader}"></div>
+              <span>MC 3D 着色器</span>
+              <span class="mono-sm" style="color:var(--text-dim)">${hasPort("shader") ? "已挂载" : "自动"}</span>
+            </div>
           </div>
           <div class="sk-mini-dots">${dotsHtml || `<span class="mono-sm" style="color:var(--text-dim)">尚未绘制曲线</span>`}</div>
           <div class="curve-actions" style="margin-top:6px;">
@@ -522,6 +529,11 @@ export class GraphCanvas {
               <div class="port-dot left ${trCount ? "wired" : ""}" data-port="trait" data-dir="in" style="color:${PORT_COLORS.trait}"></div>
               <span>动态修饰 (${trCount})</span>
               <span style="color:var(--p-vfx)">输出至预览</span>
+            </div>
+            <div class="gn-ports-row">
+              <div class="port-dot diamond left ${hasPort("shader") ? "wired" : ""}" data-port="shader" data-dir="in" style="color:${PORT_COLORS.shader}"></div>
+              <span>MC 3D 着色器</span>
+              <span class="mono-sm" style="color:var(--text-dim)">${hasPort("shader") ? "已挂载" : "自动"}</span>
             </div>
           </div>
           <div class="field-row" style="margin-bottom:6px;">
@@ -573,6 +585,11 @@ export class GraphCanvas {
               <div class="port-dot left ${trCount ? "wired" : ""}" data-port="trait" data-dir="in" style="color:${PORT_COLORS.trait}"></div>
               <span>动态修饰 (${trCount})</span>
               <span style="color:var(--p-vfx)">输出至预览</span>
+            </div>
+            <div class="gn-ports-row">
+              <div class="port-dot diamond left ${hasPort("shader") ? "wired" : ""}" data-port="shader" data-dir="in" style="color:${PORT_COLORS.shader}"></div>
+              <span>MC 3D 着色器</span>
+              <span class="mono-sm" style="color:var(--text-dim)">${hasPort("shader") ? "已挂载" : "自动"}</span>
             </div>
           </div>
           <canvas class="mini-body-canvas" width="128" height="128"></canvas>
@@ -644,6 +661,11 @@ export class GraphCanvas {
               <div class="port-dot left ${trCount ? "wired" : ""}" data-port="trait" data-dir="in" style="color:${PORT_COLORS.trait}"></div>
               <span>动态修饰 (${trCount})</span>
               <span style="color:var(--p-vfx)">输出至预览</span>
+            </div>
+            <div class="gn-ports-row">
+              <div class="port-dot diamond left ${hasPort("shader") ? "wired" : ""}" data-port="shader" data-dir="in" style="color:${PORT_COLORS.shader}"></div>
+              <span>MC 3D 着色器</span>
+              <span class="mono-sm" style="color:var(--text-dim)">${hasPort("shader") ? "已挂载" : "自动"}</span>
             </div>
           </div>
           <div class="field-row">
@@ -742,6 +764,11 @@ export class GraphCanvas {
               <span>动态修饰 (${trCount})</span>
               <span style="color:var(--p-vfx)">输出至预览</span>
             </div>
+            <div class="gn-ports-row">
+              <div class="port-dot diamond left ${hasPort("shader") ? "wired" : ""}" data-port="shader" data-dir="in" style="color:${PORT_COLORS.shader}"></div>
+              <span>MC 3D 着色器</span>
+              <span class="mono-sm" style="color:var(--text-dim)">${hasPort("shader") ? "已挂载" : "自动"}</span>
+            </div>
           </div>
           <div class="field-row">
             <div class="field-top"><span>光束宽度</span><span data-pval="width">${Math.round(width)}px</span></div>
@@ -807,6 +834,11 @@ export class GraphCanvas {
               <span>动态修饰 (${trCount})</span>
               <span style="color:var(--p-vfx)">前后景循环</span>
             </div>
+            <div class="gn-ports-row">
+              <div class="port-dot diamond left ${hasPort("shader") ? "wired" : ""}" data-port="shader" data-dir="in" style="color:${PORT_COLORS.shader}"></div>
+              <span>MC 3D 着色器</span>
+              <span class="mono-sm" style="color:var(--text-dim)">${hasPort("shader") ? "已挂载" : "自动"}</span>
+            </div>
           </div>
           <div class="field-row">
             <div class="field-top"><span>循环拓扑</span></div>
@@ -868,6 +900,85 @@ export class GraphCanvas {
             else pv.textContent = `${Math.round(v)}`;
           }
           this.store.emit("param", node.id);
+        });
+      });
+    } else if (node.type === "mc_shader" || node.type === "mc_postfx") {
+      const isShader = node.type === "mc_shader";
+      const mcAssetId = node.data?.assetId || (isShader ? "mc_energy_mesh" : "mc_bloom");
+      const def = reg.get(node.type, mcAssetId);
+      if (!node.data.params || typeof node.data.params !== "object") node.data.params = {};
+      const params = node.data.params;
+      const paramRows = [];
+      if (def?.params) {
+        for (const [k, spec] of Object.entries(def.params)) {
+          const val = params[k] !== undefined ? params[k] : spec.value;
+          if (spec.type === "select") {
+            const optsHtml = (spec.options || []).map(o =>
+              `<option value="${esc(o.value)}" ${val === o.value ? "selected" : ""}>${esc(o.label)}</option>`
+            ).join("");
+            paramRows.push(`
+              <div class="field-row">
+                <div class="field-top"><span>${esc(spec.label)}</span></div>
+                <select class="gn-select" data-mck="${esc(k)}">${optsHtml}</select>
+              </div>
+            `);
+          } else {
+            const step = numVal(spec.step, 0.05);
+            const numericVal = numVal(val, numVal(spec.value, 0));
+            const disp = step >= 1 ? String(Math.round(numericVal)) : numericVal.toFixed(step < 0.1 ? 2 : 1);
+            paramRows.push(`
+              <div class="field-row">
+                <div class="field-top"><span>${esc(spec.label)}</span><span data-mcval="${esc(k)}">${esc(disp)}</span></div>
+                <input type="range" data-mck="${esc(k)}" min="${esc(spec.min)}" max="${esc(spec.max)}" step="${esc(step)}" value="${esc(numericVal)}" />
+              </div>
+            `);
+          }
+        }
+      }
+      const badgeColor = isShader ? "#e5b567" : "#eb6f92";
+      const kindLabel = isShader ? "MC 3D 着色器" : "MC 后处理";
+      const isShaderWired = isShader && this.store.wires.some(w => w.from === node.id);
+      const outRow = isShader
+        ? `<div class="gn-ports-row">
+             <span class="mono-sm" style="color:var(--text-dim)">${esc(def?.tag || "3D")}</span>
+             <span style="margin-left:auto;color:${badgeColor}">输出至形态</span>
+             <div class="port-dot diamond right ${isShaderWired ? "wired" : ""}" data-port="shader" data-dir="out" style="color:${PORT_COLORS.shader}"></div>
+           </div>`
+        : `<div class="gn-ports-row">
+             <span class="mono-sm" style="color:${badgeColor}">${esc(def?.tag || "后处理")}</span>
+             <span style="margin-left:auto;color:var(--text-dim)">场景级自动生效</span>
+           </div>`;
+
+      el.innerHTML = `
+        <div class="gn-head">
+          <div class="gn-title"><span>${esc(def?.name || mcAssetId)}</span><span class="gn-kind" style="color:${badgeColor}">${kindLabel}</span></div>
+          ${acts}
+        </div>
+        <div class="gn-body">
+          <div class="curve-ports-grid" style="padding:2px 0 6px;">${outRow}</div>
+          <div class="gn-desc" style="font-size:10.5px;color:var(--text-dim);margin-bottom:6px;line-height:1.35;">${esc(def?.description || "")}</div>
+          ${paramRows.join("")}
+        </div>
+      `;
+      el.querySelectorAll("select[data-mck]").forEach(sel => {
+        sel.addEventListener("pointerdown", e => e.stopPropagation());
+        sel.addEventListener("change", e => {
+          this.store.pushHistory();
+          params[e.target.dataset.mck] = e.target.value;
+          this.store.emit("mc3d_param", node.id);
+        });
+      });
+      el.querySelectorAll("input[type='range'][data-mck]").forEach(inp => {
+        inp.addEventListener("pointerdown", e => { e.stopPropagation(); this.store.pushHistory(); });
+        inp.addEventListener("input", e => {
+          const k = e.target.dataset.mck;
+          const v = parseFloat(e.target.value);
+          if (!Number.isFinite(v)) return;
+          params[k] = v;
+          const step = numVal(def?.params?.[k]?.step, 0.05);
+          const pv = el.querySelector(`[data-mcval="${cssEsc(k)}"]`);
+          if (pv) pv.textContent = step >= 1 ? String(Math.round(v)) : v.toFixed(step < 0.1 ? 2 : 1);
+          this.store.emit("mc3d_param", node.id);
         });
       });
     } else {
@@ -1007,14 +1118,13 @@ export class GraphCanvas {
   renderWires() {
     this.wiresGroup.innerHTML = "";
     if (!this.store) return;
-    const allowedSet = PIXEL_NODE_TYPES;
     for (const w of this.store.wires) {
       const p0 = this._portWorldPos(w.from, w.port, "out");
       const p1 = this._portWorldPos(w.to, w.port, "in");
       if (!p0 || !p1) continue;
       const fn = this.store.getNode(w.from), tn = this.store.getNode(w.to);
       const isBypassed = Boolean(fn?.bypass || tn?.bypass);
-      const isBad = !allowedSet.has(fn?.type) || !allowedSet.has(tn?.type);
+      const isBad = !isAllowedNodeType(fn?.type) || !isAllowedNodeType(tn?.type);
       const path = document.createElementNS(SVG_NS, "path");
       path.setAttribute("d", this._bezier(p0, p1));
       path.setAttribute("class", `wire-path ${w.port === "element" ? "wire-elem" : ""} ${isBypassed ? "bypassed" : ""} ${isBad ? "wire-err" : ""}`);

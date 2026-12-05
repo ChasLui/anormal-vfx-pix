@@ -147,13 +147,42 @@ async function startFakeOpenAi(code) {
   };
 }
 
-test("catalog exposes built-in assets and templates", () => {
+test("catalog exposes built-in assets, templates, and backward-compatible MC3D arrays", async () => {
   const catalog = api.getCatalog("all");
   assert.ok(catalog.bodies.some(b => b.id === "hit_burst"));
   assert.ok(catalog.palettes.length >= 13);
   assert.ok(catalog.templates.length >= 14);
   assert.ok(catalog.nodeTypes.length >= 10);
   assert.equal(catalog.format, "vfx-file/1");
+  assert.ok(Array.isArray(catalog.mcShaders));
+  assert.ok(Array.isArray(catalog.mcPostfx));
+
+  for (const legacyType of ["all", "node", "texture", "body", "trait", "element", "palette", "template", "generated"]) {
+    assert.ok(api.CATALOG_TYPES.includes(legacyType));
+  }
+  const shaderOnly = api.getCatalog("mc_shader");
+  assert.ok(Array.isArray(shaderOnly.mcShaders));
+  assert.equal(shaderOnly.bodies, undefined);
+
+  const postfxOnly = api.getCatalog("mc_postfx");
+  assert.ok(Array.isArray(postfxOnly.mcPostfx));
+  assert.equal(postfxOnly.bodies, undefined);
+
+  const mcpShaders = await handleRequest({
+    jsonrpc: "2.0",
+    id: "cat-mc-shader",
+    method: "tools/call",
+    params: { name: "vfx_catalog", arguments: { type: "mc_shader" } }
+  });
+  assert.ok(Array.isArray(mcpShaders.result.structuredContent.mcShaders));
+
+  const mcpPostfx = await handleRequest({
+    jsonrpc: "2.0",
+    id: "cat-mc-postfx",
+    method: "tools/call",
+    params: { name: "vfx_catalog", arguments: { type: "mc_postfx" } }
+  });
+  assert.ok(Array.isArray(mcpPostfx.result.structuredContent.mcPostfx));
 });
 
 test("custom palettes install and drive validation + preview", () => {
@@ -290,6 +319,8 @@ test("CLI create and list are machine-readable", () => {
   const catalog = JSON.parse(listed.stdout);
   assert.ok(catalog.bodies.some(b => b.id === "hit_burst"));
   assert.ok(catalog.templates.length >= 14);
+  assert.ok(Array.isArray(catalog.mcShaders));
+  assert.ok(Array.isArray(catalog.mcPostFx));
 });
 
 test("MCP handshake, resources, tools, and image content", async () => {
@@ -325,7 +356,8 @@ test("MCP handshake, resources, tools, and image content", async () => {
     const [init, tools, skill, create, run, preview, palette, backPreview, badWrite] = await mcpCall(messages);
 
     assert.equal(init.result.protocolVersion, "2025-06-18");
-    assert.equal(tools.result.tools.length, 11);
+    assert.equal(tools.result.tools.length, 12);
+    assert.ok(tools.result.tools.some(t => t.name === "vfx_export_mc3d"));
     assert.ok(tools.result.tools.some(t => t.name === "vfx_job"));
     assert.ok(tools.result.tools.some(t => t.name === "vfx_install_palette"));
     assert.ok(tools.result.tools.some(t => t.name === "vfx_preview"));
@@ -1081,9 +1113,40 @@ test("Studio app graph-state.compileFile stays bit-identical to SDK compileVfxFi
   const registry = createRegistry([]);
   const templatesDir = api.getPaths().templates;
   const files = fs.readdirSync(templatesDir).filter(f => f.endsWith(".vfx.json")).sort();
-  assert.ok(files.length >= 14);
+  assert.ok(files.length >= 18);
   for (const name of files) {
     const obj = JSON.parse(fs.readFileSync(path.join(templatesDir, name), "utf8"));
     assert.deepEqual(compileFile(obj, registry), compileVfxFile(obj, registry), `Compiler drift on ${name}`);
+  }
+});
+
+test("Agent API and MCP expose mc3d presets and vfx_export_mc3d end-to-end", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vfx-mc3d-mcp-"));
+  try {
+    const created = api.createFile({ preset: "mc3d_slash", name: "MCP 3D 熔火斩" });
+    assert.equal(created.ok, true);
+    assert.equal(created.file.pipeline, "mc3d");
+
+    const catalog = api.getCatalog("template");
+    const mcTpl = catalog.templates.find(t => t.pipeline === "mc3d");
+    assert.ok(mcTpl, "Expected at least one mc3d template in catalog");
+
+    const outDir = path.join(dir, "mcp_mc3d_pack");
+    const mcpRes = await handleRequest({
+      jsonrpc: "2.0",
+      id: "mc3d-exp-1",
+      method: "tools/call",
+      params: {
+        name: "vfx_export_mc3d",
+        arguments: { file: created.file, outDir, namespace: "pixvfx" }
+      }
+    });
+    const payload = mcpRes.result.structuredContent;
+    assert.equal(payload.ok, true, JSON.stringify(payload));
+    assert.equal(payload.validation.ok, true, JSON.stringify(payload.validation));
+    assert.ok(fs.existsSync(path.join(outDir, "BP", "scripts", "pixvfx_vfx", "vfx_client_system.py")));
+    assert.ok(fs.existsSync(path.join(outDir, "RP", "shaders", "glsl", "pixvfx_vfx_common.h")));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

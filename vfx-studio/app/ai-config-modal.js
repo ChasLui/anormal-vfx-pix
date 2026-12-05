@@ -129,6 +129,11 @@ export class AiConfigModal {
                 <option value="default">default（遵循本机 CLI 默认配置）</option>
               </select>
             </div>
+            <div class="aic-field hidden" id="aic-codex-http-field">
+              <label class="aic-lbl" for="aic-codex-http-provider">Codex HTTP/SSE 自定义 provider</label>
+              <input id="aic-codex-http-provider" class="aic-inp" type="text" placeholder="provider ID，例如 custom" autocomplete="off" aria-describedby="aic-codex-http-note" />
+              <div class="aic-note" id="aic-codex-http-note">WebSocket 超时可填写当前 model_provider 的 ID。留空时使用 Codex 原有的连接配置。</div>
+            </div>
             <div class="aic-note" id="aic-cli-note"></div>
           </section>
 
@@ -293,6 +298,7 @@ export class AiConfigModal {
   }
 
   _renderCliCards(detectedClis = []) {
+    this.el.querySelector("#aic-codex-http-field")?.classList.toggle("hidden", this.cliTool !== "codex");
     const map = new Map(detectedClis.map(c => [c.id, c.path]));
     const grid = this.el.querySelector("#aic-cli-grid");
     grid.innerHTML = "";
@@ -334,6 +340,7 @@ export class AiConfigModal {
       provider: this.provider,
       cliTool: this.cliTool,
       cliModel: this.el.querySelector("#aic-cli-model").value,
+      codexHttpProvider: this.el.querySelector("#aic-codex-http-provider").value.trim(),
       baseUrl: this.el.querySelector("#aic-oai-url").value.trim(),
       model: this.el.querySelector("#aic-oai-model").value.trim(),
       anthropicBaseUrl: this.el.querySelector("#aic-ant-url").value.trim(),
@@ -355,6 +362,7 @@ export class AiConfigModal {
     this._renderCliCards(clis);
 
     this.el.querySelector("#aic-cli-model").value = cfg.cliModel || "sonnet";
+    this.el.querySelector("#aic-codex-http-provider").value = cfg.codexHttpProvider || "";
     this.el.querySelector("#aic-oai-url").value = cfg.baseUrl || "https://api.openai.com/v1";
     this.el.querySelector("#aic-oai-key").value = "";
     this.el.querySelector("#aic-oai-key").placeholder = cfg.hasApiKey ? "已保存密钥（留空保持不变）" : "sk-...";

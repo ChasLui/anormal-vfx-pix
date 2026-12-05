@@ -1,0 +1,120 @@
+{
+  "format": "vfx-file/1",
+  "id": "mc3d_ink_gold_crescent",
+  "name": "3D 水墨流金双遍斩（daozhan_fx路线）",
+  "pipeline": "mc3d",
+  "category": "attack_melee",
+  "elements": ["physical"],
+  "anchor": {
+    "type": "target",
+    "scale": 1.2
+  },
+  "playback": {
+    "mode": "oneshot",
+    "fps": 24,
+    "frames": 24
+  },
+  "stage": {
+    "scene": "cathedral",
+    "zoom": 2,
+    "triggerFrame": 9,
+    "viewMode": "3d",
+    "cameraMode": "third",
+    "mcEnv": "day_plains",
+    "debugPass": "final"
+  },
+  "graph": {
+    "nodes": [
+      {
+        "id": "n_pal",
+        "type": "palette",
+        "x": 40,
+        "y": 70,
+        "data": { "assetId": "elem_holy" }
+      },
+      {
+        "id": "n_tex",
+        "type": "texture",
+        "x": 40,
+        "y": 190,
+        "data": { "assetId": "ink_brush" }
+      },
+      {
+        "id": "n_shader",
+        "type": "mc_shader",
+        "x": 250,
+        "y": 210,
+        "data": {
+          "assetId": "mc_ink_gold",
+          "params": {
+            "meshMode": "ribbon3d",
+            "scaleBlocks": 3.8,
+            "tiltPitch": -10,
+            "tiltRoll": -16,
+            "elevation": 1.2,
+            "glowWeight": 0.94,
+            "fresnelPower": 1.8,
+            "dissolveSharp": 0.74,
+            "noiseSpeed": 1.3
+          }
+        }
+      },
+      {
+        "id": "n_ribbon",
+        "type": "ribbon",
+        "x": 540,
+        "y": 120,
+        "data": {
+          "name": "墨锋金箔斩",
+          "seed": 419,
+          "brushId": "ink_brush",
+          "frameStart": 3,
+          "frameEnd": 19,
+          "peakFrame": 10,
+          "geometry": {
+            "mode": "center",
+            "center": [[110, 102], [96, 22], [26, 20], [16, 90]],
+            "width": { "start": 0.08, "peak": 18, "end": 0.12, "peakAt": 0.56 },
+            "bias": 0.24,
+            "flip": true
+          }
+        }
+      },
+      {
+        "id": "n_pp_bloom",
+        "type": "mc_postfx",
+        "x": 840,
+        "y": 40,
+        "data": {
+          "assetId": "mc_bloom",
+          "params": { "gain": 1.45, "threshold": 0.38, "spread": 1.2, "tintMix": 0.8, "softShoulder": 0.72 }
+        }
+      },
+      {
+        "id": "n_pp_darken",
+        "type": "mc_postfx",
+        "x": 840,
+        "y": 250,
+        "data": {
+          "assetId": "mc_env_darken",
+          "params": { "darken": 0.52, "pocketRadius": 3.2, "affectSky": 0.78, "edgeSoftness": 0.45 }
+        }
+      },
+      {
+        "id": "n_pp_outline",
+        "type": "mc_postfx",
+        "x": 840,
+        "y": 450,
+        "data": {
+          "assetId": "mc_depth_outline",
+          "params": { "strength": 0.85, "edgeThreshold": 0.5, "waveSpeed": 3.8, "rangeBlocks": 16.0, "desaturate": 0.55 }
+        }
+      }
+    ],
+    "wires": [
+      { "id": "w1", "from": "n_pal", "to": "n_ribbon", "port": "palette" },
+      { "id": "w2", "from": "n_tex", "to": "n_ribbon", "port": "texture" },
+      { "id": "w3", "from": "n_shader", "to": "n_ribbon", "port": "shader" }
+    ]
+  }
+}

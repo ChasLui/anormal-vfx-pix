@@ -117,6 +117,7 @@ export function buildPages({ repoRoot = REPO_ROOT, outDir = path.join(REPO_ROOT,
         file,
         id: obj.id,
         name: obj.name,
+        pipeline: obj.pipeline || "pixel",
         category: obj.category || "",
         subtype: obj.subtype || "",
         elements: Array.isArray(obj.elements) ? obj.elements : [],
@@ -139,7 +140,9 @@ export function buildPages({ repoRoot = REPO_ROOT, outDir = path.join(REPO_ROOT,
       textures: registry.list("texture").length,
       traits: registry.list("trait").length,
       elements: registry.list("element").length,
-      palettes: registry.list("palette").length
+      palettes: registry.list("palette").length,
+      mcShaders: registry.list("mc_shader").length,
+      mcPostFx: registry.list("mc_postfx").length
     },
     templates
   };
@@ -161,6 +164,16 @@ export function buildPages({ repoRoot = REPO_ROOT, outDir = path.join(REPO_ROOT,
         const syn = spawnSync(process.execPath, ["--check", jsPath], { encoding: "utf8" });
         if (syn.status !== 0) {
           issues.push(`Syntax error in ${jsRel}: ${(syn.stderr || syn.stdout || "").trim()}`);
+        }
+      }
+    }
+    const coreOutDir = path.join(absOut, "sdk", "core");
+    if (fs.existsSync(coreOutDir)) {
+      for (const ent of fs.readdirSync(coreOutDir, { withFileTypes: true })) {
+        if (!ent.isFile() || !/\.m?js$/.test(ent.name)) continue;
+        const src = fs.readFileSync(path.join(coreOutDir, ent.name), "utf8");
+        if (/\bfrom\s+["']node:/.test(src)) {
+          issues.push(`Browser-copied sdk/core/${ent.name} must not import node:* built-in modules`);
         }
       }
     }

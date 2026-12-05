@@ -31,6 +31,7 @@ import {
 import { TRAIT_STAGES } from "../sdk/core/pipeline.js";
 import { MATERIALS } from "../sdk/audio/clip-audio.js";
 import { renderPreview, renderToDir } from "../sdk/node/render.mjs";
+import { exportVfxToMc3d } from "../sdk/mc3d/exporter.js";
 import {
   generateVfxAsset,
   getGeneratedModuleSource,
@@ -55,8 +56,13 @@ const MAX_CODE_MODE_BYTES = 256 * 1024;
 const VALID_ID_RE = /^[a-z0-9_-]{1,64}$/i;
 
 export const GENERATED_ASSET_KINDS = ["texture", "body", "trait", "element"];
-export const PRESETS = ["curve", "blank", "projectile", "beam", "emitter", "status", "body", "impact", "aoe"];
-export const CATALOG_TYPES = ["all", "node", "texture", "body", "trait", "element", "palette", "template", "generated"];
+export const PRESETS = [
+  "curve", "blank", "projectile", "beam", "emitter", "status", "body", "impact", "aoe",
+  "mc3d_slash", "mc3d_ink", "mc3d_beam"
+];
+export const CATALOG_TYPES = [
+  "all", "node", "texture", "body", "trait", "element", "palette", "template", "generated", "mc_shader", "mc_postfx"
+];
 
 // @section get_paths | 返回仓库与 SDK 核心路径配置
 export function getPaths() {
@@ -175,6 +181,7 @@ function listTemplates() {
           file,
           id: obj.id,
           name: obj.name,
+          pipeline: obj.pipeline || "pixel",
           category: obj.category || "",
           subtype: obj.subtype || "",
           elements: obj.elements || [],
@@ -241,6 +248,29 @@ export function getCatalog(type = "all", { extraAssets = [] } = {}) {
   }
   if (pick("palette")) {
     catalog.palettes = reg.list("palette").map(p => ({ id: p.id, name: p.name, colors: p.palette || p.colors, custom: Boolean(p.custom) }));
+  }
+  if (pick("mc_shader")) {
+    catalog.mcShaders = (reg.list?.("mc_shader") || []).map(s => ({
+      id: s.id,
+      name: s.name,
+      tag: s.tag,
+      shaderKind: s.shaderKind,
+      blendMode: s.blendMode,
+      description: s.description,
+      params: s.params,
+      ...(s.aiGenerated ? { aiGenerated: true } : {})
+    }));
+  }
+  if (pick("mc_postfx")) {
+    catalog.mcPostfx = (reg.list?.("mc_postfx") || []).map(p => ({
+      id: p.id,
+      name: p.name,
+      tag: p.tag,
+      stage: p.stage,
+      description: p.description,
+      params: p.params,
+      ...(p.aiGenerated ? { aiGenerated: true } : {})
+    }));
   }
   if (pick("template")) catalog.templates = listTemplates();
   if (pick("generated")) catalog.generated = readGeneratedManifest().assets;
@@ -354,6 +384,25 @@ export function renderPreviewFile(input, options = {}) {
   const customPalettes = [...getCustomPalettes(), ...extraPalettes];
   const extraAssets = Array.isArray(opts.extraAssets) ? opts.extraAssets : [];
   return renderPreview(input, { ...opts, customPalettes, extraAssets });
+}
+
+// @section export_mc3d_file | 校验并导出单个 .vfx.json 为网易 Minecraft 3D 资源包与 ModSDK 包
+export function exportMc3dFile(input, { outDir, namespace = "pixvfx", includeManifests = true, extraAssets = [] } = {}) {
+  if (typeof outDir !== "string" || !outDir.trim() || outDir.includes("\0")) {
+    throw new Error("exportMc3dFile requires a valid non-empty outDir path");
+  }
+  const fileObj = loadInput(input);
+  const customPalettes = getCustomPalettes();
+  const reg = createRegistry(customPalettes, Array.isArray(extraAssets) ? extraAssets : []);
+  const check = validateVfxFile(fileObj, reg);
+  if (!check.ok) {
+    return { ok: false, errors: check.errors, warnings: check.warnings };
+  }
+  return exportVfxToMc3d([fileObj], reg, {
+    outDir: path.resolve(outDir),
+    namespace,
+    includeManifests: includeManifests !== false
+  });
 }
 
 // @section check_asset | 执行候选插件静态扫描与隔离沙箱门禁

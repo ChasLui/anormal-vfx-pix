@@ -257,7 +257,7 @@ export class GraphStore {
   }
 
   canSpawn(type) {
-    return PIXEL_NODE_TYPES.has(type);
+    return PIXEL_NODE_TYPES.has(type) || type === "mc_shader" || type === "mc_postfx";
   }
 
   spawnNode(type, assetId, x, y, registry, customShapes = []) {
@@ -318,6 +318,11 @@ export class GraphStore {
       };
     } else if (type === "trait") {
       const def = registry?.get("trait", assetId);
+      const params = {};
+      if (def?.params) for (const [k, s] of Object.entries(def.params)) params[k] = s.value;
+      node.data = { assetId, params };
+    } else if (type === "mc_shader" || type === "mc_postfx") {
+      const def = registry?.get(type, assetId);
       const params = {};
       if (def?.params) for (const [k, s] of Object.entries(def.params)) params[k] = s.value;
       node.data = { assetId, params };
@@ -461,8 +466,9 @@ export class GraphStore {
     components.sort((a, b) => b.length - a.length);
 
     const ROLE_ORDER = {
-      palette: 0, texture: 0, element: 1, trait: 2,
-      custom_shape: 3, ribbon: 3, curve: 3, body: 4, projectile: 5, beam: 6, emitter: 7
+      palette: 0, texture: 0, element: 1, trait: 2, mc_shader: 2,
+      custom_shape: 3, ribbon: 3, curve: 3, body: 4, projectile: 5, beam: 6, emitter: 7,
+      mc_postfx: 8
     };
     const COL_GAP = 92;
     const ROW_GAP = 26;

@@ -27,7 +27,9 @@ export const ASSET_ROLE_LABELS = {
   texture: "预设笔触",
   trait: "动态修饰",
   element: "物理粒子",
-  palette: "色板"
+  palette: "色板",
+  mc_shader: "MC 3D着色器",
+  mc_postfx: "MC 后处理"
 };
 
 export const ANCHOR_LABELS = {
@@ -45,15 +47,20 @@ export const PLAYBACK_LABELS = {
   travel: "路径飞行"
 };
 
+export const PIPELINE_MODES = ["pixel", "mc3d"];
+
 export const PIXEL_NODE_TYPES = new Set([
   "custom_shape", "ribbon", "curve", "body", "projectile", "beam", "emitter",
-  "texture", "trait", "element", "palette"
+  "texture", "trait", "element", "palette", "mc_shader", "mc_postfx"
 ]);
+
+export const MC_NODE_TYPES = new Set(["mc_shader", "mc_postfx"]);
 
 export const LAYER_NODE_TYPES = new Set([
   "custom_shape", "ribbon", "curve", "body", "projectile", "beam", "emitter"
 ]);
 
+// @section get_element | 按元素标识查询元素元数据
 export function getElement(id) {
   return ELEMENTS.find(e => e.id === id) || null;
 }

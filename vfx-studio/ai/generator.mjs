@@ -40,12 +40,15 @@ const SANDBOX_PERMISSION_FLAG = process.allowedNodeEnvironmentFlags?.has("--perm
 
 const MAX_STREAM_BUF_CHARS = 256 * 1024;
 const MAX_STREAM_CONTENT_CHARS = 512 * 1024;
+const MAX_THINKING_BUFFER_CHARS = 16000;
+const MAX_RESUME_CODE_CHARS = 28000;
 const MAX_GENERATED_ASSET_BYTES = 512 * 1024;
 const MAX_GENERATED_CACHE_ENTRIES = 256;
 const REQUIRED_ASSET_METHOD = { body: "draw", texture: "sample", trait: "apply", element: "decorate" };
 const _generatedAssetCache = new Map();
 const MAX_CLI_STDOUT_CHARS = 2 * 1024 * 1024;
 const MAX_CLI_STDERR_CHARS = 16 * 1024;
+const CODEX_PROVIDER_ID_RX = /^[a-z0-9_-]{1,64}$/i;
 
 const FORBIDDEN_PATTERNS = [
   [/\beval\b(?!\s*:)/, "eval is forbidden"],
@@ -204,6 +207,18 @@ export function detectLocalClis() {
   return found;
 }
 
+// @section parse_codex_http_provider | 校验 Codex 自定义 HTTP/SSE provider ID
+export function parseCodexHttpProvider(value) {
+  const id = String(value ?? "").trim();
+  if (id && !CODEX_PROVIDER_ID_RX.test(id)) {
+    const err = new Error("Codex provider ID 只能包含英文字母、数字、下划线和连字符");
+    err.status = 400;
+    err.nonRetryable = true;
+    throw err;
+  }
+  return id;
+}
+
 export function readAiConfig() {
   const clis = detectLocalClis();
   let saved = {};
@@ -217,6 +232,12 @@ export function readAiConfig() {
   const safeCliModel = (!rawCliModel || rawCliModel === "default" || (!rawCliModel.startsWith("-") && CLI_MODEL_RX.test(rawCliModel)))
     ? (rawCliModel || "sonnet")
     : "sonnet";
+  let safeCodexHttpProvider = "";
+  try {
+    safeCodexHttpProvider = parseCodexHttpProvider(saved.codexHttpProvider);
+  } catch {
+    safeCodexHttpProvider = "";
+  }
   return {
     provider: ["cli", "openai", "anthropic"].includes(defaultProvider) ? defaultProvider : "openai",
     baseUrl: saved.baseUrl || "https://api.openai.com/v1",
@@ -228,6 +249,7 @@ export function readAiConfig() {
     anthropicVersion: saved.anthropicVersion || "2023-06-01",
     cliTool: safeCliTool,
     cliModel: safeCliModel,
+    codexHttpProvider: safeCodexHttpProvider,
     detectedClis: clis
   };
 }
@@ -239,14 +261,26 @@ export function saveAiConfig(patch) {
   fs.mkdirSync(PROJECTS_DIR, { recursive: true });
   return withFileLock(`${CONFIG_PATH}.lock`, () => {
     const prev = readAiConfig();
+    const nextProvider = ["cli", "openai", "anthropic"].includes(patch.provider) ? patch.provider : prev.provider;
     const baseUrl = String(patch.baseUrl ?? prev.baseUrl).trim();
     const anthropicBaseUrl = String(patch.anthropicBaseUrl ?? prev.anthropicBaseUrl).trim();
     if (baseUrl) assertValidHttpUrl(baseUrl, "OpenAI baseUrl");
     if (anthropicBaseUrl) assertValidHttpUrl(anthropicBaseUrl, "Anthropic baseUrl");
     const cliTool = patch.cliTool !== undefined ? validateCliTool(patch.cliTool) : prev.cliTool;
     const cliModel = patch.cliModel !== undefined ? (validateCliModel(patch.cliModel) || "sonnet") : (prev.cliModel || "sonnet");
+    let codexHttpProvider = prev.codexHttpProvider;
+    if (nextProvider === "cli" && cliTool === "codex") {
+      codexHttpProvider = parseCodexHttpProvider(patch.codexHttpProvider ?? prev.codexHttpProvider);
+    } else if (patch.codexHttpProvider !== undefined) {
+      try {
+        codexHttpProvider = parseCodexHttpProvider(patch.codexHttpProvider);
+      } catch {
+        // Do not block saving Claude / OpenAI / Anthropic configs because of a stale hidden Codex field
+        codexHttpProvider = prev.codexHttpProvider;
+      }
+    }
     const next = {
-      provider: ["cli", "openai", "anthropic"].includes(patch.provider) ? patch.provider : prev.provider,
+      provider: nextProvider,
       baseUrl: baseUrl || "https://api.openai.com/v1",
       apiKey: patch.apiKey !== undefined ? String(patch.apiKey).trim() : prev.apiKey,
       model: String(patch.model ?? prev.model).trim(),
@@ -255,7 +289,8 @@ export function saveAiConfig(patch) {
       anthropicModel: String(patch.anthropicModel ?? prev.anthropicModel).trim(),
       anthropicVersion: String(patch.anthropicVersion ?? prev.anthropicVersion).trim() || "2023-06-01",
       cliTool,
-      cliModel
+      cliModel,
+      codexHttpProvider
     };
     atomicWriteFileSync(CONFIG_PATH, JSON.stringify(next, null, 2), { mode: 0o600 });
     return readAiConfig();
@@ -1083,9 +1118,49 @@ ${spec.skeleton}
 }
 
 export function isReasoningModelName(modelName) {
-  return /(?:reasoner|deepseek-flash|deepseek-v3\.2|\br1\b|\bo[134](?:[-_.]|$)|\bgpt-5(?:[-_.]|$)|thinking|qwq|qwen3|glm-z1|glm-4\.[5-9]|gemini-2\.5|gemini-3|claude-(?:3[-.]7|sonnet-4|opus-4)|minimax-m1|doubao-seed)/i.test(
+  return /(?:reasoner|deepseek-flash|deepseek-v3\.2|\br1\b|\bo[134](?:[-_.]|$)|\bgpt-5(?:[-_.]|$)|thinking|qwq|qwen3|glm-z1|glm-4\.[5-9]|gemini-2\.5|gemini-3|claude-(?:3[-.]7|sonnet-4|opus-4)|minimax-m\d|kimi-k2|doubao-seed)/i.test(
     String(modelName || "")
   );
+}
+
+// @section append_thinking_cap | 有界追加思考或代码缓存避免内存膨胀
+function appendThinkingCap(prev, chunk, maxChars = 12000) {
+  if (!chunk) return prev;
+  const merged = prev + chunk;
+  return merged.length > maxChars ? merged.slice(-maxChars) : merged;
+}
+
+// @section build_thinking_handoff_message | 构建零浪费思考接力提示词保留已有方案
+export function buildThinkingHandoffMessage(thinkingText) {
+  const clean = String(thinkingText || "").trim();
+  if (!clean) {
+    return "Skip extended thinking completely and immediately output ONLY the exact runnable response requested in the system prompt (a single closed ```js ... ``` or ```json ... ``` code block, or <<<SEARCH ... === ... >>> patch blocks when editing).";
+  }
+  const excerpt = clean.length > 4800
+    ? `${clean.slice(0, 1600)}\n...\n${clean.slice(-3200)}`
+    : clean;
+  return [
+    "You have ALREADY finished designing the full visual choreography and math below. Do NOT rethink, restart, or repeat any analysis.",
+    "Immediately translate your finalized design notes into the exact runnable output requested in the system prompt (a single closed ```js ... ``` or ```json ... ``` code block, or <<<SEARCH ... === ... >>> patch blocks when editing):",
+    "",
+    "<finalized_design_notes>",
+    excerpt,
+    "</finalized_design_notes>"
+  ].join("\n");
+}
+
+// @section should_trigger_thinking_handoff | 判断纯思考阶段是否触发自动代码接力
+function shouldTriggerThinkingHandoff({ mode, contentLen, reasoningLen, thinkingStartMs, nowMs, maxThinkingChars, maxThinkingMs }) {
+  if (contentLen > 0 || reasoningLen <= 0 || !thinkingStartMs) return false;
+  const elapsed = nowMs - thinkingStartMs;
+  const charHardCap = maxThinkingChars ?? (mode === "deep" ? 5500 : 2400);
+  const timeHardCap = maxThinkingMs ?? (mode === "deep" ? 55000 : 25000);
+  const softCharCap = Math.round(charHardCap * 0.69);
+  const softTimeCap = Math.round(timeHardCap * 0.58);
+  if (reasoningLen >= charHardCap) return true;
+  if (elapsed >= timeHardCap && reasoningLen >= 400) return true;
+  if (reasoningLen >= softCharCap && elapsed >= softTimeCap) return true;
+  return false;
 }
 
 function pickInitialMaxTokens(modelName, mode, maxTokensOverride) {
@@ -1143,7 +1218,22 @@ async function readBoundedText(res, maxChars = MAX_STREAM_CONTENT_CHARS) {
   }
 }
 
-async function readOpenAiStreamOrJson(res, { idleTimeoutMs = 90000, controller, onProgress } = {}) {
+async function readOpenAiStreamOrJson(
+  res,
+  {
+    idleTimeoutMs = 90000,
+    controller,
+    userSignal = null,
+    handoffSignal = null,
+    onProgress,
+    mode = "fast",
+    allowThinkingHandoff = true,
+    maxThinkingChars = null,
+    maxThinkingMs = null,
+    secrets = []
+  } = {}
+) {
+  const redact = text => sanitizeErrorText(text, secrets);
   const ct = String(res.headers.get("content-type") || "").toLowerCase();
   if (ct.includes("application/json") || !res.body || typeof res.body.getReader !== "function") {
     const text = await readBoundedText(res);
@@ -1153,12 +1243,17 @@ async function readOpenAiStreamOrJson(res, { idleTimeoutMs = 90000, controller, 
     } catch {
       throw new Error("上游返回了无效的 JSON 响应");
     }
-    if (data?.error?.message) throw new Error(data.error.message);
+    if (data?.error?.message) throw new Error(redact(data.error.message));
     const choice = data?.choices?.[0];
     const msg = choice?.message || {};
+    const thinkingText = appendThinkingCap("", redact(String(msg.reasoning_content || msg.reasoning || "")));
+    const content = typeof msg.content === "string" ? msg.content.slice(0, MAX_STREAM_CONTENT_CHARS) : "";
+    if (thinkingText) onProgress?.({ stage: "thinking", chars: thinkingText.length, thinkingDelta: thinkingText });
+    if (content) onProgress?.({ stage: "streaming", chars: content.length, reasoningChars: thinkingText.length, codeDelta: redact(content) });
     return {
-      content: typeof msg.content === "string" ? msg.content : "",
-      reasoningLen: String(msg.reasoning_content || msg.reasoning || "").length,
+      content,
+      thinkingText,
+      reasoningLen: thinkingText.length,
       finishReason: choice?.finish_reason || null
     };
   }
@@ -1169,23 +1264,58 @@ async function readOpenAiStreamOrJson(res, { idleTimeoutMs = 90000, controller, 
   let rawAll = "";
   let sawDataLine = false;
   let content = "";
+  let thinkingText = "";
+  let pendingThinkingDelta = "";
+  let pendingCodeDelta = "";
   let reasoningLen = 0;
+  let thinkingStartMs = 0;
   let finishReason = null;
   let idleTimedOut = false;
+  let manualHandoff = false;
   let idleTimer = null;
   let lastEmitMs = 0;
 
   const emitStreamProgress = (force = false) => {
     if (typeof onProgress !== "function") return;
     const now = Date.now();
-    if (!force && now - lastEmitMs < 260) return;
+    const pendingSize = pendingThinkingDelta.length + pendingCodeDelta.length;
+    if (!force && now - lastEmitMs < 200 && pendingSize < 240) return;
+    if (!pendingSize && !force) return;
     lastEmitMs = now;
-    if (content.length > 0) {
-      onProgress({ stage: "streaming", chars: content.length, reasoningChars: reasoningLen });
-    } else if (reasoningLen > 0) {
-      onProgress({ stage: "thinking", chars: reasoningLen });
+    const tDelta = pendingThinkingDelta ? redact(pendingThinkingDelta) : "";
+    const cDelta = pendingCodeDelta ? redact(pendingCodeDelta) : "";
+    pendingThinkingDelta = "";
+    pendingCodeDelta = "";
+    if (content.length > 0 || cDelta) {
+      onProgress({
+        stage: "streaming",
+        chars: content.length,
+        reasoningChars: reasoningLen,
+        ...(tDelta ? { thinkingDelta: tDelta } : {}),
+        ...(cDelta ? { codeDelta: cDelta } : {})
+      });
+    } else if (reasoningLen > 0 || tDelta) {
+      onProgress({
+        stage: "thinking",
+        chars: reasoningLen,
+        ...(tDelta ? { thinkingDelta: tDelta } : {})
+      });
     }
   };
+
+  const onManualHandoff = () => {
+    if (!allowThinkingHandoff || content.trim().length > 0) return;
+    manualHandoff = true;
+    try { controller?.abort(); } catch {}
+  };
+  if (allowThinkingHandoff && handoffSignal) {
+    if (handoffSignal.aborted && content.trim().length === 0) {
+      manualHandoff = true;
+      try { controller?.abort(); } catch {}
+    } else {
+      handoffSignal.addEventListener("abort", onManualHandoff, { once: true });
+    }
+  }
 
   const resetIdle = () => {
     clearTimeout(idleTimer);
@@ -1198,36 +1328,69 @@ async function readOpenAiStreamOrJson(res, { idleTimeoutMs = 90000, controller, 
 
   const processDataLine = payload => {
     let parsed = null;
-    try { parsed = JSON.parse(payload); } catch { return; }
+    try { parsed = JSON.parse(payload); } catch { return false; }
     if (parsed?.error?.message) {
-      throw new Error(parsed.error.message);
+      throw Object.assign(new Error(redact(parsed.error.message)), { noSalvage: true });
     }
     const choice = parsed?.choices?.[0];
-    if (!choice) return;
+    if (!choice) return false;
     const delta = choice.delta || {};
-    if (typeof delta.content === "string") {
+    if (typeof delta.content === "string" && delta.content.length > 0) {
       content += delta.content;
       if (content.length > MAX_STREAM_CONTENT_CHARS) {
-        throw new Error("上游流式输出超过安全长度上限");
+        throw Object.assign(new Error("上游流式输出超过安全长度上限"), { noSalvage: true });
       }
-    } else if (!content && typeof choice.message?.content === "string") {
+      pendingCodeDelta = appendThinkingCap(pendingCodeDelta, delta.content, MAX_RESUME_CODE_CHARS);
+    } else if (!content && typeof choice.message?.content === "string" && choice.message.content.length > 0) {
       content = choice.message.content.slice(0, MAX_STREAM_CONTENT_CHARS);
+      pendingCodeDelta = appendThinkingCap(pendingCodeDelta, content, MAX_RESUME_CODE_CHARS);
     }
     const rChunk = delta.reasoning_content || delta.reasoning;
-    if (typeof rChunk === "string") reasoningLen += rChunk.length;
+    if (typeof rChunk === "string" && rChunk.length > 0) {
+      if (!thinkingStartMs) thinkingStartMs = Date.now();
+      reasoningLen += rChunk.length;
+      thinkingText = appendThinkingCap(thinkingText, rChunk);
+      pendingThinkingDelta = appendThinkingCap(pendingThinkingDelta, rChunk, MAX_THINKING_BUFFER_CHARS);
+    }
     if (choice.finish_reason) finishReason = choice.finish_reason;
     emitStreamProgress(false);
+
+    if (
+      allowThinkingHandoff &&
+      (manualHandoff || shouldTriggerThinkingHandoff({
+        mode,
+        contentLen: content.length,
+        reasoningLen,
+        thinkingStartMs,
+        nowMs: Date.now(),
+        maxThinkingChars,
+        maxThinkingMs
+      }))
+    ) {
+      return true;
+    }
+    return false;
   };
 
   try {
     while (true) {
+      if (manualHandoff && allowThinkingHandoff && !content.trim()) {
+        emitStreamProgress(true);
+        return {
+          content: "",
+          thinkingText: redact(thinkingText),
+          reasoningLen,
+          finishReason: "thinking_handoff",
+          handoffReason: "manual"
+        };
+      }
       const { value, done } = await reader.read();
       if (done) break;
       resetIdle();
       const chunk = decoder.decode(value, { stream: true });
       buf += chunk;
       if (buf.length > MAX_STREAM_BUF_CHARS) {
-        throw new Error("上游 SSE 单行缓冲超过安全上限");
+        throw Object.assign(new Error("上游 SSE 单行缓冲超过安全上限"), { noSalvage: true });
       }
       if (!sawDataLine && rawAll.length < 262144) rawAll += chunk;
 
@@ -1241,9 +1404,20 @@ async function readOpenAiStreamOrJson(res, { idleTimeoutMs = 90000, controller, 
         const payload = trimmed.slice(5).trim();
         if (!payload) continue;
         if (payload === "[DONE]") {
-          return { content, reasoningLen, finishReason };
+          emitStreamProgress(true);
+          return { content, thinkingText: redact(thinkingText), reasoningLen, finishReason };
         }
-        processDataLine(payload);
+        if (processDataLine(payload)) {
+          emitStreamProgress(true);
+          try { controller?.abort(); } catch {}
+          return {
+            content: "",
+            thinkingText: redact(thinkingText),
+            reasoningLen,
+            finishReason: "thinking_handoff",
+            handoffReason: manualHandoff ? "manual" : "auto_budget"
+          };
+        }
       }
     }
     const tail = decoder.decode();
@@ -1252,26 +1426,63 @@ async function readOpenAiStreamOrJson(res, { idleTimeoutMs = 90000, controller, 
       sawDataLine = true;
       const payload = buf.trim().slice(5).trim();
       if (payload && payload !== "[DONE]") {
-        processDataLine(payload);
+        if (processDataLine(payload)) {
+          emitStreamProgress(true);
+          return {
+            content: "",
+            thinkingText: redact(thinkingText),
+            reasoningLen,
+            finishReason: "thinking_handoff",
+            handoffReason: manualHandoff ? "manual" : "auto_budget"
+          };
+        }
       }
     }
+    emitStreamProgress(true);
     // Fallback: proxy returned JSON with non-JSON Content-Type
     if (!sawDataLine && rawAll.trim().startsWith("{")) {
       try {
         const data = JSON.parse(rawAll);
-        if (data?.error?.message) throw new Error(data.error.message);
+        if (data?.error?.message) throw Object.assign(new Error(redact(data.error.message)), { noSalvage: true });
         const choice = data?.choices?.[0];
+        const fallbackThinking = appendThinkingCap("", redact(String(choice?.message?.reasoning_content || choice?.message?.reasoning || "")));
+        const fallbackContent = typeof choice?.message?.content === "string"
+          ? choice.message.content.slice(0, MAX_STREAM_CONTENT_CHARS)
+          : "";
+        if (fallbackThinking) onProgress?.({ stage: "thinking", chars: fallbackThinking.length, thinkingDelta: fallbackThinking });
+        if (fallbackContent) onProgress?.({ stage: "streaming", chars: fallbackContent.length, reasoningChars: fallbackThinking.length, codeDelta: redact(fallbackContent) });
         return {
-          content: typeof choice?.message?.content === "string" ? choice.message.content : "",
-          reasoningLen: String(choice?.message?.reasoning_content || "").length,
+          content: fallbackContent,
+          thinkingText: fallbackThinking,
+          reasoningLen: fallbackThinking.length,
           finishReason: choice?.finish_reason || null
         };
       } catch (e) {
         if (e?.message && !/JSON/i.test(e.message)) throw e;
       }
     }
-    return { content, reasoningLen, finishReason };
+    return { content, thinkingText: redact(thinkingText), reasoningLen, finishReason };
   } catch (err) {
+    emitStreamProgress(true);
+    if (userSignal?.aborted) throw makeCancelledError();
+    if (manualHandoff && allowThinkingHandoff && !content.trim()) {
+      return { content: "", thinkingText: redact(thinkingText), reasoningLen, finishReason: "thinking_handoff", handoffReason: "manual" };
+    }
+    if (!err?.noSalvage && !err?.nonRetryable) {
+      if (content.trim().length >= 160) {
+        return { content, thinkingText: redact(thinkingText), reasoningLen, finishReason: "length", salvagedTimeout: true };
+      }
+      if (allowThinkingHandoff && !content.trim() && thinkingText.trim().length >= 400) {
+        return {
+          content: "",
+          thinkingText: redact(thinkingText),
+          reasoningLen,
+          finishReason: "thinking_handoff",
+          handoffReason: "timeout_salvage",
+          salvagedTimeout: true
+        };
+      }
+    }
     if (idleTimedOut) {
       const e = new Error(`上游模型响应空闲超时 (${Math.round(idleTimeoutMs / 1000)}s 无数据回传)`);
       e.code = "STREAM_IDLE_TIMEOUT";
@@ -1280,6 +1491,7 @@ async function readOpenAiStreamOrJson(res, { idleTimeoutMs = 90000, controller, 
     throw err;
   } finally {
     clearTimeout(idleTimer);
+    handoffSignal?.removeEventListener?.("abort", onManualHandoff);
     reader.cancel().catch(() => {});
   }
 }
@@ -1288,7 +1500,19 @@ async function singleOpenAiChatTurn(
   cfg,
   system,
   messages,
-  { mode = "fast", maxTokensOverride = null, timeoutMs = 240000, maxNetTries = 3, onProgress, signal = null } = {}
+  {
+    mode = "fast",
+    maxTokensOverride = null,
+    timeoutMs = 150000,
+    maxNetTries = 3,
+    onProgress,
+    signal = null,
+    handoffSignal = null,
+    thinkingOverride = null,
+    allowThinkingHandoff = true,
+    maxThinkingChars = null,
+    maxThinkingMs = null
+  } = {}
 ) {
   throwIfAborted(signal);
   const apiKey = String(cfg.apiKey || "").trim().replace(/^Bearer\s+/i, "");
@@ -1298,18 +1522,21 @@ async function singleOpenAiChatTurn(
     throw err;
   }
   const url = assertValidHttpUrl(normalizeChatCompletionsUrl(cfg.baseUrl), "OpenAI baseUrl");
+  const urlHost = new URL(url).hostname.toLowerCase();
   const safeUrl = sanitizeUrlForDisplay(url);
   const model = String(cfg.model || "gpt-4o-mini").trim();
   const isReasoner = isReasoningModelName(model);
+  const forceDisableThinking = thinkingOverride === "disabled";
 
-  // Vendor-specific fast-mode thinking controls (~2-4x faster; auto-dropped cleanly if gateway returns HTTP 400)
-  const disableThinkingObj = mode === "fast" && (
-    ((/deepseek\.com/i.test(url) || /deepseek-flash|deepseek-v3/i.test(model)) && !/reasoner/i.test(model))
-    || (/bigmodel\.cn/i.test(url) && /glm-4\.[5-9]/i.test(model))
-    || /glm-4\.[5-9]/i.test(model)
+  // Vendor-specific fast-mode / handoff thinking controls (~2-4x faster; auto-dropped cleanly if gateway returns HTTP 400)
+  const disableThinkingObj = (mode === "fast" || forceDisableThinking) && (
+    ((isHostInDomain(urlHost, "deepseek.com") || /deepseek-flash|deepseek-v3/i.test(model)) && !/reasoner/i.test(model))
+    || (isHostInDomain(urlHost, "bigmodel.cn") && /glm-4\.[5-9]/i.test(model))
+    || /glm-4\.[5-9]|minimax-m\d/i.test(model)
+    || forceDisableThinking
   );
-  const disableQwenThinking = mode === "fast" && /\bqwen3/i.test(model);
-  const useLowReasoningEffort = mode === "fast" && !disableThinkingObj && !disableQwenThinking
+  const disableQwenThinking = (mode === "fast" || forceDisableThinking) && /\bqwen3/i.test(model);
+  const useLowReasoningEffort = (mode === "fast" || forceDisableThinking) && !disableThinkingObj && !disableQwenThinking
     && /\b(?:o[34](?:[-_.]|$)|gpt-5(?:[-_.]|$)|gemini-2\.5|gemini-3)/i.test(model);
 
   let useStream = true;
@@ -1433,23 +1660,36 @@ async function singleOpenAiChatTurn(
         throw err;
       }
 
-      return await readOpenAiStreamOrJson(res, { idleTimeoutMs: Math.min(90000, timeoutMs), controller: linked.controller, onProgress });
+      return await readOpenAiStreamOrJson(res, {
+        idleTimeoutMs: Math.min(90000, timeoutMs),
+        controller: linked.controller,
+        userSignal: signal,
+        handoffSignal,
+        onProgress,
+        mode,
+        allowThinkingHandoff,
+        maxThinkingChars,
+        maxThinkingMs,
+        secrets: [apiKey]
+      });
     } catch (err) {
-      if (signal?.aborted) throw makeCancelledError();
+      if (signal?.aborted || err?.code === "CANCELLED") throw makeCancelledError();
       if (err?.nonRetryable) throw err;
       const isAbort = err?.name === "AbortError" && err?.code !== "STREAM_IDLE_TIMEOUT";
+      const isStreamIdle = err?.code === "STREAM_IDLE_TIMEOUT";
       const code = err?.cause?.code || err?.code || "";
       const safeErrMsg = sanitizeErrorText(err?.message || "fetch failed", [apiKey]);
       lastErr = isAbort
         ? new Error(`上游 API 响应超时 (${Math.round(timeoutMs / 1000)}s)`)
-        : new Error(`网络/流式连接中断 (${code || safeErrMsg})`);
-      if (netTry < maxNetTries) {
+        : (isStreamIdle ? err : new Error(`网络/流式连接中断 (${code || safeErrMsg})`));
+      // Do NOT silently repeat a full timeout 3x inside the inner network loop (prevents 500s+ stalls)
+      if (!isAbort && !isStreamIdle && netTry < maxNetTries) {
         const delay = 800 * netTry + randomInt(0, 400);
         await sleepAbortable(delay, signal);
         continue;
       }
       throw new Error(
-        maxNetTries > 1
+        (!isAbort && !isStreamIdle && maxNetTries > 1)
           ? `${lastErr.message}，已自动重试 ${maxNetTries} 次，请检查网络或中转网关稳定性`
           : lastErr.message
       );
@@ -1460,26 +1700,77 @@ async function singleOpenAiChatTurn(
   throw lastErr || new Error("网络请求失败，请重试");
 }
 
-async function callOpenAiCompatible(
+export async function callOpenAiCompatible(
   cfg,
   system,
   messages,
-  { mode = "fast", maxTokensOverride = null, allowContinue = true, onProgress, signal = null } = {}
+  {
+    mode = "fast",
+    maxTokensOverride = null,
+    allowContinue = true,
+    onProgress,
+    signal = null,
+    handoffSignal = null,
+    forceDisableThinking: initialDisableThinking = false,
+    maxThinkingChars = null,
+    maxThinkingMs = null,
+    timeoutMs = 150000
+  } = {}
 ) {
   const workingMsgs = [...messages];
   let accumulated = "";
   let finishReason = null;
   let reasoningLen = 0;
+  let handedOff = Boolean(initialDisableThinking);
+  let forceDisableThinking = Boolean(initialDisableThinking);
   const maxContinues = allowContinue ? 2 : 0;
 
   for (let cont = 0; cont <= maxContinues; cont++) {
     throwIfAborted(signal);
     if (cont > 0) onProgress?.({ stage: "continue", round: cont });
-    const turn = await singleOpenAiChatTurn(cfg, system, workingMsgs, { mode, maxTokensOverride, onProgress, signal });
+    const turn = await singleOpenAiChatTurn(cfg, system, workingMsgs, {
+      mode: forceDisableThinking ? "fast" : mode,
+      maxTokensOverride,
+      timeoutMs,
+      onProgress,
+      signal,
+      handoffSignal: handedOff ? null : handoffSignal,
+      thinkingOverride: forceDisableThinking ? "disabled" : null,
+      allowThinkingHandoff: !handedOff,
+      maxThinkingChars,
+      maxThinkingMs
+    });
     reasoningLen += turn.reasoningLen || 0;
     finishReason = turn.finishReason;
 
-    if (cont === 0) {
+    // Zero-waste Thinking-to-Code Handoff: preserve everything the model thought & switch straight to code output!
+    const isManualHandoff = turn.handoffReason === "manual" && finishReason === "thinking_handoff";
+    if (
+      !accumulated.trim() &&
+      !(turn.content || "").trim() &&
+      (Boolean(turn.thinkingText?.trim()) || isManualHandoff) &&
+      !handedOff &&
+      (finishReason === "thinking_handoff" || finishReason === "length" || finishReason === "stop" || !finishReason)
+    ) {
+      handedOff = true;
+      forceDisableThinking = true;
+      onProgress?.({
+        stage: "handoff",
+        chars: reasoningLen,
+        handoffReason: turn.handoffReason || (finishReason === "length" ? "max_tokens" : "auto_budget")
+      });
+      const handoffText = buildThinkingHandoffMessage(turn.thinkingText);
+      const lastMsg = workingMsgs[workingMsgs.length - 1];
+      if (lastMsg?.role === "user") {
+        workingMsgs[workingMsgs.length - 1] = { role: "user", content: `${lastMsg.content}\n\n${handoffText}` };
+      } else {
+        workingMsgs.push({ role: "user", content: handoffText });
+      }
+      cont = -1; // Handoff consumes its own code-emission phase without stealing continuation rounds
+      continue;
+    }
+
+    if (!accumulated) {
       accumulated = turn.content || "";
     } else if (turn.content) {
       accumulated = spliceContinuation(accumulated, turn.content);
@@ -1487,7 +1778,6 @@ async function callOpenAiCompatible(
 
     if (finishReason !== "length") break;
 
-    // Truncated BEFORE emitting any visible content -> thinking consumed the entire token cap
     if (!accumulated.trim()) {
       const err = new Error("模型思考过程耗尽了输出额度（未输出代码），正在切换精简提示重试");
       err.code = "REASONING_EXHAUSTED";
@@ -1528,18 +1818,39 @@ export function normalizeAnthropicMessagesUrl(baseUrl) {
 }
 
 function extractAnthropicTextBlocks(contentArr) {
-  if (!Array.isArray(contentArr)) return { content: typeof contentArr === "string" ? contentArr : "", reasoningLen: 0 };
+  if (!Array.isArray(contentArr)) {
+    return { content: typeof contentArr === "string" ? contentArr : "", thinkingText: "", reasoningLen: 0 };
+  }
   let content = "";
+  let thinkingText = "";
   let reasoningLen = 0;
   for (const blk of contentArr) {
     if (!blk || typeof blk !== "object") continue;
     if (blk.type === "text" && typeof blk.text === "string") content += blk.text;
-    else if (blk.type === "thinking" && typeof blk.thinking === "string") reasoningLen += blk.thinking.length;
+    else if (blk.type === "thinking" && typeof blk.thinking === "string") {
+      reasoningLen += blk.thinking.length;
+      thinkingText = appendThinkingCap(thinkingText, blk.thinking);
+    }
   }
-  return { content, reasoningLen };
+  return { content, thinkingText, reasoningLen };
 }
 
-async function readAnthropicStreamOrJson(res, { idleTimeoutMs = 90000, controller, onProgress } = {}) {
+async function readAnthropicStreamOrJson(
+  res,
+  {
+    idleTimeoutMs = 90000,
+    controller,
+    userSignal = null,
+    handoffSignal = null,
+    onProgress,
+    mode = "fast",
+    allowThinkingHandoff = true,
+    maxThinkingChars = null,
+    maxThinkingMs = null,
+    secrets = []
+  } = {}
+) {
+  const redact = text => sanitizeErrorText(text, secrets);
   const ct = String(res.headers.get("content-type") || "").toLowerCase();
   if (ct.includes("application/json") || !res.body || typeof res.body.getReader !== "function") {
     const text = await readBoundedText(res);
@@ -1549,9 +1860,13 @@ async function readAnthropicStreamOrJson(res, { idleTimeoutMs = 90000, controlle
     } catch {
       throw new Error("Anthropic 兼容 API 返回了无效的 JSON 响应");
     }
-    if (data?.error?.message) throw new Error(data.error.message);
-    const { content, reasoningLen } = extractAnthropicTextBlocks(data?.content);
-    return { content, reasoningLen, stopReason: data?.stop_reason || null, model: data?.model || "" };
+    if (data?.error?.message) throw new Error(redact(data.error.message));
+    const { content, thinkingText, reasoningLen } = extractAnthropicTextBlocks(data?.content);
+    const safeThinking = redact(thinkingText);
+    const boundedContent = content.slice(0, MAX_STREAM_CONTENT_CHARS);
+    if (safeThinking) onProgress?.({ stage: "thinking", chars: reasoningLen, thinkingDelta: safeThinking });
+    if (boundedContent) onProgress?.({ stage: "streaming", chars: boundedContent.length, reasoningChars: reasoningLen, codeDelta: redact(boundedContent) });
+    return { content: boundedContent, thinkingText: safeThinking, reasoningLen, stopReason: data?.stop_reason || null, model: data?.model || "" };
   }
 
   const reader = res.body.getReader();
@@ -1560,24 +1875,59 @@ async function readAnthropicStreamOrJson(res, { idleTimeoutMs = 90000, controlle
   let rawAll = "";
   let sawDataLine = false;
   let content = "";
+  let thinkingText = "";
+  let pendingThinkingDelta = "";
+  let pendingCodeDelta = "";
   let reasoningLen = 0;
+  let thinkingStartMs = 0;
   let stopReason = null;
   let respModel = "";
   let idleTimedOut = false;
+  let manualHandoff = false;
   let idleTimer = null;
   let lastEmitMs = 0;
 
-  const emitStreamProgress = () => {
+  const emitStreamProgress = (force = false) => {
     if (typeof onProgress !== "function") return;
     const now = Date.now();
-    if (now - lastEmitMs < 260) return;
+    const pendingSize = pendingThinkingDelta.length + pendingCodeDelta.length;
+    if (!force && now - lastEmitMs < 200 && pendingSize < 240) return;
+    if (!pendingSize && !force) return;
     lastEmitMs = now;
-    if (content.length > 0) {
-      onProgress({ stage: "streaming", chars: content.length, reasoningChars: reasoningLen });
-    } else if (reasoningLen > 0) {
-      onProgress({ stage: "thinking", chars: reasoningLen });
+    const tDelta = pendingThinkingDelta ? redact(pendingThinkingDelta) : "";
+    const cDelta = pendingCodeDelta ? redact(pendingCodeDelta) : "";
+    pendingThinkingDelta = "";
+    pendingCodeDelta = "";
+    if (content.length > 0 || cDelta) {
+      onProgress({
+        stage: "streaming",
+        chars: content.length,
+        reasoningChars: reasoningLen,
+        ...(tDelta ? { thinkingDelta: tDelta } : {}),
+        ...(cDelta ? { codeDelta: cDelta } : {})
+      });
+    } else if (reasoningLen > 0 || tDelta) {
+      onProgress({
+        stage: "thinking",
+        chars: reasoningLen,
+        ...(tDelta ? { thinkingDelta: tDelta } : {})
+      });
     }
   };
+
+  const onManualHandoff = () => {
+    if (!allowThinkingHandoff || content.trim().length > 0) return;
+    manualHandoff = true;
+    try { controller?.abort(); } catch {}
+  };
+  if (allowThinkingHandoff && handoffSignal) {
+    if (handoffSignal.aborted && content.trim().length === 0) {
+      manualHandoff = true;
+      try { controller?.abort(); } catch {}
+    } else {
+      handoffSignal.addEventListener("abort", onManualHandoff, { once: true });
+    }
+  }
 
   const resetIdle = () => {
     clearTimeout(idleTimer);
@@ -1590,46 +1940,86 @@ async function readAnthropicStreamOrJson(res, { idleTimeoutMs = 90000, controlle
 
   const processEventPayload = payload => {
     let ev = null;
-    try { ev = JSON.parse(payload); } catch { return false; }
+    try { ev = JSON.parse(payload); } catch { return "continue"; }
     if (ev?.type === "error" || ev?.error?.message) {
-      throw new Error(ev?.error?.message || ev?.message || "Anthropic SSE stream error");
+      throw Object.assign(new Error(redact(ev?.error?.message || ev?.message || "Anthropic SSE stream error")), { noSalvage: true });
     }
     if (ev?.type === "message_start" && ev?.message?.model) {
       respModel = ev.message.model;
     } else if (ev?.type === "content_block_delta") {
       const d = ev.delta || {};
-      if (d.type === "text_delta" && typeof d.text === "string") {
+      if (d.type === "text_delta" && typeof d.text === "string" && d.text.length > 0) {
         content += d.text;
         if (content.length > MAX_STREAM_CONTENT_CHARS) {
-          throw new Error("Anthropic 流式输出超过安全长度上限");
+          throw Object.assign(new Error("Anthropic 流式输出超过安全长度上限"), { noSalvage: true });
         }
-      } else if (d.type === "thinking_delta" && typeof d.thinking === "string") {
+        pendingCodeDelta = appendThinkingCap(pendingCodeDelta, d.text, MAX_RESUME_CODE_CHARS);
+      } else if (d.type === "thinking_delta" && typeof d.thinking === "string" && d.thinking.length > 0) {
+        if (!thinkingStartMs) thinkingStartMs = Date.now();
         reasoningLen += d.thinking.length;
+        thinkingText = appendThinkingCap(thinkingText, d.thinking);
+        pendingThinkingDelta = appendThinkingCap(pendingThinkingDelta, d.thinking, MAX_THINKING_BUFFER_CHARS);
       }
-      emitStreamProgress();
-    } else if (ev?.type === "content_block_start" && ev?.content_block?.type === "text" && ev.content_block.text) {
-      content += ev.content_block.text;
-      if (content.length > MAX_STREAM_CONTENT_CHARS) {
-        throw new Error("Anthropic 流式输出超过安全长度上限");
+      emitStreamProgress(false);
+    } else if (ev?.type === "content_block_start") {
+      const cb = ev.content_block;
+      if (cb?.type === "text" && cb.text) {
+        content += cb.text;
+        if (content.length > MAX_STREAM_CONTENT_CHARS) {
+          throw Object.assign(new Error("Anthropic 流式输出超过安全长度上限"), { noSalvage: true });
+        }
+        pendingCodeDelta = appendThinkingCap(pendingCodeDelta, cb.text, MAX_RESUME_CODE_CHARS);
+        emitStreamProgress(false);
+      } else if (cb?.type === "thinking" && typeof cb.thinking === "string" && cb.thinking.length > 0) {
+        if (!thinkingStartMs) thinkingStartMs = Date.now();
+        reasoningLen += cb.thinking.length;
+        thinkingText = appendThinkingCap(thinkingText, cb.thinking);
+        pendingThinkingDelta = appendThinkingCap(pendingThinkingDelta, cb.thinking, MAX_THINKING_BUFFER_CHARS);
+        emitStreamProgress(false);
       }
-      emitStreamProgress();
     } else if (ev?.type === "message_delta") {
       if (ev?.delta?.stop_reason) stopReason = ev.delta.stop_reason;
     } else if (ev?.type === "message_stop") {
-      return true;
+      return "stop";
     }
-    return false;
+
+    if (
+      allowThinkingHandoff &&
+      (manualHandoff || shouldTriggerThinkingHandoff({
+        mode,
+        contentLen: content.length,
+        reasoningLen,
+        thinkingStartMs,
+        nowMs: Date.now(),
+        maxThinkingChars,
+        maxThinkingMs
+      }))
+    ) {
+      return "handoff";
+    }
+    return "continue";
   };
 
   try {
     while (true) {
+      if (manualHandoff && allowThinkingHandoff && !content.trim()) {
+        emitStreamProgress(true);
+        return {
+          content: "",
+          thinkingText: redact(thinkingText),
+          reasoningLen,
+          stopReason: "thinking_handoff",
+          handoffReason: "manual",
+          model: respModel
+        };
+      }
       const { value, done } = await reader.read();
       if (done) break;
       resetIdle();
       const chunk = decoder.decode(value, { stream: true });
       buf += chunk;
       if (buf.length > MAX_STREAM_BUF_CHARS) {
-        throw new Error("Anthropic SSE 单行缓冲超过安全上限");
+        throw Object.assign(new Error("Anthropic SSE 单行缓冲超过安全上限"), { noSalvage: true });
       }
       if (!sawDataLine && rawAll.length < 262144) rawAll += chunk;
 
@@ -1642,8 +2032,22 @@ async function readAnthropicStreamOrJson(res, { idleTimeoutMs = 90000, controlle
         sawDataLine = true;
         const payload = trimmed.slice(5).trim();
         if (!payload || payload === "[DONE]") continue;
-        if (processEventPayload(payload)) {
-          return { content, reasoningLen, stopReason, model: respModel };
+        const action = processEventPayload(payload);
+        if (action === "stop") {
+          emitStreamProgress(true);
+          return { content, thinkingText: redact(thinkingText), reasoningLen, stopReason, model: respModel };
+        }
+        if (action === "handoff") {
+          emitStreamProgress(true);
+          try { controller?.abort(); } catch {}
+          return {
+            content: "",
+            thinkingText: redact(thinkingText),
+            reasoningLen,
+            stopReason: "thinking_handoff",
+            handoffReason: manualHandoff ? "manual" : "auto_budget",
+            model: respModel
+          };
         }
       }
     }
@@ -1653,16 +2057,33 @@ async function readAnthropicStreamOrJson(res, { idleTimeoutMs = 90000, controlle
       sawDataLine = true;
       const payload = buf.trim().slice(5).trim();
       if (payload && payload !== "[DONE]") {
-        processEventPayload(payload);
+        const action = processEventPayload(payload);
+        if (action === "handoff") {
+          emitStreamProgress(true);
+          return {
+            content: "",
+            thinkingText: redact(thinkingText),
+            reasoningLen,
+            stopReason: "thinking_handoff",
+            handoffReason: manualHandoff ? "manual" : "auto_budget",
+            model: respModel
+          };
+        }
       }
     }
+    emitStreamProgress(true);
     if (!sawDataLine && rawAll.trim().startsWith("{")) {
       try {
         const data = JSON.parse(rawAll);
-        if (data?.error?.message) throw new Error(data.error.message);
+        if (data?.error?.message) throw Object.assign(new Error(redact(data.error.message)), { noSalvage: true });
         const extracted = extractAnthropicTextBlocks(data?.content);
+        const safeThinking = redact(extracted.thinkingText);
+        const boundedContent = extracted.content.slice(0, MAX_STREAM_CONTENT_CHARS);
+        if (safeThinking) onProgress?.({ stage: "thinking", chars: extracted.reasoningLen, thinkingDelta: safeThinking });
+        if (boundedContent) onProgress?.({ stage: "streaming", chars: boundedContent.length, reasoningChars: extracted.reasoningLen, codeDelta: redact(boundedContent) });
         return {
-          content: extracted.content,
+          content: boundedContent,
+          thinkingText: safeThinking,
           reasoningLen: extracted.reasoningLen,
           stopReason: data?.stop_reason || null,
           model: data?.model || ""
@@ -1671,8 +2092,29 @@ async function readAnthropicStreamOrJson(res, { idleTimeoutMs = 90000, controlle
         if (e?.message && !/JSON/i.test(e.message)) throw e;
       }
     }
-    return { content, reasoningLen, stopReason, model: respModel };
+    return { content, thinkingText: redact(thinkingText), reasoningLen, stopReason, model: respModel };
   } catch (err) {
+    emitStreamProgress(true);
+    if (userSignal?.aborted) throw makeCancelledError();
+    if (manualHandoff && allowThinkingHandoff && !content.trim()) {
+      return { content: "", thinkingText: redact(thinkingText), reasoningLen, stopReason: "thinking_handoff", handoffReason: "manual", model: respModel };
+    }
+    if (!err?.noSalvage && !err?.nonRetryable) {
+      if (content.trim().length >= 160) {
+        return { content, thinkingText: redact(thinkingText), reasoningLen, stopReason: "max_tokens", model: respModel, salvagedTimeout: true };
+      }
+      if (allowThinkingHandoff && !content.trim() && thinkingText.trim().length >= 400) {
+        return {
+          content: "",
+          thinkingText: redact(thinkingText),
+          reasoningLen,
+          stopReason: "thinking_handoff",
+          handoffReason: "timeout_salvage",
+          model: respModel,
+          salvagedTimeout: true
+        };
+      }
+    }
     if (idleTimedOut) {
       const e = new Error(`Anthropic 兼容 API 响应空闲超时 (${Math.round(idleTimeoutMs / 1000)}s 无数据回传)`);
       e.code = "STREAM_IDLE_TIMEOUT";
@@ -1681,6 +2123,7 @@ async function readAnthropicStreamOrJson(res, { idleTimeoutMs = 90000, controlle
     throw err;
   } finally {
     clearTimeout(idleTimer);
+    handoffSignal?.removeEventListener?.("abort", onManualHandoff);
     reader.cancel().catch(() => {});
   }
 }
@@ -1689,7 +2132,19 @@ async function singleAnthropicTurn(
   cfg,
   system,
   messages,
-  { mode = "fast", maxTokensOverride = null, timeoutMs = 240000, maxNetTries = 3, onProgress, signal = null } = {}
+  {
+    mode = "fast",
+    maxTokensOverride = null,
+    timeoutMs = 150000,
+    maxNetTries = 3,
+    onProgress,
+    signal = null,
+    handoffSignal = null,
+    thinkingOverride = null,
+    allowThinkingHandoff = true,
+    maxThinkingChars = null,
+    maxThinkingMs = null
+  } = {}
 ) {
   throwIfAborted(signal);
   const apiKey = String(cfg.anthropicApiKey || "").trim().replace(/^Bearer\s+/i, "");
@@ -1702,6 +2157,7 @@ async function singleAnthropicTurn(
   const safeUrl = sanitizeUrlForDisplay(url);
   const model = String(cfg.anthropicModel || "claude-sonnet-4-20250514").trim();
   const version = String(cfg.anthropicVersion || "2023-06-01").trim() || "2023-06-01";
+  const isReasoner = isReasoningModelName(model);
 
   // Anthropic messages must start with user and avoid consecutive same-role messages
   const cleanMsgs = [];
@@ -1716,8 +2172,21 @@ async function singleAnthropicTurn(
   }
 
   let useStream = true;
+  const isProbe = Boolean(maxTokensOverride && maxTokensOverride <= 256);
+  let thinkingOpt = null;
+  if (thinkingOverride === "disabled" || isProbe || mode === "fast") {
+    thinkingOpt = { type: "disabled" };
+  } else if (mode === "deep" && isReasoner) {
+    // Cap thinking budget so reasoning models (MiniMax-M4 / Claude / GLM / DeepSeek) never starve code output!
+    thinkingOpt = { type: "enabled", budget_tokens: thinkingOverride === "compact" ? 1024 : 2048 };
+  }
+
   let tokenLimit = maxTokensOverride || (mode === "deep" ? 16384 : 8192);
-  let includeTemp = !isReasoningModelName(model);
+  if (thinkingOpt?.type === "enabled") {
+    tokenLimit = Math.max(tokenLimit, thinkingOpt.budget_tokens + 12288);
+  }
+  // Anthropic API forbids custom temperature when extended thinking is enabled
+  let includeTemp = thinkingOpt?.type !== "enabled" && (!isReasoner || thinkingOpt?.type === "disabled");
   let useBearerHeader = false;
   let adaptCount = 0;
 
@@ -1732,6 +2201,7 @@ async function singleAnthropicTurn(
       messages: cleanMsgs
     };
     if (includeTemp) payload.temperature = 0.4;
+    if (thinkingOpt) payload.thinking = thinkingOpt;
 
     const headers = {
       "Content-Type": "application/json",
@@ -1769,12 +2239,28 @@ async function singleAnthropicTurn(
           continue;
         }
 
-        if (status === 400 && adaptCount < 3) {
+        if (status === 400 && adaptCount < 5) {
           let adapted = false;
+          if (/thinking|budget_tokens/i.test(apiMsg) && thinkingOpt) {
+            const minBudget = apiMsg.match(/(?:at least|>=|minimum)[^0-9]*(\d{3,5})/i);
+            const maxBudget = apiMsg.match(/(?:at most|<=|maximum|less than)[^0-9]*(\d{3,5})/i);
+            if (thinkingOpt.type === "enabled" && minBudget && Number(minBudget[1]) > thinkingOpt.budget_tokens && Number(minBudget[1]) <= 4096) {
+              thinkingOpt = { type: "enabled", budget_tokens: Number(minBudget[1]) };
+              tokenLimit = Math.max(tokenLimit, thinkingOpt.budget_tokens + 8192);
+            } else if (thinkingOpt.type === "enabled" && maxBudget && Number(maxBudget[1]) >= 1024 && Number(maxBudget[1]) < thinkingOpt.budget_tokens) {
+              thinkingOpt = { type: "enabled", budget_tokens: Number(maxBudget[1]) };
+            } else {
+              thinkingOpt = null;
+            }
+            adapted = true;
+          }
           if (/max_tokens/i.test(apiMsg) && tokenLimit > 4096) {
             const capMatch = apiMsg.match(/(?:<=|maximum(?:\s+allowed)?(?:\s+is)?|at most|must be less than or equal to|range[^0-9]*\d+\s*,\s*|limit[^0-9]*)\s*(\d{3,6})/i);
             const parsedCap = capMatch ? Number(capMatch[1]) : 0;
             tokenLimit = parsedCap >= 1024 && parsedCap < tokenLimit ? parsedCap : 8192;
+            if (thinkingOpt?.type === "enabled" && thinkingOpt.budget_tokens >= tokenLimit - 1024) {
+              thinkingOpt = tokenLimit >= 4096 ? { type: "enabled", budget_tokens: 1024 } : null;
+            }
             adapted = true;
           }
           if (/temperature/i.test(apiMsg) && includeTemp) {
@@ -1820,23 +2306,36 @@ async function singleAnthropicTurn(
         throw err;
       }
 
-      return await readAnthropicStreamOrJson(res, { idleTimeoutMs: Math.min(90000, timeoutMs), controller: linked.controller, onProgress });
+      return await readAnthropicStreamOrJson(res, {
+        idleTimeoutMs: Math.min(90000, timeoutMs),
+        controller: linked.controller,
+        userSignal: signal,
+        handoffSignal,
+        onProgress,
+        mode,
+        allowThinkingHandoff,
+        maxThinkingChars,
+        maxThinkingMs,
+        secrets: [apiKey]
+      });
     } catch (err) {
-      if (signal?.aborted) throw makeCancelledError();
+      if (signal?.aborted || err?.code === "CANCELLED") throw makeCancelledError();
       if (err?.nonRetryable) throw err;
       const isAbort = err?.name === "AbortError" && err?.code !== "STREAM_IDLE_TIMEOUT";
+      const isStreamIdle = err?.code === "STREAM_IDLE_TIMEOUT";
       const code = err?.cause?.code || err?.code || "";
       const safeErrMsg = sanitizeErrorText(err?.message || "fetch failed", [apiKey]);
       lastErr = isAbort
         ? new Error(`Anthropic API 响应超时 (${Math.round(timeoutMs / 1000)}s)`)
-        : new Error(`网络/流式连接中断 (${code || safeErrMsg})`);
-      if (netTry < maxNetTries) {
+        : (isStreamIdle ? err : new Error(`网络/流式连接中断 (${code || safeErrMsg})`));
+      // Never silently multiply a full turn timeout by 3x inside the inner network retry loop
+      if (!isAbort && !isStreamIdle && netTry < maxNetTries) {
         const delay = 800 * netTry + randomInt(0, 400);
         await sleepAbortable(delay, signal);
         continue;
       }
       throw new Error(
-        maxNetTries > 1
+        (!isAbort && !isStreamIdle && maxNetTries > 1)
           ? `${lastErr.message}，已自动重试 ${maxNetTries} 次，请检查网络或中转网关稳定性`
           : lastErr.message
       );
@@ -1847,26 +2346,77 @@ async function singleAnthropicTurn(
   throw lastErr || new Error("Anthropic 网络请求失败，请重试");
 }
 
-async function callAnthropicCompatible(
+export async function callAnthropicCompatible(
   cfg,
   system,
   messages,
-  { mode = "fast", maxTokensOverride = null, allowContinue = true, onProgress, signal = null } = {}
+  {
+    mode = "fast",
+    maxTokensOverride = null,
+    allowContinue = true,
+    onProgress,
+    signal = null,
+    handoffSignal = null,
+    forceDisableThinking: initialDisableThinking = false,
+    maxThinkingChars = null,
+    maxThinkingMs = null,
+    timeoutMs = 150000
+  } = {}
 ) {
   const workingMsgs = [...messages];
   let accumulated = "";
   let stopReason = null;
   let reasoningLen = 0;
+  let handedOff = Boolean(initialDisableThinking);
+  let forceDisableThinking = Boolean(initialDisableThinking);
   const maxContinues = allowContinue ? 2 : 0;
 
   for (let cont = 0; cont <= maxContinues; cont++) {
     throwIfAborted(signal);
     if (cont > 0) onProgress?.({ stage: "continue", round: cont });
-    const turn = await singleAnthropicTurn(cfg, system, workingMsgs, { mode, maxTokensOverride, onProgress, signal });
+    const turn = await singleAnthropicTurn(cfg, system, workingMsgs, {
+      mode: forceDisableThinking ? "fast" : mode,
+      maxTokensOverride,
+      timeoutMs,
+      onProgress,
+      signal,
+      handoffSignal: handedOff ? null : handoffSignal,
+      thinkingOverride: forceDisableThinking ? "disabled" : null,
+      allowThinkingHandoff: !handedOff,
+      maxThinkingChars,
+      maxThinkingMs
+    });
     reasoningLen += turn.reasoningLen || 0;
     stopReason = turn.stopReason;
 
-    if (cont === 0) {
+    // Zero-waste Thinking-to-Code Handoff: preserve the model's already-completed reasoning & jump straight to code!
+    const isManualHandoff = turn.handoffReason === "manual" && stopReason === "thinking_handoff";
+    if (
+      !accumulated.trim() &&
+      !(turn.content || "").trim() &&
+      (Boolean(turn.thinkingText?.trim()) || isManualHandoff) &&
+      !handedOff &&
+      (stopReason === "thinking_handoff" || stopReason === "max_tokens" || stopReason === "end_turn" || !stopReason)
+    ) {
+      handedOff = true;
+      forceDisableThinking = true;
+      onProgress?.({
+        stage: "handoff",
+        chars: reasoningLen,
+        handoffReason: turn.handoffReason || (stopReason === "max_tokens" ? "max_tokens" : "auto_budget")
+      });
+      const handoffText = buildThinkingHandoffMessage(turn.thinkingText);
+      const lastMsg = workingMsgs[workingMsgs.length - 1];
+      if (lastMsg?.role === "user") {
+        workingMsgs[workingMsgs.length - 1] = { role: "user", content: `${lastMsg.content}\n\n${handoffText}` };
+      } else {
+        workingMsgs.push({ role: "user", content: handoffText });
+      }
+      cont = -1; // Handoff gets its full code-emission & continuation budget
+      continue;
+    }
+
+    if (!accumulated) {
       accumulated = turn.content || "";
     } else if (turn.content) {
       accumulated = spliceContinuation(accumulated, turn.content);
@@ -1905,49 +2455,168 @@ async function callAnthropicCompatible(
   return accumulated;
 }
 
-function readClaudeDirectFastChannel(mode = "fast") {
+function isHostInDomain(hostname, domain) {
+  const h = String(hostname || "").toLowerCase();
+  return h === domain || h.endsWith(`.${domain}`);
+}
+
+// @section read_claude_direct_channel | 解析 Claude 配置中的第三方直连流式通道
+export function readClaudeDirectChannel(cfg = {}, mode = "fast", settingsPathOverride = null) {
   try {
-    const p = path.join(os.homedir(), ".claude", "settings.json");
+    const p = settingsPathOverride || path.join(os.homedir(), ".claude", "settings.json");
     if (!fs.existsSync(p)) return null;
     const j = JSON.parse(fs.readFileSync(p, "utf8"));
-    const base = String(j?.env?.ANTHROPIC_BASE_URL || "");
-    const token = String(j?.env?.ANTHROPIC_AUTH_TOKEN || "");
-    if (!token || !/deepseek\.com/i.test(base)) return null;
+    const env = j?.env || {};
+    const rawBase = String(env.ANTHROPIC_BASE_URL || "").trim();
+    const token = String(env.ANTHROPIC_AUTH_TOKEN || env.ANTHROPIC_API_KEY || "").trim();
+    if (!token || !rawBase) return null;
+
+    let validatedBase = "";
+    let host = "";
+    try {
+      validatedBase = assertValidHttpUrl(rawBase, "Claude ANTHROPIC_BASE_URL");
+      host = new URL(validatedBase).hostname.toLowerCase();
+    } catch {
+      return null;
+    }
+
+    if (isHostInDomain(host, "deepseek.com")) {
+      const dsModel = mode === "deep" ? "deepseek-reasoner" : "deepseek-chat";
+      return {
+        kind: "openai",
+        baseUrl: "https://api.deepseek.com/v1",
+        apiKey: token,
+        model: dsModel,
+        label: `${dsModel} (Claude配置直连)`
+      };
+    }
+
+    // Keep official Anthropic Claude endpoints on native Claude CLI (OAuth / subscription auth)
+    if (!host || host === "api.anthropic.com") return null;
+
+    const cliModel = String(cfg?.cliModel || "sonnet").trim().toLowerCase();
+    let rawModel = "";
+    if (cliModel === "haiku") {
+      rawModel = env.ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME || env.ANTHROPIC_DEFAULT_HAIKU_MODEL || env.ANTHROPIC_MODEL || j?.model || "";
+    } else if (cliModel === "opus") {
+      rawModel = env.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME || env.ANTHROPIC_DEFAULT_OPUS_MODEL || env.ANTHROPIC_MODEL || j?.model || "";
+    } else if (cliModel === "sonnet") {
+      rawModel = env.ANTHROPIC_DEFAULT_SONNET_MODEL_NAME || env.ANTHROPIC_DEFAULT_SONNET_MODEL || env.ANTHROPIC_MODEL || j?.model || "";
+    } else if (!cliModel || cliModel === "default") {
+      rawModel = env.ANTHROPIC_MODEL || j?.model || env.ANTHROPIC_DEFAULT_SONNET_MODEL_NAME || env.ANTHROPIC_DEFAULT_SONNET_MODEL || env.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME || env.ANTHROPIC_DEFAULT_OPUS_MODEL || "";
+    } else {
+      rawModel = String(cfg.cliModel).trim();
+    }
+    // Strip Claude Code context-window modifier suffixes like "[1M]" / "[200k]" before direct API calls
+    const cleanModel = String(rawModel || "").replace(/\[\d+[km]\]$/i, "").trim();
+    if (!cleanModel || /[\x00-\x1f]/.test(cleanModel)) return null;
+
     return {
-      baseUrl: "https://api.deepseek.com/v1",
-      apiKey: token,
-      model: mode === "deep" ? "deepseek-reasoner" : "deepseek-chat"
+      kind: "anthropic",
+      anthropicBaseUrl: validatedBase.replace(/\/+$/, ""),
+      anthropicApiKey: token,
+      anthropicModel: cleanModel,
+      anthropicVersion: "2023-06-01",
+      label: `${cleanModel} (Claude配置直连)`
     };
   } catch {
     return null;
   }
 }
 
-async function callLocalCli(cfg, system, messages, { mode = "fast", timeoutMs = 150000, onProgress, signal = null } = {}) {
-  throwIfAborted(signal);
-  const cli = validateCliTool(cfg.cliTool || "claude");
-  const validatedModel = validateCliModel(cfg.cliModel);
-  // Fast/Deep direct HTTP path when local Claude CLI is backed by DeepSeek
-  if (cli === "claude" && validatedModel !== "default") {
-    const direct = readClaudeDirectFastChannel(mode);
-    if (direct) {
-      try {
-        return await callOpenAiCompatible(direct, system, messages, { mode, onProgress, signal });
-      } catch (err) {
-        if (err?.code === "CANCELLED" || signal?.aborted) throw err;
-        // If deep reasoner exhausts reasoning budget and returns empty content, gracefully fallback to deepseek-chat with deep prompt
-        if (mode === "deep" && /额度|为空|截断/.test(err.message)) {
-          return callOpenAiCompatible({ ...direct, model: "deepseek-chat" }, system, messages, { mode, onProgress, signal });
-        }
-        throw err;
+// @section format_cli_failure_message | 折叠 Claude 证书刷屏并脱敏格式化 CLI 报错
+export function formatCliFailureMessage(cli, code, stderr = "", stdout = "", secrets = []) {
+  const rawErr = sanitizeErrorText(String(stderr || "").trim(), secrets);
+  const rawOut = sanitizeErrorText(String(stdout || "").trim(), secrets);
+  let detail = rawErr || rawOut;
+
+  // Collapse repetitive Claude Code NODE_EXTRA_CA_CERTS self-named certificate warnings
+  const certWarnRe = /Claude Code ignored the certificate with SHA-256 fingerprint[\s\S]*?(?:can break connections that work without it\.|CLAUDE_CODE_DISABLE_SELF_NAMED_CERT_DROP=1[^\n]*)/g;
+  const certMatches = rawErr.match(certWarnRe) || [];
+  let certCount = certMatches.length;
+  const hasExtraCaMention = certCount > 0 || /NODE_EXTRA_CA_CERTS/i.test(rawErr);
+
+  if (certCount > 0) {
+    detail = rawErr.replace(certWarnRe, "").replace(/\n{3,}/g, "\n\n").trim();
+    if (!detail && rawOut) detail = rawOut;
+  } else if (hasExtraCaMention && rawErr.length > 600) {
+    // Fallback filter if future Claude Code wording changes slightly
+    const lines = rawErr.split(/\r?\n/);
+    const kept = [];
+    for (const ln of lines) {
+      if (/NODE_EXTRA_CA_CERTS|ignored the certificate|CLAUDE_CODE_DISABLE_SELF_NAMED_CERT_DROP/i.test(ln)) {
+        certCount += 1;
+      } else if (ln.trim()) {
+        kept.push(ln.trim());
       }
+    }
+    detail = kept.join("\n").trim() || rawOut;
+  }
+
+  // Deduplicate adjacent identical noise lines & cap length so UI modals stay clean
+  if (detail) {
+    const dedup = [];
+    for (const ln of detail.split(/\r?\n/)) {
+      const t = ln.trim();
+      if (!t) continue;
+      if (dedup[dedup.length - 1] !== t) dedup.push(t);
+    }
+    detail = dedup.join("\n");
+    if (detail.length > 420) {
+      detail = `${detail.slice(0, 220)}\n...（已折叠 ${detail.length - 400} 字符）...\n${detail.slice(-180)}`;
     }
   }
 
+  const head = detail ? `${cli} 退出码 ${code}: ${detail}` : `${cli} 退出码 ${code}`;
+  if (hasExtraCaMention) {
+    const countLabel = certCount > 0 ? `${certCount} 张` : "若干";
+    const hint = `检测到系统环境变量 NODE_EXTRA_CA_CERTS 中有 ${countLabel} 自签证书被 Claude Code 忽略（常见于代理/企业安全证书）。如非必需请清除 NODE_EXTRA_CA_CERTS 并重启终端；若确需受信任代理证书可设 CLAUDE_CODE_DISABLE_SELF_NAMED_CERT_DROP=1，或改用 OpenAI / Anthropic 兼容 API。`;
+    return sanitizeErrorText(`${head}\n${hint}`, secrets);
+  }
+  return sanitizeErrorText(head, secrets);
+}
+
+// @section format_cli_timeout_error | 生成带 Codex 断流指引与快速失败标记的超时错误
+export function formatCliTimeoutError(cli, timeoutMs, stderr = "", codexHttpProvider = "", secrets = []) {
+  const safeStderr = sanitizeErrorText(String(stderr || ""), secrets);
+  const message = `本机 ${cli} CLI 调用超时 (${Math.round(timeoutMs / 1000)}s)`;
+  const codexStreamFailed = cli === "codex" && /stream disconnected|sampling_error=request timed out/i.test(safeStderr);
+  const hint = codexHttpProvider
+    ? "Codex 响应流已断开或正在重连。请检查当前 provider 的 HTTP/SSE 连接。"
+    : "Codex 响应流已断开或正在重连。若使用自定义 provider，可在 AI 配置中填写其 ID，改用 HTTP/SSE 后重试。";
+  const timeoutErr = new Error(codexStreamFailed ? `${message}。${hint}` : message);
+  if (codexStreamFailed && !codexHttpProvider) timeoutErr.nonRetryable = true;
+  return timeoutErr;
+}
+
+// @section spawn_single_cli_turn | 启动单轮本地 CLI 子进程并支持流式追踪与接力
+function spawnSingleCliTurn(
+  cfg,
+  system,
+  messages,
+  {
+    cli = "claude",
+    validatedModel = "",
+    mode = "fast",
+    timeoutMs = 150000,
+    onProgress = null,
+    signal = null,
+    handoffSignal = null,
+    allowThinkingHandoff = true,
+    forceLowEffort = false,
+    useStreamJson = false,
+    maxThinkingChars = null,
+    maxThinkingMs = null,
+    secrets = []
+  } = {}
+) {
+  const redact = text => sanitizeErrorText(text, secrets);
   const combined = [
     `[SYSTEM]\n${system}`,
     ...messages.map(m => `[${m.role.toUpperCase()}]\n${m.content}`)
   ].join("\n\n");
+
+  const codexHttpProvider = cli === "codex" ? parseCodexHttpProvider(cfg.codexHttpProvider) : "";
 
   return new Promise((resolve, reject) => {
     if (signal?.aborted) { reject(makeCancelledError()); return; }
@@ -1956,28 +2625,54 @@ async function callLocalCli(cfg, system, messages, { mode = "fast", timeoutMs = 
     const spawnCmd = needsWinShell ? cli : resolvedBin;
     const useStdin = cli === "claude" || cli === "codex" || (cli === "gemini" && IS_WIN);
     const safeModel = validatedModel && validatedModel !== "default" ? validatedModel : "";
+    const effort = (forceLowEffort || mode === "fast") ? "low" : "high";
     const args = cli === "claude"
       ? [
           "-p",
-          "--output-format", "text",
+          ...(useStreamJson
+            ? ["--output-format", "stream-json", "--verbose", "--include-partial-messages"]
+            : ["--output-format", "text"]),
           "--tools", needsWinShell ? '""' : "",
           "--strict-mcp-config",
           "--no-session-persistence",
           "--disable-slash-commands",
-          "--effort", mode === "deep" ? "high" : "low",
+          "--effort", effort,
           ...(safeModel ? ["--model", safeModel] : [])
         ]
       : (cli === "codex"
-          ? ["exec", "-"]
+          ? [
+              "exec",
+              ...(codexHttpProvider
+                ? ["-c", `model_providers.${codexHttpProvider}.supports_websockets=false`]
+                : []),
+              "-"
+            ]
           : (useStdin ? ["-p", needsWinShell ? '""' : ""] : ["-p", combined]));
+
     const child = spawn(spawnCmd, args, {
       stdio: ["pipe", "pipe", "pipe"],
       shell: needsWinShell,
       detached: !IS_WIN,
       windowsHide: true
     });
-    let stdout = "", stderr = "";
+
+    let rawStdout = "";
+    let lineBuf = "";
+    let stderr = "";
+    let content = "";
+    let thinkingText = "";
+    let pendingThinkingDelta = "";
+    let pendingCodeDelta = "";
+    let reasoningLen = 0;
+    let thinkingStartMs = 0;
+    let sawStreamDelta = false;
+    let assistantThinkingCursor = 0;
+    let assistantContentCursor = 0;
+    let resultFallbackText = "";
+    let totalStdoutBytes = 0;
     let settled = false;
+    let lastEmitMs = 0;
+
     const killChild = () => {
       if (IS_WIN && child.pid) {
         try { spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }); } catch {}
@@ -1990,43 +2685,226 @@ async function callLocalCli(cfg, system, messages, { mode = "fast", timeoutMs = 
         try { child.kill("SIGKILL"); } catch {}
       }
     };
+
+    const flushCliProgress = (force = false) => {
+      if (typeof onProgress !== "function") return;
+      const now = Date.now();
+      const pendingSize = pendingThinkingDelta.length + pendingCodeDelta.length;
+      if (!force && now - lastEmitMs < 200 && pendingSize < 240) return;
+      if (!pendingSize && !force) return;
+      lastEmitMs = now;
+      const tDelta = pendingThinkingDelta ? redact(pendingThinkingDelta) : "";
+      const cDelta = pendingCodeDelta ? redact(pendingCodeDelta) : "";
+      pendingThinkingDelta = "";
+      pendingCodeDelta = "";
+      if (content.length > 0 || cDelta) {
+        onProgress({
+          stage: "streaming",
+          chars: content.length,
+          reasoningChars: reasoningLen,
+          ...(tDelta ? { thinkingDelta: tDelta } : {}),
+          ...(cDelta ? { codeDelta: cDelta } : {})
+        });
+      } else if (reasoningLen > 0 || tDelta) {
+        onProgress({
+          stage: "thinking",
+          chars: reasoningLen,
+          ...(tDelta ? { thinkingDelta: tDelta } : {})
+        });
+      }
+    };
+
     const cleanup = () => {
       clearTimeout(timer);
       signal?.removeEventListener?.("abort", onAbort);
+      handoffSignal?.removeEventListener?.("abort", onManualHandoff);
     };
+
+    const triggerHandoff = reason => {
+      if (settled) return;
+      settled = true;
+      flushCliProgress(true);
+      cleanup();
+      killChild();
+      resolve({
+        content: "",
+        thinkingText: redact(thinkingText),
+        reasoningLen,
+        finishReason: "thinking_handoff",
+        handoffReason: reason
+      });
+    };
+
     const onAbort = () => {
       if (settled) return;
       settled = true;
+      flushCliProgress(true);
       cleanup();
       killChild();
       reject(makeCancelledError());
     };
+
+    const onManualHandoff = () => {
+      if (!allowThinkingHandoff || content.trim().length > 0) return;
+      triggerHandoff("manual");
+    };
+
     signal?.addEventListener?.("abort", onAbort, { once: true });
+    if (allowThinkingHandoff && handoffSignal) {
+      if (handoffSignal.aborted) {
+        triggerHandoff("manual");
+        return;
+      }
+      handoffSignal.addEventListener("abort", onManualHandoff, { once: true });
+    }
 
     const timer = setTimeout(() => {
+      if (settled) return;
+      flushCliProgress(true);
+      if (content.trim().length >= 160) {
+        settled = true;
+        cleanup();
+        killChild();
+        resolve({ content, thinkingText: redact(thinkingText), reasoningLen, finishReason: "length", salvagedTimeout: true });
+        return;
+      }
+      if (allowThinkingHandoff && thinkingText.trim().length >= 400) {
+        triggerHandoff("timeout_salvage");
+        return;
+      }
+      settled = true;
+      cleanup();
+      killChild();
+      reject(formatCliTimeoutError(cli, timeoutMs, stderr, codexHttpProvider, secrets));
+    }, timeoutMs);
+
+    const failOutputLimit = msg => {
       if (settled) return;
       settled = true;
       cleanup();
       killChild();
-      reject(new Error(`本机 ${cli} CLI 调用超时 (${Math.round(timeoutMs / 1000)}s)`));
-    }, timeoutMs);
+      reject(new Error(msg));
+    };
+
+    const parseStreamJsonLine = line => {
+      const trimmed = line.trim();
+      if (!trimmed || !trimmed.startsWith("{")) return;
+      let ev = null;
+      try { ev = JSON.parse(trimmed); } catch { return; }
+
+      if (ev?.type === "stream_event" && ev.event) {
+        const se = ev.event;
+        if (se.type === "content_block_delta") {
+          const d = se.delta || {};
+          if (d.type === "thinking_delta" && typeof d.thinking === "string" && d.thinking.length > 0) {
+            sawStreamDelta = true;
+            if (!thinkingStartMs) thinkingStartMs = Date.now();
+            reasoningLen += d.thinking.length;
+            thinkingText = appendThinkingCap(thinkingText, d.thinking);
+            pendingThinkingDelta = appendThinkingCap(pendingThinkingDelta, d.thinking, MAX_THINKING_BUFFER_CHARS);
+          } else if (d.type === "text_delta" && typeof d.text === "string" && d.text.length > 0) {
+            sawStreamDelta = true;
+            content += d.text;
+            if (content.length > MAX_STREAM_CONTENT_CHARS) {
+              failOutputLimit(`本机 ${cli} CLI 输出超过安全长度上限`);
+              return;
+            }
+            pendingCodeDelta = appendThinkingCap(pendingCodeDelta, d.text, MAX_RESUME_CODE_CHARS);
+          }
+          flushCliProgress(false);
+        } else if (se.type === "content_block_start" && se.content_block) {
+          const cb = se.content_block;
+          if (cb.type === "thinking" && typeof cb.thinking === "string" && cb.thinking.length > 0) {
+            sawStreamDelta = true;
+            if (!thinkingStartMs) thinkingStartMs = Date.now();
+            reasoningLen += cb.thinking.length;
+            thinkingText = appendThinkingCap(thinkingText, cb.thinking);
+            pendingThinkingDelta = appendThinkingCap(pendingThinkingDelta, cb.thinking, MAX_THINKING_BUFFER_CHARS);
+            flushCliProgress(false);
+          } else if (cb.type === "text" && typeof cb.text === "string" && cb.text.length > 0) {
+            sawStreamDelta = true;
+            content += cb.text;
+            if (content.length > MAX_STREAM_CONTENT_CHARS) {
+              failOutputLimit(`本机 ${cli} CLI 输出超过安全长度上限`);
+              return;
+            }
+            pendingCodeDelta = appendThinkingCap(pendingCodeDelta, cb.text, MAX_RESUME_CODE_CHARS);
+            flushCliProgress(false);
+          }
+        }
+      } else if (ev?.type === "assistant" && Array.isArray(ev.message?.content) && !sawStreamDelta) {
+        let rawThinking = "";
+        let rawContent = "";
+        for (const blk of ev.message.content) {
+          if (!blk || typeof blk !== "object") continue;
+          if (blk.type === "thinking" && typeof blk.thinking === "string") rawThinking += blk.thinking;
+          else if (blk.type === "text" && typeof blk.text === "string") rawContent += blk.text;
+        }
+        if (rawThinking.length > assistantThinkingCursor) {
+          const diff = rawThinking.slice(assistantThinkingCursor);
+          assistantThinkingCursor = rawThinking.length;
+          if (!thinkingStartMs) thinkingStartMs = Date.now();
+          thinkingText = appendThinkingCap(thinkingText, diff);
+          reasoningLen += diff.length;
+          pendingThinkingDelta = appendThinkingCap(pendingThinkingDelta, diff, MAX_THINKING_BUFFER_CHARS);
+        }
+        if (rawContent.length > assistantContentCursor) {
+          const diff = rawContent.slice(assistantContentCursor);
+          assistantContentCursor = rawContent.length;
+          content += diff;
+          if (content.length > MAX_STREAM_CONTENT_CHARS) {
+            failOutputLimit(`本机 ${cli} CLI 输出超过安全长度上限`);
+            return;
+          }
+          pendingCodeDelta = appendThinkingCap(pendingCodeDelta, diff, MAX_RESUME_CODE_CHARS);
+        }
+        flushCliProgress(false);
+      } else if (ev?.type === "result" && typeof ev.result === "string" && ev.result.trim()) {
+        resultFallbackText = ev.result.slice(0, MAX_STREAM_CONTENT_CHARS);
+      }
+
+      if (
+        allowThinkingHandoff &&
+        shouldTriggerThinkingHandoff({
+          mode,
+          contentLen: content.length,
+          reasoningLen,
+          thinkingStartMs,
+          nowMs: Date.now(),
+          maxThinkingChars,
+          maxThinkingMs
+        })
+      ) {
+        triggerHandoff("auto_budget");
+      }
+    };
 
     child.stdin.on("error", () => {});
-    let lastCliEmit = 0;
     child.stdout.on("data", d => {
       if (settled) return;
-      stdout += d.toString("utf8");
-      if (stdout.length > MAX_CLI_STDOUT_CHARS) {
-        settled = true;
-        cleanup();
-        killChild();
-        reject(new Error(`本机 ${cli} CLI 输出超过 2MB 安全上限`));
+      const chunk = d.toString("utf8");
+      totalStdoutBytes += chunk.length;
+      if (totalStdoutBytes > MAX_CLI_STDOUT_CHARS) {
+        failOutputLimit(`本机 ${cli} CLI 输出超过 2MB 安全上限`);
         return;
       }
-      const now = Date.now();
-      if (typeof onProgress === "function" && now - lastCliEmit >= 300) {
-        lastCliEmit = now;
-        onProgress({ stage: "streaming", chars: stdout.length });
+      if (useStreamJson) {
+        lineBuf += chunk;
+        if (lineBuf.length > MAX_STREAM_BUF_CHARS) {
+          failOutputLimit(`本机 ${cli} CLI 流式单行缓冲超过安全上限`);
+          return;
+        }
+        const lines = lineBuf.split(/\r?\n/);
+        lineBuf = lines.pop() ?? "";
+        for (const ln of lines) {
+          if (settled) break;
+          parseStreamJsonLine(ln);
+        }
+      } else {
+        rawStdout += chunk;
+        content = rawStdout;
+        pendingCodeDelta = appendThinkingCap(pendingCodeDelta, chunk, MAX_RESUME_CODE_CHARS);
+        flushCliProgress(false);
       }
     });
     child.stderr.on("data", d => {
@@ -2038,16 +2916,25 @@ async function callLocalCli(cfg, system, messages, { mode = "fast", timeoutMs = 
       if (settled) return;
       settled = true;
       cleanup();
-      reject(new Error(`启动 ${cli} 失败: ${err.message}`));
+      reject(new Error(`启动 ${cli} 失败: ${sanitizeErrorText(err.message, secrets)}`));
     });
     child.on("close", code => {
       if (settled) return;
+      if (useStreamJson && lineBuf.trim()) parseStreamJsonLine(lineBuf);
+      if (settled) return;
+      flushCliProgress(true);
       settled = true;
       cleanup();
-      const out = stdout.trim();
-      if (code !== 0) reject(new Error(`${cli} 退出码 ${code}: ${sanitizeErrorText(stderr.trim() || out.slice(-1000))}`));
-      else if (!out) reject(new Error(`${cli} 返回为空（请确认服务具备网络权限且 ${cli} 已登录）`));
-      else resolve(out);
+      const out = (content || resultFallbackText || rawStdout).trim();
+      if (code !== 0) {
+        const err = new Error(formatCliFailureMessage(cli, code, stderr, out, secrets));
+        err.cliStderr = sanitizeErrorText(stderr, secrets);
+        reject(err);
+      } else if (!out) {
+        reject(new Error(`${cli} 返回为空（请确认服务具备网络权限且 ${cli} 已登录）`));
+      } else {
+        resolve({ content: out, thinkingText: redact(thinkingText), reasoningLen, finishReason: "stop" });
+      }
     });
     if (useStdin) {
       child.stdin.write(combined, "utf8");
@@ -2056,6 +2943,144 @@ async function callLocalCli(cfg, system, messages, { mode = "fast", timeoutMs = 
       child.stdin.end();
     }
   });
+}
+
+async function callLocalCli(
+  cfg,
+  system,
+  messages,
+  {
+    mode = "fast",
+    timeoutMs = 150000,
+    onProgress,
+    signal = null,
+    handoffSignal = null,
+    forceDisableThinking = false,
+    isProbe = false,
+    maxThinkingChars = null,
+    maxThinkingMs = null
+  } = {}
+) {
+  throwIfAborted(signal);
+  const cli = validateCliTool(cfg.cliTool || "claude");
+  const validatedModel = validateCliModel(cfg.cliModel);
+  // Direct streaming HTTP channel when ~/.claude/settings.json points to a third-party Anthropic-compatible or DeepSeek endpoint
+  if (cli === "claude") {
+    const direct = readClaudeDirectChannel({ ...cfg, cliModel: validatedModel }, mode);
+    if (direct?.kind === "anthropic") {
+      return await callAnthropicCompatible(direct, system, messages, {
+        mode,
+        maxTokensOverride: isProbe ? 64 : null,
+        allowContinue: !isProbe,
+        onProgress,
+        signal,
+        handoffSignal,
+        forceDisableThinking,
+        maxThinkingChars,
+        maxThinkingMs,
+        timeoutMs
+      });
+    }
+    if (direct?.kind === "openai") {
+      try {
+        return await callOpenAiCompatible(direct, system, messages, {
+          mode,
+          maxTokensOverride: isProbe ? 64 : null,
+          allowContinue: !isProbe,
+          onProgress,
+          signal,
+          handoffSignal,
+          forceDisableThinking,
+          maxThinkingChars,
+          maxThinkingMs,
+          timeoutMs
+        });
+      } catch (err) {
+        if (err?.code === "CANCELLED" || signal?.aborted) throw err;
+        // If deep reasoner exhausts reasoning budget and returns empty content, gracefully fallback to deepseek-chat with deep prompt
+        if (mode === "deep" && /额度|为空|截断/.test(err.message)) {
+          return callOpenAiCompatible({ ...direct, model: "deepseek-chat" }, system, messages, {
+            mode,
+            onProgress,
+            signal,
+            forceDisableThinking: true,
+            timeoutMs
+          });
+        }
+        throw err;
+      }
+    }
+  }
+
+  const useStreamJson = cli === "claude" && !isProbe;
+  const secrets = [cfg.apiKey, cfg.anthropicApiKey].filter(Boolean);
+  let turn;
+  try {
+    turn = await spawnSingleCliTurn(cfg, system, messages, {
+      cli,
+      validatedModel,
+      mode,
+      timeoutMs,
+      onProgress,
+      signal,
+      handoffSignal: forceDisableThinking ? null : handoffSignal,
+      allowThinkingHandoff: !forceDisableThinking && useStreamJson,
+      forceLowEffort: forceDisableThinking,
+      useStreamJson,
+      maxThinkingChars,
+      maxThinkingMs,
+      secrets
+    });
+  } catch (err) {
+    // Graceful fallback if an older claude CLI version lacks --include-partial-messages / stream-json
+    if (useStreamJson && /unknown option|include-partial-messages|stream-json/i.test(String(err?.cliStderr || err?.message || ""))) {
+      turn = await spawnSingleCliTurn(cfg, system, messages, {
+        cli,
+        validatedModel,
+        mode,
+        timeoutMs,
+        onProgress,
+        signal,
+        allowThinkingHandoff: false,
+        forceLowEffort: forceDisableThinking,
+        useStreamJson: false,
+        secrets
+      });
+    } else {
+      throw err;
+    }
+  }
+
+  if (turn.finishReason === "thinking_handoff") {
+    onProgress?.({
+      stage: "handoff",
+      chars: turn.reasoningLen || turn.thinkingText?.length || 0,
+      handoffReason: turn.handoffReason || "auto_budget"
+    });
+    const workingMsgs = [...messages];
+    const handoffText = buildThinkingHandoffMessage(turn.thinkingText);
+    const lastMsg = workingMsgs[workingMsgs.length - 1];
+    if (lastMsg?.role === "user") {
+      workingMsgs[workingMsgs.length - 1] = { role: "user", content: `${lastMsg.content}\n\n${handoffText}` };
+    } else {
+      workingMsgs.push({ role: "user", content: handoffText });
+    }
+    const followUp = await spawnSingleCliTurn(cfg, system, workingMsgs, {
+      cli,
+      validatedModel,
+      mode: "fast",
+      timeoutMs,
+      onProgress,
+      signal,
+      allowThinkingHandoff: false,
+      forceLowEffort: true,
+      useStreamJson,
+      secrets
+    });
+    return followUp.content;
+  }
+
+  return turn.content;
 }
 
 async function invokeModel(cfg, system, messages, opts = {}) {
@@ -2085,6 +3110,7 @@ export async function testAiConnection(draftPatch = {}, { signal = null } = {}) 
   const t0 = Date.now();
   const probeSystem = "You are a connectivity probe. Reply with OK only.";
   const probeMessages = [{ role: "user", content: "Ping. Reply OK." }];
+  let directSecrets = [];
 
   try {
     if (cfg.provider === "openai") {
@@ -2130,6 +3156,51 @@ export async function testAiConnection(draftPatch = {}, { signal = null } = {}) 
     // Local CLI probe
     const cliTool = validateCliTool(cfg.cliTool || "claude");
     const safeModel = validateCliModel(cfg.cliModel);
+    if (cliTool === "codex") {
+      parseCodexHttpProvider(cfg.codexHttpProvider);
+    }
+    const directClaude = cliTool === "claude" ? readClaudeDirectChannel({ ...cfg, cliModel: safeModel }, "fast") : null;
+    if (directClaude?.kind === "anthropic") {
+      directSecrets = [directClaude.anthropicApiKey];
+      const endpoint = assertValidHttpUrl(normalizeAnthropicMessagesUrl(directClaude.anthropicBaseUrl), "Anthropic baseUrl");
+      const turn = await singleAnthropicTurn(directClaude, probeSystem, probeMessages, {
+        mode: "fast",
+        maxTokensOverride: 64,
+        timeoutMs: 25000,
+        maxNetTries: 1,
+        signal
+      });
+      return {
+        ok: true,
+        provider: "cli",
+        cliTool,
+        model: directClaude.label,
+        endpoint: sanitizeUrlForDisplay(endpoint),
+        latencyMs: Date.now() - t0,
+        reply: (turn.content || "").trim().slice(0, 80) || "OK"
+      };
+    }
+    if (directClaude?.kind === "openai") {
+      directSecrets = [directClaude.apiKey];
+      const endpoint = assertValidHttpUrl(normalizeChatCompletionsUrl(directClaude.baseUrl), "OpenAI baseUrl");
+      const turn = await singleOpenAiChatTurn(directClaude, probeSystem, probeMessages, {
+        mode: "fast",
+        maxTokensOverride: 64,
+        timeoutMs: 25000,
+        maxNetTries: 1,
+        signal
+      });
+      return {
+        ok: true,
+        provider: "cli",
+        cliTool,
+        model: directClaude.label,
+        endpoint: sanitizeUrlForDisplay(endpoint),
+        latencyMs: Date.now() - t0,
+        reply: (turn.content || "").trim().slice(0, 80) || "OK"
+      };
+    }
+
     const cliPath = findLocalCliPath(cliTool);
     if (!cliPath) {
       return {
@@ -2140,13 +3211,18 @@ export async function testAiConnection(draftPatch = {}, { signal = null } = {}) 
         error: `未在本机检测到 ${cliTool}，可先安装（npm run setup -- --install-cli=${cliTool}）或切换为 OpenAI / Anthropic API`
       };
     }
-    const out = await callLocalCli({ ...cfg, cliTool, cliModel: safeModel }, probeSystem, probeMessages, { mode: "fast", timeoutMs: 35000, signal });
+    const out = await callLocalCli({ ...cfg, cliTool, cliModel: safeModel }, probeSystem, probeMessages, {
+      mode: "fast",
+      timeoutMs: 35000,
+      isProbe: true,
+      signal
+    });
     return {
       ok: true,
       provider: "cli",
       cliTool,
       cliPath,
-      model: safeModel || "sonnet",
+      model: cliTool === "codex" ? "default" : (safeModel || "sonnet"),
       endpoint: cliPath,
       latencyMs: Date.now() - t0,
       reply: String(out || "").trim().slice(0, 80) || "OK"
@@ -2163,7 +3239,7 @@ export async function testAiConnection(draftPatch = {}, { signal = null } = {}) 
       model: cfg.provider === "anthropic" ? cfg.anthropicModel : (cfg.provider === "openai" ? cfg.model : cfg.cliTool),
       endpoint: safeEndpoint,
       latencyMs: Date.now() - t0,
-      error: sanitizeErrorText(err?.message || String(err), [cfg.apiKey, cfg.anthropicApiKey])
+      error: sanitizeErrorText(err?.message || String(err), [cfg.apiKey, cfg.anthropicApiKey, ...directSecrets])
     };
   }
 }
@@ -2199,18 +3275,60 @@ Rules:
   return { sectionIds: fallback, needAudio: customAudio };
 }
 
-function activeModelLabel(cfg) {
-  if (cfg.provider === "cli") return `${cfg.cliTool || "claude"} CLI`;
+// @section active_model_label | 返回当前激活生成通道的可读模型名称
+export function activeModelLabel(cfg, mode = "fast") {
+  if (cfg.provider === "cli") {
+    const cli = cfg.cliTool || "claude";
+    if (cli === "claude") {
+      const direct = readClaudeDirectChannel(cfg, mode);
+      if (direct?.label) return direct.label;
+    }
+    return `${cli} CLI`;
+  }
   if (cfg.provider === "anthropic") return cfg.anthropicModel || "Anthropic";
   return cfg.model || "OpenAI";
 }
 
-function makeProgressEmitter(onProgress, cfg, mode) {
-  const model = activeModelLabel(cfg);
+// @section collect_cfg_secrets | 收集当前配置及直连通道中的敏感密钥供脱敏使用
+function collectConfigSecrets(cfg, mode = "fast") {
+  const out = [];
+  if (cfg?.apiKey) out.push(cfg.apiKey);
+  if (cfg?.anthropicApiKey) out.push(cfg.anthropicApiKey);
+  if (cfg?.provider === "cli" && (cfg?.cliTool || "claude") === "claude") {
+    const direct = readClaudeDirectChannel(cfg, mode);
+    if (direct?.apiKey) out.push(direct.apiKey);
+    if (direct?.anthropicApiKey) out.push(direct.anthropicApiKey);
+  }
+  return out;
+}
+
+function makeProgressEmitter(onProgress, cfg, mode, runTrace = null, secrets = []) {
+  const model = activeModelLabel(cfg, mode);
   const modeTag = mode === "deep" ? "深度" : "快速";
+  const redact = text => sanitizeErrorText(text, secrets);
   return ev => {
+    const safeThinkingDelta = typeof ev.thinkingDelta === "string" && ev.thinkingDelta.length > 0
+      ? redact(ev.thinkingDelta)
+      : "";
+    const safeCodeDelta = typeof ev.codeDelta === "string" && ev.codeDelta.length > 0
+      ? redact(ev.codeDelta)
+      : "";
+    const safeReason = typeof ev.reason === "string" && ev.reason.length > 0
+      ? redact(ev.reason)
+      : ev.reason;
+    if (runTrace) {
+      if (ev.stage === "llm_wait" && ev.attempt > 1) {
+        runTrace.partialCode = "";
+      }
+      if (safeThinkingDelta) {
+        runTrace.thinkingText = appendThinkingCap(runTrace.thinkingText, safeThinkingDelta, MAX_THINKING_BUFFER_CHARS);
+      }
+      if (safeCodeDelta) {
+        runTrace.partialCode = appendThinkingCap(runTrace.partialCode, safeCodeDelta, MAX_RESUME_CODE_CHARS);
+      }
+    }
     if (typeof onProgress !== "function") return;
-    let text = ev.text || "";
+    let text = ev.text ? redact(ev.text) : "";
     if (!text) {
       if (ev.stage === "locate") text = `[${modeTag}] 正在索引并定位待修改代码区块 (${model})...`;
       else if (ev.stage === "llm_wait") {
@@ -2218,6 +3336,16 @@ function makeProgressEmitter(onProgress, cfg, mode) {
         text = `[${modeTag}] 等待 ${model} 响应${tryStr}...`;
       } else if (ev.stage === "thinking") {
         text = `[${modeTag}] ${model} 思考中 (${ev.chars} 字符)...`;
+      } else if (ev.stage === "handoff") {
+        if (ev.handoffReason === "manual") {
+          text = `[${modeTag}] 已手动结束思考 (${ev.chars || 0} 字符)，正在直接生成代码...`;
+        } else if (ev.handoffReason === "resume") {
+          text = `[${modeTag}] 已载入已有思考方案 (${ev.chars || 0} 字符)，跳过思考直接生成代码...`;
+        } else if (ev.handoffReason === "timeout_salvage") {
+          text = `[${modeTag}] 思考耗时较长，已保留方案 (${ev.chars || 0} 字符) 并切入代码生成...`;
+        } else {
+          text = `[${modeTag}] 已保留思考方案 (${ev.chars || 0} 字符)，正在直接生成代码...`;
+        }
       } else if (ev.stage === "streaming") {
         text = `[${modeTag}] 正在接收代码 (${ev.chars} 字符)...`;
       } else if (ev.stage === "continue") {
@@ -2227,19 +3355,62 @@ function makeProgressEmitter(onProgress, cfg, mode) {
       } else if (ev.stage === "sandbox") {
         text = `[${modeTag}] 正在沙箱实跑 5 帧验收...`;
       } else if (ev.stage === "retry") {
-        text = `[${modeTag}] 第 ${ev.attempt} 次未通过 (${String(ev.reason || "").slice(0, 36)})，自动重试...`;
+        text = `[${modeTag}] 第 ${ev.attempt} 次未通过 (${String(safeReason || "").slice(0, 36)})，自动重试...`;
       }
     }
-    try { onProgress({ ...ev, model, text }); } catch {}
+    const payload = {
+      ...ev,
+      ...(safeThinkingDelta ? { thinkingDelta: safeThinkingDelta } : {}),
+      ...(safeCodeDelta ? { codeDelta: safeCodeDelta } : {}),
+      ...(safeReason !== undefined ? { reason: safeReason } : {}),
+      model,
+      text
+    };
+    try { onProgress(payload); } catch {}
   };
 }
 
-async function runSurgicalEdit({ cfg, kind, uniqueId, existingCode, prompt, mode = "fast", customAudio = false, sketchContext = null, onProgress = null, signal = null }) {
-  if (signal?.aborted) return { ok: false, cancelled: true, error: "已取消生成" };
+async function runSurgicalEdit({
+  cfg,
+  kind,
+  uniqueId,
+  existingCode,
+  prompt,
+  mode = "fast",
+  customAudio = false,
+  sketchContext = null,
+  resumeThinking = "",
+  resumeCode = "",
+  onProgress = null,
+  signal = null,
+  handoffSignal = null
+}) {
+  const secrets = collectConfigSecrets(cfg, mode);
+  const initialThinking = sanitizeErrorText(String(resumeThinking || "").trim(), secrets).slice(0, MAX_THINKING_BUFFER_CHARS);
+  const runTrace = {
+    thinkingText: initialThinking,
+    partialCode: sanitizeErrorText(String(resumeCode || "").trim(), secrets).slice(0, MAX_RESUME_CODE_CHARS),
+    model: activeModelLabel(cfg, mode),
+    mode,
+    targetKind: kind
+  };
+  const buildResumeDraft = () => (
+    runTrace.thinkingText.trim()
+      ? {
+          thinkingText: sanitizeErrorText(runTrace.thinkingText.trim(), secrets),
+          partialCode: sanitizeErrorText(runTrace.partialCode.trim(), secrets),
+          model: runTrace.model,
+          mode,
+          targetKind: kind,
+          prompt
+        }
+      : null
+  );
+  if (signal?.aborted) return { ok: false, cancelled: true, error: "已取消生成", resumeDraft: buildResumeDraft() };
   const tStart = Date.now();
   let llmMs = 0;
   let sandboxMs = 0;
-  const emit = makeProgressEmitter(onProgress, cfg, mode);
+  const emit = makeProgressEmitter(onProgress, cfg, mode, runTrace, secrets);
   const sections = indexModuleSections(existingCode);
   const lineCount = existingCode.split(/\r?\n/).length;
 
@@ -2254,7 +3425,7 @@ async function runSurgicalEdit({ cfg, kind, uniqueId, existingCode, prompt, mode
       selectedIds = loc.sectionIds;
       needAudio = loc.needAudio || selectedIds.some(id => id.startsWith("audioFx"));
     } catch (err) {
-      if (err?.code === "CANCELLED" || signal?.aborted) return { ok: false, cancelled: true, error: "已取消生成" };
+      if (err?.code === "CANCELLED" || signal?.aborted) return { ok: false, cancelled: true, error: "已取消生成", resumeDraft: buildResumeDraft() };
     }
     // If customAudio is requested on a file that doesn't have audioFx yet, include the tail of export default
     if (customAudio && !sections.some(s => s.kind === "audioFx")) {
@@ -2300,25 +3471,36 @@ replacement lines
 - Keep id strictly equal to "${uniqueId}". Only import from "/sdk/core/{math,bezier,timeline,ribbon,index-surface}.js".`;
 
   const sketchRef = formatSketchBlueprint(sketchContext);
+  const baseEditContent = `以下是已精准定位的相关代码片段（总计 ${lineCount} 行，无关段落已折叠保留原样）：\n\`\`\`js\n${focusedSource}\n\`\`\`\n\n${sketchRef ? `当前画板多曲线参考蓝图：\n${sketchRef}\n\n` : ""}用户修改意见：${prompt}\n请输出精准的 <<<SEARCH ... === ... >>> 补丁块完成修改。`;
   const messages = [{
     role: "user",
-    content: `以下是已精准定位的相关代码片段（总计 ${lineCount} 行，无关段落已折叠保留原样）：\n\`\`\`js\n${focusedSource}\n\`\`\`\n\n${sketchRef ? `当前画板多曲线参考蓝图：\n${sketchRef}\n\n` : ""}用户修改意见：${prompt}\n请输出精准的 <<<SEARCH ... === ... >>> 补丁块完成修改。`
+    content: initialThinking ? `${baseEditContent}\n\n${buildThinkingHandoffMessage(initialThinking)}` : baseEditContent
   }];
+  if (initialThinking) {
+    emit({ stage: "handoff", chars: initialThinking.length, handoffReason: "resume" });
+  }
 
   let lastError = "";
   for (let attempt = 1; attempt <= 3; attempt++) {
-    if (signal?.aborted) return { ok: false, cancelled: true, error: "已取消生成" };
+    if (signal?.aborted) return { ok: false, cancelled: true, error: "已取消生成", resumeDraft: buildResumeDraft() };
     let raw = "";
     const tLlm = Date.now();
     emit({ stage: "llm_wait", attempt });
     try {
-      raw = await invokeModel(cfg, system, messages, { mode, onProgress: ev => emit({ ...ev, attempt }), signal });
+      raw = await invokeModel(cfg, system, messages, {
+        mode,
+        onProgress: ev => emit({ ...ev, attempt }),
+        signal,
+        handoffSignal: initialThinking ? null : handoffSignal,
+        forceDisableThinking: Boolean(initialThinking) || attempt > 1
+      });
       llmMs += Date.now() - tLlm;
     } catch (err) {
       llmMs += Date.now() - tLlm;
-      if (err?.code === "CANCELLED" || signal?.aborted) return { ok: false, cancelled: true, error: "已取消生成" };
-      if (err?.nonRetryable) return { ok: false, error: err.message };
-      lastError = err?.message || String(err);
+      if (err?.code === "CANCELLED" || signal?.aborted) return { ok: false, cancelled: true, error: "已取消生成", resumeDraft: buildResumeDraft() };
+      const safeErrMsg = sanitizeErrorText(err?.message || String(err), secrets);
+      if (err?.nonRetryable) return { ok: false, error: safeErrMsg, resumeDraft: buildResumeDraft() };
+      lastError = safeErrMsg;
       if (attempt < 3) {
         emit({ stage: "retry", attempt, reason: lastError });
         if (err?.code === "REASONING_EXHAUSTED" || err?.code === "TRUNCATED") {
@@ -2330,7 +3512,7 @@ replacement lines
         }
         continue;
       }
-      return { ok: false, error: lastError };
+      return { ok: false, error: lastError, resumeDraft: buildResumeDraft() };
     }
     const patchRes = parseAndApplyPatches(existingCode, raw);
     if (!patchRes.ok) {
@@ -2358,7 +3540,7 @@ replacement lines
     const tSb = Date.now();
     const sandbox = await runSandboxTest(normalized, kind, 2500, customAudio, signal);
     sandboxMs += Date.now() - tSb;
-    if (sandbox.cancelled || signal?.aborted) return { ok: false, cancelled: true, error: "已取消生成" };
+    if (sandbox.cancelled || signal?.aborted) return { ok: false, cancelled: true, error: "已取消生成", resumeDraft: buildResumeDraft() };
     if (!sandbox.ok) {
       lastError = `Sandbox render test failed: ${sandbox.error}`;
       emit({ stage: "retry", attempt, reason: sandbox.error });
@@ -2398,7 +3580,7 @@ replacement lines
     };
   }
 
-  return { ok: false, error: lastError || "Surgical edit failed after 3 attempts" };
+  return { ok: false, error: lastError || "Surgical edit failed after 3 attempts", resumeDraft: buildResumeDraft() };
 }
 
 /**
@@ -2412,48 +3594,99 @@ export async function generateVfxAsset({
   editAsset = null,
   sketchContext = null,
   regenerateWithSketch = false,
+  resumeThinking = "",
+  resumeCode = "",
   configOverride = null,
   onProgress = null,
-  signal = null
+  signal = null,
+  handoffSignal = null
 }) {
-  if (signal?.aborted) return { ok: false, cancelled: true, error: "已取消生成" };
-  const tStart = Date.now();
-  let llmMs = 0;
-  let sandboxMs = 0;
   const cfg = { ...readAiConfig(), ...(configOverride || {}) };
-  const emit = makeProgressEmitter(onProgress, cfg, mode);
+  const secrets = collectConfigSecrets(cfg, mode);
   const isEdit = Boolean(editAsset?.kind && editAsset?.id);
   const resolvedKind = isEdit ? editAsset.kind : targetKind;
   const uniqueId = isEdit ? editAsset.id : `ai_${resolvedKind}_${Date.now().toString(36)}`;
+  const initialThinking = sanitizeErrorText(String(resumeThinking || "").trim(), secrets).slice(0, MAX_THINKING_BUFFER_CHARS);
+  const runTrace = {
+    thinkingText: initialThinking,
+    partialCode: sanitizeErrorText(String(resumeCode || "").trim(), secrets).slice(0, MAX_RESUME_CODE_CHARS),
+    model: activeModelLabel(cfg, mode),
+    mode,
+    targetKind: resolvedKind
+  };
+  const buildResumeDraft = () => (
+    runTrace.thinkingText.trim()
+      ? {
+          thinkingText: sanitizeErrorText(runTrace.thinkingText.trim(), secrets),
+          partialCode: sanitizeErrorText(runTrace.partialCode.trim(), secrets),
+          model: runTrace.model,
+          mode,
+          targetKind: resolvedKind,
+          prompt
+        }
+      : null
+  );
+  if (signal?.aborted) return { ok: false, cancelled: true, error: "已取消生成", resumeDraft: buildResumeDraft() };
+  const tStart = Date.now();
+  let llmMs = 0;
+  let sandboxMs = 0;
+  const emit = makeProgressEmitter(onProgress, cfg, mode, runTrace, secrets);
 
   let prevSourceForBackup = "";
   if (isEdit) {
     const existingCode = getGeneratedModuleSource(editAsset.kind, editAsset.id) || "";
     if (!existingCode) throw new Error(`找不到要编辑的 AI 资产源码 (${editAsset.kind}/${editAsset.id})`);
     if (!regenerateWithSketch) {
-      return runSurgicalEdit({ cfg, kind: resolvedKind, uniqueId, existingCode, prompt, mode, customAudio, sketchContext, onProgress, signal });
+      return runSurgicalEdit({
+        cfg,
+        kind: resolvedKind,
+        uniqueId,
+        existingCode,
+        prompt,
+        mode,
+        customAudio,
+        sketchContext,
+        resumeThinking,
+        resumeCode,
+        onProgress,
+        signal,
+        handoffSignal
+      });
     }
     prevSourceForBackup = existingCode;
   }
 
   const built = buildPromptForTarget(resolvedKind, prompt, uniqueId, { mode, existingCode: "", customAudio, sketchContext });
 
-  const messages = [{ role: "user", content: built.user }];
+  const messages = [{
+    role: "user",
+    content: initialThinking ? `${built.user}\n\n${buildThinkingHandoffMessage(initialThinking)}` : built.user
+  }];
+  if (initialThinking) {
+    emit({ stage: "handoff", chars: initialThinking.length, handoffReason: "resume" });
+  }
   let lastError = "";
 
   for (let attempt = 1; attempt <= 3; attempt++) {
-    if (signal?.aborted) return { ok: false, cancelled: true, error: "已取消生成" };
+    if (signal?.aborted) return { ok: false, cancelled: true, error: "已取消生成", resumeDraft: buildResumeDraft() };
     let raw = "";
     const tLlm = Date.now();
     emit({ stage: "llm_wait", attempt });
     try {
-      raw = await invokeModel(cfg, built.system, messages, { mode, onProgress: ev => emit({ ...ev, attempt }), signal });
+      raw = await invokeModel(cfg, built.system, messages, {
+        mode,
+        onProgress: ev => emit({ ...ev, attempt }),
+        signal,
+        handoffSignal: initialThinking ? null : handoffSignal,
+        forceDisableThinking: Boolean(initialThinking) || attempt > 1
+      });
       llmMs += Date.now() - tLlm;
     } catch (err) {
       llmMs += Date.now() - tLlm;
-      if (err?.code === "CANCELLED" || signal?.aborted) return { ok: false, cancelled: true, error: "已取消生成" };
-      if (err?.nonRetryable) return { ok: false, error: err.message };
-      lastError = err?.message || String(err);
+      if (err?.code === "CANCELLED" || signal?.aborted) return { ok: false, cancelled: true, error: "已取消生成", resumeDraft: buildResumeDraft() };
+      const safeErrMsg = sanitizeErrorText(err?.message || String(err), secrets);
+      if (err?.nonRetryable) return { ok: false, error: safeErrMsg, resumeDraft: buildResumeDraft() };
+      lastError = safeErrMsg;
       if (attempt < 3) {
         emit({ stage: "retry", attempt, reason: lastError });
         if (err?.code === "REASONING_EXHAUSTED" || err?.code === "TRUNCATED") {
@@ -2467,7 +3700,7 @@ export async function generateVfxAsset({
         }
         continue;
       }
-      return { ok: false, error: lastError };
+      return { ok: false, error: lastError, resumeDraft: buildResumeDraft() };
     }
     const extracted = extractCodeBlock(raw);
 
@@ -2528,7 +3761,7 @@ export async function generateVfxAsset({
     const tSb = Date.now();
     const sandbox = await runSandboxTest(normalized, resolvedKind, 2500, customAudio, signal);
     sandboxMs += Date.now() - tSb;
-    if (sandbox.cancelled || signal?.aborted) return { ok: false, cancelled: true, error: "已取消生成" };
+    if (sandbox.cancelled || signal?.aborted) return { ok: false, cancelled: true, error: "已取消生成", resumeDraft: buildResumeDraft() };
     if (!sandbox.ok) {
       lastError = `Sandbox render test failed: ${sandbox.error}`;
       emit({ stage: "retry", attempt, reason: sandbox.error });
@@ -2569,5 +3802,5 @@ export async function generateVfxAsset({
     };
   }
 
-  return { ok: false, error: lastError || "Generation failed after 3 attempts" };
+  return { ok: false, error: lastError || "Generation failed after 3 attempts", resumeDraft: buildResumeDraft() };
 }
