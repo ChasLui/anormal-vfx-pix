@@ -324,6 +324,7 @@ export function buildPages({ repoRoot = REPO_ROOT, outDir = path.join(REPO_ROOT,
   }
   const registry = createRegistry([]);
   const templates = [];
+  const templateBundleMap = {};
 
   for (const file of templateFiles) {
     const fp = path.join(templatesDir, file);
@@ -333,6 +334,7 @@ export function buildPages({ repoRoot = REPO_ROOT, outDir = path.join(REPO_ROOT,
         const res = validateVfxFile(obj, registry);
         if (!res.ok) issues.push(`Invalid template ${file}: ${res.errors.join("; ")}`);
       }
+      templateBundleMap[file] = obj;
       templates.push({
         file,
         id: obj.id,
@@ -370,8 +372,13 @@ export function buildPages({ repoRoot = REPO_ROOT, outDir = path.join(REPO_ROOT,
     templates
   };
   fs.writeFileSync(path.join(templatesDir, "index.json"), JSON.stringify(manifest, null, 2) + "\n", "utf8");
+  fs.writeFileSync(
+    path.join(templatesDir, "bundle.json"),
+    JSON.stringify({ version: pkgVersion, templates: templateBundleMap }),
+    "utf8"
+  );
   fs.writeFileSync(path.join(absOut, ".nojekyll"), "", "utf8");
-  copiedFiles += 2;
+  copiedFiles += 3;
 
   if (check) {
     if (templates.length < 26) {

@@ -332,6 +332,7 @@ export class BrowserProjectFS {
     this._templateLoader = typeof opts.templateLoader === "function" ? opts.templateLoader : null;
     this._templateListCache = null;
     this._templateDataCache = new Map();
+    this._bundlePromise = null;
     this._initPromise = null;
   }
 
@@ -350,9 +351,44 @@ export class BrowserProjectFS {
     return this._initPromise;
   }
 
+  // @section hydrate_template_bundle | 通过单次请求预热静态发布打包的全部内置模板减少冷启动延迟
+  async _tryHydrateTemplateBundle() {
+    if (this._templateLoader || this._templateDataCache.size >= BUILTIN_TEMPLATE_FILES.length) return false;
+    if (this._bundlePromise) return this._bundlePromise;
+    this._bundlePromise = (async () => {
+      try {
+        const bundleUrl = new URL("../sdk/templates/bundle.json", import.meta.url);
+        if (bundleUrl.protocol !== "http:" && bundleUrl.protocol !== "https:") return false;
+        const res = await fetch(bundleUrl);
+        if (!res.ok) return false;
+        const ct = String(res.headers.get("content-type") || "").toLowerCase();
+        if (!ct.includes("application/json")) return false;
+        const parsed = await res.json();
+        const map = parsed?.templates;
+        if (!map || typeof map !== "object" || Array.isArray(map)) return false;
+        const names = [];
+        for (const [fileName, obj] of Object.entries(map)) {
+          if (typeof fileName === "string" && fileName.endsWith(".vfx.json") && obj && typeof obj === "object") {
+            this._templateDataCache.set(fileName, structuredClone(obj));
+            names.push(fileName);
+          }
+        }
+        if (names.length > 0) {
+          this._templateListCache = names.sort();
+          return true;
+        }
+      } catch {}
+      return false;
+    })();
+    return this._bundlePromise;
+  }
+
   // @section load_template_manifest | 加载模板索引清单并回退至内置 26 套模板列表
   async _loadTemplateFileList() {
     if (this._templateListCache) return this._templateListCache;
+    if (await this._tryHydrateTemplateBundle() && this._templateListCache) {
+      return this._templateListCache;
+    }
     try {
       const manifestUrl = new URL("../sdk/templates/index.json", import.meta.url);
       if (manifestUrl.protocol === "http:" || manifestUrl.protocol === "https:") {
@@ -407,9 +443,15 @@ export class BrowserProjectFS {
   async _seedStarterWorkspace() {
     const now = new Date().toISOString();
     await this.storage.putFile({ kind: "folder", path: "samples", updatedAt: now });
+    await this._tryHydrateTemplateBundle();
+    const loadedStarters = await Promise.all(
+      DEFAULT_STARTER_SAMPLES.map(async fileName => ({
+        fileName,
+        tplData: await this._loadSingleTemplate(fileName)
+      }))
+    );
     let seededCount = 0;
-    for (const fileName of DEFAULT_STARTER_SAMPLES) {
-      const tplData = await this._loadSingleTemplate(fileName);
+    for (const { fileName, tplData } of loadedStarters) {
       if (!tplData) continue;
       const copy = structuredClone(tplData);
       copy.meta = { ...(copy.meta || {}), source: "template", updatedAt: now };
