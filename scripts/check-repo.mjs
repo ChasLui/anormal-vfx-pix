@@ -35,6 +35,14 @@ const BROWSER_SAFE_PREFIXES = [
   "site/"
 ];
 
+export const BROWSER_SAFE_MC3D_FILES = new Set([
+  "vfx-studio/sdk/mc3d/compiler.js",
+  "vfx-studio/sdk/mc3d/glsl-templates.js",
+  "vfx-studio/sdk/mc3d/mesh-builder.js",
+  "vfx-studio/sdk/mc3d/pack-builder.js",
+  "vfx-studio/sdk/mc3d/python-templates.js"
+]);
+
 const SECTION_REQUIRED_PREFIXES = [
   "vfx-studio/sdk/core/",
   "vfx-studio/sdk/export/",
@@ -55,7 +63,7 @@ const MARKDOWN_ROOT_FILES = [
 ];
 
 const SKILL_REL_DIR = ".agents/skills/craft-pixel-vfx-composable";
-const NODE_IMPORT_RX = /(?:^|[^\w$])(?:from\s+|import\s+|import\s*\(\s*)["'`]node:/;
+export const NODE_IMPORT_RX = /(?:^|[^\w$])(?:from\s+|import\s+|import\s*\(\s*)["'`]node:/;
 const BUFFER_REF_RX = /\bBuffer\s*(?:\.|\()/;
 const BUFFER_GUARD_RX = /\btypeof\s+Buffer\b/;
 const FUNCTION_OR_CLASS_RX = /\b(?:async\s+)?function\s+[\w$]|\bclass\s+[\w$]|\bexport\s+(?:default\s+)?(?:async\s+)?function\b/;
@@ -63,8 +71,13 @@ const SECTION_MARKER_RX = /\/\/\s*@section\b/;
 
 // @section collect_js_files | 递归收集需要校验的源 JS 与 MJS 文件
 export function collectJsFiles(rootDir, out = []) {
-  if (!fs.existsSync(rootDir)) return out;
-  for (const ent of fs.readdirSync(rootDir, { withFileTypes: true })) {
+  let entries;
+  try {
+    entries = fs.readdirSync(rootDir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const ent of entries) {
     if (ent.name.startsWith(".") || SKIP_DIRS.has(ent.name)) continue;
     const full = path.join(rootDir, ent.name);
     if (ent.isDirectory()) collectJsFiles(full, out);
@@ -103,7 +116,7 @@ function collectMarkdownFiles(repoRoot) {
 }
 
 // @section strip_comments_only | 词法级剔除单多行注释并保留字符串字面量与换行
-function stripCommentsOnly(src) {
+export function stripCommentsOnly(src) {
   let out = "";
   let i = 0;
   const n = src.length;
@@ -148,7 +161,7 @@ function stripCommentsOnly(src) {
 }
 
 // @section strip_comments_and_strings | 词法级剔除注释与单多行字符串字面量以精准扫描
-function stripCommentsAndStrings(src) {
+export function stripCommentsAndStrings(src) {
   let out = "";
   let i = 0;
   const n = src.length;
@@ -192,7 +205,7 @@ function stripCommentsAndStrings(src) {
 }
 
 // @section has_unguarded_buffer_ref | 检测浏览器安全模块中未经 typeof 保护的 Buffer 引用
-function hasUnguardedBufferRef(strippedSrc) {
+export function hasUnguardedBufferRef(strippedSrc) {
   if (!BUFFER_REF_RX.test(strippedSrc)) return false;
   const lines = strippedSrc.split("\n");
   let braceDepth = 0;
@@ -321,6 +334,16 @@ function stripMarkdownCode(md) {
   return kept.join("\n");
 }
 
+// @section path_exists_stat | 通过单次 statSync 判断路径是否存在以避免 TOCTOU
+function pathExistsStat(targetPath) {
+  try {
+    fs.statSync(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // @section check_markdown_links | 校验根目录与 Skill 文档中的本地相对文件路径链接
 function checkMarkdownLinks(repoRoot) {
   const mdFiles = collectMarkdownFiles(repoRoot);
@@ -341,7 +364,7 @@ function checkMarkdownLinks(repoRoot) {
       const clean = rawTarget.split(/[?#]/)[0];
       if (!clean) continue;
       const resolved = path.resolve(path.dirname(fp), clean);
-      if (fs.existsSync(resolved)) continue;
+      if (pathExistsStat(resolved)) continue;
 
       // Allow links to generated Skill sdk/ copy to validate against canonical vfx-studio/sdk/
       // when checked before `npm run skill:sync` populates the gitignored copy.
@@ -349,7 +372,7 @@ function checkMarkdownLinks(repoRoot) {
       if (
         !relToSkillSdk.startsWith("..")
         && !path.isAbsolute(relToSkillSdk)
-        && fs.existsSync(path.join(canonicalSdkAbs, relToSkillSdk))
+        && pathExistsStat(path.join(canonicalSdkAbs, relToSkillSdk))
       ) {
         continue;
       }
@@ -385,7 +408,7 @@ export function checkRepoFiles(repoRoot = REPO_ROOT) {
       issues.push(`Non-deterministic Math.random() found in ${rel}`);
     }
 
-    if (BROWSER_SAFE_PREFIXES.some(prefix => rel.startsWith(prefix))) {
+    if (BROWSER_SAFE_PREFIXES.some(prefix => rel.startsWith(prefix)) || BROWSER_SAFE_MC3D_FILES.has(rel)) {
       browserSafeChecked++;
       const noComments = stripCommentsOnly(src);
       if (NODE_IMPORT_RX.test(noComments)) {

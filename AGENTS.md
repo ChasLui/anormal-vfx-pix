@@ -9,7 +9,8 @@
 - 内置三大自包含便携 **WASM SIMD128** 加速核（`sdk/core/wasm-pixel.js` ~80 KB / `isWasmPixelReady()`、`sdk/core/wasm-noise.js` ~46.5 KB / `getWasmNoisePng()`、`sdk/audio/wasm-audio.js` ~107 KB / `HAS_WASM_AUDIO`），支持自动纯 JS 回退，可用 `VFX_NO_WASM=1` 关闭；Node 多核并行由 `sdk/node/parallel.mjs` 提供（`VFX_WORKERS=0|N`，默认 `min(7, cpus - 1)` worker + 主线程）。
 - 四层正交：`palette`（23 套内置 + 程序化派生 `sdk/core/palette-derive.js`，唯一着色权）→ `element`（11 种 + DSP）→ `trait`（13 种 + DSP）→ `shape`（9 笔触 + 14 主体，内置 26 套模板：22 套 2D + 4 套 MC 3D）。颜色绝不写进 shape/trait/element。
 - 核心管线倍增器（`sdk/core/pipeline.js`）：图层支持 `transform`（`mirrorX` / `mirrorY` / `radialSymmetry`）、`blend`（`over/max/add/subtract/mask`）、`opacity`、`timeOffset` / `timeScale` / `seamlessLoop` 及 `paletteTransform` / `palette.data.derive`。
-- 零依赖浏览器安全导出 SDK（`sdk/export/`）：支持 GIF89a、APNG、PNG、紧致雪碧图打包与 Aseprite / Godot 4 `.tres` / Phaser 3 / Unity / CSS `@keyframes` 清单；质量遥测与程序化变体分别在 `sdk/core/inspector.js` 与 `sdk/core/remix.js`。
+- 零依赖浏览器安全导出 SDK（`sdk/export/`）：支持 GIF89a、APNG、PNG、ZIP（`sdk/export/zip.js`，WASM SIMD128 CRC32 加速）、紧致雪碧图打包与 Aseprite / Godot 4 `.tres` / Phaser 3 / Unity / CSS `@keyframes` 清单；浏览器安全 MC 3D 资源包构建器位于 `sdk/mc3d/pack-builder.js`（纯前端直出完整 RP+BP `.zip`）；质量遥测与程序化变体分别在 `sdk/core/inspector.js` 与 `sdk/core/remix.js`。
+- 双模式 VFX Studio（`vfx-studio/app/`）：`project-fs.js` 自动探测本地 Node 服务或静默切换至浏览器独立后端（`browser-fs.js` IndexedDB 持久化 + `browser-ai.js` 离线/BYOK 声明式合成 + 浏览器原生 WebM/GIF/APNG/Atlas/MC3D ZIP 直出），静态托管于 `https://chaslui.github.io/anormal-vfx-pix/studio/`。
 - `.vfx.json` 是唯一工程格式（`vfx-file/1`），schema 在 `vfx-studio/sdk/schema/vfx-file.schema.json`。
 - 白模层级 `lv` 只能取 `0..6`；暗影收边用 `lv=1` / `surf.addDarkRim()`，`lv=6` 只给刃口与命中核心。
 - 确定性：禁止 `Math.random()`；用 `mulberry32` / `hash2` / `ctx.rng`。
@@ -52,9 +53,9 @@ MCP resources：`vfx://skill`、5 个子 Skill、schema、postfx 文档、`vfx:/
 
 ## 4. 硬门禁
 
-- 提交或大改动前运行完整门禁 `npm run check`（依次执行 `skill:sync` → `skill:check` → `lint:syntax` → `validate:all` → `test` [131 项测试] → `pages:build -- --check`）。
+- 提交或大改动前运行完整门禁 `npm run check`（依次执行 `skill:sync` → `skill:check` → `lint:syntax` → `validate:all` → `test` [141 项测试] → `pages:build -- --check`）。
 - 改动 SDK / 资产后运行 `npm run validate:all`：必须 `ok: true`、`audioParityChecked: true`、`issues: []`。
-- Agent 层或核心/并行后端改动后运行 `npm test`（API / MCP / CLI / server / core / render 自检）。
+- Agent 层或核心/并行/浏览器后端改动后运行 `npm test`（API / MCP / CLI / server / browser-studio / core / export 自检）。
 - 改动 `scripts/wasm-src/{noise_png,pixel,audio}.c` 后必须运行 `npm run wasm:build`（经 `zig cc -target wasm32-freestanding -O3 -msimd128 -nostdlib` 重新生成嵌入式 WASM 模块），再运行 `npm run check`。
 - 生成与安装的插件先过静态安全扫描，再过独立受限 Node 沙箱（权限模型 + 非特权子进程）；两者都通过才算完成。
 - 每个顶层函数与 `draw/sample/apply/decorate/audioFx` 内每个逻辑段上方写一行
@@ -70,20 +71,21 @@ MCP resources：`vfx://skill`、5 个子 Skill、schema、postfx 文档、`vfx:/
 
 ```text
 vfx-studio/sdk/core/       渲染内核（index-surface / pipeline 倍增器 / palette-derive / inspector / remix / wasm-pixel / wasm-noise ...）
-vfx-studio/sdk/export/     零依赖浏览器安全导出（gif / apng / 紧致雪碧图 + aseprite / godot / phaser / unity / css）
+vfx-studio/sdk/export/     零依赖浏览器安全导出（gif / apng / zip / 紧致雪碧图 + aseprite / godot / phaser / unity / css）
 vfx-studio/sdk/assets/     23 色板 / 11 元素 / 13 修饰 / 9 笔触 / 14 主体 / 6+6 MC3D 着色器与后处理
 vfx-studio/sdk/audio/      遥测驱动 DSP 音效（含 wasm-audio SIMD128 核）
+vfx-studio/sdk/mc3d/       MC 3D 编译器/网格/GLSL/Python/pack-builder（浏览器安全子集）与 Node 落盘 exporter/validator
 vfx-studio/sdk/node/       Node 渲染、PNG/WAV/GIF/APNG/Atlas 编码与多核并行后端（worker-pool / render-worker / parallel.mjs）
 vfx-studio/sdk/cli/        vfx CLI（render / inspect / remix / batch / palette / mc / mc3d / doctor）
 vfx-studio/ai/             文生特效、代码索引、沙箱（权限子进程 / Worker 回退）
 vfx-studio/agent/          Agent API、MCP server（16 工具）、code-mode worker
-vfx-studio/app/            浏览器 Studio（节点画布 / 曲线画板 / 舞台洋葱皮·变速·遥测 HUD·直出 / 变体矩阵弹窗）
+vfx-studio/app/            双模式浏览器 Studio（project-fs / browser-fs IndexedDB / browser-ai / 节点画布 / 曲线画板 / 舞台 / 变体矩阵）
 scripts/wasm-src/          WASM SIMD128 C 源码（pixel.c / noise_png.c / audio.c，由 npm run wasm:build 构建）
 ```
 
 ## 7. 工程约束
 
-- 浏览器安全边界：`vfx-studio/sdk/{assets,audio,character,core,export,preview,schema,stage,templates}`、`vfx-studio/app/` 与 `site/` 会直接运行于浏览器 / GitHub Pages，**严禁导入任何 `node:*` 模块或使用未经 `typeof Buffer !== "undefined"` 保护的 `Buffer` 引用**（由 `npm run lint:syntax` 自动门禁校验）；Node 专用能力（`worker_threads`、文件 I/O、编码落盘）只放 `vfx-studio/sdk/node/`、`cli/`、`mc3d/`、`agent/` 或 `server.mjs`。
+- 浏览器安全边界：`vfx-studio/sdk/{assets,audio,character,core,export,preview,schema,stage,templates}`、浏览器安全 `vfx-studio/sdk/mc3d/{compiler,glsl-templates,mesh-builder,pack-builder,python-templates}.js`、`vfx-studio/app/` 与 `site/` 会直接运行于浏览器 / GitHub Pages，**严禁导入任何 `node:*` 模块或使用未经 `typeof Buffer !== "undefined"` 保护的 `Buffer` 引用**（由 `npm run lint:syntax` 与 `npm run pages:build -- --check` 自动门禁校验）；Node 专用能力（`worker_threads`、文件 I/O、编码落盘）只放 `vfx-studio/sdk/node/`、`sdk/mc3d/{exporter,validator}.js`、`cli/`、`agent/` 或 `server.mjs`。
 - 跨平台：路径一律 `node:path`；Windows 下避免 symlink 与 shell 字符串拼接。
 - 性能与回退开关：`VFX_NO_WASM=1` 可强制走纯 JS 回退路径；`VFX_WORKERS=0|N` 可关闭或限定 Node `worker_threads` 线程数。
 - 不引入 npm 依赖；Node 标准库足够。

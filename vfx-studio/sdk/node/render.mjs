@@ -556,11 +556,12 @@ export function prepareProject(input, { registry = null, customPalettes = [], ex
 
 // @section safe_name | 清洗导出文件名前缀
 function safeName(value) {
-  const cleaned = String(value || "vfx")
-    .replace(/[\x00-\x1f\\/:*?"<>|\s]+/g, "_")
-    .replace(/^\.+/, "")
-    .replace(/_+$/g, "");
-  return cleaned || "vfx";
+  const replaced = String(value || "vfx").replace(/[\x00-\x1f\\/:*?"<>|\s]+/g, "_");
+  let start = 0;
+  while (start < replaced.length && replaced.charCodeAt(start) === 46) start++;
+  let end = replaced.length;
+  while (end > start && replaced.charCodeAt(end - 1) === 95) end--;
+  return replaced.slice(start, end) || "vfx";
 }
 
 // @section stitch_sheet | 拼接多帧序列为横向精灵图

@@ -4,6 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>VFX Studio</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%23ffffff'/%3E%3Cstop offset='0.55' stop-color='%235e9eff'/%3E%3Cstop offset='1' stop-color='%231c3a75'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='24' height='24' rx='6' fill='url(%23g)'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
@@ -23,6 +24,8 @@
           <span>VFX Studio</span>
         </div>
         <span class="save-dot" id="save-status" title="已就绪"></span>
+        <span class="mode-pill hidden" id="studio-mode-badge" title=""></span>
+        <a id="btn-back-site" class="tbtn sm back-site-link hidden" href="../index.html" title="返回在线演示首页">← 演示首页</a>
       </div>
 
       <div id="tab-bar" class="ide-tabs"></div>
@@ -47,6 +50,7 @@
           <span class="ai-cfg-dot" id="ai-cfg-dot"></span>
           <span id="ai-cfg-label">AI 配置</span>
         </button>
+        <button type="button" id="btn-shortcuts" class="ibtn" title="快捷键速查 (?)" aria-label="快捷键速查">?</button>
         <button type="button" id="btn-toggle-stage" class="tbtn sm active" title="显示 / 隐藏右侧预览">预览</button>
       </div>
     </header>
@@ -75,6 +79,11 @@
             </button>
           </div>
           <div id="ft-tree" class="ft-tree"></div>
+          <div class="sb-ws-footer" id="sb-ws-footer">
+            <button type="button" id="btn-export-vfx-json" class="tbtn xs" title="导出当前打开的 .vfx.json 工程文件">导出 JSON</button>
+            <button type="button" id="btn-export-ws-zip" class="tbtn xs" title="打包下载工作区全部工程与资产 (.zip)">备份 ZIP</button>
+            <button type="button" id="btn-reset-ws" class="tbtn xs danger-ghost hidden" title="清空浏览器工作区并恢复默认精选示例">重置示例</button>
+          </div>
         </div>
 
         <!-- Pane 2: n8n-Style Grouped Node Catalog (Full Height) -->
@@ -263,11 +272,11 @@
           </div>
         </div>
 
-        <div class="sp-footer" style="flex-wrap:wrap;gap:6px;">
-          <button type="button" id="sp-btn-mc3d" class="tbtn sm accent sp-3d-only hidden" style="flex:1 1 100%;justify-content:center;">导出 MC 3D (RP+BP)</button>
-          <button type="button" id="sp-btn-png" class="tbtn sm" style="flex:1;justify-content:center;">导出 PNG</button>
-          <button type="button" id="sp-btn-wav" class="tbtn sm" style="flex:1;justify-content:center;">导出 WAV</button>
-          <button type="button" id="sp-btn-mp4" class="tbtn sm" style="flex:1;justify-content:center;">导出 MP4</button>
+        <div class="sp-footer sp-footer-grid">
+          <button type="button" id="sp-btn-mc3d" class="tbtn sm accent sp-3d-only sp-btn-full hidden">导出 MC 3D (RP+BP)</button>
+          <button type="button" id="sp-btn-png" class="tbtn sm sp-btn-eq">导出 PNG</button>
+          <button type="button" id="sp-btn-wav" class="tbtn sm sp-btn-eq">导出 WAV</button>
+          <button type="button" id="sp-btn-mp4" class="tbtn sm sp-btn-eq">导出 MP4</button>
           <div class="sp-export-more-wrap">
             <button type="button" id="sp-btn-export-more" class="tbtn sm" aria-haspopup="menu" aria-expanded="false">更多导出 ▾</button>
             <div id="sp-export-menu" class="sp-export-menu hidden" role="menu">
@@ -284,6 +293,51 @@
           </div>
         </div>
       </aside>
+    </div>
+
+    <!-- Global Drag-and-Drop .vfx.json Import Overlay -->
+    <div id="global-drop-overlay" class="global-drop-overlay hidden" aria-hidden="true">
+      <div class="global-drop-card">
+        <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 16V4m0 0-4 4m4-4 4 4" />
+          <path d="M4 16.5v1.8A1.7 1.7 0 0 0 5.7 20h12.6a1.7 1.7 0 0 0 1.7-1.7v-1.8" />
+        </svg>
+        <div class="global-drop-title">松开鼠标导入 .vfx.json 工程</div>
+        <div class="global-drop-sub">支持一次拖入单个或多个 vfx-file/1 工程并立即打开</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Keyboard Shortcuts Help Modal -->
+  <div id="shortcuts-modal" class="sc-backdrop hidden">
+    <div class="sc-dialog" role="dialog" aria-modal="true" aria-labelledby="sc-title">
+      <div class="sc-head">
+        <span class="sc-title" id="sc-title">快捷键速查</span>
+        <button type="button" class="ibtn" id="sc-close" title="关闭 (Esc)" aria-label="关闭快捷键弹窗">×</button>
+      </div>
+      <div class="sc-grid">
+        <div class="sc-sec">
+          <div class="sc-sec-title">工程与节点图</div>
+          <div class="sc-row"><span>立即保存当前工程</span><span class="sc-keys"><kbd>Cmd/Ctrl</kbd>+<kbd>S</kbd></span></div>
+          <div class="sc-row"><span>撤销操作</span><span class="sc-keys"><kbd>Cmd/Ctrl</kbd>+<kbd>Z</kbd></span></div>
+          <div class="sc-row"><span>重做操作</span><span class="sc-keys"><kbd>Cmd/Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd></span></div>
+          <div class="sc-row"><span>一键整理节点排版</span><span class="sc-keys"><kbd>Shift</kbd>+<kbd>L</kbd></span></div>
+          <div class="sc-row"><span>复制选中节点</span><span class="sc-keys"><kbd>Cmd/Ctrl</kbd>+<kbd>D</kbd></span></div>
+          <div class="sc-row"><span>旁路 / 恢复选中节点</span><span class="sc-keys"><kbd>B</kbd></span></div>
+          <div class="sc-row"><span>删除选中节点</span><span class="sc-keys"><kbd>Delete</kbd> / <kbd>Backspace</kbd></span></div>
+        </div>
+        <div class="sc-sec">
+          <div class="sc-sec-title">舞台预览与画布导航</div>
+          <div class="sc-row"><span>播放 / 暂停动画</span><span class="sc-keys"><kbd>Space</kbd></span></div>
+          <div class="sc-row"><span>上一帧 / 下一帧</span><span class="sc-keys"><kbd>←</kbd> / <kbd>→</kbd></span></div>
+          <div class="sc-row"><span>开关洋葱皮轨迹</span><span class="sc-keys"><kbd>O</kbd></span></div>
+          <div class="sc-row"><span>缩放节点画布</span><span class="sc-keys"><kbd>滚轮</kbd></span></div>
+          <div class="sc-row"><span>平移节点画布</span><span class="sc-keys"><kbd>Cmd/Ctrl</kbd>+<kbd>拖拽</kbd> / <kbd>中键</kbd></span></div>
+          <div class="sc-row"><span>文生特效节点</span><span class="sc-keys"><kbd>画布右键</kbd></span></div>
+          <div class="sc-row"><span>打开 / 关闭本速查</span><span class="sc-keys"><kbd>?</kbd></span></div>
+        </div>
+      </div>
+      <div class="sc-foot">提示：将本地 .vfx.json 文件直接拖放到窗口任意位置即可快速导入工作区。</div>
     </div>
   </div>
 

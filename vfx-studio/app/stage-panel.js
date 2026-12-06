@@ -591,7 +591,7 @@ export class StagePanel {
     }
   }
 
-  renderFrameToCanvas(ctx, cw, ch, frameIndex, nowSec = 0) {
+  renderFrameToCanvas(ctx, cw, ch, frameIndex, nowSec = 0, opts = {}) {
     const store = this.cb.getStore();
     const rt = this.cb.getFileRuntime();
     if (!store || !rt?.render || !rt.render.frameCount) return false;
@@ -646,7 +646,7 @@ export class StagePanel {
     const drawW = Math.round(W * effZoom);
     const drawH = Math.round(H * effZoom);
 
-    if (this.onionSkin && N > 1) {
+    if (this.onionSkin && !opts.skipOnion && N > 1) {
       const isLoop = f.playback?.mode === "loop";
       const prevIdx = curF > 0 ? curF - 1 : (isLoop ? N - 1 : -1);
       const nextIdx = curF < N - 1 ? curF + 1 : (isLoop ? 0 : -1);

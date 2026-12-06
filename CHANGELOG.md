@@ -6,6 +6,12 @@
 
 ## [v1.1.0] - 2026-12-06
 
+### 纯浏览器独立版 VFX Studio（双模式）、浏览器安全 ZIP / MC 3D 直出与 CodeQL 安全加固
+- **新增（双模式浏览器独立后端）**：重构 `vfx-studio/app/project-fs.js` 为自动探测双模式架构（本地 Node 服务 vs 浏览器独立版，零 `/api/*` 404）；新增 `vfx-studio/app/browser-fs.js`（IndexedDB `anormal-vfx-studio-v1` 持久化 + 内存/localStorage 回退、首启 6 套精选示例预置、26 套内置模板加载、严格 Schema 与路径穿越校验、工作区 `.zip` 备份/重置与外部 `.vfx.json` 导入）与 `vfx-studio/app/browser-ai.js`（零 API Key 确定性离线智能合成引擎 + BYOK OpenAI / Anthropic 声明式直连，零 `eval`/`new Function`）。
+- **新增（零依赖浏览器安全 ZIP 与 MC 3D 资源包直出）**：新增 `vfx-studio/sdk/export/zip.js`（`encodeZip` / `decodeZipEntries`，STORE 模式、UTF-8 编码、WASM SIMD128 CRC32 加速与路径穿越防卫，并由 `sdk/export/index.js` 统一导出）与 `vfx-studio/sdk/mc3d/pack-builder.js`（`buildMc3dPackFiles` / `exportMc3dPackZip`，100% 浏览器安全，纯前端同步生成并校验完整 Bedrock RP + BP 与 `.zip` 下载）。
+- **升级（GitHub Pages `/studio/` 部署与 Studio 前端打磨）**：`scripts/build-pages.mjs` 将完整 `vfx-studio/app/`（→ `/studio/`）与 5 个浏览器安全 `sdk/mc3d/` 模块打包至 GitHub Pages 并纳入严格 CSP / 零 `node:*` / 无未保护 `Buffer` 门禁；VFX Studio 支持首屏直开实时示例、`?template=<id>` 深链、拖拽导入 `.vfx.json`、浏览器原生 WebM/MP4（`MediaRecorder` + WebAudio 混音，不支持时回退 APNG）与 MC 3D `.zip` 直出；演示站（`site/`）新增在线 Studio 主入口与模板一键跳转深链。
+- **加固（CodeQL 全仓安全整改与新增测试套件）**：全面修复 5 类 CodeQL 高/中危安全告警——以 O(n) 字符循环消除 6 个模块多项式 ReDoS、白名单化 `sdk/audio/element_kits.js` 元素构造器派发、剥离 `server.mjs` / `ai/generator.mjs` HTTP 错误堆栈泄露、以 `O_NOFOLLOW` + `fstatSync` 原子化文件读写消除多处 TOCTOU 竞态、替换不安全临时路径并加固 `app/bake-worker.js` 消息来源校验；新增 `vfx-studio/browser-studio.test.mjs` 单元测试套件并接入 `npm test`（总计 **141 项测试** 全部通过）。
+
 ### 工程文档、五大子 Skill（V9）、包导出与自动化质量门禁补齐
 - **修复**：修正 `README.md` 与 `SKILL.md` 中 `vfx.mjs inspect` 误写的 `--audio` 标志（音频遥测默认开启，正确标志为 `[--no-audio] [--per-frame]`）；修正 `AGENTS.md` 与 `SKILL.md` 中的无效裸模块说明符 `"vfx-studio/agent/api.mjs"` 为 `"./vfx-studio/agent/api.mjs"`。
 - **新增（包导出映射）**：在根目录 `package.json` 增补 `"exports"`（`"."`、`./agent`、`./sdk`、`./sdk/export`、`./sdk/*`、`./package.json`），支持包名子路径直接导入且零外部依赖。

@@ -458,8 +458,10 @@ export class GraphCanvas {
       if (!this.viewport.contains(e.relatedTarget)) this.dropHint.classList.add("hidden");
     });
     this.viewport.addEventListener("drop", async e => {
-      e.preventDefault();
       this.dropHint.classList.add("hidden");
+      if (!e.dataTransfer?.types?.includes("application/vfx-asset")) return;
+      e.preventDefault();
+      e.stopPropagation();
       const raw = e.dataTransfer.getData("application/vfx-asset");
       if (!raw) return;
       const clientX = e.clientX;
@@ -512,8 +514,10 @@ export class GraphCanvas {
     }
     const cw = Math.max(200, x1 - x0), ch = Math.max(200, y1 - y0);
     const ws = document.getElementById("workspace-3col");
-    const leftInset = ws?.classList.contains("left-collapsed") ? 0 : 248;
-    const rightInset = ws?.classList.contains("stage-collapsed") ? 0 : 316;
+    const leftEl = document.querySelector(".ide-left");
+    const rightEl = document.querySelector(".ide-right");
+    const leftInset = ws?.classList.contains("left-collapsed") ? 0 : (leftEl?.offsetWidth || 248);
+    const rightInset = ws?.classList.contains("stage-collapsed") ? 0 : (rightEl?.offsetWidth || 316);
     const availW = Math.max(240, rect.width - leftInset - rightInset);
     const s = clamp(Math.min((availW - 72) / cw, (rect.height - 116) / ch), 0.45, 1.0);
     this.cam.scale = s;

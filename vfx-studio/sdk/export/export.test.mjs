@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
@@ -16,10 +17,20 @@ import {
   formatPhaserAtlas,
   formatUnityAtlas,
   formatCssKeyframes,
-  buildEngineExports
+  buildEngineExports,
+  encodeZip,
+  decodeZipEntries
 } from "./index.js";
+import {
+  buildMc3dPackFiles,
+  exportMc3dPackZip,
+  deterministicUuid,
+  encodeWavPcm16Bytes
+} from "../mc3d/pack-builder.js";
 
 const EXPORT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const SDK_DIR = path.resolve(EXPORT_DIR, "..");
+const TEMPLATES_DIR = path.join(SDK_DIR, "templates");
 
 // @section test_crc32_ref | 测试用独立 IEEE 802.3 CRC32 参考实现
 function refCrc32(bytes) {
@@ -656,15 +667,211 @@ test("normalizeAnchor maps vfx.json ground anchor accurately across all 5 engine
   assert.equal(readActlNumPlays(encodeApngRgbaFrames([smallA, smallB], 8, 8, { fps: 20, loop: 0 })), 0);
 });
 
-// @section test_browser_safety_boundary | 静态断言 sdk/export 模块零 node 导入、零 Buffer、零 Math.random
-test("sdk/export/*.js strictly obeys browser-safe boundary (no node:*, no Buffer, no Math.random)", () => {
-  const jsFiles = fs.readdirSync(EXPORT_DIR).filter(f => f.endsWith(".js"));
-  assert.deepEqual(jsFiles.sort(), ["apng.js", "atlas.js", "gif.js", "index.js"]);
+// @section test_zip_roundtrip_and_security | 校验 ZIP UTF-8 中文路径、空文件、二进制 PNG、确定性与穿越拦截
+test("encodeZip & decodeZipEntries round-trip UTF-8/empty/binary entries, determinism, and traversal rejection", () => {
+  const pngBytes = encodePngRgba(
+    makeRgbaFrame(4, 4, (x, y) => [x * 60, y * 60, 200, 255]),
+    4,
+    4
+  );
+  const textContent = "你好，Anormal VFX Pix 像素特效归档！\nLine 2.";
+  const entries = [
+    { name: "/docs/说明文档.txt", data: textContent },
+    { name: "assets\\empty.bin", data: new Uint8Array(0) },
+    { name: "textures/preview_中文.png", data: pngBytes }
+  ];
 
-  for (const file of jsFiles) {
-    const src = fs.readFileSync(path.join(EXPORT_DIR, file), "utf8");
-    assert.doesNotMatch(src, /["'`]node:/, `${file} must not import node:*`);
-    assert.doesNotMatch(src, /\bBuffer\b/, `${file} must not reference Node Buffer`);
-    assert.doesNotMatch(src, /\bMath\.random\s*\(/, `${file} must not call Math.random()`);
+  const zipA = encodeZip(entries);
+  const zipB = encodeZip(entries);
+
+  assert.ok(zipA instanceof Uint8Array);
+  assert.deepEqual(Array.from(zipA.subarray(0, 4)), [0x50, 0x4b, 0x03, 0x04], "ZIP must start with PK\\x03\\x04");
+  assert.deepEqual(zipA, zipB, "encodeZip must be byte-for-byte deterministic when mtime is omitted");
+
+  // Verify UTF-8 general purpose bit flag (0x0800) in first Local File Header
+  const dv = new DataView(zipA.buffer, zipA.byteOffset, zipA.byteLength);
+  assert.equal(dv.getUint16(6, true) & 0x0800, 0x0800, "UTF-8 flag 0x0800 must be set");
+  assert.equal(dv.getUint16(8, true), 0, "Compression method must be STORE (0)");
+
+  const decoded = decodeZipEntries(zipA);
+  assert.equal(decoded.length, 3);
+  assert.equal(decoded[0].name, "docs/说明文档.txt");
+  assert.equal(new TextDecoder("utf-8").decode(decoded[0].data), textContent);
+  assert.equal(decoded[0].crc32, refCrc32(new TextEncoder().encode(textContent)));
+
+  assert.equal(decoded[1].name, "assets/empty.bin");
+  assert.equal(decoded[1].size, 0);
+  assert.equal(decoded[1].data.byteLength, 0);
+  assert.equal(decoded[1].crc32, 0);
+
+  assert.equal(decoded[2].name, "textures/preview_中文.png");
+  assert.equal(decoded[2].size, pngBytes.byteLength);
+  assert.deepEqual(decoded[2].data, pngBytes);
+  assert.equal(decoded[2].crc32, refCrc32(pngBytes));
+
+  // Empty archive round-trip & comment + custom mtime
+  const emptyZip = encodeZip([], { comment: "empty archive" });
+  assert.deepEqual(decodeZipEntries(emptyZip), []);
+  const timedZip = encodeZip([{ name: "a.txt", data: "hi", mtime: new Date("2026-05-10T12:30:04Z") }]);
+  assert.equal(decodeZipEntries(timedZip)[0].name, "a.txt");
+
+  // Corrupt payload triggers CRC32 mismatch on decode
+  const corrupted = zipA.slice();
+  corrupted[30 + new TextEncoder().encode("docs/说明文档.txt").length] ^= 0xff;
+  assert.throws(() => decodeZipEntries(corrupted), /CRC32 mismatch/);
+
+  // Security: reject path traversal, null bytes, drive prefixes, and duplicate paths
+  assert.throws(() => encodeZip([{ name: "../escape.txt", data: "x" }]), /traversal/i);
+  assert.throws(() => encodeZip([{ name: "a/../../escape.txt", data: "x" }]), /traversal/i);
+  assert.throws(() => encodeZip([{ name: "bad\0name.txt", data: "x" }]), /null byte/i);
+  assert.throws(() => encodeZip([{ name: "C:/windows/win.ini", data: "x" }]), /drive prefix/i);
+  assert.throws(() => encodeZip([{ name: "dup.txt", data: "1" }, { name: "/dup.txt", data: "2" }]), /Duplicate/i);
+});
+
+// @section test_mc3d_pack_builder_molten_slash | 校验单层 MC3D 模板打包、UUID 确定性与 ZIP 完整往返
+test("buildMc3dPackFiles & exportMc3dPackZip produce valid deterministic Bedrock pack for mc3d_molten_slash", () => {
+  // Verify pure-JS SHA-256 deterministicUuid matches Node crypto SHA-256
+  const sampleSeed = "pixvfx:mc3d_molten_slash:rp:header";
+  const nodeSha = crypto.createHash("sha256").update(sampleSeed).digest("hex");
+  const expectedUuid = `${nodeSha.slice(0, 8)}-${nodeSha.slice(8, 12)}-4${nodeSha.slice(13, 16)}-a${nodeSha.slice(17, 20)}-${nodeSha.slice(20, 32)}`;
+  assert.equal(deterministicUuid(sampleSeed), expectedUuid);
+
+  // Verify browser-safe WAV encoder header & PCM16 layout
+  const wav = encodeWavPcm16Bytes(new Float32Array([0, 0.5, -0.5, 1]), new Float32Array([0, -0.5, 0.5, -1]), 44100);
+  assert.equal(wav.byteLength, 44 + 16);
+  assert.equal(String.fromCharCode(...wav.subarray(0, 4)), "RIFF");
+  assert.equal(String.fromCharCode(...wav.subarray(8, 12)), "WAVE");
+
+  const tpl = JSON.parse(fs.readFileSync(path.join(TEMPLATES_DIR, "mc3d_molten_slash.vfx.json"), "utf8"));
+  const zipResA = exportMc3dPackZip(tpl, { namespace: "pixvfx" });
+  const zipResB = exportMc3dPackZip(tpl, { namespace: "pixvfx" });
+
+  assert.equal(zipResA.ok, true);
+  assert.equal(zipResA.validation.ok, true);
+  assert.deepEqual(zipResA.validation.errors, []);
+  assert.equal(zipResA.filename, "pixvfx_mc3d_molten_slash_mc3d.zip");
+  assert.deepEqual(Array.from(zipResA.bytes.subarray(0, 4)), [0x50, 0x4b, 0x03, 0x04]);
+  assert.deepEqual(zipResA.bytes, zipResB.bytes, "MC3D ZIP export must be byte-for-byte deterministic");
+
+  const entries = decodeZipEntries(zipResA.bytes);
+  assert.equal(entries.length, zipResA.fileCount);
+  const byName = new Map(entries.map(e => [e.name, e.data]));
+
+  const requiredPaths = [
+    "RP/manifest.json",
+    "BP/manifest.json",
+    "RP/models/entity/pixvfx_mc3d_molten_slash.geo.json",
+    "RP/entity/pixvfx_mc3d_molten_slash.entity.json",
+    "RP/render_controllers/pixvfx_mc3d_molten_slash.render_controllers.json",
+    "RP/materials/entity.material",
+    "RP/materials/postprocess.material",
+    "RP/shaders/glsl/pixvfx_vfx_common.h",
+    "RP/shaders/glsl/pixvfx_pp_quad.vertex",
+    "RP/shaders/glsl/pixvfx_mc3d_molten_slash.vertex",
+    "RP/shaders/glsl/pixvfx_mc3d_molten_slash.fragment",
+    "RP/shaders/glsl/pixvfx_mc3d_molten_slash_pp_main.fragment",
+    "RP/shaders/glsl/pixvfx_mc3d_molten_slash_pp_extract.fragment",
+    "RP/shaders/glsl/pixvfx_mc3d_molten_slash_pp_blur_h.fragment",
+    "RP/shaders/glsl/pixvfx_mc3d_molten_slash_pp_blur_v.fragment",
+    "RP/shaders/glsl/pixvfx_mc3d_molten_slash_pp_compose.fragment",
+    "RP/textures/pixvfx/mc3d_molten_slash_noise.png",
+    "RP/textures/pixvfx/mc3d_molten_slash_flow.png",
+    "RP/textures/pixvfx/mc3d_molten_slash_frames.png",
+    "RP/sounds/pixvfx/mc3d_molten_slash.wav",
+    "RP/sounds/sound_definitions.json",
+    "BP/scripts/pixvfx_vfx/__init__.py",
+    "BP/scripts/pixvfx_vfx/modMain.py",
+    "BP/scripts/pixvfx_vfx/camera_view.py",
+    "BP/scripts/pixvfx_vfx/post_lease.py",
+    "BP/scripts/pixvfx_vfx/effect_profiles.py",
+    "BP/scripts/pixvfx_vfx/vfx_client_system.py",
+    "README.txt",
+    "manifest_summary.json"
+  ];
+  for (const p of requiredPaths) {
+    assert.ok(byName.has(p), `Missing expected MC3D pack entry: ${p}`);
+  }
+
+  // Verify RP/BP UUID dependency linkage
+  const rpManifest = JSON.parse(new TextDecoder().decode(byName.get("RP/manifest.json")));
+  const bpManifest = JSON.parse(new TextDecoder().decode(byName.get("BP/manifest.json")));
+  assert.equal(rpManifest.header.uuid, expectedUuid);
+  assert.equal(bpManifest.dependencies[0].uuid, rpManifest.header.uuid);
+
+  // Verify every PNG has valid PNG signature & CRC chunks
+  for (const [name, data] of byName) {
+    if (name.endsWith(".png")) {
+      const chunks = parsePngChunks(data);
+      assert.equal(chunks[0].type, "IHDR", `${name} must start with IHDR`);
+      assert.equal(chunks[chunks.length - 1].type, "IEND", `${name} must end with IEND`);
+    } else if (name.endsWith(".json") || name.endsWith(".material")) {
+      assert.doesNotThrow(() => JSON.parse(new TextDecoder().decode(data)), `${name} must be valid JSON`);
+    } else if (name.endsWith(".vertex") || name.endsWith(".fragment")) {
+      const glsl = new TextDecoder().decode(data);
+      assert.match(glsl, /\bvoid\s+main\s*\(/, `${name} must contain void main()`);
+    }
+  }
+});
+
+// @section test_mc3d_pack_builder_multilayer | 校验多层 MC3D 模板 VFX_LAYER_i、可选预览与精简开关
+test("buildMc3dPackFiles & exportMc3dPackZip handle multi-layer mc3d_hex_aegis_beam + options", () => {
+  const tpl = JSON.parse(fs.readFileSync(path.join(TEMPLATES_DIR, "mc3d_hex_aegis_beam.vfx.json"), "utf8"));
+  const built = buildMc3dPackFiles(tpl, {
+    namespace: "demo_ns",
+    includePython: true,
+    includeAudio: true,
+    includePreview: true
+  });
+
+  assert.equal(built.ok, true);
+  assert.equal(built.validation.ok, true);
+  assert.equal(built.namespace, "demo_ns");
+  assert.equal(built.id, "mc3d_hex_aegis_beam");
+  assert.equal(built.compiled.layers.length, 2);
+
+  const byPath = new Map(built.files.map(f => [f.path, f.data]));
+  assert.ok(byPath.has("preview/mc3d_hex_aegis_beam_sheet.png"), "includePreview=true must emit preview sheet PNG");
+  parsePngChunks(byPath.get("preview/mc3d_hex_aegis_beam_sheet.png"));
+
+  // Check multi-layer VFX_LAYER_1 material & render controller wiring
+  const entMat = JSON.parse(new TextDecoder().decode(byPath.get("RP/materials/entity.material")));
+  const secKey = "demo_ns_mc3d_hex_aegis_beam_l1:entity_static";
+  const secBodyKey = "demo_ns_mc3d_hex_aegis_beam_l1_body:entity_static";
+  assert.ok(entMat.materials[secKey], "Missing secondary additive layer material");
+  assert.ok(entMat.materials[secBodyKey], "Missing secondary body layer material");
+  assert.ok(entMat.materials[secKey].defines.includes("VFX_LAYER_1"));
+  assert.ok(entMat.materials[secBodyKey].defines.includes("VFX_LAYER_1"));
+  assert.ok(entMat.materials[secBodyKey].defines.includes("VFX_PASS_BODY"));
+
+  const entityJson = JSON.parse(new TextDecoder().decode(byPath.get("RP/entity/demo_ns_mc3d_hex_aegis_beam.entity.json")));
+  assert.equal(entityJson["minecraft:client_entity"].description.materials.default_l1, "demo_ns_mc3d_hex_aegis_beam_l1");
+  assert.equal(entityJson["minecraft:client_entity"].description.materials.body_l1, "demo_ns_mc3d_hex_aegis_beam_l1_body");
+
+  // Round-trip ZIP with includePython=false & includeAudio=false
+  const slimZip = exportMc3dPackZip(tpl, { namespace: "demo_ns", includePython: false, includeAudio: false });
+  assert.equal(slimZip.ok, true);
+  assert.equal(slimZip.validation.ok, true);
+  assert.equal(slimZip.validation.warnings.length, 2);
+  const slimEntries = decodeZipEntries(slimZip.bytes);
+  assert.equal(slimEntries.some(e => e.name.endsWith(".py")), false);
+  assert.equal(slimEntries.some(e => e.name.endsWith(".wav")), false);
+  assert.equal(slimEntries.some(e => e.name.endsWith("sound_definitions.json")), false);
+});
+
+// @section test_browser_safety_boundary | 静态断言 sdk/export 与 mc3d/pack-builder 零 node 导入、零 Buffer、零 Math.random
+test("sdk/export/*.js and sdk/mc3d/pack-builder.js strictly obey browser-safe boundary", () => {
+  const jsFiles = fs.readdirSync(EXPORT_DIR).filter(f => f.endsWith(".js"));
+  assert.deepEqual(jsFiles.sort(), ["apng.js", "atlas.js", "gif.js", "index.js", "zip.js"]);
+
+  const targets = [
+    ...jsFiles.map(file => ({ label: `sdk/export/${file}`, full: path.join(EXPORT_DIR, file) })),
+    { label: "sdk/mc3d/pack-builder.js", full: path.join(SDK_DIR, "mc3d", "pack-builder.js") }
+  ];
+
+  for (const { label, full } of targets) {
+    const src = fs.readFileSync(full, "utf8");
+    assert.doesNotMatch(src, /["'`]node:/, `${label} must not import node:*`);
+    assert.doesNotMatch(src, /\bBuffer\b/, `${label} must not reference Node Buffer`);
+    assert.doesNotMatch(src, /\bMath\.random\s*\(/, `${label} must not call Math.random()`);
   }
 });

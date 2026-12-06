@@ -1620,16 +1620,18 @@ const KIT_BUILDERS = {
   }
 };
 
+const KIT_BUILDER_MAP = new Map(Object.entries(KIT_BUILDERS));
+
 // @section get_element_kit | 懒加载并缓存不可变原子元素声学套件
 /**
  * Retrieve (and lazily cache ONCE) the immutable Atomic Element Acoustic Kit.
  * Zero Body dependency — works identically on ANY Body!
  */
 export function getElementKit(elemId) {
-  if (!elemId) return null;
+  if (typeof elemId !== "string" || !elemId) return null;
   if (kitCache.has(elemId)) return kitCache.get(elemId);
-  const builder = KIT_BUILDERS[elemId];
-  if (!builder) return null;
+  const builder = KIT_BUILDER_MAP.get(elemId);
+  if (typeof builder !== "function") return null;
   const kit = builder();
   kitCache.set(elemId, kit);
   return kit;

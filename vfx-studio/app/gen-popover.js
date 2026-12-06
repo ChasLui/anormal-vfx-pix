@@ -18,7 +18,16 @@ const SHAPE_SUBTYPES = [
   { id: "texture", label: "条带笔触", badge: "JS", hint: "例如：锯齿雷电裂纹刀光、水墨晕染剑气笔触" }
 ];
 
+const SHAPE_SUBTYPES_BROWSER = [
+  { id: "vfx", label: "完整特效", badge: "VFX", hint: "例如：绯红熔岩月牙斩、赛博霓虹雷电光束、幽冥黑洞爆发、MC 3D 火焰剑气" },
+  { id: "body", label: "爆发主体", badge: "声明", hint: "例如：紫黑空间裂隙爆发、地面十字圣光冲击" },
+  { id: "projectile_cfg", label: "投射物", badge: "参数", hint: "例如：高速穿透寒冰晶刺、弧线拖尾暗影火球" },
+  { id: "emitter_cfg", label: "循环状态", badge: "参数", hint: "例如：旋转圣光治疗护盾、上升翠绿毒雾粒子" },
+  { id: "texture", label: "条带笔触", badge: "声明", hint: "例如：锯齿雷电裂纹刀光、水墨晕染剑气笔触" }
+];
+
 const KIND_HINTS = {
+  vfx: "例如：绯红熔岩月牙斩、赛博霓虹雷电光束、幽冥黑洞爆发、MC 3D 熔岩剑气",
   body: "例如：紫黑空间裂隙爆发、地面十字圣光冲击、暗影爪痕爆裂",
   projectile_cfg: "例如：高速穿透寒冰晶刺、弧线拖尾暗影火球",
   emitter_cfg: "例如：旋转金色护盾光环、上升幽蓝鬼火循环",
@@ -29,6 +38,7 @@ const KIND_HINTS = {
 };
 
 const SKILL_LABEL = {
+  vfx: "vfx-graph",
   body: "body-design",
   texture: "texture-design",
   trait: "trait-design",
@@ -268,14 +278,16 @@ export class GenPopover {
 
     const audioBtn = this.el.querySelector("#gp-btn-audio");
     const revertBtn = this.el.querySelector("#gp-btn-revert");
+    const isBrowser = Boolean(this.fsClient?.isBrowserMode);
     const updateAudioUi = kind => {
-      const supportsAudio = ["body", "texture", "trait", "element"].includes(kind);
+      const supportsAudio = !isBrowser && ["body", "texture", "trait", "element"].includes(kind);
       audioBtn.classList.toggle("hidden", !supportsAudio);
       const activeAudio = supportsAudio && this.customAudio;
       audioBtn.classList.toggle("active", activeAudio);
-      this.el.querySelector("#gp-skill-badge").textContent = activeAudio
-        ? `Skill: ${SKILL_LABEL[kind] || kind} + audio`
-        : `Skill: ${SKILL_LABEL[kind] || kind}`;
+      const label = SKILL_LABEL[kind] || kind;
+      this.el.querySelector("#gp-skill-badge").textContent = isBrowser
+        ? `Browser AI · ${label}`
+        : (activeAudio ? `Skill: ${label} + audio` : `Skill: ${label}`);
     };
 
     if (this.editAsset) {
@@ -312,7 +324,11 @@ export class GenPopover {
     sWrap.innerHTML = "";
     if (this.primary === "shape") {
       sWrap.classList.remove("hidden");
-      for (const st of SHAPE_SUBTYPES) {
+      const subtypes = isBrowser ? SHAPE_SUBTYPES_BROWSER : SHAPE_SUBTYPES;
+      if (!subtypes.some(st => st.id === this.shapeSubtype)) {
+        this.shapeSubtype = subtypes[0].id;
+      }
+      for (const st of subtypes) {
         const b = document.createElement("button");
         b.type = "button";
         b.className = `gp-subtab ${this.shapeSubtype === st.id ? "active" : ""}`;
@@ -412,6 +428,10 @@ export class GenPopover {
     this.editAsset = null;
     this._lastEditAssetKey = null;
     this.worldPos = worldPos || { x: 220, y: 160 };
+    if (this.fsClient?.isBrowserMode && !this._browserSubtypeInitialized) {
+      this._browserSubtypeInitialized = true;
+      this.shapeSubtype = "vfx";
+    }
     this._renderTabs();
     if (!this.trace?.hasResumeDraft() || (initialPrompt && initialPrompt !== this.el.querySelector("#gp-prompt").value.trim())) {
       this.trace?.reset();
@@ -517,11 +537,15 @@ export class GenPopover {
 
     const startMs = Date.now();
     this._abortCtrl = new AbortController();
+    const supportsAudio = !this.fsClient?.isBrowserMode && ["body", "texture", "trait", "element"].includes(kind);
+    const isBrowser = Boolean(this.fsClient?.isBrowserMode);
     let liveStage = cleanResume
       ? `[${modeLabel}] 已载入思考方案 (${cleanResume.length} 字符)，跳过思考直接生成代码...`
-      : (isEdit
-          ? `[${modeLabel}] 正在连接模型并索引代码区块...`
-          : `[${modeLabel}] 正在加载 ${SKILL_LABEL[kind]} 规范并请求模型...`);
+      : (isBrowser
+          ? `[浏览器合成] 正在解析描述并生成 ${SKILL_LABEL[kind] || kind}...`
+          : (isEdit
+              ? `[${modeLabel}] 正在连接模型并索引代码区块...`
+              : `[${modeLabel}] 正在加载 ${SKILL_LABEL[kind] || kind} 规范并请求模型...`));
     const resumeCtx = { kind, prompt, isEdit };
     this.trace.startRun({
       initialText: liveStage,
@@ -539,7 +563,6 @@ export class GenPopover {
 
     let ok = false;
     try {
-      const supportsAudio = ["body", "texture", "trait", "element"].includes(kind);
       const res = await this.fsClient.generateAsset(kind, prompt, {
         mode: this.mode,
         customAudio: supportsAudio && this.customAudio,

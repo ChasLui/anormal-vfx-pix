@@ -368,7 +368,7 @@ export class SketchShapeModal {
     wrap.querySelector("#sk-prev").addEventListener("click", () => this._step(-1));
     wrap.querySelector("#sk-next").addEventListener("click", () => this._step(1));
     wrap.querySelector("#sk-audition").addEventListener("click", () => {
-      if (this.linkedAsset?.id) this.onAuditionBody?.(this.linkedAsset.id, this.frameCount, this.fps);
+      if (this.linkedAsset?.id) this.onAuditionBody?.(this.linkedAsset, this.frameCount, this.fps);
     });
 
     // Preset save & JSON export
@@ -459,12 +459,14 @@ export class SketchShapeModal {
 
   _syncAiPanelUi() {
     const isAi = this.workMode === "ai";
+    const isBrowser = Boolean(this.fsClient?.isBrowserMode);
     const hasLinked = Boolean(this.linkedAsset?.id);
     const audioBtn = this.el.querySelector("#sk-btn-audio");
-    audioBtn.classList.toggle("active", this.customAudio);
-    this.el.querySelector("#sk-skill-badge").textContent = this.customAudio
-      ? "Skill: body-design + audio"
-      : "Skill: body-design";
+    audioBtn.classList.toggle("hidden", isBrowser);
+    audioBtn.classList.toggle("active", !isBrowser && this.customAudio);
+    this.el.querySelector("#sk-skill-badge").textContent = isBrowser
+      ? "Browser AI · 多曲线合成"
+      : (this.customAudio ? "Skill: body-design + audio" : "Skill: body-design");
 
     this.el.querySelector("#sk-edit-box").classList.toggle("hidden", !hasLinked);
     this.el.querySelector("#sk-create-box").classList.toggle("hidden", hasLinked);
@@ -577,20 +579,37 @@ export class SketchShapeModal {
       this._stageTimer = null;
       this._setStatus("验收通过，正在热加载预览...", { loading: true });
       await this.onGeneratedBody(res);
-      this.linkedAsset = {
-        kind: "body",
-        id: res.entry.id,
-        name: res.entry.name,
-        hasBackup: Boolean(res.entry.hasBackup)
-      };
+      if (res.browserDeclarative && res.shape) {
+        this.editingShapeId = res.shape.id;
+        if (Array.isArray(res.shape.curves) && res.shape.curves.length) {
+          this.curves = structuredClone(res.shape.curves);
+          if (!this.curves.some(c => c.id === this.selectedId)) {
+            this.selectedId = this.curves[0]?.id || null;
+          }
+        }
+        this.linkedAsset = {
+          kind: "custom_shape",
+          id: res.shape.id,
+          name: res.shape.name,
+          hasBackup: false,
+          paletteId: res.customPalette?.id || "mono",
+          shape: res.shape
+        };
+      } else {
+        this.linkedAsset = {
+          kind: "body",
+          id: res.entry.id,
+          name: res.entry.name,
+          hasBackup: Boolean(res.entry.hasBackup)
+        };
+      }
       this.previewLayer = "overlay";
       this._setBusy(false);
       this.trace.finishSuccess("验收通过，已热加载至预览");
       this._syncAiPanelUi();
-      this._renderCanvas();
-      this._renderOverlay();
-      if (this.customAudio) {
-        this.onAuditionBody?.(this.linkedAsset.id, this.frameCount, this.fps);
+      this._renderAll();
+      if (this.customAudio && !res.browserDeclarative) {
+        this.onAuditionBody?.(this.linkedAsset, this.frameCount, this.fps);
       }
     } catch (err) {
       if (err?.cancelled) {
@@ -677,18 +696,32 @@ export class SketchShapeModal {
       this._stageTimer = null;
       this._setStatus("验收通过，正在热更新预览...", { loading: true });
       await this.onGeneratedBody(res);
-      this.linkedAsset = {
-        kind: "body",
-        id: res.entry.id,
-        name: res.entry.name,
-        hasBackup: Boolean(res.entry.hasBackup)
-      };
+      if (res.browserDeclarative && res.shape) {
+        this.editingShapeId = res.shape.id;
+        if (Array.isArray(res.shape.curves) && res.shape.curves.length) {
+          this.curves = structuredClone(res.shape.curves);
+        }
+        this.linkedAsset = {
+          kind: "custom_shape",
+          id: res.shape.id,
+          name: res.shape.name,
+          hasBackup: false,
+          paletteId: res.customPalette?.id || "mono",
+          shape: res.shape
+        };
+      } else {
+        this.linkedAsset = {
+          kind: "body",
+          id: res.entry.id,
+          name: res.entry.name,
+          hasBackup: Boolean(res.entry.hasBackup)
+        };
+      }
       inp.value = "";
       this._setBusy(false);
       this.trace.finishSuccess("验收通过，已热更新预览");
       this._syncAiPanelUi();
-      this._renderCanvas();
-      this._renderOverlay();
+      this._renderAll();
     } catch (err) {
       if (err?.cancelled) {
         this.trace.finishError({
@@ -1199,17 +1232,35 @@ export class SketchShapeModal {
         traits: []
       };
     } else if (this.workMode === "ai" && this.linkedAsset?.id && this.previewLayer !== "blueprint") {
-      const reg = this.getRegistry();
-      if (!reg.get("body", this.linkedAsset.id)) return;
-      layer = {
-        id: "sk_ai_body",
-        kind: "body",
-        bodyId: this.linkedAsset.id,
-        hidden: false,
-        seed: 501,
-        paletteId: "mono",
-        traits: []
-      };
+      if (this.linkedAsset.kind === "custom_shape") {
+        const curves = this.linkedAsset.shape?.curves || this.curves;
+        if (!curves?.length) return;
+        const reg = this.getRegistry();
+        const palId = this.linkedAsset.paletteId && reg.get("palette", this.linkedAsset.paletteId)
+          ? this.linkedAsset.paletteId
+          : "mono";
+        layer = {
+          id: "sk_ai_shape",
+          kind: "custom_shape",
+          hidden: false,
+          seed: 501,
+          paletteId: palId,
+          curves,
+          traits: []
+        };
+      } else {
+        const reg = this.getRegistry();
+        if (!reg.get("body", this.linkedAsset.id)) return;
+        layer = {
+          id: "sk_ai_body",
+          kind: "body",
+          bodyId: this.linkedAsset.id,
+          hidden: false,
+          seed: 501,
+          paletteId: "mono",
+          traits: []
+        };
+      }
     } else {
       return;
     }

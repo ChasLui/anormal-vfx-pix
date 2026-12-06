@@ -1,16 +1,153 @@
 /**
- * Frontend API client for disk-backed /api/fs/* and /api/templates.
- * Includes per-file 1-second debounced autosave & manual saveNow().
+ * Dual-Mode Auto-Detect ProjectFS Facade for VFX Studio.
+ * - Server Mode: disk-backed /api/fs/*, /api/templates, /api/generate via local Node server
+ * - Browser Mode: 100% client-side IndexedDB + Offline/BYOK AI + MC 3D ZIP export (zero /api/* 404s)
+ * Includes per-file 1-second debounced autosave & manual saveNow() shared across both modes.
  */
+import { migrateFromVfxGraph } from "../sdk/core/vfx-file.js";
+import { encodeZip } from "../sdk/export/zip.js";
+import { BrowserProjectFS } from "./browser-fs.js";
 
-// @section project_fs_class | 封装本地项目目录文件读写与生成接口通信客户端
+// @section read_forced_mode_query | 解析地址栏查询参数中的强制运行模式标记
+function readForcedModeFromLocation() {
+  try {
+    const search = globalThis.location?.search;
+    if (!search || typeof search !== "string") return null;
+    const params = new URLSearchParams(search);
+    const m = (params.get("mode") || "").trim().toLowerCase();
+    if (m === "browser" || m === "server") return m;
+  } catch {}
+  return null;
+}
+
+// @section read_document_mode_meta | 读取静态打包注入的运行模式元标签避免无谓探测
+function readDefaultModeFromDocumentMeta() {
+  try {
+    const doc = globalThis.document;
+    if (!doc || typeof doc.querySelector !== "function") return null;
+    const el = doc.querySelector('meta[name="vfx-studio-mode"]');
+    const m = String(el?.getAttribute?.("content") || "").trim().toLowerCase();
+    if (m === "browser" || m === "server") return m;
+  } catch {}
+  return null;
+}
+
+// @section probe_local_server | 以短超时静默探测本地后端接口是否就绪
+async function probeLocalServer(timeoutMs = 1500) {
+  if (typeof globalThis.fetch !== "function") return false;
+  const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  let timer = null;
+  if (ctrl) {
+    timer = setTimeout(() => {
+      try { ctrl.abort(); } catch {}
+    }, Math.max(200, Number(timeoutMs) || 1500));
+  }
+  try {
+    const res = await fetch("/api/catalog", {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      cache: "no-store",
+      signal: ctrl?.signal
+    });
+    if (!res || res.status !== 200 || !res.ok) return false;
+    const ct = String(res.headers?.get?.("content-type") || "").toLowerCase();
+    if (!ct.includes("application/json")) return false;
+    const data = await res.json().catch(() => null);
+    return Boolean(data && typeof data === "object" && data.ok === true);
+  } catch {
+    return false;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
+// @section collect_tree_file_paths | 递归展开目录树中的所有特效工程文件路径
+function collectTreeFilePaths(entries, out = []) {
+  for (const item of entries || []) {
+    if (!item) continue;
+    if (item.type === "folder" || item.kind === "dir") {
+      collectTreeFilePaths(item.children, out);
+    } else if ((item.type === "file" || item.kind === "file") && typeof item.path === "string") {
+      out.push(item.path);
+    }
+  }
+  return out;
+}
+
+// @section trigger_zip_download | 在浏览器环境中触发工作区 ZIP 文件下载
+function triggerZipDownload(bytes, filename) {
+  if (typeof globalThis.document === "undefined" || typeof globalThis.Blob === "undefined" || typeof globalThis.URL?.createObjectURL !== "function") {
+    return false;
+  }
+  try {
+    const blob = new Blob([bytes], { type: "application/zip" });
+    const url = globalThis.URL.createObjectURL(blob);
+    const a = globalThis.document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.click();
+    setTimeout(() => {
+      try { globalThis.URL.revokeObjectURL(url); } catch {}
+    }, 1500);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// @section project_fs_class | 封装自动探测服务端与纯浏览器双模式项目文件与生成接口客户端
 export class ProjectFS {
-  constructor({ onStatus = () => {}, onError = () => {} } = {}) {
+  constructor({
+    onStatus = () => {},
+    onError = () => {},
+    onModeChange = () => {},
+    mode = null,
+    probeTimeoutMs = 1500,
+    browserFsOptions = null
+  } = {}) {
     this.onStatus = onStatus;
     this.onError = onError;
+    this.onModeChange = onModeChange;
+    this._forcedMode = mode === "browser" || mode === "server" ? mode : null;
+    this._probeTimeoutMs = probeTimeoutMs;
+    this._browserFsOptions = browserFsOptions || {};
+    this._browserFs = null;
+    this._initPromise = null;
+    this.mode = null;
+
     this._timers = new Map();
     this._inFlight = new Map();
     this._saveSeq = new Map();
+  }
+
+  get isBrowserMode() {
+    return this.mode === "browser";
+  }
+
+  // @section project_fs_init | 自动探测运行模式并按需初始化浏览器虚拟文件系统后端
+  async init() {
+    if (this._initPromise) return this._initPromise;
+    this._initPromise = (async () => {
+      const forced = this._forcedMode || readForcedModeFromLocation() || readDefaultModeFromDocumentMeta();
+      let resolvedMode = forced;
+      if (!resolvedMode) {
+        const hasServer = await probeLocalServer(this._probeTimeoutMs);
+        resolvedMode = hasServer ? "server" : "browser";
+      }
+      const changed = this.mode !== resolvedMode;
+      this.mode = resolvedMode;
+      if (resolvedMode === "browser") {
+        if (!this._browserFs) {
+          this._browserFs = new BrowserProjectFS(this._browserFsOptions);
+        }
+        await this._browserFs.init();
+      }
+      if (changed) {
+        try { this.onModeChange(this.mode); } catch {}
+      }
+      return this.mode;
+    })();
+    return this._initPromise;
   }
 
   async _json(url, opts = {}) {
@@ -36,21 +173,29 @@ export class ProjectFS {
   }
 
   async fetchTree() {
+    await this.init();
+    if (this.mode === "browser") return this._browserFs.fetchTree();
     const res = await this._json("/api/fs/tree");
     return res.entries || res.roots || [];
   }
 
   async fetchTemplates() {
+    await this.init();
+    if (this.mode === "browser") return this._browserFs.fetchTemplates();
     const res = await this._json("/api/templates");
     return res.templates || [];
   }
 
   async fetchCatalog() {
+    await this.init();
+    if (this.mode === "browser") return this._browserFs.fetchCatalog();
     const res = await this._json("/api/catalog");
     return res.catalog || { hidden: [], customPalettes: [] };
   }
 
   async saveCatalog(catalog) {
+    await this.init();
+    if (this.mode === "browser") return this._browserFs.saveCatalog(catalog);
     return this._json("/api/catalog", {
       method: "PUT",
       body: JSON.stringify(catalog)
@@ -58,11 +203,15 @@ export class ProjectFS {
   }
 
   async fetchShapes() {
+    await this.init();
+    if (this.mode === "browser") return this._browserFs.fetchShapes();
     const res = await this._json("/api/shapes");
     return res.shapes || [];
   }
 
   async saveShape(shape) {
+    await this.init();
+    if (this.mode === "browser") return this._browserFs.saveShape(shape);
     const res = await this._json("/api/shapes", {
       method: "POST",
       body: JSON.stringify({ shape })
@@ -71,6 +220,8 @@ export class ProjectFS {
   }
 
   async deleteShape(id) {
+    await this.init();
+    if (this.mode === "browser") return this._browserFs.deleteShape(id);
     const res = await this._json(`/api/shapes?id=${encodeURIComponent(id)}`, {
       method: "DELETE"
     });
@@ -78,6 +229,8 @@ export class ProjectFS {
   }
 
   async exportSketchRequest(payload) {
+    await this.init();
+    if (this.mode === "browser") return this._browserFs.exportSketchRequest(payload);
     return this._json("/api/shapes/sketch-request", {
       method: "POST",
       body: JSON.stringify(payload)
@@ -85,11 +238,15 @@ export class ProjectFS {
   }
 
   async fetchAiConfig() {
+    await this.init();
+    if (this.mode === "browser") return this._browserFs.fetchAiConfig();
     const res = await this._json("/api/ai/config");
     return res.config;
   }
 
   async saveAiConfig(patch) {
+    await this.init();
+    if (this.mode === "browser") return this._browserFs.saveAiConfig(patch);
     const res = await this._json("/api/ai/config", {
       method: "PUT",
       body: JSON.stringify(patch)
@@ -98,6 +255,8 @@ export class ProjectFS {
   }
 
   async testAiConnection(draft = {}, { signal = null } = {}) {
+    await this.init();
+    if (this.mode === "browser") return this._browserFs.testAiConnection(draft, { signal });
     let res;
     try {
       res = await fetch("/api/ai/test", {
@@ -120,11 +279,15 @@ export class ProjectFS {
   }
 
   async fetchGeneratedManifest() {
+    await this.init();
+    if (this.mode === "browser") return this._browserFs.fetchGeneratedManifest();
     const res = await this._json("/api/generated/manifest");
     return res.assets || [];
   }
 
   async deleteGeneratedAsset(kind, id) {
+    await this.init();
+    if (this.mode === "browser") return this._browserFs.deleteGeneratedAsset(kind, id);
     const res = await this._json(`/api/generated/entry?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(id)}`, {
       method: "DELETE"
     });
@@ -132,6 +295,8 @@ export class ProjectFS {
   }
 
   async revertGeneratedAsset(kind, id) {
+    await this.init();
+    if (this.mode === "browser") return this._browserFs.revertGeneratedAsset(kind, id);
     return this._json("/api/generated/revert", {
       method: "POST",
       body: JSON.stringify({ kind, id })
@@ -139,6 +304,8 @@ export class ProjectFS {
   }
 
   async requestGenerateHandoff(jobId, { signal = null } = {}) {
+    await this.init();
+    if (this.mode === "browser") return this._browserFs.requestGenerateHandoff(jobId, { signal });
     if (!jobId) return { ok: false };
     return this._json("/api/generate/handoff", {
       method: "POST",
@@ -147,8 +314,12 @@ export class ProjectFS {
     });
   }
 
-  // @section export_mc3d | 请求导出三维资源包并保留校验告警
+  // @section export_mc3d | 请求导出三维资源包并在浏览器模式直出标准 ZIP
   async exportMc3d(fileObj, { namespace = "pixvfx", outSubdir = null, signal = null } = {}) {
+    await this.init();
+    if (this.mode === "browser") {
+      return this._browserFs.exportMc3d(fileObj, { namespace, outSubdir, signal });
+    }
     let res;
     try {
       res = await fetch("/api/export/mc3d", {
@@ -203,6 +374,7 @@ export class ProjectFS {
     throw err;
   }
 
+  // @section generate_asset | 代理文生特效流式接口或在浏览器模式调用本地离线或直连合成器
   async generateAsset(
     targetKind,
     prompt,
@@ -219,6 +391,22 @@ export class ProjectFS {
       signal = null
     } = {}
   ) {
+    await this.init();
+    if (this.mode === "browser") {
+      return this._browserFs.generateAsset(targetKind, prompt, {
+        mode,
+        customAudio,
+        editAsset,
+        sketchContext,
+        regenerateWithSketch,
+        resumeThinking,
+        resumeCode,
+        onMeta,
+        onProgress,
+        signal
+      });
+    }
+
     let res;
     try {
       res = await fetch("/api/generate", {
@@ -323,11 +511,15 @@ export class ProjectFS {
   }
 
   async readFile(relPath) {
+    await this.init();
+    if (this.mode === "browser") return this._browserFs.readFile(relPath);
     const res = await this._json(`/api/fs/file?path=${encodeURIComponent(relPath)}`);
     return res.data;
   }
 
   async writeFile(relPath, fileObj) {
+    await this.init();
+    if (this.mode === "browser") return this._browserFs.writeFile(relPath, fileObj);
     return this._json(`/api/fs/file?path=${encodeURIComponent(relPath)}`, {
       method: "PUT",
       body: JSON.stringify(fileObj)
@@ -335,6 +527,8 @@ export class ProjectFS {
   }
 
   async mkdir(relPath) {
+    await this.init();
+    if (this.mode === "browser") return this._browserFs.mkdir(relPath);
     return this._json("/api/fs/mkdir", {
       method: "POST",
       body: JSON.stringify({ path: relPath })
@@ -342,6 +536,8 @@ export class ProjectFS {
   }
 
   async move(from, to) {
+    await this.init();
+    if (this.mode === "browser") return this._browserFs.move(from, to);
     return this._json("/api/fs/move", {
       method: "POST",
       body: JSON.stringify({ from, to })
@@ -349,6 +545,7 @@ export class ProjectFS {
   }
 
   async remove(relPath) {
+    await this.init();
     this.cancelSave(relPath);
     this.cancelSavesUnder(relPath);
     const pending = this._inFlight.get(relPath);
@@ -359,9 +556,69 @@ export class ProjectFS {
       if (k.startsWith(prefix)) childPending.push(p.catch(() => {}));
     }
     if (childPending.length) await Promise.all(childPending);
+    if (this.mode === "browser") return this._browserFs.remove(relPath);
     return this._json(`/api/fs/entry?path=${encodeURIComponent(relPath)}`, {
       method: "DELETE"
     });
+  }
+
+  // @section workspace_utilities | 提供浏览器工作区重置打包导出与外部工程导入工具方法
+  async resetBrowserWorkspace() {
+    await this.init();
+    if (this.mode !== "browser") {
+      throw new Error("当前处于本地服务端模式，不支持重置浏览器虚拟工作区");
+    }
+    for (const timer of this._timers.values()) clearTimeout(timer);
+    this._timers.clear();
+    return this._browserFs.resetBrowserWorkspace();
+  }
+
+  async exportWorkspaceZip() {
+    await this.init();
+    if (this.mode === "browser") {
+      return this._browserFs.exportWorkspaceZip();
+    }
+    const tree = await this.fetchTree();
+    const paths = collectTreeFilePaths(tree).sort((a, b) => a.localeCompare(b));
+    const entries = [];
+    for (const rel of paths) {
+      const data = await this.readFile(rel);
+      entries.push({ name: rel, data: JSON.stringify(data, null, 2) });
+    }
+    const catalog = await this.fetchCatalog().catch(() => ({ hidden: [], customPalettes: [] }));
+    if (catalog.hidden?.length || catalog.customPalettes?.length) {
+      entries.push({ name: "meta/catalog.json", data: JSON.stringify(catalog, null, 2) });
+    }
+    const shapes = await this.fetchShapes().catch(() => []);
+    if (shapes.length) {
+      entries.push({ name: "meta/custom-shapes.json", data: JSON.stringify({ shapes }, null, 2) });
+    }
+    const bytes = encodeZip(entries, { comment: "Anormal VFX Studio Workspace Export" });
+    const filename = `anormal-vfx-workspace-${new Date().toISOString().slice(0, 10)}.zip`;
+    const downloaded = triggerZipDownload(bytes, filename);
+    return {
+      ok: true,
+      filename,
+      bytes,
+      fileCount: entries.length,
+      totalBytes: bytes.byteLength,
+      downloaded
+    };
+  }
+
+  async importProjectFile(relPath, fileObj) {
+    await this.init();
+    if (this.mode === "browser") {
+      return this._browserFs.importProjectFile(relPath, fileObj);
+    }
+    if (!fileObj || typeof fileObj !== "object" || Array.isArray(fileObj)) {
+      throw new Error("导入内容必须是合法的 JSON 对象");
+    }
+    const normalizedObj = fileObj.format === "vfx-file/1" ? structuredClone(fileObj) : migrateFromVfxGraph(fileObj);
+    const rawRel = typeof relPath === "string" && relPath.trim() ? relPath.trim() : "imported_vfx.vfx.json";
+    const finalRel = rawRel.endsWith(".vfx.json") ? rawRel : `${rawRel}.vfx.json`;
+    const res = await this.writeFile(finalRel, normalizedObj);
+    return { ok: true, path: res.path || finalRel, data: normalizedObj };
   }
 
   /**

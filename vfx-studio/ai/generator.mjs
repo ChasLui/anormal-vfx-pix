@@ -155,7 +155,53 @@ function sanitizeUrlForDisplay(rawUrl) {
     if (u.search) u.search = "";
     return u.toString();
   } catch {
-    return String(rawUrl || "").replace(/\/\/[^/\s@]+@/g, "//***@").replace(/\?.*$/, "");
+    const masked = String(rawUrl || "").replace(/\/\/[^/\s@]+@/g, "//***@");
+    const qIdx = masked.indexOf("?");
+    return qIdx >= 0 ? masked.slice(0, qIdx) : masked;
+  }
+}
+
+// @section strip_trailing_slashes | 以线性复杂度移除 URL 末尾连续斜杠
+function stripTrailingSlashes(str) {
+  let end = str.length;
+  while (end > 0 && str.charCodeAt(end - 1) === 47) end--;
+  return end === str.length ? str : str.slice(0, end);
+}
+
+// @section extract_error_message | 安全提取异常简短消息避免序列化堆栈对象
+function extractErrorMessage(err, fallback = "操作失败") {
+  if (typeof err?.message === "string" && err.message.trim()) return err.message.trim();
+  if (typeof err === "string" && err.trim()) return err.trim();
+  return fallback;
+}
+
+// @section strip_stack_frames | 剥离报错文本中的堆栈跟踪行避免泄露内部路径
+function stripStackFrames(text) {
+  const lines = String(text || "").split(/\r?\n/);
+  const kept = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (i > 0 && /^\s+at\s+/.test(lines[i])) break;
+    kept.push(lines[i]);
+  }
+  return kept.join("\n").trim();
+}
+
+// @section read_regular_file_if_exists | 原子打开并校验常规文件后读取内容（禁止跟随符号链接）
+function readRegularFileIfExists(filePath) {
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+  let fd = -1;
+  try {
+    fd = fs.openSync(filePath, openFlags);
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) return null;
+    return fs.readFileSync(fd, "utf8");
+  } catch (err) {
+    if (err?.code === "ENOENT" || err?.code === "ELOOP" || err?.code === "EISDIR") return null;
+    throw err;
+  } finally {
+    if (fd >= 0) {
+      try { fs.closeSync(fd); } catch {}
+    }
   }
 }
 
@@ -175,7 +221,7 @@ function assertValidHttpUrl(rawUrl, label = "API URL") {
 }
 
 export function sanitizeErrorText(text, secrets = []) {
-  let out = String(text || "");
+  let out = stripStackFrames(text);
   for (const s of secrets) {
     if (typeof s === "string" && s.length >= 6) {
       out = out.split(s).join("[REDACTED]");
@@ -233,9 +279,10 @@ export function parseCodexHttpProvider(value) {
 export function readAiConfig() {
   const clis = detectLocalClis();
   let saved = {};
-  if (fs.existsSync(CONFIG_PATH)) {
-    try { saved = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8")); } catch {}
-  }
+  try {
+    const raw = readRegularFileIfExists(CONFIG_PATH);
+    if (raw !== null) saved = JSON.parse(raw);
+  } catch {}
   const defaultProvider = saved.provider
     || (saved.apiKey ? "openai" : (saved.anthropicApiKey ? "anthropic" : (clis[0] ? "cli" : "openai")));
   const safeCliTool = ALLOWED_CLI_TOOLS.has(saved.cliTool) ? saved.cliTool : (clis[0]?.id || "claude");
@@ -326,14 +373,12 @@ export function revertGeneratedAsset(kind, id) {
   validateAssetKey(kind, id);
   return withFileLock(`${MANIFEST_PATH}.lock`, () => {
     const bak = backupPathFor(kind, id);
-    if (!fs.existsSync(bak) || fs.lstatSync(bak).isSymbolicLink()) {
+    const prevSrc = readRegularFileIfExists(bak);
+    if (prevSrc === null) {
       throw Object.assign(new Error("没有可撤销的历史版本快照"), { status: 404 });
     }
     const curPath = path.join(GENERATED_DIR, kind, `${id}.js`);
-    const prevSrc = fs.readFileSync(bak, "utf8");
-    const curSrc = (fs.existsSync(curPath) && !fs.lstatSync(curPath).isSymbolicLink())
-      ? fs.readFileSync(curPath, "utf8")
-      : "";
+    const curSrc = readRegularFileIfExists(curPath) || "";
     atomicWriteFileSync(curPath, prevSrc);
     if (curSrc) atomicWriteFileSync(bak, curSrc);
     else fs.rmSync(bak, { force: true });
@@ -353,9 +398,10 @@ export function revertGeneratedAsset(kind, id) {
 }
 
 export function readGeneratedManifest() {
-  if (!fs.existsSync(MANIFEST_PATH)) return { assets: [] };
   try {
-    const parsed = JSON.parse(fs.readFileSync(MANIFEST_PATH, "utf8"));
+    const raw = readRegularFileIfExists(MANIFEST_PATH);
+    if (raw === null) return { assets: [] };
+    const parsed = JSON.parse(raw);
     const list = Array.isArray(parsed?.assets) ? parsed.assets : [];
     return {
       assets: list.map(a => ({ ...a, hasBackup: hasBackupSnapshot(a.kind, a.id) }))
@@ -377,10 +423,10 @@ export function deleteGeneratedAsset(kind, id) {
     manifest.assets = manifest.assets.filter(a => !(a.kind === kind && a.id === id));
     writeGeneratedManifest(manifest);
     const fp = path.join(GENERATED_DIR, kind, `${id}.js`);
-    if (fs.existsSync(fp)) fs.rmSync(fp, { force: true });
+    fs.rmSync(fp, { force: true });
     _generatedAssetCache.delete(`${kind}:${id}`);
     const bak = backupPathFor(kind, id);
-    if (fs.existsSync(bak)) fs.rmSync(bak, { force: true });
+    fs.rmSync(bak, { force: true });
     return manifest;
   });
 }
@@ -389,9 +435,7 @@ export function getGeneratedModuleSource(kind, id) {
   if (!GENERATED_MODULE_KINDS.has(kind) || typeof id !== "string" || !ASSET_ID_RX.test(id)) return null;
   const fp = path.join(GENERATED_DIR, kind, `${id}.js`);
   try {
-    const st = fs.lstatSync(fp);
-    if (!st.isFile() || st.isSymbolicLink()) return null;
-    return fs.readFileSync(fp, "utf8");
+    return readRegularFileIfExists(fp);
   } catch {
     return null;
   }
@@ -409,7 +453,7 @@ function rewriteGeneratedImportsForNode(src) {
 // @section load_generated_assets | 安全校验并动态加载已安装的生成资产插件
 export async function loadGeneratedAssets({ warn = false } = {}) {
   const { assets } = readGeneratedManifest();
-  if (!assets.length || !fs.existsSync(GENERATED_DIR)) return [];
+  if (!assets.length) return [];
   let realGeneratedDir;
   try {
     realGeneratedDir = fs.realpathSync(GENERATED_DIR);
@@ -418,6 +462,7 @@ export async function loadGeneratedAssets({ warn = false } = {}) {
   }
   const loaded = [];
   const seenKeys = new Set();
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
   for (const entry of assets) {
     if (!entry || typeof entry !== "object") continue;
     const { kind, id } = entry;
@@ -426,13 +471,15 @@ export async function loadGeneratedAssets({ warn = false } = {}) {
     if (seenKeys.has(cacheKey)) continue;
     seenKeys.add(cacheKey);
     const candidate = path.join(GENERATED_DIR, kind, `${id}.js`);
+    let fd = -1;
     try {
-      const lstat = fs.lstatSync(candidate);
-      if (!lstat.isFile() || lstat.isSymbolicLink() || lstat.size > MAX_GENERATED_ASSET_BYTES) continue;
       const realFp = fs.realpathSync(candidate);
       const rel = path.relative(realGeneratedDir, realFp);
       if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) continue;
-      const src = fs.readFileSync(realFp, "utf8");
+      fd = fs.openSync(candidate, openFlags);
+      const st = fs.fstatSync(fd);
+      if (!st.isFile() || st.size > MAX_GENERATED_ASSET_BYTES) continue;
+      const src = fs.readFileSync(fd, "utf8");
       const safety = staticSafetyCheck(src);
       if (!safety.ok) {
         if (warn) console.warn(`[generated] skipped unsafe asset ${cacheKey}: ${safety.issues.join("; ")}`);
@@ -466,7 +513,11 @@ export async function loadGeneratedAssets({ warn = false } = {}) {
       _generatedAssetCache.set(cacheKey, { hash, asset: prepared });
       loaded.push(prepared);
     } catch (err) {
-      if (warn) console.warn(`[generated] failed to load ${cacheKey}: ${err?.message || err}`);
+      if (warn) console.warn(`[generated] failed to load ${cacheKey}: ${extractErrorMessage(err, "load failed")}`);
+    } finally {
+      if (fd >= 0) {
+        try { fs.closeSync(fd); } catch {}
+      }
     }
   }
   return loaded;
@@ -478,9 +529,7 @@ export function persistGeneratedAsset({ kind, id, code, name, description = "", 
     const kindDir = path.join(GENERATED_DIR, kind);
     fs.mkdirSync(kindDir, { recursive: true });
     const target = path.join(kindDir, `${id}.js`);
-    const previousSource = (fs.existsSync(target) && !fs.lstatSync(target).isSymbolicLink())
-      ? fs.readFileSync(target, "utf8")
-      : "";
+    const previousSource = readRegularFileIfExists(target) || "";
     if (previousSource && previousSource !== code) saveBackupSnapshot(kind, id, previousSource);
     atomicWriteFileSync(target, code);
     const manifest = readGeneratedManifest();
@@ -649,7 +698,7 @@ function runSandboxWorker(code, kind, timeoutMs, customAudio, signal) {
       finish({ ok: false, error: `Sandbox execution timed out after ${timeoutMs}ms (possible infinite loop)` });
     }, timeoutMs);
     worker.on("message", msg => finish(msg));
-    worker.on("error", err => finish({ ok: false, error: err?.message || String(err) }));
+    worker.on("error", err => finish({ ok: false, error: extractErrorMessage(err, "Sandbox worker error") }));
     worker.on("exit", exitCode => {
       if (!settled) finish({ ok: false, error: `Sandbox worker exited with code ${exitCode}` });
     });
@@ -718,7 +767,7 @@ function runSandboxChild(code, kind, timeoutMs, customAudio, signal) {
       if (settled) return;
       stderr = (stderr + chunk.slice(-4000)).slice(-4000);
     });
-    child.on("error", err => finish({ ok: false, error: err?.message || String(err) }, { forceKill: true }));
+    child.on("error", err => finish({ ok: false, error: extractErrorMessage(err, "Sandbox child error") }, { forceKill: true }));
     child.on("close", exitCode => {
       if (settled) return;
       const lines = stdout.trim().split(/\r?\n/);
@@ -751,7 +800,11 @@ function runSandboxChild(code, kind, timeoutMs, customAudio, signal) {
 
 function readSubskill(name) {
   const p = path.join(SUBSKILLS_DIR, name, "SKILL.md");
-  return fs.existsSync(p) ? fs.readFileSync(p, "utf8") : "";
+  try {
+    return fs.readFileSync(p, "utf8");
+  } catch {
+    return "";
+  }
 }
 
 export function normalizeImportsToSdkWeb(code) {
@@ -1311,7 +1364,7 @@ function pickInitialMaxTokens(modelName, mode, maxTokensOverride) {
 }
 
 export function normalizeChatCompletionsUrl(baseUrl) {
-  const clean = String(baseUrl || "https://api.openai.com/v1").trim().replace(/\/+$/, "");
+  const clean = stripTrailingSlashes(String(baseUrl || "https://api.openai.com/v1").trim());
   return /\/chat\/completions$/i.test(clean) ? clean : `${clean}/chat/completions`;
 }
 
@@ -1951,7 +2004,7 @@ export async function callOpenAiCompatible(
 }
 
 export function normalizeAnthropicMessagesUrl(baseUrl) {
-  const clean = String(baseUrl || "https://api.anthropic.com").trim().replace(/\/+$/, "");
+  const clean = stripTrailingSlashes(String(baseUrl || "https://api.anthropic.com").trim());
   if (/\/messages$/i.test(clean)) return clean;
   if (/\/v1$/i.test(clean)) return `${clean}/messages`;
   return `${clean}/v1/messages`;
@@ -2604,7 +2657,6 @@ function isHostInDomain(hostname, domain) {
 export function readClaudeDirectChannel(cfg = {}, mode = "fast", settingsPathOverride = null) {
   try {
     const p = settingsPathOverride || path.join(os.homedir(), ".claude", "settings.json");
-    if (!fs.existsSync(p)) return null;
     const j = JSON.parse(fs.readFileSync(p, "utf8"));
     const env = j?.env || {};
     const rawBase = String(env.ANTHROPIC_BASE_URL || "").trim();
@@ -2653,7 +2705,7 @@ export function readClaudeDirectChannel(cfg = {}, mode = "fast", settingsPathOve
 
     return {
       kind: "anthropic",
-      anthropicBaseUrl: validatedBase.replace(/\/+$/, ""),
+      anthropicBaseUrl: stripTrailingSlashes(validatedBase),
       anthropicApiKey: token,
       anthropicModel: cleanModel,
       anthropicVersion: "2023-06-01",
@@ -3421,7 +3473,7 @@ export async function testAiConnection(draftPatch = {}, { signal = null } = {}) 
       model: cfg.provider === "anthropic" ? cfg.anthropicModel : (cfg.provider === "openai" ? cfg.model : cfg.cliTool),
       endpoint: safeEndpoint,
       latencyMs: Date.now() - t0,
-      error: sanitizeErrorText(err?.message || String(err), [cfg.apiKey, cfg.anthropicApiKey, ...directSecrets])
+      error: sanitizeErrorText(extractErrorMessage(err, "连接测试失败"), [cfg.apiKey, cfg.anthropicApiKey, ...directSecrets])
     };
   }
 }
@@ -3683,7 +3735,7 @@ replacement lines
     } catch (err) {
       llmMs += Date.now() - tLlm;
       if (err?.code === "CANCELLED" || signal?.aborted) return { ok: false, cancelled: true, error: "已取消生成", resumeDraft: buildResumeDraft() };
-      const safeErrMsg = sanitizeErrorText(err?.message || String(err), secrets);
+      const safeErrMsg = sanitizeErrorText(extractErrorMessage(err, "资产生成失败"), secrets);
       if (err?.nonRetryable) return { ok: false, error: safeErrMsg, resumeDraft: buildResumeDraft() };
       lastError = safeErrMsg;
       if (attempt < 3) {
@@ -3872,7 +3924,7 @@ export async function generateVfxAsset({
     } catch (err) {
       llmMs += Date.now() - tLlm;
       if (err?.code === "CANCELLED" || signal?.aborted) return { ok: false, cancelled: true, error: "已取消生成", resumeDraft: buildResumeDraft() };
-      const safeErrMsg = sanitizeErrorText(err?.message || String(err), secrets);
+      const safeErrMsg = sanitizeErrorText(extractErrorMessage(err, "资产生成失败"), secrets);
       if (err?.nonRetryable) return { ok: false, error: safeErrMsg, resumeDraft: buildResumeDraft() };
       lastError = safeErrMsg;
       if (attempt < 3) {

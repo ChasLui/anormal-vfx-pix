@@ -1,0 +1,612 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import {
+  BrowserProjectFS,
+  BUILTIN_TEMPLATE_FILES,
+  DEFAULT_STARTER_SAMPLES,
+  normalizeVirtualPath,
+  isValidCustomPalette
+} from "./app/browser-fs.js";
+import {
+  getBrowserAiConfig,
+  saveBrowserAiConfig,
+  testBrowserAiConnection,
+  generateBrowserAsset,
+  analyzePromptIntent
+} from "./app/browser-ai.js";
+import { ProjectFS } from "./app/project-fs.js";
+import { decodeZipEntries } from "./sdk/export/zip.js";
+import { createRegistry } from "./sdk/assets/registry.js";
+import { createVfxFile, validateVfxFile } from "./sdk/core/vfx-file.js";
+
+const STUDIO_DIR = path.dirname(fileURLToPath(import.meta.url));
+const TEMPLATES_DIR = path.join(STUDIO_DIR, "sdk", "templates");
+
+// @section load_local_template | 从本地模板目录直接读取并解析单个内置模板文件
+function loadLocalTemplate(fileName) {
+  const safeName = path.basename(String(fileName || ""));
+  if (!safeName.endsWith(".vfx.json")) return null;
+  const fullPath = path.join(TEMPLATES_DIR, safeName);
+  try {
+    return JSON.parse(fs.readFileSync(fullPath, "utf8"));
+  } catch (err) {
+    if (err?.code === "ENOENT") return null;
+    throw err;
+  }
+}
+
+// @section make_memory_browser_fs | 创建带本地模板加载器的纯内存浏览器虚拟文件系统实例
+function makeMemoryBrowserFs(extraOpts = {}) {
+  return new BrowserProjectFS({
+    forceMemory: true,
+    templateLoader: loadLocalTemplate,
+    ...extraOpts
+  });
+}
+
+// @section rec709_luminance | 计算十六进制颜色的 Rec.709 相对亮度
+function rec709Luminance(hex) {
+  const clean = String(hex || "").replace(/^#/, "");
+  const r = parseInt(clean.slice(0, 2), 16) / 255;
+  const g = parseInt(clean.slice(2, 4), 16) / 255;
+  const b = parseInt(clean.slice(4, 6), 16) / 255;
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+// @section with_mocked_fetch | 安全替换并在结束时恢复全局 fetch 函数
+async function withMockedFetch(mockFn, run) {
+  const hadOwnFetch = Object.prototype.hasOwnProperty.call(globalThis, "fetch");
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = mockFn;
+  try {
+    return await run();
+  } finally {
+    if (hadOwnFetch) {
+      globalThis.fetch = prevFetch;
+    } else {
+      delete globalThis.fetch;
+    }
+  }
+}
+
+test("BrowserProjectFS: first-boot seeds starter samples and fetchTree returns valid folder/file structure", async () => {
+  const bfs = makeMemoryBrowserFs();
+  const tree = await bfs.fetchTree();
+
+  assert.ok(Array.isArray(tree));
+  assert.equal(tree.length, 1);
+  const samplesDir = tree[0];
+  assert.equal(samplesDir.type, "folder");
+  assert.equal(samplesDir.kind, "dir");
+  assert.equal(samplesDir.name, "samples");
+  assert.equal(samplesDir.path, "samples");
+  assert.equal(samplesDir.children.length, DEFAULT_STARTER_SAMPLES.length);
+
+  const samplePaths = new Set(samplesDir.children.map(c => c.path));
+  for (const name of DEFAULT_STARTER_SAMPLES) {
+    assert.ok(samplePaths.has(`samples/${name}`), `Missing starter sample: samples/${name}`);
+  }
+
+  for (const child of samplesDir.children) {
+    assert.equal(child.type, "file");
+    assert.equal(child.kind, "file");
+    assert.ok(child.fileName.endsWith(".vfx.json"));
+    assert.ok(typeof child.name === "string" && child.name.length > 0);
+    assert.ok(typeof child.updatedAt === "string" && child.updatedAt.length > 0);
+    assert.ok(child.meta && typeof child.meta === "object");
+    assert.ok(typeof child.meta.pipeline === "string" && child.meta.pipeline.length > 0);
+    assert.ok(Number.isInteger(child.meta.nodes) && child.meta.nodes > 0);
+  }
+
+  // Fallback seeding when templateLoader returns null still yields a valid starter file
+  const offlineFallbackFs = new BrowserProjectFS({
+    forceMemory: true,
+    templateLoader: () => null
+  });
+  const fallbackTree = await offlineFallbackFs.fetchTree();
+  assert.equal(fallbackTree.length, 1);
+  assert.equal(fallbackTree[0].children.length, 1);
+  assert.equal(fallbackTree[0].children[0].path, "samples/attack_crescent.vfx.json");
+});
+
+test("BrowserProjectFS: fetchTemplates loads all 26 built-in templates with valid metadata and schema", async () => {
+  const bfs = makeMemoryBrowserFs();
+  const templates = await bfs.fetchTemplates();
+  const reg = createRegistry();
+
+  assert.equal(BUILTIN_TEMPLATE_FILES.length, 26);
+  assert.equal(templates.length, 26);
+
+  let mc3dCount = 0;
+  let pixelCount = 0;
+  for (const tpl of templates) {
+    assert.ok(typeof tpl.id === "string" && tpl.id.length > 0);
+    assert.ok(typeof tpl.name === "string" && tpl.name.length > 0);
+    assert.ok(tpl.fileName.endsWith(".vfx.json"));
+    assert.ok(tpl.pipeline === "pixel" || tpl.pipeline === "mc3d");
+    assert.ok(tpl.data && typeof tpl.data === "object");
+    const check = validateVfxFile(tpl.data, reg);
+    assert.equal(check.ok, true, `Template ${tpl.id} failed validation: ${check.errors.join("; ")}`);
+    if (tpl.pipeline === "mc3d") mc3dCount++;
+    else pixelCount++;
+  }
+  assert.equal(pixelCount, 22);
+  assert.equal(mc3dCount, 4);
+});
+
+test("BrowserProjectFS: CRUD lifecycle, schema validation, path traversal guard, and resetBrowserWorkspace", async () => {
+  const bfs = makeMemoryBrowserFs();
+  await bfs.init();
+
+  // Valid writeFile & readFile round-trip with automatic ancestor folder creation
+  const validFile = createVfxFile("curve", { name: "单元测试斩击" });
+  const writeRes = await bfs.writeFile("custom/nested/test_slash.vfx.json", validFile);
+  assert.equal(writeRes.ok, true);
+  assert.equal(writeRes.path, "custom/nested/test_slash.vfx.json");
+  assert.ok(typeof writeRes.updatedAt === "string");
+
+  const loaded = await bfs.readFile("custom/nested/test_slash.vfx.json");
+  assert.equal(loaded.name, "单元测试斩击");
+  assert.equal(loaded.format, "vfx-file/1");
+  // Returned copy must be isolated from stored state
+  loaded.name = "mutated_locally";
+  const reloaded = await bfs.readFile("custom/nested/test_slash.vfx.json");
+  assert.equal(reloaded.name, "单元测试斩击");
+
+  // Reject invalid schema / missing graph / invalid extension
+  await assert.rejects(
+    () => bfs.writeFile("custom/bad_schema.vfx.json", { format: "vfx-file/1", name: "Broken" }),
+    /graph|node|invalid|missing/i
+  );
+  await assert.rejects(
+    () => bfs.writeFile("custom/not_vfx.json", validFile),
+    /Only \.vfx\.json files are permitted/
+  );
+
+  // mkdir & file/folder move
+  const mkRes = await bfs.mkdir("archive/2026");
+  assert.equal(mkRes.ok, true);
+  assert.equal(mkRes.path, "archive/2026");
+
+  const moveFileRes = await bfs.move("custom/nested/test_slash.vfx.json", "archive/2026/renamed_slash.vfx.json");
+  assert.equal(moveFileRes.ok, true);
+  await assert.rejects(() => bfs.readFile("custom/nested/test_slash.vfx.json"), /File not found/);
+  const movedRead = await bfs.readFile("archive/2026/renamed_slash.vfx.json");
+  assert.equal(movedRead.name, "单元测试斩击");
+
+  const moveDirRes = await bfs.move("archive", "moved_archive");
+  assert.equal(moveDirRes.ok, true);
+  const movedDirRead = await bfs.readFile("moved_archive/2026/renamed_slash.vfx.json");
+  assert.equal(movedDirRead.name, "单元测试斩击");
+
+  // Reject moving folder into itself
+  await assert.rejects(
+    () => bfs.move("moved_archive", "moved_archive/sub"),
+    /Cannot move folder into itself/
+  );
+
+  // Path traversal and forbidden path rejections
+  const badPaths = [
+    "../evil.vfx.json",
+    "samples/../../evil.vfx.json",
+    "/etc/passwd.vfx.json",
+    "C:\\evil.vfx.json",
+    ".hidden/secret.vfx.json",
+    "samples/CON.vfx.json",
+    "samples/bad\x00name.vfx.json"
+  ];
+  for (const bad of badPaths) {
+    assert.throws(() => normalizeVirtualPath(bad, { requireVfxExt: true }), /Forbidden|Path is required/);
+    await assert.rejects(() => bfs.writeFile(bad, validFile), /Forbidden|Path is required/);
+    await assert.rejects(() => bfs.readFile(bad), /Forbidden|Path is required/);
+  }
+
+  // remove file & folder
+  const rmFile = await bfs.remove("moved_archive/2026/renamed_slash.vfx.json");
+  assert.equal(rmFile.ok, true);
+  await assert.rejects(() => bfs.readFile("moved_archive/2026/renamed_slash.vfx.json"), /File not found/);
+  const rmDir = await bfs.remove("moved_archive");
+  assert.equal(rmDir.ok, true);
+
+  // importProjectFile & resetBrowserWorkspace
+  const impRes = await bfs.importProjectFile("imported_test", validFile);
+  assert.equal(impRes.ok, true);
+  assert.equal(impRes.path, "imported_test.vfx.json");
+
+  const resetRes = await bfs.resetBrowserWorkspace();
+  assert.equal(resetRes.ok, true);
+  assert.equal(resetRes.entries.length, 1);
+  assert.equal(resetRes.entries[0].path, "samples");
+  assert.equal(resetRes.entries[0].children.length, DEFAULT_STARTER_SAMPLES.length);
+  await assert.rejects(() => bfs.readFile("imported_test.vfx.json"), /File not found/);
+});
+
+test("BrowserProjectFS: catalog, custom shapes, sketch request export, and workspace ZIP backup", async () => {
+  const bfs = makeMemoryBrowserFs();
+  await bfs.init();
+
+  // Catalog persistence & filtering
+  const customPal = {
+    id: "custom_nebula",
+    name: "星云紫金",
+    colors: ["#120820", "#2A1248", "#502480", "#8246B8", "#B47CE0", "#E0B8FF", "#FFFFFF"]
+  };
+  const badPal = { id: "../bad", name: "Bad", colors: ["#000"] };
+  assert.equal(isValidCustomPalette(customPal), true);
+  assert.equal(isValidCustomPalette(badPal), false);
+
+  const saveCatRes = await bfs.saveCatalog({
+    hidden: ["body:legacy_a", "body:legacy_a", "trait:unused"],
+    customPalettes: [customPal, badPal]
+  });
+  assert.equal(saveCatRes.ok, true);
+
+  const loadedCat = await bfs.fetchCatalog();
+  assert.deepEqual(loadedCat.hidden, ["body:legacy_a", "trait:unused"]);
+  assert.equal(loadedCat.customPalettes.length, 1);
+  assert.equal(loadedCat.customPalettes[0].id, "custom_nebula");
+  assert.equal(loadedCat.customPalettes[0].colors[1], "#2a1248");
+
+  // Custom shapes CRUD
+  const sampleCurve = {
+    index: 1,
+    brushId: "crescent_blade",
+    peakWidth: 14,
+    note: "主弧斩",
+    pts: [{ x: 24, y: 80 }, { x: 64, y: 36 }, { x: 104, y: 76 }]
+  };
+  const saveShapeRes = await bfs.saveShape({
+    id: "shape_arc_01",
+    name: "月轮斩弧",
+    fps: 24,
+    frameCount: 20,
+    curves: [sampleCurve]
+  });
+  assert.equal(saveShapeRes.ok, true);
+  assert.equal(saveShapeRes.shape.id, "shape_arc_01");
+
+  const shapes1 = await bfs.fetchShapes();
+  assert.equal(shapes1.length, 1);
+  assert.equal(shapes1[0].name, "月轮斩弧");
+  assert.equal(shapes1[0].curves.length, 1);
+
+  // Update existing shape by id
+  await bfs.saveShape({
+    id: "shape_arc_01",
+    name: "月轮斩弧 Pro",
+    fps: 30,
+    frameCount: 24,
+    curves: [sampleCurve]
+  });
+  const shapes2 = await bfs.fetchShapes();
+  assert.equal(shapes2.length, 1);
+  assert.equal(shapes2[0].name, "月轮斩弧 Pro");
+  assert.equal(shapes2[0].fps, 30);
+
+  // exportSketchRequest produces valid vfx-sketch-request/1 payload
+  const sketchRes = await bfs.exportSketchRequest({
+    name: "双刃回旋",
+    globalPrompt: "雷火交织斩击",
+    fps: 24,
+    frameCount: 20,
+    curves: [sampleCurve]
+  });
+  assert.equal(sketchRes.ok, true);
+  assert.equal(sketchRes.payload.format, "vfx-sketch-request/1");
+  assert.equal(sketchRes.payload.name, "双刃回旋");
+  assert.equal(sketchRes.payload.globalPrompt, "雷火交织斩击");
+  assert.equal(sketchRes.payload.curves.length, 1);
+  assert.equal(JSON.parse(sketchRes.json).format, "vfx-sketch-request/1");
+
+  // exportWorkspaceZip produces valid ZIP decodable via decodeZipEntries
+  const zipRes = await bfs.exportWorkspaceZip();
+  assert.equal(zipRes.ok, true);
+  assert.ok(zipRes.bytes instanceof Uint8Array);
+  assert.ok(zipRes.totalBytes > 0);
+  const decoded = decodeZipEntries(zipRes.bytes);
+  const entryMap = new Map(decoded.map(e => [e.name, e]));
+
+  for (const name of DEFAULT_STARTER_SAMPLES) {
+    const key = `samples/${name}`;
+    assert.ok(entryMap.has(key), `Workspace ZIP missing ${key}`);
+    const parsed = JSON.parse(new TextDecoder().decode(entryMap.get(key).data));
+    assert.equal(parsed.format, "vfx-file/1");
+  }
+  assert.ok(entryMap.has("meta/catalog.json"));
+  assert.ok(entryMap.has("meta/custom-shapes.json"));
+
+  // Delete shape cleanly
+  const remainingShapes = await bfs.deleteShape("shape_arc_01");
+  assert.equal(remainingShapes.length, 0);
+  await assert.rejects(() => bfs.deleteShape("../bad"), /Invalid shape id/);
+});
+
+test("BrowserProjectFS: exportMc3d produces validated browser MC 3D ZIP archive for mc3d_molten_slash", async () => {
+  const bfs = makeMemoryBrowserFs();
+  await bfs.init();
+
+  const molten = loadLocalTemplate("mc3d_molten_slash.vfx.json");
+  assert.ok(molten, "Expected mc3d_molten_slash.vfx.json to exist");
+
+  const res = await bfs.exportMc3d(molten, { namespace: "pixvfx" });
+  assert.equal(res.ok, true);
+  assert.equal(res.mode, "browser");
+  assert.ok(res.bytes instanceof Uint8Array);
+  assert.ok(res.fileCount >= 20, `Expected >= 20 pack files, got ${res.fileCount}`);
+  assert.equal(res.validation.ok, true, `MC3D validation errors: ${(res.validation.errors || []).join("; ")}`);
+  assert.ok(res.validation.checks?.glslFilesChecked >= 6, `Expected >= 6 checked GLSL shaders, got ${res.validation.checks?.glslFilesChecked}`);
+  assert.ok(res.filename.endsWith(".zip"));
+
+  const entries = decodeZipEntries(res.bytes);
+  assert.equal(entries.length, res.fileCount);
+  const names = new Set(entries.map(e => e.name));
+  assert.ok(names.has("RP/manifest.json"));
+  assert.ok(names.has("BP/manifest.json"));
+  assert.ok(names.has("RP/materials/entity.material"));
+  assert.ok(names.has("RP/materials/postprocess.material"));
+  assert.ok(names.has("manifest_summary.json"));
+  assert.ok([...names].some(n => n.endsWith(".geo.json")));
+  assert.ok([...names].some(n => n.endsWith(".vertex")));
+  assert.ok([...names].some(n => n.endsWith(".fragment")));
+  assert.ok([...names].some(n => n.endsWith(".wav")));
+  assert.ok([...names].some(n => n.endsWith(".py")));
+
+  // Respect AbortSignal cancellation
+  const ac = new AbortController();
+  ac.abort();
+  await assert.rejects(
+    () => bfs.exportMc3d(molten, { namespace: "pixvfx", signal: ac.signal }),
+    err => err?.cancelled === true
+  );
+});
+
+test("ProjectFS: explicit browser mode makes zero network calls; auto-probe falls back on HTTP 404 HTML", async () => {
+  // 1. Explicit mode: "browser" — zero network calls
+  let explicitFetchCalls = 0;
+  await withMockedFetch(async () => {
+    explicitFetchCalls++;
+    throw new Error("Network should not be called in explicit browser mode");
+  }, async () => {
+    const modeEvents = [];
+    const pfs = new ProjectFS({
+      mode: "browser",
+      onModeChange: m => modeEvents.push(m),
+      browserFsOptions: { forceMemory: true, templateLoader: loadLocalTemplate }
+    });
+    const mode = await pfs.init();
+    assert.equal(mode, "browser");
+    assert.equal(pfs.isBrowserMode, true);
+    assert.deepEqual(modeEvents, ["browser"]);
+
+    const tree = await pfs.fetchTree();
+    assert.equal(tree.length, 1);
+    const templates = await pfs.fetchTemplates();
+    assert.equal(templates.length, 26);
+    assert.equal(explicitFetchCalls, 0);
+  });
+
+  // 2. Auto-probe fallback when /api/catalog returns HTTP 404 HTML (GitHub Pages static hosting)
+  let probeUrls = [];
+  await withMockedFetch(async (url) => {
+    probeUrls.push(String(url));
+    return {
+      ok: false,
+      status: 404,
+      headers: { get: k => (k.toLowerCase() === "content-type" ? "text/html; charset=utf-8" : null) },
+      text: async () => "<!doctype html><html><body>404 Not Found</body></html>",
+      json: async () => { throw new SyntaxError("Unexpected token <"); }
+    };
+  }, async () => {
+    const modeEvents = [];
+    const pfs = new ProjectFS({
+      onModeChange: m => modeEvents.push(m),
+      browserFsOptions: { forceMemory: true, templateLoader: loadLocalTemplate }
+    });
+    const mode = await pfs.init();
+    assert.equal(mode, "browser");
+    assert.equal(pfs.isBrowserMode, true);
+    assert.deepEqual(modeEvents, ["browser"]);
+    assert.deepEqual(probeUrls, ["/api/catalog"]);
+
+    const vfx = createVfxFile("curve", { name: "自动探测写入测试" });
+    const w = await pfs.writeFile("auto/probe_test.vfx.json", vfx);
+    assert.equal(w.ok, true);
+    const r = await pfs.readFile("auto/probe_test.vfx.json");
+    assert.equal(r.name, "自动探测写入测试");
+  });
+
+  // 3. Auto-probe detects server mode when /api/catalog returns HTTP 200 JSON { ok: true }
+  await withMockedFetch(async (url) => {
+    assert.equal(String(url), "/api/catalog");
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: k => (k.toLowerCase() === "content-type" ? "application/json" : null) },
+      json: async () => ({ ok: true, catalog: { hidden: ["body:demo"], customPalettes: [] } })
+    };
+  }, async () => {
+    const modeEvents = [];
+    const pfs = new ProjectFS({ onModeChange: m => modeEvents.push(m) });
+    const mode = await pfs.init();
+    assert.equal(mode, "server");
+    assert.equal(pfs.isBrowserMode, false);
+    assert.deepEqual(modeEvents, ["server"]);
+
+    const catalog = await pfs.fetchCatalog();
+    assert.deepEqual(catalog.hidden, ["body:demo"]);
+  });
+
+  // 4. Document <meta name="vfx-studio-mode" content="browser"> skips /api/catalog probe completely
+  let metaFetchCalls = 0;
+  const origDoc = globalThis.document;
+  globalThis.document = {
+    querySelector: sel => (sel === 'meta[name="vfx-studio-mode"]'
+      ? { getAttribute: attr => (attr === "content" ? "browser" : null) }
+      : null)
+  };
+  try {
+    await withMockedFetch(async () => {
+      metaFetchCalls++;
+      throw new Error("Network probe must not run when static browser meta tag is present");
+    }, async () => {
+      const pfs = new ProjectFS({
+        browserFsOptions: { forceMemory: true, templateLoader: loadLocalTemplate }
+      });
+      const mode = await pfs.init();
+      assert.equal(mode, "browser");
+      assert.equal(metaFetchCalls, 0);
+    });
+  } finally {
+    if (origDoc === undefined) delete globalThis.document;
+    else globalThis.document = origDoc;
+  }
+});
+
+test("Browser AI Engine: config defaults/persistence, offline test, deterministic palette/vfx/sketch-body synthesis", async () => {
+  // Ensure clean default config before assertions
+  saveBrowserAiConfig({ provider: "offline", apiKey: "", anthropicApiKey: "" });
+  try {
+    const defCfg = getBrowserAiConfig();
+    assert.equal(defCfg.browserMode, true);
+    assert.equal(defCfg.provider, "offline");
+    assert.equal(defCfg.hasApiKey, false);
+
+    // Save & mask BYOK config, then switch back to offline
+    const updatedCfg = saveBrowserAiConfig({
+      provider: "openai",
+      baseUrl: "https://openrouter.ai/api/v1/",
+      apiKey: "sk-test-secret-99998888",
+      model: "openai/gpt-4o-mini"
+    });
+    assert.equal(updatedCfg.provider, "openai");
+    assert.equal(updatedCfg.baseUrl, "https://openrouter.ai/api/v1");
+    assert.equal(updatedCfg.hasApiKey, true);
+    assert.equal(updatedCfg.apiKey, "••••••••");
+    assert.ok(!updatedCfg.apiKeyMasked.includes("secret"));
+
+    // Reject non-http(s) endpoint URLs
+    assert.throws(
+      () => saveBrowserAiConfig({ baseUrl: "javascript:alert(1)" }),
+      /http:\/\/ 或 https:\/\//
+    );
+
+    // Redact secret in mocked OpenAI failure response
+    await withMockedFetch(async () => ({
+      ok: false,
+      status: 401,
+      json: async () => ({ error: { message: "Invalid Bearer sk-test-secret-99998888" } })
+    }), async () => {
+      const failProbe = await testBrowserAiConnection({ provider: "openai" });
+      assert.equal(failProbe.ok, false);
+      assert.ok(!failProbe.error.includes("sk-test-secret-99998888"));
+    });
+
+    // Switch back to offline for deterministic synthesis tests
+    saveBrowserAiConfig({ provider: "offline", apiKey: "", anthropicApiKey: "" });
+
+    const offlineProbe = await testBrowserAiConnection({ provider: "offline" });
+    assert.equal(offlineProbe.ok, true);
+    assert.equal(offlineProbe.provider, "offline");
+
+    const cliProbe = await testBrowserAiConnection({ provider: "cli" });
+    assert.equal(cliProbe.ok, false);
+
+    const bfs = makeMemoryBrowserFs();
+    await bfs.init();
+
+    // 1. Deterministic Rec.709 monotonic 7-color palette synthesis + callbacks
+    const metas = [];
+    const progresses = [];
+    const palRes1 = await generateBrowserAsset("palette", "暗影雷电冰霜", {
+      browserFs: bfs,
+      onMeta: m => metas.push(m),
+      onProgress: p => progresses.push(p)
+    });
+    const palRes2 = await generateBrowserAsset("palette", "暗影雷电冰霜", {
+      browserFs: bfs
+    });
+
+    assert.equal(palRes1.ok, true);
+    assert.equal(palRes1.kind, "palette");
+    assert.equal(metas.length, 1);
+    assert.equal(metas[0].provider, "offline");
+    assert.ok(progresses.length >= 2);
+
+    const colors1 = palRes1.data.colors;
+    const colors2 = palRes2.data.colors;
+    assert.equal(colors1.length, 7);
+    assert.deepEqual(colors1, colors2, "Same prompt must produce deterministic palette colors");
+    assert.equal(palRes1.data.id, palRes2.data.id);
+    for (const c of colors1) {
+      assert.match(c, /^#[0-9a-f]{6}$/);
+    }
+    for (let i = 1; i < colors1.length; i++) {
+      assert.ok(
+        rec709Luminance(colors1[i]) >= rec709Luminance(colors1[i - 1]) - 1e-6,
+        `Rec.709 luminance must be monotonic at index ${i}: ${colors1.join(", ")}`
+      );
+    }
+
+    // Palette persisted into BrowserProjectFS catalog
+    const cat = await bfs.fetchCatalog();
+    assert.ok(cat.customPalettes.some(p => p.id === palRes1.data.id));
+
+    // 2. Full vfx-file/1 synthesis passes validateVfxFile
+    const vfxRes = await generateBrowserAsset("vfx", "烈焰斩击", { browserFs: bfs });
+    assert.equal(vfxRes.ok, true);
+    assert.equal(vfxRes.file.format, "vfx-file/1");
+    const reg = createRegistry(vfxRes.file.customPalettes || []);
+    const vfxCheck = validateVfxFile(vfxRes.file, reg);
+    assert.equal(vfxCheck.ok, true, `Generated VFX invalid: ${vfxCheck.errors.join("; ")}`);
+    assert.equal(analyzePromptIntent("烈焰斩击").elementId, "fire");
+
+    // 3. Multi-curve sketch-driven body synthesis returns valid custom_shape
+    const sketchContext = {
+      name: "星月弯弧",
+      globalPrompt: "星光弯月斩",
+      fps: 24,
+      frameCount: 20,
+      curves: [
+        {
+          index: 1,
+          note: "主弯弧轨迹",
+          pts: [{ x: 20, y: 90 }, { x: 64, y: 30 }, { x: 108, y: 88 }]
+        }
+      ]
+    };
+    const bodyRes = await generateBrowserAsset("body", "星月弯弧", {
+      sketchContext,
+      browserFs: bfs
+    });
+    assert.equal(bodyRes.ok, true);
+    assert.equal(bodyRes.entry.kind, "custom_shape");
+    assert.ok(bodyRes.shape && typeof bodyRes.shape.id === "string");
+    assert.equal(bodyRes.shape.curves.length, 1);
+    assert.ok(typeof bodyRes.shape.curves[0].brushId === "string");
+    assert.equal(bodyRes.file.format, "vfx-file/1");
+    const savedShapes = await bfs.fetchShapes();
+    assert.ok(savedShapes.some(s => s.id === bodyRes.shape.id));
+
+    // 4. Projectile & emitter declarative synthesis + AbortSignal handling
+    const projRes = await generateBrowserAsset("projectile_cfg", "极速寒冰穿刺箭", { browserFs: bfs });
+    assert.equal(projRes.ok, true);
+    assert.equal(projRes.data.shape, "arrow");
+
+    const emitRes = await generateBrowserAsset("emitter_cfg", "神圣护盾结界", { browserFs: bfs });
+    assert.equal(emitRes.ok, true);
+    assert.equal(emitRes.data.pattern, "shield");
+
+    const ac = new AbortController();
+    ac.abort();
+    await assert.rejects(
+      () => generateBrowserAsset("vfx", "烈焰斩击", { browserFs: bfs, signal: ac.signal }),
+      err => err?.cancelled === true
+    );
+  } finally {
+    saveBrowserAiConfig({ provider: "offline", apiKey: "", anthropicApiKey: "" });
+  }
+});
