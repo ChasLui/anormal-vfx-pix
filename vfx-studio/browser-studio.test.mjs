@@ -1383,7 +1383,15 @@ function makeFakeDom() {
           if (/<(?:button|span|div|i)\b/i.test(body)) {
             parseInto(child, body);
           } else {
-            child._textContent = body.replace(/<[^>]+>/g, "");
+            let text = "";
+            let inTag = false;
+            for (let i = 0; i < body.length; i++) {
+              const ch = body[i];
+              if (ch === "<") inTag = true;
+              else if (ch === ">") inTag = false;
+              else if (!inTag) text += ch;
+            }
+            child._textContent = text;
           }
           parent.appendChild(child);
         }
