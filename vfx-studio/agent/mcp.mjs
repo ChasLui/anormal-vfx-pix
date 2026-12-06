@@ -401,7 +401,7 @@ const TOOL_MAP = new Map(TOOLS.map(t => [t.name, t]));
 
 // @section resource_defs | 枚举可读取的 Skill、Schema 与契约文档资源
 function resourceDefs() {
-  const { skill, repoRoot, schema } = getPaths();
+  const { skill, sdk, repoRoot, schema } = getPaths();
   return [
     { uri: "vfx://skill", name: "craft-pixel-vfx-composable SKILL", description: "Authoritative four-layer VFX forging SOP.", mimeType: "text/markdown", file: path.join(skill, "SKILL.md") },
     { uri: "vfx://skill/body-design", name: "body-design subskill", mimeType: "text/markdown", file: path.join(skill, "subskills", "body-design", "SKILL.md") },
@@ -410,6 +410,7 @@ function resourceDefs() {
     { uri: "vfx://skill/element-design", name: "element-design subskill", mimeType: "text/markdown", file: path.join(skill, "subskills", "element-design", "SKILL.md") },
     { uri: "vfx://skill/audio-design", name: "audio-design subskill", mimeType: "text/markdown", file: path.join(skill, "subskills", "audio-design", "SKILL.md") },
     { uri: "vfx://schema/vfx-file", name: "vfx-file/1 JSON Schema", mimeType: "application/json", file: schema },
+    { uri: "vfx://types", name: "SDK TypeScript contracts", mimeType: "text/typescript", file: path.join(sdk, "types.d.ts") },
     { uri: "vfx://docs/postfx", name: "Fullscreen post-FX principles", mimeType: "text/markdown", file: path.join(repoRoot, "vfx-studio", "docs", "fullscreen_postfx_principles.md") },
     { uri: "vfx://docs/minecraft-bridge", name: "Minecraft 2D/3D bridge guide", mimeType: "text/markdown", file: path.join(repoRoot, "vfx-studio", "docs", "minecraft-bridge.md") },
     { uri: "vfx://agent-api", name: "Agent API (code mode)", mimeType: "text/markdown", file: path.join(repoRoot, "vfx-studio", "agent", "README.md") },

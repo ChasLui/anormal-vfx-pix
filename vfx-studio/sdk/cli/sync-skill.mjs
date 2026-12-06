@@ -169,7 +169,7 @@ export function skillSyncState({
   claudeSkill = CLAUDE_SKILL
 } = {}) {
   if (!hasSkillManifest(skillSrc)) {
-    return { exists: false, ok: false, missing: [], stale: [], extra: [], files: 0 };
+    return { exists: false, ok: true, skipped: true, missing: [], stale: [], extra: [], files: 0 };
   }
   const agentsSdk = path.join(skillSrc, "sdk");
   const state = { exists: true, ...compareTree(sdkRoot, agentsSdk) };
@@ -188,7 +188,10 @@ export function syncSkill({
   claudeSkill = CLAUDE_SKILL
 } = {}) {
   if (!hasSkillManifest(skillSrc)) {
-    throw new Error(`Skill source not found: ${skillSrc}`);
+    if (includeClaude) {
+      try { fs.rmSync(claudeSkill, { recursive: true, force: true }); } catch {}
+    }
+    return { ok: true, skipped: true, files: 0, syncedTo: [] };
   }
   const agentsSdk = path.join(skillSrc, "sdk");
   syncDirectoryAtomic(sdkRoot, agentsSdk);

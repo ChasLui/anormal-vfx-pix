@@ -58,6 +58,21 @@ const SECTION_REQUIRED_PREFIXES = [
   "vfx-studio/sdk/cli/",
   "vfx-studio/agent/"
 ];
+const STRICT_ASSET_SECTION_PREFIXES = [
+  "vfx-studio/sdk/assets/bodies/",
+  "vfx-studio/sdk/assets/textures/",
+  "vfx-studio/sdk/assets/traits/",
+  "vfx-studio/sdk/assets/elements/"
+];
+const FORBIDDEN_TRACKED_PREFIXES = [
+  "vfx-studio/projects/",
+  "dist-pages/",
+  ".claude/skills/",
+  ".agents/skills/craft-pixel-vfx-composable/sdk/",
+  "node_modules/"
+];
+const CHILD_PROCESS_EXEC_IMPORT_RX = /\bimport\s*\{[^}]*\bexec(?:Sync)?\b[^}]*\}\s*from\s*[\x22\x27]node:child_process[\x22\x27]/;
+const STRICT_SECTION_MARKER_RX = /\/\/\s*@section\s+[A-Za-z0-9_:-]+\s*\|\s*\S/;
 
 const MARKDOWN_ROOT_FILES = [
   "README.md",
@@ -386,6 +401,69 @@ function checkMarkdownLinks(repoRoot) {
   return { checkedMarkdown: mdFiles.length, issues };
 }
 
+// @section check_zero_dependencies | 校验 package.json 零外部依赖且无锁文件提交
+export function checkZeroDependencies(repoRoot) {
+  const issues = [];
+  const pkgPath = path.join(repoRoot, "package.json");
+  try {
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+    for (const field of ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]) {
+      const deps = pkg?.[field];
+      if (deps && typeof deps === "object" && Object.keys(deps).length > 0) {
+        issues.push(`Zero-dependency contract violated: package.json declares ${field} [${Object.keys(deps).join(", ")}]`);
+      }
+    }
+  } catch (err) {
+    if (err?.code !== "ENOENT") issues.push(`Failed to read package.json: ${err.message}`);
+  }
+  for (const lockName of ["package-lock.json", "yarn.lock", "pnpm-lock.yaml"]) {
+    if (pathExistsStat(path.join(repoRoot, lockName))) {
+      issues.push(`Zero-dependency contract violated: unexpected lockfile ${lockName}`);
+    }
+  }
+  return issues;
+}
+
+// @section check_no_tracked_runtime_paths | 校验运行时与生成副本路径未被纳入 Git 跟踪
+export function checkNoTrackedRuntimePaths(repoRoot) {
+  if (!pathExistsStat(path.join(repoRoot, ".git"))) return [];
+  const res = spawnSync("git", ["ls-files", "-z"], { cwd: repoRoot, encoding: "utf8" });
+  if (res.status !== 0 || !res.stdout) return [];
+  const issues = [];
+  for (const rel of res.stdout.split("\0")) {
+    if (!rel) continue;
+    if (FORBIDDEN_TRACKED_PREFIXES.some(prefix => rel.startsWith(prefix))) {
+      issues.push(`Runtime/generated path must not be git-tracked: ${rel}`);
+    }
+  }
+  return issues;
+}
+
+// @section check_no_adhoc_asset_html | 禁止在资产目录中存放手写 HTML 预览页
+export function checkNoAdhocAssetHtml(repoRoot) {
+  const assetsDir = path.join(repoRoot, "vfx-studio", "sdk", "assets");
+  const issues = [];
+  const walk = dir => {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (ent.name.startsWith(".")) continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) walk(full);
+      else if (ent.isFile() && /\.html?$/i.test(ent.name)) {
+        const rel = path.relative(repoRoot, full).split(path.sep).join("/");
+        issues.push(`Ad-hoc preview HTML is forbidden in asset directory: ${rel}`);
+      }
+    }
+  };
+  walk(assetsDir);
+  return issues;
+}
+
 // @section check_repo_files | 执行全仓语法、确定性、浏览器边界、Schema、链接与分区锚点校验
 export function checkRepoFiles(repoRoot = REPO_ROOT) {
   const files = [];
@@ -408,13 +486,16 @@ export function checkRepoFiles(repoRoot = REPO_ROOT) {
 
     const src = fs.readFileSync(fp, "utf8");
     const stripped = stripCommentsAndStrings(src);
+    const noComments = stripCommentsOnly(src);
     if (/\bMath\.random\s*\(/.test(stripped)) {
       issues.push(`Non-deterministic Math.random() found in ${rel}`);
+    }
+    if (CHILD_PROCESS_EXEC_IMPORT_RX.test(noComments)) {
+      issues.push(`Shell-string child_process exec/execSync import forbidden in ${rel} (use execFile/spawn with arg arrays)`);
     }
 
     if (BROWSER_SAFE_PREFIXES.some(prefix => rel.startsWith(prefix)) || BROWSER_SAFE_MC3D_FILES.has(rel)) {
       browserSafeChecked++;
-      const noComments = stripCommentsOnly(src);
       if (NODE_IMPORT_RX.test(noComments)) {
         issues.push(`Browser-safe module ${rel} must not import node:* built-in modules`);
       }
@@ -425,12 +506,19 @@ export function checkRepoFiles(repoRoot = REPO_ROOT) {
 
     if (SECTION_REQUIRED_PREFIXES.some(prefix => rel.startsWith(prefix))) {
       sectionChecked++;
-      if (FUNCTION_OR_CLASS_RX.test(stripped) && !SECTION_MARKER_RX.test(src)) {
+      if (STRICT_ASSET_SECTION_PREFIXES.some(prefix => rel.startsWith(prefix))) {
+        if (!STRICT_SECTION_MARKER_RX.test(src)) {
+          issues.push(`Asset module ${rel} must contain "// @section <id> | <description>" anchor marker`);
+        }
+      } else if (FUNCTION_OR_CLASS_RX.test(stripped) && !SECTION_MARKER_RX.test(src)) {
         issues.push(`Missing // @section anchor marker in ${rel}`);
       }
     }
   }
 
+  issues.push(...checkZeroDependencies(repoRoot));
+  issues.push(...checkNoTrackedRuntimePaths(repoRoot));
+  issues.push(...checkNoAdhocAssetHtml(repoRoot));
   issues.push(...checkSchemaParity(repoRoot));
   const mdReport = checkMarkdownLinks(repoRoot);
   issues.push(...mdReport.issues);

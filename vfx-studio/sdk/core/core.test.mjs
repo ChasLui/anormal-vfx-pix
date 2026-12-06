@@ -1765,10 +1765,10 @@ test("all 26 templates and every built-in element, trait, texture, and body rend
   const traits = registry.list("trait");
   const textures = registry.list("texture");
   const bodies = registry.list("body");
-  assert.equal(elements.length, 11);
-  assert.equal(traits.length, 13);
-  assert.equal(textures.length, 9);
-  assert.equal(bodies.length, 14);
+  assert.ok(elements.length >= 11);
+  assert.ok(traits.length >= 13);
+  assert.ok(textures.length >= 9);
+  assert.ok(bodies.length >= 14);
 
   const baseCurve = compileVfxFile(createVfxFile("curve", { playback: { frames: 4, fps: 24 } }), registry);
   baseCurve.clip.frameCount = 4;

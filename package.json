@@ -35,6 +35,7 @@
     "./sdk": "./vfx-studio/sdk/core/pipeline.js",
     "./sdk/export": "./vfx-studio/sdk/export/index.js",
     "./sdk/*": "./vfx-studio/sdk/*",
+    "./types": "./vfx-studio/sdk/types.d.ts",
     "./storage": "./vfx-studio/sdk/storage/index.js",
     "./webmcp": "./vfx-studio/sdk/webmcp/index.js",
     "./package.json": "./package.json"

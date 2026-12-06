@@ -13,10 +13,13 @@ import {
   loadCatalogPalettes,
   parseArgs,
   resolvePreviewPort,
+  validateBuiltInAssets,
   validateSafeSegment
 } from "./vfx.mjs";
 import { classifyPortCheck, ensurePackageJsonEsm, tryInstallLocalCli } from "./doctor.mjs";
 import { skillSyncState, syncSkill } from "./sync-skill.mjs";
+import { checkNoAdhocAssetHtml, checkRepoFiles, checkZeroDependencies } from "../../../scripts/check-repo.mjs";
+import { createRegistry } from "../assets/registry.js";
 
 const CLI_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(CLI_DIR, "../../..");
@@ -861,5 +864,64 @@ export default {
     assert.ok(gifBytes.includes(Buffer.from("NETSCAPE2.0", "ascii")));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("executable contract gates enforce zero-deps, no-exec, asset @section, ad-hoc HTML ban, and built-in asset behavioral contracts", () => {
+  const realIssues = validateBuiltInAssets(createRegistry(), path.join(REPO_ROOT, "vfx-studio", "sdk"));
+  assert.deepEqual(realIssues, [], `Built-in assets must satisfy all executable contracts: ${realIssues.join("; ")}`);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vfx-contract-gate-"));
+  try {
+    // 1. Zero-dependency check rejects package.json deps and lockfiles
+    fs.writeFileSync(path.join(tmp, "package.json"), JSON.stringify({ name: "x", dependencies: { lodash: "^4.0.0" } }), "utf8");
+    fs.writeFileSync(path.join(tmp, "package-lock.json"), "{}", "utf8");
+    const depIssues = checkZeroDependencies(tmp);
+    assert.ok(depIssues.some(m => m.includes("dependencies")));
+    assert.ok(depIssues.some(m => m.includes("package-lock.json")));
+
+    // 2. Repo linter rejects child_process execSync, missing asset @section, and ad-hoc asset HTML
+    fs.mkdirSync(path.join(tmp, "vfx-studio", "sdk", "assets", "textures"), { recursive: true });
+    fs.mkdirSync(path.join(tmp, "scripts"), { recursive: true });
+    fs.writeFileSync(path.join(tmp, "scripts", "bad.mjs"), 'import { execSync } from "node:child_process";\nexecSync("ls");\n', "utf8");
+    fs.writeFileSync(path.join(tmp, "vfx-studio", "sdk", "assets", "textures", "no_sec.js"), "export default { id: 'x', sample() { return 1; } };\n", "utf8");
+    fs.writeFileSync(path.join(tmp, "vfx-studio", "sdk", "assets", "preview.html"), "<html></html>", "utf8");
+    const htmlIssues = checkNoAdhocAssetHtml(tmp);
+    assert.ok(htmlIssues.some(m => m.includes("preview.html")));
+    const repoRes = checkRepoFiles(tmp);
+    assert.equal(repoRes.ok, false);
+    assert.ok(repoRes.issues.some(m => m.includes("exec/execSync")));
+    assert.ok(repoRes.issues.some(m => m.includes("@section")));
+
+    // 3. Built-in asset validator catches non-snake_case id, rgb() literal, stateful trait leak, and lv > 6
+    const fakeSdk = path.join(tmp, "fake-sdk");
+    for (const sub of ["bodies", "textures", "traits"]) fs.mkdirSync(path.join(fakeSdk, "assets", sub), { recursive: true });
+    fs.mkdirSync(path.join(fakeSdk, "audio"), { recursive: true });
+    fs.writeFileSync(path.join(fakeSdk, "assets", "bodies", "bad.js"), 'export default { color: "rgb(255,0,0)" };\n', "utf8");
+    fs.writeFileSync(path.join(fakeSdk, "audio", "trait_fx.js"), 'const x = "BadBody";\n', "utf8");
+    let leakedCount = 0;
+    const fakeReg = {
+      list(type) {
+        if (type === "body") return [{
+          id: "BadBody", type: "body", archetype: "wrong", durationSec: 0.5, audio: { material: "steel" },
+          draw(surf, t) { surf.level[0] = t > 0.5 ? 1 : 7; return { impact: NaN, energy: 0.5, headX: 64, headY: 64 }; }
+        }];
+        if (type === "trait") return [{
+          id: "leaky_trait", type: "trait", stage: "trail",
+          apply(surf) { leakedCount++; surf.put(10 + leakedCount, 10, 4); }
+        }];
+        return [];
+      }
+    };
+    const assetIssues = validateBuiltInAssets(fakeReg, fakeSdk);
+    assert.ok(assetIssues.some(m => m.includes("snake_case")), assetIssues.join("\n"));
+    assert.ok(assetIssues.some(m => m.includes("hardcoded color literal")), assetIssues.join("\n"));
+    assert.ok(assetIssues.some(m => m.includes("trait_fx.js references body/texture")), assetIssues.join("\n"));
+    assert.ok(assetIssues.some(m => m.includes("invalid archetype")), assetIssues.join("\n"));
+    assert.ok(assetIssues.some(m => m.includes("out-of-range white-box level 7")), assetIssues.join("\n"));
+    assert.ok(assetIssues.some(m => m.includes("lingering pixels")), assetIssues.join("\n"));
+    assert.ok(assetIssues.some(m => m.includes("leaked mutable state")), assetIssues.join("\n"));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
