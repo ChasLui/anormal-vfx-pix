@@ -175,7 +175,8 @@ export class BakePool {
     maxCacheBytes = DEFAULT_MAX_CACHE_BYTES,
     loadClipAudio = null,
     renderClipFn = renderClip,
-    renderClipFrameFn = renderClipFrame
+    renderClipFrameFn = renderClipFrame,
+    persistentCache = null
   } = {}) {
     this._workerUrl = workerUrl;
     this._workerFactory = typeof workerFactory === "function" ? workerFactory : null;
@@ -187,6 +188,7 @@ export class BakePool {
     this._loadClipAudio = typeof loadClipAudio === "function" ? loadClipAudio : null;
     this._renderClipFn = typeof renderClipFn === "function" ? renderClipFn : renderClip;
     this._renderClipFrameFn = typeof renderClipFrameFn === "function" ? renderClipFrameFn : renderClipFrame;
+    this._persistentCache = persistentCache || null;
 
     this._workers = [];
     this._workersDisabled = this._maxWorkers === 0;
@@ -201,6 +203,12 @@ export class BakePool {
     this._cacheBytes = 0;
     this._cacheHits = 0;
     this._cacheMisses = 0;
+    this._persistentHits = 0;
+  }
+
+  // @section bake_pool_set_persistent_cache | 动态挂载或卸载 OPFS 二进制 L2 持久化烘焙缓存
+  setPersistentCache(cache) {
+    this._persistentCache = cache || null;
   }
 
   // @section bake_pool_cache_get | 按确定性内容哈希与精确签名查询 LRU 缓存并刷新热度
@@ -237,7 +245,7 @@ export class BakePool {
     }
   }
 
-  // @section bake_pool_cache_stats | 返回当前缓存条目数字节占用与命中统计信息
+  // @section bake_pool_cache_stats | 返回当前缓存条目数字节占用与 L1/L2 命中统计信息
   getCacheStats() {
     return {
       entries: this._cache.size,
@@ -245,15 +253,22 @@ export class BakePool {
       maxEntries: this._maxCacheEntries,
       maxBytes: this._maxCacheBytes,
       hits: this._cacheHits,
+      persistentHits: this._persistentHits,
       misses: this._cacheMisses,
-      workerCount: this._workers.length
+      workerCount: this._workers.length,
+      persistentCache: typeof this._persistentCache?.getStats === "function"
+        ? this._persistentCache.getStats()
+        : null
     };
   }
 
-  // @section bake_pool_clear_cache | 清空内容寻址烘焙缓存释放全部像素与音频引用
+  // @section bake_pool_clear_cache | 清空内容寻址内存与持久化烘焙缓存释放像素与音频引用
   clearCache() {
     this._cache.clear();
     this._cacheBytes = 0;
+    if (typeof this._persistentCache?.clear === "function") {
+      try { void this._persistentCache.clear(); } catch {}
+    }
   }
 
   // @section bake_pool_cancel | 取消指定节点或全部节点的在途烘焙任务
@@ -403,7 +418,7 @@ export class BakePool {
     this._finishJob(job, render, job.bakeAudio ? (baked || null) : null);
   }
 
-  // @section bake_pool_finish_job | 写入缓存并向调用方提交最终全片像素与音效结果
+  // @section bake_pool_finish_job | 写入 L1/L2 缓存并向调用方提交最终全片像素与音效结果
   _finishJob(job, render, baked) {
     if (this._destroyed || this._latestJobByNode.get(job.nodeId) !== job.jobId) {
       this._activeJobs.delete(job.jobId);
@@ -411,6 +426,11 @@ export class BakePool {
     }
     this._activeJobs.delete(job.jobId);
     this._putCached(job.cacheKey, job.cacheSig, render, baked);
+    if (this._persistentCache && typeof this._persistentCache.put === "function") {
+      try {
+        void this._persistentCache.put(job.cacheKey, job.cacheSig, render, baked);
+      } catch {}
+    }
     if (job.onComplete) {
       job.onComplete({ render, baked, fromCache: false });
     }
@@ -528,13 +548,13 @@ export class BakePool {
       bakeAudio: Boolean(bakeAudio)
     });
 
-    // Fast path: <0.5ms LRU cache hit (never transfers/detaches cached buffers)
+    // Fast path: <0.5ms L1 memory LRU cache hit (never transfers/detaches cached buffers)
     const cached = this._getCached(cacheKey, cacheSig);
     if (cached) {
       if (onComplete) {
-        onComplete({ render: cached.render, baked: cached.baked, fromCache: true });
+        onComplete({ render: cached.render, baked: cached.baked, fromCache: true, cacheTier: "memory" });
       }
-      return { jobId, fromCache: true };
+      return { jobId, fromCache: true, cacheTier: "memory" };
     }
     this._cacheMisses++;
 
@@ -549,6 +569,7 @@ export class BakePool {
       bakeAudio: Boolean(bakeAudio),
       previewFrame,
       progressive: Boolean(progressive),
+      maxShards,
       cacheKey,
       cacheSig,
       onPreview,
@@ -568,9 +589,52 @@ export class BakePool {
       return { jobId, fromCache: false };
     }
 
+    // L2 OPFS binary persistent cache lookup before spinning up CPU/WASM rendering
+    if (this._persistentCache && typeof this._persistentCache.get === "function") {
+      this._activeJobs.set(jobId, job);
+      Promise.resolve()
+        .then(() => this._persistentCache.get(cacheKey, cacheSig))
+        .then(l2 => {
+          if (this._destroyed || this._latestJobByNode.get(nodeId) !== jobId) {
+            this._activeJobs.delete(jobId);
+            return;
+          }
+          if (l2 && l2.render) {
+            this._activeJobs.delete(jobId);
+            this._persistentHits++;
+            this._putCached(cacheKey, cacheSig, l2.render, l2.baked || null);
+            if (onComplete) {
+              onComplete({ render: l2.render, baked: l2.baked || null, fromCache: true, cacheTier: "opfs" });
+            }
+            return;
+          }
+          this._dispatchComputeJob(job);
+        })
+        .catch(() => {
+          if (this._destroyed || this._latestJobByNode.get(nodeId) !== jobId) {
+            this._activeJobs.delete(jobId);
+            return;
+          }
+          this._dispatchComputeJob(job);
+        });
+      return { jobId, fromCache: false };
+    }
+
+    this._dispatchComputeJob(job);
+    return { jobId, fromCache: false };
+  }
+
+  // @section bake_pool_dispatch_compute | 触发渐进首帧预览并将全片分片派发至多核烘焙线程池
+  _dispatchComputeJob(job) {
+    if (this._destroyed || this._latestJobByNode.get(job.nodeId) !== job.jobId) {
+      this._activeJobs.delete(job.jobId);
+      return;
+    }
+
     // Immediate <5ms progressive single-frame preview on cache miss
     this._emitProgressivePreview(job);
 
+    const { renderProject, customPalettes, generatedModules, maxShards, jobId, nodeId } = job;
     const N = Number.isInteger(renderProject?.clip?.frameCount) && renderProject.clip.frameCount > 0
       ? renderProject.clip.frameCount
       : 1;
@@ -589,7 +653,7 @@ export class BakePool {
 
     if (!workers.length) {
       void this._runMainThreadFallback(job);
-      return { jobId, fromCache: false };
+      return;
     }
 
     const effectiveShards = Math.min(workers.length, shardCap);
@@ -615,14 +679,12 @@ export class BakePool {
           frameIndices: chunks[ci],
           renderProject,
           customPalettes,
-          generatedModules: genList
+          generatedModules
         });
       }
     } catch {
       void this._runMainThreadFallback(job);
     }
-
-    return { jobId, fromCache: false };
   }
 
   // @section bake_pool_destroy | 终止所有后台烘焙线程并清空待处理任务与缓存
@@ -633,6 +695,8 @@ export class BakePool {
       try { this._workers[i].terminate?.(); } catch {}
     }
     this._workers = [];
-    this.clearCache();
+    this._cache.clear();
+    this._cacheBytes = 0;
+    this._persistentCache = null;
   }
 }

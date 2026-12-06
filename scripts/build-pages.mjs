@@ -11,7 +11,7 @@
  *     index.html / site.css / site.js / webmcp-bridge.js / sw.js
  *     assets/*                     (from docs/assets/)
  *     studio/*                     (from vfx-studio/app/, full browser VFX Studio)
- *     sdk/{assets,audio,character,core,export,preview,schema,stage,templates,webmcp}/
+ *     sdk/{assets,audio,character,core,export,preview,schema,stage,storage,templates,webmcp}/
  *     sdk/mc3d/{compiler,glsl-templates,mesh-builder,pack-builder,python-templates}.js
  *     sdk/templates/index.json     (generated manifest of built-in templates)
  *     sdk/templates/bundle.json    (single-fetch bundle of all built-in templates)
@@ -33,7 +33,7 @@ import {
 const SCRIPTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPTS_DIR, "..");
 
-const BROWSER_SDK_SUBDIRS = ["assets", "audio", "character", "core", "export", "preview", "schema", "stage", "templates", "webmcp"];
+const BROWSER_SDK_SUBDIRS = ["assets", "audio", "character", "core", "export", "preview", "schema", "stage", "storage", "templates", "webmcp"];
 const BROWSER_MC3D_FILES = [
   "compiler.js",
   "glsl-templates.js",
@@ -1151,7 +1151,8 @@ export function buildPages({ repoRoot = REPO_ROOT, outDir = path.join(REPO_ROOT,
     "./studio/",
     "./studio/index.html",
     "./studio/styles.css",
-    "./studio/bake-worker.js"
+    "./studio/bake-worker.js",
+    "./sdk/storage/opfs-worker.js"
   ]);
   if (bundleExists) precacheSet.add("./sdk/templates/bundle.json");
   for (const href of siteGraph.hrefs) precacheSet.add(href);
@@ -1211,13 +1212,13 @@ export function buildPages({ repoRoot = REPO_ROOT, outDir = path.join(REPO_ROOT,
 
     issues.push(...scanBrowserSdkNodeImports(path.join(absOut, "sdk"), [...BROWSER_SDK_SUBDIRS, "mc3d"], "sdk/"));
     issues.push(...scanBrowserSdkNodeImports(studioOutDir, [""], "studio/"));
-    for (const requiredFile of ["webmcp-bridge.js", "sdk/webmcp/index.js"]) {
+    for (const requiredFile of ["webmcp-bridge.js", "sdk/webmcp/index.js", "sdk/storage/index.js", "sdk/storage/opfs-worker.js"]) {
       try {
         if (!fs.statSync(path.join(absOut, requiredFile)).isFile()) {
-          issues.push(`Missing required WebMCP asset in dist-pages: ${requiredFile}`);
+          issues.push(`Missing required browser runtime asset in dist-pages: ${requiredFile}`);
         }
       } catch {
-        issues.push(`Missing required WebMCP asset in dist-pages: ${requiredFile}`);
+        issues.push(`Missing required browser runtime asset in dist-pages: ${requiredFile}`);
       }
     }
     for (const rootScript of ["site.js", "webmcp-bridge.js", "sw.js"]) {

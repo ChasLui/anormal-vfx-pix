@@ -383,16 +383,26 @@ function syncSaveBadge(tab) {
   }
 }
 
+// @section describe_browser_storage | 生成面向用户提示的浏览器持久化后端中文标签
+function describeBrowserStorage() {
+  const b = fsClient.storageBackend;
+  if (b === "opfs-sync") return "OPFS 高速存储";
+  if (b === "opfs-async") return "OPFS 本地存储";
+  if (b === "indexeddb") return "IndexedDB";
+  return "浏览器本地存储";
+}
+
 // @section sync_studio_mode_ui | 根据浏览器独立模式或本地服务模式同步顶栏徽章与导出文案
 function syncStudioModeUi(mode) {
   const isBrowser = mode === "browser";
+  const storageLabel = describeBrowserStorage();
   const badgeEl = document.getElementById("studio-mode-badge");
   if (badgeEl) {
     badgeEl.classList.remove("hidden", "browser", "server");
     badgeEl.classList.add(isBrowser ? "browser" : "server");
     badgeEl.textContent = isBrowser ? "浏览器独立版" : "本地服务";
     badgeEl.title = isBrowser
-      ? "数据持久保存在本机浏览器 IndexedDB，支持完整 2D/3D 编排与导出"
+      ? `数据持久保存在本机浏览器 ${storageLabel}，支持完整 2D/3D 编排与导出`
       : "已连接本地 Node VFX Studio 服务，工程实时持久化到磁盘";
   }
   const backSiteEl = document.getElementById("btn-back-site");
@@ -407,7 +417,7 @@ function syncStudioModeUi(mode) {
   const saveNowBtn = document.getElementById("btn-save-now");
   if (saveNowBtn) {
     saveNowBtn.title = isBrowser
-      ? "立即保存到浏览器 IndexedDB (Cmd/Ctrl+S)"
+      ? `立即保存到浏览器 ${storageLabel} (Cmd/Ctrl+S)`
       : "保存到磁盘 (Cmd/Ctrl+S)";
   }
   const mp4Btn = document.getElementById("sp-btn-mp4");
@@ -2391,6 +2401,10 @@ function registerStudioServiceWorker() {
 async function boot() {
   try {
     await fsClient.init();
+    if (fsClient.isBrowserMode) {
+      const opfsBakeCache = fsClient.getBakeCache();
+      if (opfsBakeCache) bakePool.setPersistentCache(opfsBakeCache);
+    }
     syncStudioModeUi(fsClient.mode);
     registerStudioServiceWorker();
     await migrateLegacyLocalStorage();
@@ -2698,6 +2712,7 @@ window.addEventListener("pagehide", () => {
     mc3dExportAbortCtrl = null;
   }
   bakePool.destroy();
+  void fsClient.destroy();
   stagePanel.destroy();
   _genPopover?.trace?.destroy();
   _sketchModal?.trace?.destroy();
