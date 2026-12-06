@@ -1240,7 +1240,12 @@ test("vfx_generate validates and forwards resumeThinking/resumeCode, and vfx_job
 
   // 3. End-to-end resumeThinking/resumeCode passthrough + background job manual handoff
   const configPath = path.join(REPO_ROOT, "vfx-studio/projects/.ai-config.json");
-  const originalConfig = fs.existsSync(configPath) ? fs.readFileSync(configPath, "utf8") : null;
+  let originalConfig = null;
+  try {
+    originalConfig = fs.readFileSync(configPath, "utf8");
+  } catch (err) {
+    if (err?.code !== "ENOENT") throw err;
+  }
   const paletteJson = JSON.stringify({
     name: "绯焰",
     description: "测试色板",

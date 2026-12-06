@@ -1244,7 +1244,12 @@ test("POST /api/export/mc3d validates vfx-file before creating directories, expo
   const invalidDir = path.join(exportsRoot, invalidSlug);
   const validDir = path.join(exportsRoot, validSlug);
   const catalogPath = path.join(DIR, "projects", ".catalog.json");
-  const prevCatalog = fs.existsSync(catalogPath) ? fs.readFileSync(catalogPath, "utf8") : null;
+  let prevCatalog = null;
+  try {
+    prevCatalog = fs.readFileSync(catalogPath, "utf8");
+  } catch (err) {
+    if (err?.code !== "ENOENT") throw err;
+  }
 
   try {
     // Inject a corrupt palette alongside a valid one to verify readCustomPalettesFromDisk skips corrupt entries safely
