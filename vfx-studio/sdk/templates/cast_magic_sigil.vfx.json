@@ -1,0 +1,105 @@
+{
+  "format": "vfx-file/1",
+  "id": "tpl_cast_magic_sigil",
+  "name": "奥术召唤阵",
+  "category": "cast",
+  "subtype": "法阵",
+  "elements": [
+    "arcane"
+  ],
+  "pipeline": "pixel",
+  "playback": {
+    "mode": "oneshot",
+    "frames": 32,
+    "fps": 24
+  },
+  "anchor": {
+    "type": "caster",
+    "offset": [
+      0,
+      0
+    ],
+    "scale": 1
+  },
+  "graph": {
+    "nodes": [
+      {
+        "id": "n_pal",
+        "type": "palette",
+        "x": 60,
+        "y": 60,
+        "data": {
+          "assetId": "elem_arcane"
+        }
+      },
+      {
+        "id": "n_el",
+        "type": "element",
+        "x": 60,
+        "y": 170,
+        "data": {
+          "assetId": "arcane"
+        }
+      },
+      {
+        "id": "n_tr_1",
+        "type": "trait",
+        "x": 60,
+        "y": 280,
+        "data": {
+          "assetId": "gravity_pull",
+          "params": {
+            "count": 18,
+            "speed": 1.2
+          }
+        }
+      },
+      {
+        "id": "n_tr_2",
+        "type": "trait",
+        "x": 60,
+        "y": 390,
+        "data": {
+          "assetId": "runic_orbit",
+          "params": {
+            "count": 6,
+            "radius": 32,
+            "tilt": 0.40
+          }
+        }
+      },
+      {
+        "id": "n_body",
+        "type": "body",
+        "x": 360,
+        "y": 160,
+        "data": {
+          "assetId": "magic_circle",
+          "frameStart": 0,
+          "offsetX": 0,
+          "offsetY": 0,
+          "scale": 1
+        }
+      }
+    ],
+    "wires": [
+      { "id": "w1", "from": "n_pal", "to": "n_body", "port": "palette" },
+      { "id": "w2", "from": "n_el", "to": "n_body", "port": "element" },
+      { "id": "w3", "from": "n_tr_1", "to": "n_body", "port": "trait" },
+      { "id": "w4", "from": "n_tr_2", "to": "n_body", "port": "trait" }
+    ]
+  },
+  "stage": {
+    "scene": "cathedral",
+    "actor": "swordsman",
+    "target": "dummy",
+    "zoom": 2,
+    "triggerFrame": 8
+  },
+  "meta": {
+    "source": "template",
+    "prompt": null,
+    "createdAt": "2026-12-06T04:45:00.000Z",
+    "updatedAt": "2026-12-06T04:45:00.000Z"
+  }
+}

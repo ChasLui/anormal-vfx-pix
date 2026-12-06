@@ -13,6 +13,7 @@ import {
   wasmNuclearPlumeBody
 } from "../../core/wasm-pixel.js";
 import { FLAGSHIP_BODIES, CELESTIAL_SWORD_BLUEPRINT, heavenlyThunderDragon, celestialSwordArray, dragonFlameCleave, dragonFlameCleavePro, singularityEclipse } from "./flagships.js";
+import { EXTRA_BODIES, meteorStrike, iceShatter, magicCircle, tornadoVortex, holyPillar } from "./extra.js";
 
 const outExpo = t => (t >= 1 ? 1 : 1 - Math.pow(2, -10 * clamp(t)));
 const inCubic = t => Math.pow(clamp(t), 3);
@@ -1042,5 +1043,5 @@ export const hitBurst = {
 };
 
 
-export { CELESTIAL_SWORD_BLUEPRINT, heavenlyThunderDragon, celestialSwordArray, dragonFlameCleave, dragonFlameCleavePro, singularityEclipse };
-export default [dimensionalSlash, blackHole, nuclearPlume, hitBurst, ...FLAGSHIP_BODIES];
+export { CELESTIAL_SWORD_BLUEPRINT, heavenlyThunderDragon, celestialSwordArray, dragonFlameCleave, dragonFlameCleavePro, singularityEclipse, meteorStrike, iceShatter, magicCircle, tornadoVortex, holyPillar };
+export default [dimensionalSlash, blackHole, nuclearPlume, hitBurst, ...FLAGSHIP_BODIES, ...EXTRA_BODIES];

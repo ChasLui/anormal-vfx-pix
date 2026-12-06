@@ -337,7 +337,7 @@ export function executeClipOrFramesShard(shardId, ctrl, arenaSab, cachedEntry, i
         for (let k = 0; k < count; k++) {
           const slot = startSlot + k;
           const fTarget = isSparse ? targetFrames[slot] : slot;
-          const neededStart = computeWarmupStart(prep, fTarget, registry);
+          const neededStart = computeWarmupStart(prep, fTarget, registry, N);
           let fCursor;
           if (lastFrame < 0 || neededStart > lastFrame + 1) {
             layerStates = {};

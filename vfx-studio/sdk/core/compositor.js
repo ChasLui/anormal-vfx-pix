@@ -389,3 +389,187 @@ export function composeSurface(surf, palettes, front, back, glow = 0.85) {
 export function composeSurfaceOver(surf, palettes, front, back, glow = 0.85) {
   return composeCore(surf, palettes, front, back, glow, true);
 }
+
+// @section blend_rgba | 按指定融合模式与不透明度混合两张 RGBA 缓冲
+export function blendRgba(dst, src, blend = "over", opacity = 1) {
+  if (!dst || !src) return;
+  const len = Math.min(dst.length, src.length) & ~3;
+  if (len <= 0) return;
+  const op = Number.isFinite(opacity) ? (opacity < 0 ? 0 : (opacity > 1 ? 1 : opacity)) : 1;
+  const mode = (blend === "max" || blend === "add" || blend === "subtract" || blend === "mask") ? blend : "over";
+  if (mode !== "mask" && op <= 0) return;
+
+  // @section blend_rgba:over_opaque | 默认全不透明 Alpha-Over 32 位快速透明跳过路径
+  if (mode === "over" && op >= 1) {
+    if (IS_LE && (dst.byteOffset & 3) === 0 && (src.byteOffset & 3) === 0) {
+      const d32 = new Uint32Array(dst.buffer, dst.byteOffset, len >> 2);
+      const s32 = new Uint32Array(src.buffer, src.byteOffset, len >> 2);
+      const n = d32.length;
+      for (let p = 0; p < n; p++) {
+        const sv = s32[p];
+        if (sv === 0) continue;
+        const sa = sv >>> 24;
+        if (sa === 0) continue;
+        if (sa === 255 || (d32[p] >>> 24) === 0) {
+          d32[p] = sv;
+          continue;
+        }
+        const i = p << 2;
+        const a = sa * INV_255;
+        const da = dst[i + 3] * INV_255;
+        const da1a = da * (1 - a);
+        const oa = a + da1a;
+        const inv = 1 / oa;
+        dst[i] = (src[i] * a + dst[i] * da1a) * inv;
+        dst[i + 1] = (src[i + 1] * a + dst[i + 1] * da1a) * inv;
+        dst[i + 2] = (src[i + 2] * a + dst[i + 2] * da1a) * inv;
+        dst[i + 3] = oa * 255;
+      }
+      return;
+    }
+    for (let i = 0; i < len; i += 4) {
+      const sa = src[i + 3];
+      if (sa === 0) continue;
+      if (sa === 255 || dst[i + 3] === 0) {
+        dst[i] = src[i];
+        dst[i + 1] = src[i + 1];
+        dst[i + 2] = src[i + 2];
+        dst[i + 3] = sa;
+        continue;
+      }
+      const a = sa * INV_255;
+      const da = dst[i + 3] * INV_255;
+      const da1a = da * (1 - a);
+      const oa = a + da1a;
+      const inv = 1 / oa;
+      dst[i] = (src[i] * a + dst[i] * da1a) * inv;
+      dst[i + 1] = (src[i + 1] * a + dst[i + 1] * da1a) * inv;
+      dst[i + 2] = (src[i + 2] * a + dst[i + 2] * da1a) * inv;
+      dst[i + 3] = oa * 255;
+    }
+    return;
+  }
+
+  // @section blend_rgba:over_opacity | 半透明 Alpha-Over 逐像素混合路径
+  if (mode === "over") {
+    for (let i = 0; i < len; i += 4) {
+      const sa = src[i + 3];
+      if (sa === 0) continue;
+      const a = sa * INV_255 * op;
+      if (a <= 0) continue;
+      const daByte = dst[i + 3];
+      if (daByte === 0) {
+        dst[i] = src[i];
+        dst[i + 1] = src[i + 1];
+        dst[i + 2] = src[i + 2];
+        dst[i + 3] = a * 255;
+        continue;
+      }
+      const da = daByte * INV_255;
+      const da1a = da * (1 - a);
+      const oa = a + da1a;
+      const inv = 1 / oa;
+      dst[i] = (src[i] * a + dst[i] * da1a) * inv;
+      dst[i + 1] = (src[i + 1] * a + dst[i + 1] * da1a) * inv;
+      dst[i + 2] = (src[i + 2] * a + dst[i + 2] * da1a) * inv;
+      dst[i + 3] = oa * 255;
+    }
+    return;
+  }
+
+  // @section blend_rgba:max | 通道最大值变亮混合路径
+  if (mode === "max") {
+    for (let i = 0; i < len; i += 4) {
+      const sa = src[i + 3];
+      if (sa === 0) continue;
+      const a = sa * INV_255 * op;
+      if (a <= 0) continue;
+      const daByte = dst[i + 3];
+      if (daByte === 0) {
+        dst[i] = src[i];
+        dst[i + 1] = src[i + 1];
+        dst[i + 2] = src[i + 2];
+        dst[i + 3] = a * 255;
+        continue;
+      }
+      const mr = src[i] > dst[i] ? src[i] : dst[i];
+      const mg = src[i + 1] > dst[i + 1] ? src[i + 1] : dst[i + 1];
+      const mb = src[i + 2] > dst[i + 2] ? src[i + 2] : dst[i + 2];
+      dst[i] = dst[i] + (mr - dst[i]) * a;
+      dst[i + 1] = dst[i + 1] + (mg - dst[i + 1]) * a;
+      dst[i + 2] = dst[i + 2] + (mb - dst[i + 2]) * a;
+      const effA = a * 255;
+      if (effA > daByte) dst[i + 3] = effA;
+    }
+    return;
+  }
+
+  // @section blend_rgba:add | 饱和钳制 255 的线性叠加混合路径
+  if (mode === "add") {
+    for (let i = 0; i < len; i += 4) {
+      const sa = src[i + 3];
+      if (sa === 0) continue;
+      const a = sa * INV_255 * op;
+      if (a <= 0) continue;
+      const daByte = dst[i + 3];
+      if (daByte === 0) {
+        dst[i] = src[i];
+        dst[i + 1] = src[i + 1];
+        dst[i + 2] = src[i + 2];
+        dst[i + 3] = a * 255;
+        continue;
+      }
+      const r = dst[i] + src[i] * a;
+      const g = dst[i + 1] + src[i + 1] * a;
+      const b = dst[i + 2] + src[i + 2] * a;
+      const oa = daByte + a * 255;
+      dst[i] = r > 255 ? 255 : r;
+      dst[i + 1] = g > 255 ? 255 : g;
+      dst[i + 2] = b > 255 ? 255 : b;
+      dst[i + 3] = oa > 255 ? 255 : oa;
+    }
+    return;
+  }
+
+  // @section blend_rgba:subtract | 从目标缓冲扣除源像素亮度并按比例降 Alpha
+  if (mode === "subtract") {
+    for (let i = 0; i < len; i += 4) {
+      const daByte = dst[i + 3];
+      if (daByte === 0) continue;
+      const sa = src[i + 3];
+      if (sa === 0) continue;
+      const a = sa * INV_255 * op;
+      if (a <= 0) continue;
+      const sr = src[i];
+      const sg = src[i + 1];
+      const sb = src[i + 2];
+      const nr = dst[i] - sr * a;
+      const ng = dst[i + 1] - sg * a;
+      const nb = dst[i + 2] - sb * a;
+      const lum = (0.2126 * sr + 0.7152 * sg + 0.0722 * sb) * INV_255;
+      const drop = a * (lum > 0.35 ? lum : 0.35);
+      const na = daByte * (1 - drop);
+      dst[i] = nr < 0 ? 0 : nr;
+      dst[i + 1] = ng < 0 ? 0 : ng;
+      dst[i + 2] = nb < 0 ? 0 : nb;
+      dst[i + 3] = na < 0 ? 0 : na;
+    }
+    return;
+  }
+
+  // @section blend_rgba:mask | 使用源 Alpha 通道对目标像素执行遮罩裁剪
+  for (let i = 0; i < len; i += 4) {
+    const daByte = dst[i + 3];
+    if (daByte === 0) continue;
+    const m = src[i + 3] * INV_255 * op;
+    const na = Math.round(daByte * m);
+    if (na <= 0) {
+      dst[i] = 0;
+      dst[i + 1] = 0;
+      dst[i + 2] = 0;
+      dst[i + 3] = 0;
+    } else {
+      dst[i + 3] = na;
+    }
+  }
+}

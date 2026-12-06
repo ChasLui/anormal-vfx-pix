@@ -1476,3 +1476,110 @@ test("streaming manualHandoff race guard preserves visible code already received
     await new Promise(resolve => { antServer.close(resolve); antServer.closeAllConnections?.(); });
   }
 });
+
+test("STATIC_CSP enables wasm-unsafe-eval and POST /api/inspect & /api/remix enforce validation, path safety, and count bounds", async () => {
+  const probeDir = `server-w2b-${Date.now().toString(36)}`;
+  const fullProbeDir = path.join(DIR, "projects", probeDir);
+  const relFile = `${probeDir}/probe.vfx.json`;
+  const fullFile = path.join(DIR, "projects", relFile);
+  const sampleFile = createVfxFile("impact", { name: "Server W2B", playback: { frames: 12, fps: 24 } });
+  try {
+    fs.mkdirSync(fullProbeDir, { recursive: true });
+    fs.writeFileSync(fullFile, JSON.stringify(sampleFile, null, 2), "utf8");
+
+    await withServer(async port => {
+      // 1. STATIC_CSP preserves script-src 'self' and enables 'wasm-unsafe-eval'
+      const appRes = await request(port, "/app/");
+      assert.equal(appRes.status, 200);
+      assert.match(appRes.headers["content-security-policy"], /script-src 'self' 'wasm-unsafe-eval'/);
+
+      // 2. POST /api/inspect with in-memory { file } and disk { path }
+      const insFileRes = await request(port, "/api/inspect", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ file: sampleFile, perFrame: true })
+      });
+      assert.equal(insFileRes.status, 200, insFileRes.body);
+      const insFileJson = JSON.parse(insFileRes.body);
+      assert.equal(insFileJson.ok, true);
+      assert.equal(insFileJson.report.frameCount, 12);
+      assert.equal(insFileJson.report.frames.length, 12);
+
+      const insPathRes = await request(port, "/api/inspect", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ path: relFile, includeAudio: false })
+      });
+      assert.equal(insPathRes.status, 200, insPathRes.body);
+      const insPathJson = JSON.parse(insPathRes.body);
+      assert.equal(insPathJson.ok, true);
+      assert.equal(insPathJson.report.audio, undefined);
+
+      // 3. POST /api/inspect rejects missing/empty path (400) and traversal/non-vfx path (403)
+      const insMissing = await request(port, "/api/inspect", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({})
+      });
+      assert.equal(insMissing.status, 400);
+
+      const insEmptyPath = await request(port, "/api/inspect", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ path: "   " })
+      });
+      assert.equal(insEmptyPath.status, 400);
+
+      const insEscape = await request(port, "/api/inspect", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ path: "../server.mjs" })
+      });
+      assert.equal(insEscape.status, 403);
+
+      // 4. POST /api/remix works in-memory without writing files, and enforces count 1..16 + path checks
+      const beforeEntries = fs.readdirSync(fullProbeDir);
+      const rxRes = await request(port, "/api/remix", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ path: relFile, count: 3, seed: 55, palettes: ["azure", "crimson"], varySymmetry: true })
+      });
+      assert.equal(rxRes.status, 200, rxRes.body);
+      const rxJson = JSON.parse(rxRes.body);
+      assert.equal(rxJson.ok, true);
+      assert.equal(rxJson.count, 3);
+      assert.equal(rxJson.variants.length, 3);
+      assert.deepEqual(fs.readdirSync(fullProbeDir), beforeEntries);
+
+      const rxTooMany = await request(port, "/api/remix", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ file: sampleFile, count: 17 })
+      });
+      assert.equal(rxTooMany.status, 400);
+
+      const rxZero = await request(port, "/api/remix", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ file: sampleFile, count: 0 })
+      });
+      assert.equal(rxZero.status, 400);
+
+      const rxBadPathEmpty = await request(port, "/api/remix", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ path: "" })
+      });
+      assert.equal(rxBadPathEmpty.status, 400);
+
+      const rxBadPathEscape = await request(port, "/api/remix", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ path: "../../etc/passwd" })
+      });
+      assert.equal(rxBadPathEscape.status, 403);
+    });
+  } finally {
+    fs.rmSync(fullProbeDir, { recursive: true, force: true });
+  }
+});

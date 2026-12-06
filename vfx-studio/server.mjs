@@ -11,8 +11,12 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { validateVfxFile } from "./sdk/core/vfx-file.js";
+import { compileVfxFile, validateVfxFile } from "./sdk/core/vfx-file.js";
 import * as categories from "./sdk/core/categories.js";
+import { renderClip } from "./sdk/core/pipeline.js";
+import { bakeClipAudio } from "./sdk/audio/clip-audio.js";
+import { inspectVfxRender } from "./sdk/core/inspector.js";
+import { remixVfxFile } from "./sdk/core/remix.js";
 import { createRegistry } from "./sdk/assets/registry.js";
 import { findFfmpegExecutable } from "./sdk/cli/doctor.mjs";
 import { withFileLock } from "./sdk/node/catalog-lock.mjs";
@@ -43,6 +47,7 @@ const TEMPLATES_DIR = path.join(DIR, "sdk", "templates");
 const PORT = Number(process.env.PORT) || 4180;
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_MP4_FRAMES = 600;
+const MAX_REMIX_COUNT = 16;
 const MAX_TREE_DEPTH = 16;
 const VALID_GENERATE_KINDS = new Set(["body", "texture", "trait", "element", "palette", "projectile_cfg", "emitter_cfg"]);
 const GENERATED_MODULE_KINDS = new Set(["body", "texture", "trait", "element"]);
@@ -149,7 +154,7 @@ const SECURITY_HEADERS = {
 };
 const STATIC_CSP = [
   "default-src 'self'",
-  "script-src 'self'",
+  "script-src 'self' 'wasm-unsafe-eval'",
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob:",
   "media-src 'self' data: blob:",
@@ -197,9 +202,58 @@ function readCustomPalettesFromDisk() {
   }
 }
 
+// @section load_api_vfx_input | 从接口请求体安全加载内存工程或受控项目路径下的 vfx.json
+function loadApiVfxInput(body) {
+  if (body?.file !== undefined) {
+    if (!body.file || typeof body.file !== "object" || Array.isArray(body.file)) {
+      throw Object.assign(new Error("Invalid file payload: expected a vfx-file/1 object"), { status: 400 });
+    }
+    return body.file;
+  }
+  if (body?.path !== undefined) {
+    if (typeof body.path !== "string" || !body.path.trim()) {
+      throw Object.assign(new Error("Invalid path: expected a non-empty .vfx.json relative path"), { status: 400 });
+    }
+    const { full } = resolveProjectPath(body.path, { requireVfxExt: true });
+    let fd = -1;
+    let raw;
+    try {
+      const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+      fd = fs.openSync(full, openFlags);
+      const st = fs.fstatSync(fd);
+      if (!st.isFile()) {
+        throw Object.assign(new Error("File not found"), { status: 404 });
+      }
+      raw = fs.readFileSync(fd, "utf8");
+    } catch (err) {
+      if (err?.status) throw err;
+      if (err?.code === "ELOOP") {
+        throw Object.assign(new Error("Symbolic links are not permitted"), { status: 403 });
+      }
+      if (err?.code === "ENOENT") {
+        throw Object.assign(new Error("File not found"), { status: 404 });
+      }
+      throw err;
+    } finally {
+      if (fd >= 0) {
+        try { fs.closeSync(fd); } catch {}
+      }
+    }
+    try {
+      return JSON.parse(raw);
+    } catch {
+      throw Object.assign(new Error("Project file contains invalid JSON"), { status: 422 });
+    }
+  }
+  throw Object.assign(new Error("Provide either file or path"), { status: 400 });
+}
+
 // @section build_server_registry | 构建包含自定义色板与已校验生成资产的服务端注册表
-async function buildServerRegistry() {
-  const customPalettes = readCustomPalettesFromDisk();
+async function buildServerRegistry(fileObj = null) {
+  const inlinePalettes = Array.isArray(fileObj?.customPalettes)
+    ? fileObj.customPalettes.filter(p => p && typeof p.id === "string" && Array.isArray(p.colors) && p.colors.length === 7)
+    : [];
+  const customPalettes = [...inlinePalettes, ...readCustomPalettesFromDisk()];
   const extraAssets = await loadGeneratedAssets();
   return createRegistry(customPalettes, extraAssets);
 }
@@ -994,6 +1048,73 @@ async function handleApi(req, res, urlObj) {
       });
       res.end(mp4Buf);
       return;
+    }
+
+    if (pathname === "/api/inspect" && method === "POST") {
+      const body = await readJsonBody(req, MAX_BODY_BYTES, { requireObject: true });
+      const fileObj = loadApiVfxInput(body);
+      const srvRegistry = await buildServerRegistry(fileObj);
+      const check = validateVfxFile(fileObj, srvRegistry);
+      if (!check.ok) {
+        return sendJson(res, 400, { ok: false, error: "Validation failed", errors: check.errors });
+      }
+      const project = compileVfxFile(fileObj, srvRegistry);
+      const rendered = renderClip(project, srvRegistry);
+      const audio = body?.includeAudio === false ? null : bakeClipAudio(rendered, project, srvRegistry);
+      const report = inspectVfxRender(rendered, {
+        audio,
+        project: { ...project, playback: fileObj.playback || null },
+        registry: srvRegistry,
+        perFrame: Boolean(body?.perFrame)
+      });
+      return sendJson(res, 200, { ok: true, report });
+    }
+
+    if (pathname === "/api/remix" && method === "POST") {
+      const body = await readJsonBody(req, MAX_BODY_BYTES, { requireObject: true });
+      const fileObj = loadApiVfxInput(body);
+      const count = body?.count === undefined ? 6 : body.count;
+      if (typeof count !== "number" || !Number.isInteger(count) || count < 1 || count > MAX_REMIX_COUNT) {
+        return sendJson(res, 400, { ok: false, error: `count must be an integer between 1 and ${MAX_REMIX_COUNT}` });
+      }
+      const seed = body?.seed === undefined ? 1337 : body.seed;
+      if (typeof seed !== "number" || !Number.isInteger(seed)) {
+        return sendJson(res, 400, { ok: false, error: "seed must be an integer" });
+      }
+      const hueShift = body?.hueShift === undefined ? 0 : body.hueShift;
+      if (typeof hueShift !== "number" || !Number.isFinite(hueShift) || hueShift < -180 || hueShift > 180) {
+        return sendJson(res, 400, { ok: false, error: "hueShift must be a finite number between -180 and 180" });
+      }
+      const checkStrList = (val, field) => {
+        if (val === undefined || val === null) return null;
+        if (!Array.isArray(val) || !val.every(x => typeof x === "string")) {
+          throw Object.assign(new Error(`${field} must be an array of strings`), { status: 400 });
+        }
+        return val;
+      };
+      const palettes = checkStrList(body?.palettes, "palettes");
+      const elements = checkStrList(body?.elements, "elements");
+      const traits = checkStrList(body?.traits, "traits");
+      const srvRegistry = await buildServerRegistry(fileObj);
+      const check = validateVfxFile(fileObj, srvRegistry);
+      if (!check.ok) {
+        return sendJson(res, 400, { ok: false, error: "Validation failed", errors: check.errors });
+      }
+      const remixed = remixVfxFile(fileObj, srvRegistry, {
+        count,
+        seed,
+        palettes,
+        elements,
+        traits,
+        varySeed: body?.varySeed !== false,
+        varyPalette: body?.varyPalette !== false,
+        varyElement: Boolean(body?.varyElement || (elements && elements.length > 0)),
+        varyTrait: Boolean(body?.varyTrait || (traits && traits.length > 0)),
+        varySymmetry: Boolean(body?.varySymmetry),
+        varyTiming: Boolean(body?.varyTiming),
+        hueShift
+      });
+      return sendJson(res, 200, remixed);
     }
 
     if (pathname === "/api/export/mc3d" && method === "POST") {

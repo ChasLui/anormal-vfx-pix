@@ -39,6 +39,7 @@
         <button type="button" id="btn-tidy" class="tbtn sm" title="一键整理节点排版 (Shift+L)">整理</button>
         <button type="button" id="btn-fit" class="tbtn sm" title="居中画布">居中</button>
         <button type="button" id="btn-whitebox" class="tbtn sm" title="白模灰阶审视">白模</button>
+        <button type="button" id="btn-remix" class="tbtn sm" title="程序化变体矩阵（一键生成 6 组变体）">变体矩阵</button>
         <button type="button" id="btn-import-legacy" class="tbtn sm" title="导入 .vfx.json 或旧工程">导入</button>
         <input id="file-import-proj" type="file" accept=".json" hidden />
         <div class="tb-sep"></div>
@@ -139,14 +140,46 @@
 
         <!-- Compact Inline Transport + Wave -->
         <div class="sp-transport">
-          <button type="button" id="sp-btn-play" class="tbtn sm">播放</button>
+          <div class="sp-step-grp">
+            <button type="button" id="sp-btn-prev" class="tbtn sm sp-step-btn" title="上一帧 (←)" aria-label="上一帧">‹</button>
+            <button type="button" id="sp-btn-play" class="tbtn sm" title="播放 / 暂停 (Space)">播放</button>
+            <button type="button" id="sp-btn-next" class="tbtn sm sp-step-btn" title="下一帧 (→)" aria-label="下一帧">›</button>
+          </div>
           <span class="sp-readout" id="sp-frame-readout">帧 01 / 20</span>
           <button type="button" id="sp-btn-mute" class="tbtn sm active">音效</button>
+        </div>
+
+        <div class="sp-transport-sub">
+          <select id="sp-speed-sel" class="sb-select sp-speed-sel" title="播放倍速（同步音画）" aria-label="播放倍速">
+            <option value="0.25">0.25×</option>
+            <option value="0.5">0.5×</option>
+            <option value="1" selected>1×</option>
+            <option value="2">2×</option>
+          </select>
+          <button type="button" id="sp-btn-pingpong" class="tbtn sm" title="Ping-Pong 往返播放" aria-pressed="false">往返</button>
+          <button type="button" id="sp-btn-onion" class="tbtn sm" title="洋葱皮轨迹叠加 (O)" aria-pressed="false">洋葱皮</button>
         </div>
 
         <div class="sp-wave-wrap">
           <canvas id="sp-wave-canvas" width="296" height="30" title="点击波形试听"></canvas>
         </div>
+
+        <!-- Real-Time Pixel Quality & White-Box 0..6 Telemetry HUD -->
+        <details id="sp-hud-telemetry" class="sp-hud" open>
+          <summary class="sp-hud-sum">
+            <span class="sp-hud-title">质量遥测 HUD</span>
+            <span id="sp-hud-grade" class="sp-hud-grade">--</span>
+          </summary>
+          <div class="sp-hud-body" id="sp-hud-body">
+            <div class="sp-hud-metrics" id="sp-hud-metrics">
+              <div class="sp-hud-kv"><span>覆盖率</span><strong id="sp-hud-cov">--</strong></div>
+              <div class="sp-hud-kv"><span>峰值帧</span><strong id="sp-hud-peak">--</strong></div>
+              <div class="sp-hud-kv"><span>循环度</span><strong id="sp-hud-loop">--</strong></div>
+            </div>
+            <div class="sp-hud-hist" id="sp-hud-hist" title="白模 0..6 亮度层级分布"></div>
+            <div class="sp-hud-warns" id="sp-hud-warns"></div>
+          </div>
+        </details>
 
         <!-- Clean Hairline Settings -->
         <div class="sp-sec">
@@ -221,6 +254,20 @@
           <button type="button" id="sp-btn-png" class="tbtn sm" style="flex:1;justify-content:center;">导出 PNG</button>
           <button type="button" id="sp-btn-wav" class="tbtn sm" style="flex:1;justify-content:center;">导出 WAV</button>
           <button type="button" id="sp-btn-mp4" class="tbtn sm" style="flex:1;justify-content:center;">导出 MP4</button>
+          <div class="sp-export-more-wrap">
+            <button type="button" id="sp-btn-export-more" class="tbtn sm" aria-haspopup="menu" aria-expanded="false">更多导出 ▾</button>
+            <div id="sp-export-menu" class="sp-export-menu hidden" role="menu">
+              <button type="button" class="sp-exp-item" data-exp="gif" role="menuitem">GIF 动图 (*_anim.gif)</button>
+              <button type="button" class="sp-exp-item" data-exp="apng" role="menuitem">APNG 动图 (*_anim.png)</button>
+              <div class="ctx-sep"></div>
+              <button type="button" class="sp-exp-item" data-exp="aseprite" role="menuitem">Aseprite JSON + 紧致图集</button>
+              <button type="button" class="sp-exp-item" data-exp="godot" role="menuitem">Godot 4 .tres SpriteFrames</button>
+              <button type="button" class="sp-exp-item" data-exp="unity" role="menuitem">Unity Atlas JSON</button>
+              <button type="button" class="sp-exp-item" data-exp="phaser" role="menuitem">Phaser 3 Atlas JSON</button>
+              <div class="ctx-sep"></div>
+              <button type="button" class="sp-exp-item" data-exp="css" role="menuitem">CSS @keyframes 像素动画</button>
+            </div>
+          </div>
         </div>
       </aside>
     </div>

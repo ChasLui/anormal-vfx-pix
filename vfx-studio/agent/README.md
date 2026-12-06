@@ -18,13 +18,17 @@ const out = vfx.renderFile(file, { outDir: "out/thunder" });
 
 | Function | Purpose |
 | :--- | :--- |
-| `getCatalog(type?)` | Assets, node types, palettes, `mc_shader`, `mc_postfx`, templates, generated assets, paths. |
-| `getSchema()` | Parsed `vfx-file/1` JSON Schema. |
+| `getCatalog(type?)` | Assets (23 palettes, 11 elements, 13 traits, 9 textures, 14 bodies), node types, `mc_shader`, `mc_postfx`, 26 templates (22 2D + 4 MC 3D), generated assets, paths. |
+| `getSchema()` | Parsed `vfx-file/1` JSON Schema (includes expanded `elements` enum; open `node.data` carries optional pipeline multipliers `transform`, `blend`, `opacity`, `timeOffset`, `timeScale`, `seamlessLoop`, `paletteTransform`, `palette.data.derive`). |
 | `createFile(options)` | Build a valid graph from a preset (`curve`, `blank`, `projectile`, `beam`, `emitter`, `status`, `body`, `impact`, `aoe`, `mc3d_slash`, `mc3d_ink`, `mc3d_beam`). |
 | `validateFile(fileOrPath)` | Schema + asset-registry validation. |
 | `compileFile(fileOrPath)` | Compile a vfx-file graph into pipeline layers. |
-| `renderFile(fileOrPath, { outDir, prefix })` | Write `<name>_front.png`, `<name>_back.png`, `<name>_sfx.wav`, `<name>_meta.json`. |
+| `renderFile(fileOrPath, { outDir, prefix, gif, apng, atlas, trim, fps, scale, allowedRoot })` | Write `<name>_front.png`, `<name>_back.png`, `<name>_sfx.wav`, `<name>_meta.json`, plus optional GIF89a, APNG, trimmed sprite sheet & engine manifests (`aseprite`, `godot`, `phaser`, `unity`, `css`). |
 | `renderPreviewFile(fileOrPath, { frameLimit, scale, layer })` | Base64 contact-sheet PNG for visual checks; `layer` = `front` or `back`, `scale` = `1..4`. |
+| `inspectFile(fileOrPath, { includeAudio, perFrame, extraAssets })` | Deterministic pixel + audio telemetry report (grade `S..D`, score `0..100`, coverage, tight bbox, `lv 0..6` histogram, loop seam continuity, audio headroom/sync, warning codes). |
+| `remixFile(fileOrPath, { count, seed, varyPalette, varyElement, varyTrait, varySymmetry, varyTiming, hueShift, outDir })` | Deterministic `mulberry32` procedural variant matrix generation (validated `vfx-file/1` graphs, optionally persisted). |
+| `batchRender(options)` | Matrix / multi-file batch render (up to 64 cells, leverages multi-core Node worker pool, emits `batch_contact_sheet.png` + `batch-manifest.json`). |
+| `derivePalette({ baseId, colors, preset, hueShift, saturation, temperature, contrast, invert, monotonic, install, id, name })` | Programmatically derive a luminance-monotonic 7-step palette (`shift_warm`, `shift_cool`, `high_contrast`, `negative`, `cyber_shift`, `golden_hour`, or custom knobs) and optionally install it. |
 | `exportMc3dFile(fileOrPath, { outDir, namespace, includeManifests })` | Validate and export a `.vfx.json` to a NetEase Minecraft 3D Mesh + ES100/ES300 GLSL + 5-pass PostFX + Python 2.7 ModSDK RP+BP package. |
 | `getCustomPalettes()` | Read valid custom palettes from `projects/.catalog.json`. |
 | `installPalette({ id, name, colors })` | Persist a 7-step palette so graphs can reference it. |
@@ -78,9 +82,11 @@ Environment toggles:
 ## Notes
 
 - Relative paths resolve from `process.cwd()`; pass absolute paths when unsure.
-- `renderFile` is synchronous and CPU-bound; call `renderPreviewFile` first.
-- `renderFile` / `renderPreviewFile` auto-load valid palettes from `projects/.catalog.json`.
+- `renderFile` is synchronous and CPU-bound; call `renderPreviewFile` or `inspectFile` first.
+- `renderFile` / `renderPreviewFile` / `inspectFile` auto-load valid palettes from `projects/.catalog.json`.
 - `installAsset` requires the exported `id` to equal the install `id`.
+- MCP server (`vfx-studio/agent/mcp.mjs`) exposes **16 tools**: `vfx_catalog`, `vfx_validate`, `vfx_create`, `vfx_render`, `vfx_export_mc3d`, `vfx_preview`, `vfx_inspect`, `vfx_remix`, `vfx_batch`, `vfx_derive_palette`, `vfx_check_asset`, `vfx_install_asset`, `vfx_install_palette`, `vfx_generate`, `vfx_job`, and `vfx_run`.
+- Browser-safe export encoders live in `vfx-studio/sdk/export/` (GIF89a, APNG/PNG, sprite-sheet packing, and Aseprite / Godot 4 `.tres` / Phaser 3 / Unity / CSS `@keyframes` formatters — zero `node:*` imports).
 - MCP transport (`vfx-studio/agent/mcp.mjs`) supports both NDJSON and `Content-Length` JSON-RPC 2.0 framing, enforces tool argument schemas, and shuts down cleanly on stdin EOF / `SIGINT` / `SIGTERM`.
 - `vfx_generate`, `vfx_check_asset`, `vfx_install_asset`, and `vfx_run` honor MCP `notifications/cancelled`; closing stdin aborts in-flight work and background jobs.
 - `vfx_generate` sends MCP `notifications/progress` when the client supplies a `progressToken`.

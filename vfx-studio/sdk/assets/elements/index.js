@@ -498,4 +498,210 @@ export const holy = {
   }
 };
 
-export default [fire, ice, thunder, venom, voidElement, holy];
+export const wind = {
+  id: "wind", type: "element", name: "风", audioKit: "wind",
+  description: "青岚色阶 · 疾风侧掠 · 顺流气旋弧丝与轻盈风刃微屑",
+  palette: ["#061412", "#10332d", "#1c5e52", "#2fa189", "#69dfb9", "#c4fae5", "#f5fffb"],
+  motion: { rise: -0.6, jitter: 1.8, breakup: 0.48, hollowCore: false },
+  // @section decorate | 沿轮廓生成顺流气旋弧丝与疾风刃屑
+  decorate(surf, pts, ctx) {
+    if (!pts.length) return;
+    const f = ctx.frame || 0;
+    const seed = ctx.seed || 17;
+    const cx = surf.cx, cy = surf.cy;
+    const n = Math.min(13, Math.max(5, Math.ceil(pts.length * 0.09)));
+
+    // @section decorate:gust_arcs | 绘制切向卷曲风丝与叶刃微粒
+    for (let k = 0; k < n; k++) {
+      const [x, y] = pick(pts, ctx.rng);
+      const rx = x - cx, ry = y - cy;
+      const rl = Math.sqrt(rx * rx + ry * ry) || 1;
+      const tx = -ry / rl, ty = rx / rl;
+      const ox = rx / rl, oy = ry / rl;
+      const reach = 5 + ctx.rng() * 8;
+      const curl = (fbm2(x * 0.14 + f * 0.35, y * 0.14, seed + 41, 2) - 0.5) * 6;
+      const p0 = [x + ox * 1.5, y + oy * 1.5];
+      const p1 = [x + tx * (reach * 0.55) + ox * (2.5 + curl * 0.4), y + ty * (reach * 0.55) + oy * (2.5 + curl * 0.4)];
+      const p2 = [x + tx * reach + ox * (4.5 + curl), y + ty * reach + oy * (4.5 + curl)];
+      surf.quadRibbon(p0, p1, p2, 0.7, 1.3, 0.45, 2, 4, 5, tx, ty);
+      surf.put(p2[0], p2[1], 6, tx, ty);
+      if (k % 3 === 0) {
+        const bx = p1[0] + ox * 2, by = p1[1] + oy * 2;
+        surf.putBehind(bx, by, 3);
+        surf.addLight(p1[0], p1[1], 4.2, 0.25);
+      }
+    }
+  }
+};
+
+export const water = {
+  id: "water", type: "element", name: "水", audioKit: "water",
+  description: "沧澜色阶 · 流体垂坠 · 飞溅水花浪沫与高光水珠",
+  palette: ["#040c1c", "#0c224a", "#144482", "#1d75bd", "#4cb8f0", "#a8e6ff", "#f2fcff"],
+  motion: { rise: 0.85, jitter: 1.1, breakup: 0.42, hollowCore: false },
+  // @section decorate | 沿轮廓生成飞溅浪花弧链与高光水珠
+  decorate(surf, pts, ctx) {
+    if (!pts.length) return;
+    const f = ctx.frame || 0;
+    const cx = surf.cx, cy = surf.cy;
+    const n = Math.min(14, Math.max(5, Math.ceil(pts.length * 0.10)));
+
+    // @section decorate:splash_drops | 绘制外抛浪花水弧与带反光点的水珠
+    for (let k = 0; k < n; k++) {
+      const [x, y] = pick(pts, ctx.rng);
+      const rx = x - cx, ry = y - cy;
+      const rl = Math.sqrt(rx * rx + ry * ry) || 1;
+      const ox = rx / rl, oy = ry / rl;
+      const dist = 3.5 + ctx.rng() * 8.5;
+      const dropY = 1.5 + ctx.rng() * 3.5;
+      const dx = x + ox * dist + (ctx.rng() - 0.5) * 3;
+      const dy = y + oy * dist + dropY;
+      if (k % 2 === 0) {
+        const mx = (x + dx) * 0.5 + ox * 1.5;
+        const my = (y + dy) * 0.5 - 1.8;
+        surf.quadRibbon([x, y], [mx, my], [dx, dy], 1.2, 0.9, 0.5, 2, 4, 5, ox, oy + 0.4);
+        surf.disk(dx, dy, 1.4, 4, ox, 0.8);
+        surf.put(dx - 0.6, dy - 0.6, 6);
+        surf.putBehind(dx, dy + 1.6, 1);
+      } else {
+        const rad = 1.3 + ctx.rng() * 0.9;
+        surf.disk(dx, dy, rad, 3, ox, 0.9);
+        surf.put(dx - 0.5, dy - 0.5, 5);
+        if ((k + f) % 3 === 0) {
+          surf.put(dx - 1, dy - 1, 6);
+          surf.addLight(dx, dy, 3.8, 0.24);
+        }
+        surf.putBehind(dx + 1, dy + 1, 1);
+      }
+    }
+  }
+};
+
+export const earth = {
+  id: "earth", type: "element", name: "土", audioKit: "earth",
+  description: "玄岩色阶 · 沉重碎落 · 棱角玄岩碎块与飞扬砂砾",
+  palette: ["#140d07", "#362212", "#613d1e", "#946232", "#c9924c", "#edd08e", "#fff7de"],
+  motion: { rise: 1.9, jitter: 0.45, breakup: 0.26, hollowCore: false },
+  // @section decorate | 沿轮廓生成多面棱角碎岩块与砂尘颗粒
+  decorate(surf, pts, ctx) {
+    if (!pts.length) return;
+    const cx = surf.cx, cy = surf.cy;
+    const n = Math.min(13, Math.max(5, Math.ceil(pts.length * 0.09)));
+
+    // @section decorate:rock_shards | 绘制受光切面多边形岩块与碎砾
+    for (let k = 0; k < n; k++) {
+      const [x, y] = pick(pts, ctx.rng);
+      const rx = x - cx, ry = y - cy;
+      const rl = Math.sqrt(rx * rx + ry * ry) || 1;
+      const ox = rx / rl, oy = ry / rl;
+      const dist = 3 + ctx.rng() * 9;
+      const bx = x + ox * dist + (ctx.rng() - 0.5) * 4;
+      const by = y + oy * dist + 1.5 + ctx.rng() * 3.5;
+      const r = 1.8 + ctx.rng() * 1.9;
+      const ang = ctx.rng() * Math.PI * 2;
+      const ca = Math.cos(ang), sa = Math.sin(ang);
+      const poly = [
+        [bx + ca * r, by + sa * r],
+        [bx - sa * r * 0.85, by + ca * r * 0.85],
+        [bx - ca * r * 0.9, by - sa * r * 0.7],
+        [bx + sa * r * 0.75, by - ca * r * 0.95]
+      ];
+      surf.poly(poly, (px, py) => {
+        const lit = (px - bx) * -0.5 + (py - by) * -0.86;
+        if (lit > r * 0.35) return 5;
+        if (lit > -r * 0.15) return 3;
+        return 1;
+      }, ox, oy + 0.7);
+      if (k % 3 === 0) {
+        surf.put(bx - 0.8, by - 0.8, 6);
+        surf.putBehind(bx + ox * 2.4, by + 2.2, 2);
+      }
+    }
+  }
+};
+
+export const blood = {
+  id: "blood", type: "element", name: "血", audioKit: "blood",
+  description: "猩红色阶 · 粘稠甩溅 · 暗凝血丝鞭痕与湿亮血滴",
+  palette: ["#120308", "#380714", "#6e0f20", "#a81d2c", "#e03e46", "#ff8c85", "#ffe8e5"],
+  motion: { rise: 1.35, jitter: 0.95, breakup: 0.56, hollowCore: true },
+  // @section decorate | 沿轮廓生成暗核血丝甩溅与高光血珠
+  decorate(surf, pts, ctx) {
+    if (!pts.length) return;
+    const cx = surf.cx, cy = surf.cy;
+    const n = Math.min(14, Math.max(5, Math.ceil(pts.length * 0.10)));
+
+    // @section decorate:blood_splatter | 绘制粘稠血丝与湿亮血滴
+    for (let k = 0; k < n; k++) {
+      const [x, y] = pick(pts, ctx.rng);
+      const rx = x - cx, ry = y - cy;
+      const rl = Math.sqrt(rx * rx + ry * ry) || 1;
+      const ox = rx / rl, oy = ry / rl;
+      const reach = 4 + ctx.rng() * 9;
+      const ex = x + ox * reach + (ctx.rng() - 0.5) * 4;
+      const ey = y + oy * reach + 2 + ctx.rng() * 4;
+      if (k % 2 === 0) {
+        const mx = (x + ex) * 0.5 + (ctx.rng() - 0.5) * 3;
+        const my = (y + ey) * 0.5 - 1.2;
+        surf.quadRibbon([x, y], [mx, my], [ex, ey], 1.4, 0.95, 0.45, 1, 3, 5, ox, oy + 0.5);
+        surf.disk(ex, ey, 1.5, 4, ox, 0.8);
+        surf.put(ex - 0.5, ey - 0.5, 6);
+        surf.putBehind(ex, ey + 1.8, 1);
+      } else {
+        surf.disk(ex, ey, 1.7, 3, ox, 0.85);
+        const ci = surf.index(Math.round(ex), Math.round(ey));
+        if (ci >= 0) { surf.level[ci] = 1; surf.tint[ci] = surf.activeTint; }
+        surf.put(ex + 1, ey - 1, 5);
+        if (k % 3 === 0) surf.addLight(ex, ey, 3.8, 0.26);
+      }
+    }
+  }
+};
+
+export const arcane = {
+  id: "arcane", type: "element", name: "奥术", audioKit: "arcane",
+  description: "奥术星辉色阶 · 悬浮律动 · 几何像素符文与星芒连线",
+  palette: ["#0d051a", "#260f47", "#4f1c85", "#8a36c7", "#cf66f2", "#f2b8ff", "#fdf2ff"],
+  motion: { rise: -0.55, jitter: 0.75, breakup: 0.34, hollowCore: false },
+  // @section decorate | 沿轮廓生成几何像素符文节点与星辉十字芒
+  decorate(surf, pts, ctx) {
+    if (!pts.length) return;
+    const f = ctx.frame || 0;
+    const cx = surf.cx, cy = surf.cy;
+    const n = Math.min(13, Math.max(5, Math.ceil(pts.length * 0.09)));
+
+    // @section decorate:rune_glyphs | 绘制微型菱形符文框与星辉微粒
+    for (let k = 0; k < n; k++) {
+      const [x, y] = pick(pts, ctx.rng);
+      const rx = x - cx, ry = y - cy;
+      const rl = Math.sqrt(rx * rx + ry * ry) || 1;
+      const dist = 4 + ctx.rng() * 9;
+      const gx = Math.round(x + (rx / rl) * dist + Math.sin(f * 0.45 + k) * 1.5);
+      const gy = Math.round(y + (ry / rl) * dist - 1.5 + Math.cos(f * 0.35 + k) * 1.5);
+      if (k % 3 === 0) {
+        // 5px diamond arcane sigil glyph
+        surf.put(gx, gy - 2, 5);
+        surf.put(gx + 2, gy, 5);
+        surf.put(gx, gy + 2, 5);
+        surf.put(gx - 2, gy, 5);
+        surf.put(gx + 1, gy - 1, 3);
+        surf.put(gx + 1, gy + 1, 3);
+        surf.put(gx - 1, gy + 1, 3);
+        surf.put(gx - 1, gy - 1, 3);
+        surf.put(gx, gy, 6);
+        surf.addLight(gx, gy, 5.2, 0.38);
+      } else if (k % 3 === 1) {
+        surf.glint(gx, gy, 2, 3);
+        surf.putBehind(gx, gy + 3, 2);
+        surf.addLight(gx, gy, 4.0, 0.28);
+      } else {
+        surf.line(gx - 2, gy, gx + 2, gy, 4);
+        surf.put(gx, gy - 1, 5);
+        surf.put(gx, gy + 1, 3);
+        surf.put(gx, gy, 6);
+      }
+    }
+  }
+};
+
+export default [fire, ice, thunder, venom, voidElement, holy, wind, water, earth, blood, arcane];

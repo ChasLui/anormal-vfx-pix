@@ -356,11 +356,15 @@ test("MCP handshake, resources, tools, and image content", async () => {
     const [init, tools, skill, create, run, preview, palette, backPreview, badWrite] = await mcpCall(messages);
 
     assert.equal(init.result.protocolVersion, "2025-06-18");
-    assert.equal(tools.result.tools.length, 12);
+    assert.equal(tools.result.tools.length, 16);
     assert.ok(tools.result.tools.some(t => t.name === "vfx_export_mc3d"));
     assert.ok(tools.result.tools.some(t => t.name === "vfx_job"));
     assert.ok(tools.result.tools.some(t => t.name === "vfx_install_palette"));
     assert.ok(tools.result.tools.some(t => t.name === "vfx_preview"));
+    assert.ok(tools.result.tools.some(t => t.name === "vfx_inspect"));
+    assert.ok(tools.result.tools.some(t => t.name === "vfx_remix"));
+    assert.ok(tools.result.tools.some(t => t.name === "vfx_batch"));
+    assert.ok(tools.result.tools.some(t => t.name === "vfx_derive_palette"));
     assert.ok(skill.result.contents[0].text.includes("Agent 集成入口"));
     assert.equal(create.result.structuredContent.ok, true);
     assert.ok(fs.existsSync(outFile));
@@ -1385,5 +1389,265 @@ test("vfx_generate validates and forwards resumeThinking/resumeCode, and vfx_job
     await new Promise(resolve => { mockUpstream.close(resolve); mockUpstream.closeAllConnections?.(); });
     if (originalConfig === null) fs.rmSync(configPath, { force: true });
     else fs.writeFileSync(configPath, originalConfig, "utf8");
+  }
+});
+
+test("renderFile supports GIF, APNG, trimmed 5-engine atlas exports, and allowedRoot confinement", () => {
+  const rootDir = tempDir();
+  const outDir = path.join(rootDir, "out");
+  const outsideDir = tempDir();
+  try {
+    const file = api.createFile({ preset: "impact", name: "Export Test", playback: { frames: 12, fps: 24 } }).file;
+    const out = api.renderFile(file, {
+      outDir,
+      prefix: "exp",
+      gif: true,
+      apng: true,
+      atlas: "all",
+      trim: true,
+      fps: 20,
+      scale: 2,
+      allowedRoot: rootDir
+    });
+    assert.equal(out.ok, true);
+    assert.equal(out.fps, 20);
+    assert.ok(out.atlas);
+    assert.equal(out.atlas.trimmed, true);
+    assert.equal(out.atlas.scale, 2);
+    assert.deepEqual(out.atlas.formats, ["aseprite", "godot", "phaser", "unity", "css"]);
+
+    // Invariant: out.files must stay a flat Record<string, string> of existing paths
+    for (const [k, fp] of Object.entries(out.files)) {
+      assert.equal(typeof fp, "string", `files.${k} must be a string path`);
+      assert.ok(fs.readFileSync(fp).length > 0, `files.${k} must be non-empty on disk: ${fp}`);
+    }
+    const gifBuf = fs.readFileSync(out.files.gif);
+    assert.equal(gifBuf.subarray(0, 6).toString("ascii"), "GIF89a");
+    const apngBuf = fs.readFileSync(out.files.apng);
+    assert.deepEqual([...apngBuf.subarray(1, 4)], [0x50, 0x4e, 0x47]);
+    assert.ok(apngBuf.includes(Buffer.from("acTL", "ascii")));
+    const atlasBuf = fs.readFileSync(out.files.atlas);
+    assert.deepEqual([...atlasBuf.subarray(1, 4)], [0x50, 0x4e, 0x47]);
+    const aseprite = JSON.parse(fs.readFileSync(out.files.aseprite, "utf8"));
+    assert.equal(Object.keys(aseprite.frames).length, 12);
+    const godot = fs.readFileSync(out.files.godot, "utf8");
+    assert.match(godot, /\[gd_resource type="SpriteFrames"/);
+    const phaser = JSON.parse(fs.readFileSync(out.files.phaser, "utf8"));
+    assert.equal(phaser.textures[0].frames.length, 12);
+    const unity = JSON.parse(fs.readFileSync(out.files.unity, "utf8"));
+    assert.equal(unity.sprites.length, 12);
+    const css = fs.readFileSync(out.files.css, "utf8");
+    assert.match(css, /@keyframes/);
+
+    assert.throws(
+      () => api.renderFile(file, { outDir: outsideDir, allowedRoot: rootDir }),
+      /escapes allowedRoot/
+    );
+  } finally {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+    fs.rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test("agent API inspectFile, remixFile, batchRender, and derivePalette work end-to-end", () => {
+  const dir = tempDir();
+  const remixDir = path.join(dir, "remixes");
+  const batchDir = path.join(dir, "batch");
+  const catalogPath = api.getPaths().catalog;
+  let originalCatalog = null;
+  try {
+    originalCatalog = fs.readFileSync(catalogPath, "utf8");
+  } catch (err) {
+    if (err?.code !== "ENOENT") throw err;
+  }
+  try {
+    const file = api.createFile({ preset: "impact", name: "API Suite", playback: { frames: 12, fps: 24 } }).file;
+
+    // 1. inspectFile
+    const report = api.inspectFile(file, { includeAudio: true, perFrame: true });
+    assert.equal(report.ok, true);
+    assert.equal(report.frameCount, 12);
+    assert.ok(report.score >= 0 && report.score <= 100);
+    assert.match(report.grade, /^[SABCD]$/);
+    assert.equal(report.frames.length, 12);
+    assert.ok(report.audio);
+
+    const noAudio = api.inspectFile(file, { includeAudio: false });
+    assert.equal(noAudio.audio, undefined);
+
+    // 2. remixFile (deterministic + disk write)
+    const rx = api.remixFile(file, {
+      count: 3,
+      seed: 99,
+      palettes: ["azure", "crimson", "aurum"],
+      elements: ["fire", "ice"],
+      hueShift: 20,
+      varySymmetry: true,
+      outDir: remixDir,
+      prefix: "rx",
+      allowedRoot: dir
+    });
+    assert.equal(rx.ok, true);
+    assert.equal(rx.count, 3);
+    assert.equal(rx.files.length, 3);
+    for (const fp of rx.files) {
+      assert.ok(fs.statSync(fp).isFile());
+    }
+
+    // 3. batchRender
+    const batch = api.batchRender({
+      inputs: [file],
+      palettes: ["azure", "crimson"],
+      seeds: [101, 202],
+      outDir: batchDir,
+      prefix: "mat",
+      gif: true,
+      atlas: "godot",
+      inspect: true,
+      allowedRoot: dir
+    });
+    assert.equal(batch.ok, true);
+    assert.equal(batch.count, 4);
+    assert.ok(batch.contactSheetPath && fs.statSync(batch.contactSheetPath).isFile());
+    assert.ok(fs.statSync(batch.manifestPath).isFile());
+    assert.ok(batch.inspectSummary && typeof batch.inspectSummary.averageScore === "number");
+    assert.ok(fs.statSync(batch.items[0].files.gif).isFile());
+    assert.ok(fs.statSync(batch.items[0].files.godot).isFile());
+
+    assert.throws(
+      () => api.batchRender({ inputs: [file], palettes: ["azure", "crimson"], seeds: [1, 2, 3], outDir: batchDir, maxItems: 4 }),
+      /exceeding maxItems/
+    );
+
+    // 4. derivePalette (preview + install)
+    const drv = api.derivePalette({
+      baseId: "azure",
+      id: "agent_drv_warm",
+      name: "派生暖青",
+      preset: "shift_warm",
+      hueShift: -12,
+      install: true
+    });
+    assert.equal(drv.ok, true);
+    assert.equal(drv.installed, true);
+    assert.equal(drv.palette.id, "agent_drv_warm");
+    assert.equal(drv.palette.colors.length, 7);
+    assert.ok(api.getCustomPalettes().some(p => p.id === "agent_drv_warm"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    if (originalCatalog === null) fs.rmSync(catalogPath, { force: true });
+    else fs.writeFileSync(catalogPath, originalCatalog, "utf8");
+  }
+});
+
+test("MCP new tools vfx_inspect, vfx_remix, vfx_batch (inline image), vfx_derive_palette, and vfx_render atlas", async () => {
+  const dir = tempDir();
+  const renderOut = path.join(dir, "render");
+  const batchOut = path.join(dir, "batch");
+  try {
+    const file = api.createFile({ preset: "impact", name: "MCP New", playback: { frames: 12, fps: 24 } }).file;
+
+    // 1. vfx_inspect
+    const inspected = await handleRequest({
+      jsonrpc: "2.0",
+      id: "m-inspect",
+      method: "tools/call",
+      params: { name: "vfx_inspect", arguments: { file, perFrame: true } }
+    });
+    assert.equal(inspected.result.isError, undefined);
+    assert.equal(inspected.result.structuredContent.ok, true);
+    assert.equal(inspected.result.structuredContent.frames.length, 12);
+
+    // 2. vfx_remix
+    const remixed = await handleRequest({
+      jsonrpc: "2.0",
+      id: "m-remix",
+      method: "tools/call",
+      params: {
+        name: "vfx_remix",
+        arguments: { file, count: 2, seed: 77, palettes: ["azure", "jade"], varySymmetry: true }
+      }
+    });
+    assert.equal(remixed.result.isError, undefined);
+    assert.equal(remixed.result.structuredContent.count, 2);
+
+    // 3. vfx_render with gif + atlas + trim
+    const rendered = await handleRequest({
+      jsonrpc: "2.0",
+      id: "m-render",
+      method: "tools/call",
+      params: {
+        name: "vfx_render",
+        arguments: { file, outDir: renderOut, prefix: "m", gif: true, apng: true, atlas: "aseprite,css", trim: true, scale: 2 }
+      }
+    });
+    assert.equal(rendered.result.isError, undefined);
+    assert.ok(fs.statSync(rendered.result.structuredContent.files.gif).isFile());
+    assert.ok(fs.statSync(rendered.result.structuredContent.files.apng).isFile());
+    assert.ok(fs.statSync(rendered.result.structuredContent.files.aseprite).isFile());
+    assert.ok(fs.statSync(rendered.result.structuredContent.files.css).isFile());
+
+    // 4. vfx_batch with integer seeds validation + inline image content
+    const badSeeds = await handleRequest({
+      jsonrpc: "2.0",
+      id: "m-batch-bad",
+      method: "tools/call",
+      params: {
+        name: "vfx_batch",
+        arguments: { file, outDir: batchOut, seeds: [1.5] }
+      }
+    });
+    assert.equal(badSeeds.result.isError, true);
+    assert.match(badSeeds.result.content[0].text, /integers/);
+
+    const batched = await handleRequest({
+      jsonrpc: "2.0",
+      id: "m-batch",
+      method: "tools/call",
+      params: {
+        name: "vfx_batch",
+        arguments: { file, outDir: batchOut, palettes: ["azure", "crimson"], seeds: [11, 22], inspect: true }
+      }
+    });
+    assert.equal(batched.result.isError, undefined, JSON.stringify(batched.result));
+    assert.equal(batched.result.content[0].type, "image");
+    assert.equal(batched.result.content[0].mimeType, "image/png");
+    assert.equal(batched.result.structuredContent.count, 4);
+
+    // 5. vfx_derive_palette
+    const derived = await handleRequest({
+      jsonrpc: "2.0",
+      id: "m-derive",
+      method: "tools/call",
+      params: {
+        name: "vfx_derive_palette",
+        arguments: { baseId: "azure", preset: "golden_hour", hueShift: -10, install: false }
+      }
+    });
+    assert.equal(derived.result.isError, undefined);
+    assert.equal(derived.result.structuredContent.ok, true);
+    assert.equal(derived.result.structuredContent.palette.colors.length, 7);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("remixFile sanitizes traversal file.id values and keeps outputs confined to outDir", () => {
+  const dir = tempDir();
+  const outDir = path.join(dir, "safe_out");
+  try {
+    const { file } = api.createFile({ preset: "impact", name: "Traversal Probe" });
+    file.id = "../../../escaped_evil";
+    const remixed = api.remixFile(file, { count: 2, seed: 42, outDir, allowedRoot: dir });
+    assert.equal(remixed.ok, true);
+    assert.equal(remixed.files.length, 2);
+    for (const fp of remixed.files) {
+      const rel = path.relative(outDir, fp);
+      assert.ok(!rel.startsWith("..") && !path.isAbsolute(rel), `path escaped outDir: ${fp}`);
+      assert.ok(!path.basename(fp).includes(".."), `basename must not contain '..': ${fp}`);
+      assert.ok(fs.readFileSync(fp, "utf8").length > 0);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

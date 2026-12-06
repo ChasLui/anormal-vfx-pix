@@ -1,0 +1,142 @@
+{
+  "format": "vfx-file/1",
+  "id": "tpl_attack_water_tide",
+  "name": "沧澜浪潮斩",
+  "category": "attack",
+  "subtype": "挥砍",
+  "elements": [
+    "water"
+  ],
+  "pipeline": "pixel",
+  "playback": {
+    "mode": "oneshot",
+    "frames": 20,
+    "fps": 24
+  },
+  "anchor": {
+    "type": "weapon",
+    "offset": [
+      0,
+      0
+    ],
+    "scale": 1
+  },
+  "graph": {
+    "nodes": [
+      {
+        "id": "n_tex",
+        "type": "texture",
+        "x": 60,
+        "y": 50,
+        "bypass": false,
+        "data": {
+          "assetId": "water_wave"
+        }
+      },
+      {
+        "id": "n_pal",
+        "type": "palette",
+        "x": 60,
+        "y": 150,
+        "bypass": false,
+        "data": {
+          "assetId": "elem_water"
+        }
+      },
+      {
+        "id": "n_el",
+        "type": "element",
+        "x": 60,
+        "y": 250,
+        "bypass": false,
+        "data": {
+          "assetId": "water"
+        }
+      },
+      {
+        "id": "n_tr_1",
+        "type": "trait",
+        "x": 60,
+        "y": 350,
+        "bypass": false,
+        "data": {
+          "assetId": "afterimage",
+          "params": {
+            "ghosts": 4,
+            "decay": 0.72
+          }
+        }
+      },
+      {
+        "id": "n_tr_2",
+        "type": "trait",
+        "x": 60,
+        "y": 450,
+        "bypass": false,
+        "data": {
+          "assetId": "pixel_dither",
+          "params": {
+            "strength": 0.55,
+            "cutoff": 3
+          }
+        }
+      },
+      {
+        "id": "n_curve",
+        "type": "ribbon",
+        "x": 360,
+        "y": 160,
+        "bypass": false,
+        "data": {
+          "name": "沧澜浪涌斩击",
+          "seed": 223,
+          "frameStart": 4,
+          "frameEnd": 16,
+          "peakFrame": 10,
+          "zSplit": {
+            "enabled": false,
+            "at": 0.42,
+            "backFirst": true
+          },
+          "geometry": {
+            "mode": "center",
+            "center": [
+              [108, 108],
+              [106, 28],
+              [24, 20],
+              [16, 92]
+            ],
+            "width": {
+              "start": 0.10,
+              "peak": 17,
+              "end": 0.14,
+              "peakAt": 0.56
+            },
+            "bias": 0.24,
+            "flip": true
+          }
+        }
+      }
+    ],
+    "wires": [
+      { "id": "w1", "from": "n_tex", "to": "n_curve", "port": "texture" },
+      { "id": "w2", "from": "n_pal", "to": "n_curve", "port": "palette" },
+      { "id": "w3", "from": "n_el", "to": "n_curve", "port": "element" },
+      { "id": "w4", "from": "n_tr_1", "to": "n_curve", "port": "trait" },
+      { "id": "w5", "from": "n_tr_2", "to": "n_curve", "port": "trait" }
+    ]
+  },
+  "stage": {
+    "scene": "plains",
+    "actor": "swordsman",
+    "target": "dummy",
+    "zoom": 2,
+    "triggerFrame": 9
+  },
+  "meta": {
+    "source": "template",
+    "prompt": null,
+    "createdAt": "2026-12-06T04:45:00.000Z",
+    "updatedAt": "2026-12-06T04:45:00.000Z"
+  }
+}

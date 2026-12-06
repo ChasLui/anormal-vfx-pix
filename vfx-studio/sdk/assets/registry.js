@@ -9,6 +9,10 @@ import inkBrush from "./textures/ink_brush.js";
 import arcLightning from "./textures/arc_lightning.js";
 import flameRibbon from "./textures/flame_ribbon.js";
 import shardEdge from "./textures/shard_edge.js";
+import windVortex from "./textures/wind_vortex.js";
+import waterWave from "./textures/water_wave.js";
+import thornVine from "./textures/thorn_vine.js";
+import runeRibbon from "./textures/rune_ribbon.js";
 
 import bodies from "./bodies/index.js";
 
@@ -19,6 +23,12 @@ import glitchTear from "./traits/glitch_tear.js";
 import impactFrame from "./traits/impact_frame.js";
 import crossFlare from "./traits/cross_flare.js";
 import shockRings from "./traits/shock_rings.js";
+import chromaticSplit from "./traits/chromatic_split.js";
+import speedLines from "./traits/speed_lines.js";
+import gravityPull from "./traits/gravity_pull.js";
+import pixelDither from "./traits/pixel_dither.js";
+import heatShimmer from "./traits/heat_shimmer.js";
+import runicOrbit from "./traits/runic_orbit.js";
 
 import elements from "./elements/index.js";
 import palettes from "./palettes/index.js";
@@ -34,9 +44,12 @@ const prepareAsset = a => {
 };
 
 export const BUILTIN = {
-  texture: [crescentBlade, inkBrush, arcLightning, flameRibbon, shardEdge].map(prepareAsset),
+  texture: [crescentBlade, inkBrush, arcLightning, flameRibbon, shardEdge, windVortex, waterWave, thornVine, runeRibbon].map(prepareAsset),
   body: bodies.map(prepareAsset),
-  trait: [afterimage, edgeCrackle, fbmErosion, glitchTear, impactFrame, crossFlare, shockRings].map(prepareAsset),
+  trait: [
+    afterimage, edgeCrackle, fbmErosion, glitchTear, impactFrame, crossFlare, shockRings,
+    chromaticSplit, speedLines, gravityPull, pixelDither, heatShimmer, runicOrbit
+  ].map(prepareAsset),
   element: elements.map(prepareAsset),
   palette: palettes.map(prepareAsset),
   mc_shader: mcShaders.map(prepareAsset),

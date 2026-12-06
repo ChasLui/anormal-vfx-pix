@@ -1,0 +1,104 @@
+{
+  "format": "vfx-file/1",
+  "id": "tpl_aoe_holy_judgment",
+  "name": "圣裁天柱",
+  "category": "aoe",
+  "subtype": "光柱",
+  "elements": [
+    "holy"
+  ],
+  "pipeline": "pixel",
+  "playback": {
+    "mode": "oneshot",
+    "frames": 32,
+    "fps": 24
+  },
+  "anchor": {
+    "type": "ground",
+    "offset": [
+      0,
+      0
+    ],
+    "scale": 1
+  },
+  "graph": {
+    "nodes": [
+      {
+        "id": "n_pal",
+        "type": "palette",
+        "x": 60,
+        "y": 60,
+        "data": {
+          "assetId": "elem_holy"
+        }
+      },
+      {
+        "id": "n_el",
+        "type": "element",
+        "x": 60,
+        "y": 170,
+        "data": {
+          "assetId": "holy"
+        }
+      },
+      {
+        "id": "n_tr_1",
+        "type": "trait",
+        "x": 60,
+        "y": 280,
+        "data": {
+          "assetId": "cross_flare",
+          "params": {
+            "flareLen": 36,
+            "count": 3
+          }
+        }
+      },
+      {
+        "id": "n_tr_2",
+        "type": "trait",
+        "x": 60,
+        "y": 390,
+        "data": {
+          "assetId": "shock_rings",
+          "params": {
+            "rings": 2,
+            "power": 1.1
+          }
+        }
+      },
+      {
+        "id": "n_body",
+        "type": "body",
+        "x": 360,
+        "y": 160,
+        "data": {
+          "assetId": "holy_pillar",
+          "frameStart": 0,
+          "offsetX": 0,
+          "offsetY": 0,
+          "scale": 1
+        }
+      }
+    ],
+    "wires": [
+      { "id": "w1", "from": "n_pal", "to": "n_body", "port": "palette" },
+      { "id": "w2", "from": "n_el", "to": "n_body", "port": "element" },
+      { "id": "w3", "from": "n_tr_1", "to": "n_body", "port": "trait" },
+      { "id": "w4", "from": "n_tr_2", "to": "n_body", "port": "trait" }
+    ]
+  },
+  "stage": {
+    "scene": "cathedral",
+    "actor": "swordsman",
+    "target": "dummy",
+    "zoom": 2,
+    "triggerFrame": 7
+  },
+  "meta": {
+    "source": "template",
+    "prompt": null,
+    "createdAt": "2026-12-06T04:45:00.000Z",
+    "updatedAt": "2026-12-06T04:45:00.000Z"
+  }
+}

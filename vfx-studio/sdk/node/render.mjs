@@ -10,6 +10,17 @@ import { compileVfxFile, validateVfxFile, VFX_FILE_FORMAT } from "../core/vfx-fi
 import { renderClip, renderClipFrames } from "../core/pipeline.js";
 import { bakeClipAudio } from "../audio/clip-audio.js";
 import { getWasmNoisePng, ensureWasmCapacity, align16, wasmCrc32Bytes } from "../core/wasm-noise.js";
+import {
+  composeRenderFramesRgba,
+  encodeGifRgbaFrames,
+  encodeApngRgbaFrames,
+  packSpriteSheet,
+  buildEngineExports
+} from "../export/index.js";
+import { validateSafeDir, writeFileAtomic } from "./fs-safe.mjs";
+
+const VALID_ATLAS_FORMATS = new Set(["aseprite", "godot", "phaser", "unity", "css"]);
+const ALL_ATLAS_FORMATS = ["aseprite", "godot", "phaser", "unity", "css"];
 
 const IS_LE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 const PNG_SIG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -1003,14 +1014,227 @@ export function encodePngSheet(frames, W, H, N) {
   return encodePngSheet1x(frames, W, H, N);
 }
 
-// @section render_to_dir | 离线渲染序列图、音频与元数据到输出目录
-export function renderToDir(input, outDir, { prefix = "", customPalettes = [], extraAssets = [] } = {}) {
+// @section parse_atlas_formats | 解析并校验引擎图集格式参数并展开全量别名
+export function parseAtlasFormats(atlas) {
+  if (atlas === undefined || atlas === null || atlas === "" || atlas === false) return [];
+  const rawList = Array.isArray(atlas)
+    ? atlas
+    : (typeof atlas === "string" ? atlas.split(",") : null);
+  if (!rawList) {
+    throw new TypeError('Invalid atlas option: expected a format string (e.g. "aseprite", "godot", "all") or array');
+  }
+  const out = [];
+  const seen = new Set();
+  for (let i = 0; i < rawList.length; i++) {
+    const token = String(rawList[i] ?? "").trim().toLowerCase();
+    if (!token) continue;
+    if (token === "all") {
+      for (const fmt of ALL_ATLAS_FORMATS) {
+        if (!seen.has(fmt)) {
+          seen.add(fmt);
+          out.push(fmt);
+        }
+      }
+      continue;
+    }
+    if (!VALID_ATLAS_FORMATS.has(token)) {
+      throw new RangeError(`Unsupported atlas format "${token}". Expected one of: aseprite, godot, phaser, unity, css, all`);
+    }
+    if (!seen.has(token)) {
+      seen.add(token);
+      out.push(token);
+    }
+  }
+  return out;
+}
+
+// @section collect_impact_events | 汇总视觉与音频打击帧事件用于引擎清单注入
+export function collectImpactEvents(telemetry, audioImpacts, fps) {
+  const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 24;
+  const events = [];
+  const visualByFrame = new Map();
+  if (Array.isArray(telemetry)) {
+    for (let i = 0; i < telemetry.length; i++) {
+      const t = telemetry[i];
+      if (!t || !Number.isFinite(t.frame)) continue;
+      const imp = Number.isFinite(t.impact) ? t.impact : 0;
+      if (imp < 0.5) continue;
+      const fIdx = Math.round(t.frame);
+      const en = Number.isFinite(t.energy) ? t.energy : 0;
+      const prev = visualByFrame.get(fIdx);
+      if (!prev || imp > prev.impact) {
+        visualByFrame.set(fIdx, {
+          type: "impact",
+          source: "visual",
+          frame: fIdx,
+          timeSec: +((fIdx / safeFps).toFixed(4)),
+          impact: +(imp.toFixed(4)),
+          energy: +(en.toFixed(4))
+        });
+      }
+    }
+  }
+  for (const ev of visualByFrame.values()) events.push(ev);
+
+  if (Array.isArray(audioImpacts)) {
+    for (let i = 0; i < audioImpacts.length; i++) {
+      const imp = audioImpacts[i];
+      if (!imp || !Number.isFinite(imp.t)) continue;
+      const frame = Math.max(0, Math.round(imp.t * safeFps));
+      const strength = Number.isFinite(imp.strength) ? imp.strength : (Number.isFinite(imp.v) ? imp.v : 1);
+      events.push({
+        type: "impact",
+        source: "audio",
+        frame,
+        timeSec: +(imp.t.toFixed(4)),
+        strength: +(strength.toFixed(4))
+      });
+    }
+  }
+  events.sort((a, b) => (a.frame - b.frame) || (a.timeSec - b.timeSec) || a.source.localeCompare(b.source));
+  return events;
+}
+
+// @section write_extra_exports | 按需写出动图与紧致雪碧图及五大引擎清单文件
+export function writeExtraExports({
+  absOut,
+  base,
+  frames,
+  width,
+  height,
+  fps,
+  loop = false,
+  anchor = null,
+  events = [],
+  gif = false,
+  apng = false,
+  atlasFormats = [],
+  trim = false,
+  scale = 1
+}) {
+  const extraFiles = {};
+  let atlasInfo = null;
+  const needAtlas = Boolean(trim || atlasFormats.length > 0);
+  if (!gif && !apng && !needAtlas) {
+    return { extraFiles, atlasInfo };
+  }
+
+  const rgbaFrames = composeRenderFramesRgba({ width, height, frames });
+
+  // @section write_extra_exports:anim | 编码并写入可选的 GIF89a 与 APNG 动图
+  if (gif) {
+    const gifPath = path.join(absOut, `${base}_anim.gif`);
+    const gifBytes = encodeGifRgbaFrames(rgbaFrames, width, height, { fps, scale, loop: 0 });
+    writeFileAtomic(gifPath, gifBytes);
+    extraFiles.gif = gifPath;
+  }
+  if (apng) {
+    const apngPath = path.join(absOut, `${base}_anim.png`);
+    const apngBytes = encodeApngRgbaFrames(rgbaFrames, width, height, { fps, scale, loop: 0 });
+    writeFileAtomic(apngPath, apngBytes);
+    extraFiles.apng = apngPath;
+  }
+
+  // @section write_extra_exports:atlas | 打包雪碧图并按需写出各游戏引擎清单文件
+  if (needAtlas) {
+    const packed = packSpriteSheet(rgbaFrames, width, height, { trim: Boolean(trim), scale });
+    const atlasFileName = `${base}_atlas.png`;
+    const atlasPngPath = path.join(absOut, atlasFileName);
+    writeFileAtomic(atlasPngPath, encodePng(packed.sheetWidth, packed.sheetHeight, packed.rgba));
+    extraFiles.atlas = atlasPngPath;
+
+    atlasInfo = {
+      width: packed.sheetWidth,
+      height: packed.sheetHeight,
+      cols: packed.cols,
+      rows: packed.rows,
+      frameCount: packed.frames.length,
+      trimmed: packed.trimmed,
+      scale: packed.scale,
+      formats: atlasFormats.slice()
+    };
+
+    if (atlasFormats.length > 0) {
+      const manifests = buildEngineExports(packed, {
+        formats: atlasFormats,
+        imageName: atlasFileName,
+        fps,
+        name: base,
+        loop: Boolean(loop),
+        events,
+        anchor
+      });
+      if (manifests.aseprite !== undefined) {
+        const fp = path.join(absOut, `${base}_aseprite.json`);
+        writeFileAtomic(fp, JSON.stringify(manifests.aseprite, null, 2) + "\n", "utf8");
+        extraFiles.aseprite = fp;
+      }
+      if (manifests.godot !== undefined) {
+        const fp = path.join(absOut, `${base}_godot.tres`);
+        writeFileAtomic(fp, manifests.godot, "utf8");
+        extraFiles.godot = fp;
+      }
+      if (manifests.phaser !== undefined) {
+        const fp = path.join(absOut, `${base}_phaser.json`);
+        writeFileAtomic(fp, JSON.stringify(manifests.phaser, null, 2) + "\n", "utf8");
+        extraFiles.phaser = fp;
+      }
+      if (manifests.unity !== undefined) {
+        const fp = path.join(absOut, `${base}_unity.json`);
+        writeFileAtomic(fp, JSON.stringify(manifests.unity, null, 2) + "\n", "utf8");
+        extraFiles.unity = fp;
+      }
+      if (manifests.css !== undefined) {
+        const fp = path.join(absOut, `${base}_keyframes.css`);
+        writeFileAtomic(fp, manifests.css, "utf8");
+        extraFiles.css = fp;
+      }
+    }
+  }
+
+  return { extraFiles, atlasInfo };
+}
+
+// @section render_to_dir | 离线渲染序列图、音频、元数据与可选动图及引擎图集到输出目录
+export function renderToDir(
+  input,
+  outDir,
+  {
+    prefix = "",
+    customPalettes = [],
+    extraAssets = [],
+    gif = false,
+    apng = false,
+    atlas = "",
+    trim = false,
+    fps = undefined,
+    scale = 1,
+    allowedRoot = null,
+    registry: regOverride = null
+  } = {}
+) {
   if (!outDir) throw new Error("renderToDir requires an outDir");
-  const absOut = path.resolve(outDir);
+  const absOut = validateSafeDir(outDir, { allowedRoot, label: "outDir" });
+
+  // @section render_to_dir:validate_opts | 校验缩放倍数、自定义帧率与图集格式参数
+  if (!Number.isInteger(scale) || scale < 1 || scale > 4) {
+    throw new RangeError(`renderToDir scale must be an integer in 1..4, got ${scale}`);
+  }
+  let overrideFps = null;
+  if (fps !== undefined && fps !== null) {
+    const numFps = Number(fps);
+    if (!Number.isFinite(numFps) || numFps < 1 || numFps > 120) {
+      throw new RangeError(`renderToDir fps must be a number in 1..120, got ${fps}`);
+    }
+    overrideFps = numFps;
+  }
+  const atlasFormats = parseAtlasFormats(atlas);
+
   const raw = loadVfxInput(input);
-  const useDefaultReg = customPalettes.length === 0 && extraAssets.length === 0 && !(Array.isArray(raw.customPalettes) && raw.customPalettes.length > 0);
+  const useDefaultReg = !regOverride && customPalettes.length === 0 && extraAssets.length === 0
+    && !(Array.isArray(raw.customPalettes) && raw.customPalettes.length > 0);
   const { project, registry } = prepareProject(raw, {
-    registry: useDefaultReg ? getDefaultRegistry() : null,
+    registry: regOverride || (useDefaultReg ? getDefaultRegistry() : null),
     customPalettes,
     extraAssets
   });
@@ -1018,7 +1242,8 @@ export function renderToDir(input, outDir, { prefix = "", customPalettes = [], e
 
   const res = renderClip(project, registry);
   const audio = bakeClipAudio(res, project, registry);
-  const { width: W, height: H, frameCount: N, fps } = res;
+  const { width: W, height: H, frameCount: N } = res;
+  const exportFps = overrideFps ?? res.fps;
   const base = safeName(prefix || project.name || "vfx");
 
   const files = {
@@ -1034,10 +1259,39 @@ export function renderToDir(input, outDir, { prefix = "", customPalettes = [], e
     frameWidth: W,
     frameHeight: H,
     frameCount: N,
-    fps,
+    fps: exportFps,
     bakeMs: audio.bakeMs,
     telemetry: res.telemetry
   }, null, 2));
+
+  // @section render_to_dir:extra_exports | 按需生成动图、雪碧图集与多引擎清单
+  let atlasInfo = null;
+  if (gif || apng || trim || atlasFormats.length > 0) {
+    const events = collectImpactEvents(res.telemetry, audio.impacts, exportFps);
+    const loop = Boolean(
+      raw?.playback?.mode === "loop"
+      || project?.playback?.mode === "loop"
+      || (Array.isArray(project?.layers) && project.layers.some(l => l && !l.hidden && (l.seamlessLoop || l.kind === "emitter")))
+    );
+    const extra = writeExtraExports({
+      absOut,
+      base,
+      frames: res.frames,
+      width: W,
+      height: H,
+      fps: exportFps,
+      loop,
+      anchor: raw?.anchor || project?.anchor || null,
+      events,
+      gif: Boolean(gif),
+      apng: Boolean(apng),
+      atlasFormats,
+      trim: Boolean(trim),
+      scale
+    });
+    Object.assign(files, extra.extraFiles);
+    atlasInfo = extra.atlasInfo;
+  }
 
   return {
     ok: true,
@@ -1048,9 +1302,10 @@ export function renderToDir(input, outDir, { prefix = "", customPalettes = [], e
     frameHeight: H,
     frameCount: N,
     frames: N,
-    fps,
+    fps: exportFps,
     bakeMs: +audio.bakeMs.toFixed(1),
-    files
+    files,
+    ...(atlasInfo ? { atlas: atlasInfo } : {})
   };
 }
 

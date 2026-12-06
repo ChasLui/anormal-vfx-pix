@@ -14,7 +14,12 @@ import { clamp } from "../sdk/core/math.js";
 import { ANCHOR_LABELS } from "../sdk/core/categories.js";
 import { STAGE_SCENES, drawStageBackdrop } from "../sdk/stage/scenes.js";
 import { drawTrainingDummy } from "../sdk/character/dummy.js";
+import { inspectVfxRender } from "../sdk/core/inspector.js";
 import { esc } from "./html.js";
+
+const LEVEL_BAR_COLORS = ["#3a4152", "#4d5870", "#5f7090", "#6f89b5", "#86a9de", "#b7d1f7", "#ffffff"];
+
+// @section load_mc3d_runtime | 惰性按需加载三维舞台编译器与渲染器依赖
 
 let _mc3dRuntimePromise = null;
 async function loadMc3dRuntime() {
@@ -66,8 +71,23 @@ export class StagePanel {
     this.triggerInp = this.el.querySelector("#sp-trigger");
     this.triggerValEl = this.el.querySelector("#sp-trigger-val");
     this.playBtn = this.el.querySelector("#sp-btn-play");
+    this.prevBtn = this.el.querySelector("#sp-btn-prev");
+    this.nextBtn = this.el.querySelector("#sp-btn-next");
     this.muteBtn = this.el.querySelector("#sp-btn-mute");
+    this.speedSel = this.el.querySelector("#sp-speed-sel");
+    this.pingPongBtn = this.el.querySelector("#sp-btn-pingpong");
+    this.onionBtn = this.el.querySelector("#sp-btn-onion");
     this.frameReadoutEl = this.el.querySelector("#sp-frame-readout");
+
+    this.hudGradeEl = this.el.querySelector("#sp-hud-grade");
+    this.hudCovEl = this.el.querySelector("#sp-hud-cov");
+    this.hudPeakEl = this.el.querySelector("#sp-hud-peak");
+    this.hudLoopEl = this.el.querySelector("#sp-hud-loop");
+    this.hudHistEl = this.el.querySelector("#sp-hud-hist");
+    this.hudWarnsEl = this.el.querySelector("#sp-hud-warns");
+
+    this.exportMoreBtn = this.el.querySelector("#sp-btn-export-more");
+    this.exportMenuEl = this.el.querySelector("#sp-export-menu");
 
     this._vfxScratch = document.createElement("canvas");
     this._vfxScratch.width = 128;
@@ -75,12 +95,22 @@ export class StagePanel {
     this._vfxScratchCtx = this._vfxScratch.getContext("2d");
 
     this.viewMode = "2d";
+    this.onionSkin = false;
     this.mc3dScene = null;
     this.stage3d = null;
     this._mc3dRuntime = null;
     this._lastRegistry = null;
+    this._lastInspectKey = "";
+    this._lastInspection = null;
     this._viewSeq = 0;
     this._destroyed = false;
+
+    this._onDocClick = e => {
+      if (!this.exportMenuEl || this.exportMenuEl.classList.contains("hidden")) return;
+      if (this.exportMenuEl.contains(e.target) || this.exportMoreBtn?.contains(e.target)) return;
+      this._setExportMenuOpen(false);
+    };
+    document.addEventListener("click", this._onDocClick);
 
     this._initControls();
     this._syncViewDom("2d");
@@ -240,6 +270,25 @@ export class StagePanel {
       this.cb.onTogglePlay();
       this.syncMeta();
     });
+    this.prevBtn?.addEventListener("click", () => {
+      this.cb.onStepFrame?.(-1);
+      this.syncMeta();
+    });
+    this.nextBtn?.addEventListener("click", () => {
+      this.cb.onStepFrame?.(1);
+      this.syncMeta();
+    });
+    this.speedSel?.addEventListener("change", () => {
+      const rate = parseFloat(this.speedSel.value);
+      this.cb.onSetSpeed?.(Number.isFinite(rate) ? rate : 1);
+    });
+    this.pingPongBtn?.addEventListener("click", () => {
+      this.cb.onTogglePingPong?.();
+      this.syncMeta();
+    });
+    this.onionBtn?.addEventListener("click", () => {
+      this.toggleOnionSkin();
+    });
     this.muteBtn.addEventListener("click", () => {
       this.cb.onToggleMute();
       this.syncMeta();
@@ -249,6 +298,39 @@ export class StagePanel {
     this.el.querySelector("#sp-btn-png").addEventListener("click", () => this.cb.onExportPng());
     this.el.querySelector("#sp-btn-wav").addEventListener("click", () => this.cb.onExportWav());
     this.el.querySelector("#sp-btn-mp4")?.addEventListener("click", () => this.cb.onExportMp4?.());
+
+    this.exportMoreBtn?.addEventListener("click", e => {
+      e.stopPropagation();
+      const willOpen = this.exportMenuEl?.classList.contains("hidden");
+      this._setExportMenuOpen(Boolean(willOpen));
+    });
+    this.exportMenuEl?.querySelectorAll(".sp-exp-item").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const fmt = btn.dataset.exp;
+        this._setExportMenuOpen(false);
+        if (fmt) this.cb.onExportFormat?.(fmt);
+      });
+    });
+  }
+
+  // @section set_export_menu_open | 切换多格式浏览器导出下拉菜单显隐状态
+  _setExportMenuOpen(open) {
+    if (!this.exportMenuEl || !this.exportMoreBtn) return;
+    this.exportMenuEl.classList.toggle("hidden", !open);
+    this.exportMoreBtn.setAttribute("aria-expanded", String(Boolean(open)));
+  }
+
+  // @section toggle_onion_skin | 切换纯瞬态洋葱皮开关而不触发工程脏标记
+  toggleOnionSkin(forceVal = null) {
+    this.onionSkin = forceVal === null ? !this.onionSkin : Boolean(forceVal);
+    this.onionBtn?.classList.toggle("active", this.onionSkin);
+    this.onionBtn?.setAttribute("aria-pressed", String(this.onionSkin));
+    return this.onionSkin;
+  }
+
+  // @section get_last_inspection | 获取最近一次缓存的质量遥测报告
+  getLastInspection() {
+    return this._lastInspection;
   }
 
   refreshMc3dScene(registry, renderRes = null) {
@@ -279,6 +361,15 @@ export class StagePanel {
     this.playBtn.textContent = this.cb.isPlaying() ? "暂停" : "播放";
     this.muteBtn.textContent = this.cb.isMuted() ? "已静音" : "音效开";
     this.muteBtn.classList.toggle("active", !this.cb.isMuted());
+    const pp = Boolean(this.cb.isPingPong?.());
+    this.pingPongBtn?.classList.toggle("active", pp);
+    this.pingPongBtn?.setAttribute("aria-pressed", String(pp));
+    this.onionBtn?.classList.toggle("active", this.onionSkin);
+    this.onionBtn?.setAttribute("aria-pressed", String(this.onionSkin));
+    if (this.speedSel && this.cb.getSpeed) {
+      const spd = String(this.cb.getSpeed());
+      if (this.speedSel.value !== spd) this.speedSel.value = spd;
+    }
 
     if (!store) {
       this._viewSeq++;
@@ -344,12 +435,111 @@ export class StagePanel {
     this._hadRender = false;
   }
 
+  // @section clear_preview_internal | 重置舞台画布波形读数与质量遥测面板
   _clearPreview() {
     this.mc3dScene = null;
     this.stage3d?.setScene(null);
     this.pixelCtx.clearRect(0, 0, this.pixelCanvas.width, this.pixelCanvas.height);
     this.waveCtx.clearRect(0, 0, this.waveCanvas.width, this.waveCanvas.height);
     if (this.frameReadoutEl) this.frameReadoutEl.textContent = "帧 -- / --";
+    this._lastInspectKey = "";
+    this._lastInspection = null;
+    this._renderTelemetryHud(null);
+  }
+
+  // @section draw_onion_layer | 按指定透明度在当前帧下方叠加前后帧洋葱皮预览
+  _drawOnionFrame(ctx, frameObj, W, H, drawX, drawY, drawW, drawH, alpha) {
+    if (!frameObj || alpha <= 0) return;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    if (frameObj.back) {
+      this._vfxScratchCtx.putImageData(new ImageData(frameObj.back, W, H), 0, 0);
+      ctx.drawImage(this._vfxScratch, drawX, drawY, drawW, drawH);
+    }
+    if (frameObj.front) {
+      this._vfxScratchCtx.putImageData(new ImageData(frameObj.front, W, H), 0, 0);
+      ctx.drawImage(this._vfxScratch, drawX, drawY, drawW, drawH);
+    }
+    ctx.restore();
+  }
+
+  // @section update_telemetry_hud | 按烘焙版本号缓存执行质量检查并刷新遥测界面
+  _updateTelemetryHud(rt) {
+    if (!rt?.render?.frameCount) {
+      if (this._lastInspectKey !== "") {
+        this._lastInspectKey = "";
+        this._lastInspection = null;
+        this._renderTelemetryHud(null);
+      }
+      return;
+    }
+    const audioObj = rt.audio || rt.baked || null;
+    const key = `${rt.version}|${rt.render.frameCount}|${audioObj ? audioObj.durationSec || 1 : 0}`;
+    if (key === this._lastInspectKey) return;
+    this._lastInspectKey = key;
+    try {
+      this._lastInspection = inspectVfxRender(rt.render, { audio: audioObj });
+    } catch {
+      this._lastInspection = null;
+    }
+    this._renderTelemetryHud(this._lastInspection);
+  }
+
+  // @section render_telemetry_hud | 渲染综合评级覆盖率循环度七阶直方图与告警徽章
+  _renderTelemetryHud(report) {
+    if (!this.hudGradeEl) return;
+    if (!report) {
+      this.hudGradeEl.textContent = "--";
+      this.hudGradeEl.className = "sp-hud-grade";
+      if (this.hudCovEl) this.hudCovEl.textContent = "--";
+      if (this.hudPeakEl) this.hudPeakEl.textContent = "--";
+      if (this.hudLoopEl) this.hudLoopEl.textContent = "--";
+      if (this.hudHistEl) this.hudHistEl.innerHTML = "";
+      if (this.hudWarnsEl) this.hudWarnsEl.innerHTML = "";
+      return;
+    }
+    const g = report.grade || "D";
+    const gCls = (g === "S" || g === "A") ? "ok" : (g === "B" ? "mid" : "warn");
+    this.hudGradeEl.textContent = `${g} · ${report.score}`;
+    this.hudGradeEl.className = `sp-hud-grade ${gCls}`;
+
+    const vis = report.visual || {};
+    if (this.hudCovEl) this.hudCovEl.textContent = `${((vis.peakCoverage || 0) * 100).toFixed(1)}%`;
+    if (this.hudPeakEl) this.hudPeakEl.textContent = `F${(vis.peakFrame ?? 0) + 1}`;
+    if (this.hudLoopEl) this.hudLoopEl.textContent = `${Math.round((vis.loopSeamlessScore ?? 0) * 100)}%`;
+
+    if (this.hudHistEl) {
+      const hist = Array.isArray(vis.levelHistogram) ? vis.levelHistogram : [0, 0, 0, 0, 0, 0, 0];
+      const totalAll = hist.reduce((s, v) => s + v, 0) || 1;
+      const nonZeroMax = Math.max(1, hist[1] || 0, hist[2] || 0, hist[3] || 0, hist[4] || 0, hist[5] || 0, hist[6] || 0);
+      const bars = [];
+      for (let lv = 0; lv < 7; lv++) {
+        const cnt = hist[lv] || 0;
+        const pct = ((cnt / totalAll) * 100).toFixed(1);
+        const hPct = lv === 0
+          ? Math.max(8, Math.round((cnt / totalAll) * 100))
+          : (cnt > 0 ? Math.max(10, Math.round((cnt / nonZeroMax) * 100)) : 4);
+        bars.push(
+          `<div class="sp-hist-col" title="L${lv}: ${pct}% (${cnt} px)">`
+          + `<div class="sp-hist-track"><span class="sp-hist-bar" style="height:${hPct}%;background:${LEVEL_BAR_COLORS[lv]}"></span></div>`
+          + `<span class="sp-hist-lbl">L${lv}</span>`
+          + `</div>`
+        );
+      }
+      this.hudHistEl.innerHTML = bars.join("");
+    }
+
+    if (this.hudWarnsEl) {
+      const warns = Array.isArray(report.warnings) ? report.warnings : [];
+      if (!warns.length) {
+        this.hudWarnsEl.innerHTML = `<span class="sp-warn-pill ok">0 告警 · 质量通过</span>`;
+      } else {
+        this.hudWarnsEl.innerHTML = warns.map(w => {
+          const sev = w.severity === "error" ? "err" : "warn";
+          return `<span class="sp-warn-pill ${sev}" title="${esc(w.message || w.code)}">${esc(w.code)}</span>`;
+        }).join("");
+      }
+    }
   }
 
   renderFrameToCanvas(ctx, cw, ch, frameIndex, nowSec = 0) {
@@ -395,10 +585,27 @@ export class StagePanel {
       if (hitPt) hitTrigger = hitPt.frame;
     }
 
+    const drawX = Math.round(vfxDrawX);
+    const drawY = Math.round(vfxDrawY);
+    const drawW = Math.round(W * zoom);
+    const drawH = Math.round(H * zoom);
+
+    if (this.onionSkin && N > 1) {
+      const isLoop = f.playback?.mode === "loop";
+      const prevIdx = curF > 0 ? curF - 1 : (isLoop ? N - 1 : -1);
+      const nextIdx = curF < N - 1 ? curF + 1 : (isLoop ? 0 : -1);
+      if (prevIdx >= 0 && prevIdx !== curF) {
+        this._drawOnionFrame(ctx, rt.render.frames[prevIdx], W, H, drawX, drawY, drawW, drawH, 0.24);
+      }
+      if (nextIdx >= 0 && nextIdx !== curF && nextIdx !== prevIdx) {
+        this._drawOnionFrame(ctx, rt.render.frames[nextIdx], W, H, drawX, drawY, drawW, drawH, 0.14);
+      }
+    }
+
     const backPixels = frameData.back;
     if (backPixels) {
       this._vfxScratchCtx.putImageData(new ImageData(backPixels, W, H), 0, 0);
-      ctx.drawImage(this._vfxScratch, Math.round(vfxDrawX), Math.round(vfxDrawY), Math.round(W * zoom), Math.round(H * zoom));
+      ctx.drawImage(this._vfxScratch, drawX, drawY, drawW, drawH);
     }
 
     if (isProjectile) {
@@ -429,7 +636,7 @@ export class StagePanel {
     const frontPixels = frameData.front;
     if (frontPixels) {
       this._vfxScratchCtx.putImageData(new ImageData(frontPixels, W, H), 0, 0);
-      ctx.drawImage(this._vfxScratch, Math.round(vfxDrawX), Math.round(vfxDrawY), Math.round(W * zoom), Math.round(H * zoom));
+      ctx.drawImage(this._vfxScratch, drawX, drawY, drawW, drawH);
     }
     ctx.restore();
     return true;
@@ -470,6 +677,8 @@ export class StagePanel {
       this.renderFrameToCanvas(this.pixelCtx, this.pixelCanvas.width, this.pixelCanvas.height, curF, nowSec);
     }
 
+    this._updateTelemetryHud(rt);
+
     if (rt?.baked) {
       const prog = ((curF + 0.5) / fps) / Math.max(0.01, rt.baked.durationSec);
       this._paintWave(rt.baked.wetPeaks, prog, this.cb.isPlaying());
@@ -479,9 +688,14 @@ export class StagePanel {
     this.frameReadoutEl.textContent = `帧 ${String(curF + 1).padStart(2, "0")} / ${N} · ${fps} fps`;
   }
 
+  // @section destroy_stage_panel | 释放三维舞台资源并清理全局菜单监听
   destroy() {
     this._destroyed = true;
     this._viewSeq++;
+    if (this._onDocClick) {
+      document.removeEventListener("click", this._onDocClick);
+      this._onDocClick = null;
+    }
     if (this.stage3d) {
       this.stage3d.destroy();
       this.stage3d = null;

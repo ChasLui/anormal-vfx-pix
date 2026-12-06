@@ -262,11 +262,11 @@ function collectCustomPalette(pid, registry, outMap) {
   if (regPal === biPal) return true;
   if (!regPal) return true;
   if (Array.isArray(regPal.palette)) {
-    outMap.set(pid, { id: pid, ...(typeof regPal.name === "string" ? { name: regPal.name } : {}), palette: regPal.palette, custom: true });
+    outMap.set(pid, { id: pid, ...(typeof regPal.name === "string" ? { name: regPal.name } : {}), ...(regPal.derive ? { derive: regPal.derive } : {}), palette: regPal.palette, custom: true });
     return true;
   }
   if (Array.isArray(regPal.colors)) {
-    outMap.set(pid, { id: pid, ...(typeof regPal.name === "string" ? { name: regPal.name } : {}), colors: regPal.colors, custom: true });
+    outMap.set(pid, { id: pid, ...(typeof regPal.name === "string" ? { name: regPal.name } : {}), ...(regPal.derive ? { derive: regPal.derive } : {}), colors: regPal.colors, custom: true });
     return true;
   }
   return false;
@@ -300,9 +300,21 @@ export function extractAllBuiltinPalettes(registry) {
     if (!p) continue;
     if (biPalMap.get(p.id) === p) continue;
     if (Array.isArray(p.palette)) {
-      customPals.push({ id: p.id, ...(typeof p.name === "string" ? { name: p.name } : {}), palette: p.palette, custom: true });
+      customPals.push({
+        id: p.id,
+        ...(typeof p.name === "string" ? { name: p.name } : {}),
+        ...(p.derive ? { derive: p.derive } : {}),
+        palette: p.palette,
+        custom: true
+      });
     } else if (Array.isArray(p.colors)) {
-      customPals.push({ id: p.id, ...(typeof p.name === "string" ? { name: p.name } : {}), colors: p.colors, custom: true });
+      customPals.push({
+        id: p.id,
+        ...(typeof p.name === "string" ? { name: p.name } : {}),
+        ...(p.derive ? { derive: p.derive } : {}),
+        colors: p.colors,
+        custom: true
+      });
     } else return null;
   }
   return customPals;
@@ -399,6 +411,9 @@ function classifyExecMode(preps) {
   for (let i = 0; i < preps.length; i++) {
     const p = preps[i];
     if (!p.hasStateful) continue;
+    if (p.seamlessLoop || (Number.isFinite(p.timeScale) && p.timeScale !== 1)) {
+      return null;
+    }
     if (p.shockRingsOnlyWarmup) {
       hasShock = true;
       if (p.isBody || p.kind === "custom_shape") barriersNeeded++;
