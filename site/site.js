@@ -680,7 +680,8 @@ function updateHuePreview() {
       baseDerive = pn.data.derive;
     }
   }
-  const pal = registry.get("palette", palId || "azure") || registry.list("palette")[0];
+  const pal = registry.get("palette", palId || "azure")
+    || (typeof registry.listCurated === "function" ? registry.listCurated("palette")[0] : registry.list("palette")[0]);
   const baseColors = pal?.colors || pal?.palette || [];
   const hasColorAdjust = state.hueShift !== 0 || state.satScale !== 1 || state.lightShift !== 0;
   const effDerive = hasColorAdjust
@@ -1666,18 +1667,27 @@ function resetQuickRemix() {
 
 // @section render_mixer_controls | 根据 SDK 注册表构建色板与元素实时控制面板
 function renderMixerControls() {
-  const palettes = registry.list("palette");
-  const elements = registry.list("element");
-  const traits = registry.list("trait");
-  const bodies = registry.list("body");
-  const textures = registry.list("texture");
+  const stats = typeof registry.getStats === "function" ? registry.getStats() : null;
+  const palettes = typeof registry.listCurated === "function"
+    ? registry.listCurated("palette")
+    : registry.list("palette");
+  const elements = typeof registry.listCurated === "function"
+    ? registry.listCurated("element")
+    : registry.list("element");
 
-  document.getElementById("metric-palettes").textContent = `${palettes.length} 套色板`;
-  document.getElementById("metric-elements").textContent = `${elements.length} 种元素`;
-  document.getElementById("metric-traits").textContent = `${traits.length} 种修饰`;
-  document.getElementById("metric-shapes").textContent = `${bodies.length + textures.length} 种形态 · ${bodies.length} 主体 · ${textures.length} 笔触`;
+  const fmtNum = n => Number(n || 0).toLocaleString("en-US");
+  const palTotal = stats?.byType?.palette?.total ?? palettes.length;
+  const elemTotal = stats?.byType?.element?.total ?? elements.length;
+  const traitTotal = stats?.byType?.trait?.total ?? registry.list("trait").length;
+  const bodyTotal = stats?.byType?.body?.total ?? registry.list("body").length;
+  const texTotal = stats?.byType?.texture?.total ?? registry.list("texture").length;
+
+  document.getElementById("metric-palettes").textContent = `${fmtNum(palTotal)} 套色板`;
+  document.getElementById("metric-elements").textContent = `${fmtNum(elemTotal)} 种元素`;
+  document.getElementById("metric-traits").textContent = `${fmtNum(traitTotal)} 种修饰`;
+  document.getElementById("metric-shapes").textContent = `${fmtNum(bodyTotal + texTotal)} 种形态 · ${fmtNum(bodyTotal)} 主体 · ${fmtNum(texTotal)} 笔触`;
   const heroPalEl = document.getElementById("hero-pal-count");
-  if (heroPalEl) heroPalEl.textContent = `${palettes.length} 套`;
+  if (heroPalEl) heroPalEl.textContent = `${fmtNum(palTotal)} 套`;
 
   paletteGrid.innerHTML = "";
   const defaultPalBtn = document.createElement("button");

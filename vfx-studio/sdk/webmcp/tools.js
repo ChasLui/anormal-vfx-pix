@@ -157,13 +157,15 @@ export function createCoreWebMcpTools({
   const catalogTool = {
     name: "vfx_catalog",
     title: "VFX Asset Catalog",
-    description: "List built-in and custom pixel VFX assets (textures, bodies, traits, elements, palettes, presets, MC3D shaders/postfx, and 2,600 built-in templates with filter/pagination). Call before creating or editing a vfx-file/1 project to look up valid asset or template IDs.",
+    description: "List built-in and custom pixel VFX assets (8,200+ built-in nodes across textures, bodies, traits, elements, palettes, MC3D shaders/postfx, plus presets and 2,600+ templates) with search, family/tag filter, and pagination. Call before creating or editing a vfx-file/1 project.",
     inputSchema: {
       type: "object",
       properties: {
         type: { type: "string", enum: CATALOG_TYPE_ENUM },
         compact: { type: "boolean" },
         q: { type: "string" },
+        family: { type: "string" },
+        tag: { type: "string" },
         pipeline: { type: "string", enum: ["pixel", "mc3d"] },
         category: { type: "string" },
         element: { type: "string" },
@@ -203,6 +205,7 @@ export function createCoreWebMcpTools({
         const limit = Number.isInteger(input.limit) && input.limit >= 0 ? Math.min(input.limit, 200) : 50;
         const queryOpts = {
           ...(typeof input.q === "string" && input.q.trim() ? { q: input.q.trim() } : {}),
+          ...(typeof input.tag === "string" && input.tag.trim() ? { tag: input.tag.trim() } : {}),
           ...(typeof input.pipeline === "string" && input.pipeline ? { pipeline: input.pipeline } : {}),
           ...(typeof input.category === "string" && input.category.trim() ? { category: input.category.trim() } : {}),
           ...(typeof input.element === "string" && input.element.trim() ? { element: input.element.trim() } : {}),
@@ -254,7 +257,7 @@ export function createCoreWebMcpTools({
 
       if (type === "template") {
         const { queryOpts, queryKey } = buildTemplateSlice();
-        const cacheKey = `tpl|${compact ? 1 : 0}|${queryKey}`;
+        const cacheKey = JSON.stringify(["tpl", compact ? 1 : 0, queryKey]);
         const hitEnv = _catalogEnvelopeCache.get(cacheKey);
         if (hitEnv) return hitEnv;
         const catalogData = materializeTemplatePayload(queryOpts);
@@ -273,10 +276,21 @@ export function createCoreWebMcpTools({
       }
 
       const { customPalettes, extraAssets } = resolveContext();
-      const snap = accelerator.getCatalogSnapshot(type, { compact, customPalettes, extraAssets });
+      const snap = accelerator.getCatalogSnapshot(type, {
+        compact,
+        customPalettes,
+        extraAssets,
+        q: input.q,
+        family: input.family,
+        tag: input.tag,
+        curatedOnly: input.curatedOnly,
+        offset: input.offset,
+        limit: input.limit
+      });
+      const snapKey = snap.cacheKey || snap.json;
       if (type === "all") {
         const { queryOpts, queryKey } = buildTemplateSlice();
-        const cacheKey = `all|${compact ? 1 : 0}|${snap.json}|${queryKey}`;
+        const cacheKey = JSON.stringify(["all", compact ? 1 : 0, snapKey, queryKey]);
         if (snap.cached) {
           const hitEnv = _catalogEnvelopeCache.get(cacheKey);
           if (hitEnv) return hitEnv;
@@ -296,21 +310,20 @@ export function createCoreWebMcpTools({
         });
         if (_catalogEnvelopeCache.size > 64) _catalogEnvelopeCache.clear();
         _catalogEnvelopeCache.set(cacheKey, cachedEnv);
-        if (snap.cached) return cachedEnv;
         return formatToolResult(
           { ok: true, type, compact, cached: false, catalog: mergedData },
           { text }
         );
       }
       if (snap.cached) {
-        let hitEnv = _catalogEnvelopeCache.get(snap.json);
+        let hitEnv = _catalogEnvelopeCache.get(snapKey);
         if (!hitEnv) {
           hitEnv = Object.freeze({
             content: Object.freeze([Object.freeze({ type: "text", text: snap.json })]),
             structuredContent: Object.freeze({ ok: true, type, compact, cached: true, catalog: snap.data })
           });
           if (_catalogEnvelopeCache.size > 64) _catalogEnvelopeCache.clear();
-          _catalogEnvelopeCache.set(snap.json, hitEnv);
+          _catalogEnvelopeCache.set(snapKey, hitEnv);
         }
         return hitEnv;
       }
@@ -503,7 +516,23 @@ export function createCoreWebMcpTools({
     execute: input => {
       const { customPalettes, extraAssets } = resolveContext();
       const reg = accelerator.getRegistry(customPalettes, extraAssets);
-      const deriveKey = `${reg.cacheKey}|${input.basePaletteId || ""}|${Array.isArray(input.colors) ? input.colors.join(",") : ""}|${input.preset || ""}|${input.hueShift ?? ""}|${input.saturation ?? ""}|${input.temperature ?? ""}|${input.contrast ?? ""}|${input.lightShift ?? ""}|${input.invert ? 1 : 0}|${input.monotonic === false ? 0 : 1}|${input.id || ""}|${input.name || ""}|${input.description || ""}`;
+      const deriveKey = JSON.stringify([
+        "drv",
+        reg.cacheKey,
+        input.basePaletteId || "",
+        Array.isArray(input.colors) ? input.colors : null,
+        input.preset || "",
+        input.hueShift ?? null,
+        input.saturation ?? null,
+        input.temperature ?? null,
+        input.contrast ?? null,
+        input.lightShift ?? null,
+        input.invert ? 1 : 0,
+        input.monotonic === false ? 0 : 1,
+        input.id || "",
+        input.name || "",
+        input.description || ""
+      ]);
       const hit = _derivePaletteCache.get(deriveKey);
       if (hit) return hit;
 

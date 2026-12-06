@@ -511,7 +511,7 @@ test("Accelerator primitives: fnv1a64Hex, stableHashObject mutation safety, enco
 // 3. Core Tool Functionality & Exact SDK Equivalence
 // ============================================================================
 
-test("Equivalence: vfx_catalog matches createRegistry() across all asset types and supports compact vs full", async () => {
+test("Equivalence: vfx_catalog matches createRegistry() across all asset types, caps type='all' to curated+custom, and supports compact vs full", async () => {
   const reg = createRegistry();
   const mcp = createVfxWebMcp({ env: {}, exposeGlobal: false });
 
@@ -522,15 +522,26 @@ test("Equivalence: vfx_catalog matches createRegistry() across all asset types a
   assert.notEqual(allCompact.isError, true);
   assert.notEqual(allFull.isError, true);
 
-  for (const kind of ["palette", "element", "trait", "texture", "body"]) {
-    const expectedIds = reg.list(kind).map(a => a.id).sort();
-    const compactIds = extractCatalogIds(allCompact.structuredContent, kind).sort();
-    assert.deepEqual(compactIds, expectedIds, `vfx_catalog(all) mismatch for ${kind}`);
+  assert.equal(allCompact.structuredContent.catalog.assetCount, 8200);
+  assert.equal(allCompact.structuredContent.catalog.assetStats.builtin, 8200);
+  assert.equal(allCompact.structuredContent.catalog.assetStats.curated, 82);
+  assert.ok(allCompact.structuredContent.catalog.mcPostFx.every(p => typeof p.stage === "string" && p.stage.length > 0));
 
-    const filtered = await mcp.executeTool("vfx_catalog", { type: kind, compact: true });
-    assertW3cEnvelope(filtered, `vfx_catalog(${kind})`);
-    const filteredIds = extractCatalogIds(filtered.structuredContent, kind).sort();
-    assert.deepEqual(filteredIds, expectedIds, `vfx_catalog(${kind}) mismatch`);
+  for (const kind of ["palette", "element", "trait", "texture", "body"]) {
+    const expectedCuratedIds = reg.listCurated(kind).map(a => a.id).sort();
+    const compactIds = extractCatalogIds(allCompact.structuredContent, kind).sort();
+    assert.deepEqual(compactIds, expectedCuratedIds, `vfx_catalog(all) curated mismatch for ${kind}`);
+
+    const curatedFiltered = await mcp.executeTool("vfx_catalog", { type: kind, compact: true, curatedOnly: true });
+    assertW3cEnvelope(curatedFiltered, `vfx_catalog(${kind}, curatedOnly)`);
+    const curatedIds = extractCatalogIds(curatedFiltered.structuredContent, kind).sort();
+    assert.deepEqual(curatedIds, expectedCuratedIds, `vfx_catalog(${kind}, curatedOnly) mismatch`);
+
+    const paged = await mcp.executeTool("vfx_catalog", { type: kind, compact: true, offset: 0, limit: 50 });
+    assertW3cEnvelope(paged, `vfx_catalog(${kind}, paged)`);
+    assert.equal(paged.structuredContent.catalog.total, reg.getStats().byType[kind].total);
+    assert.equal(extractCatalogIds(paged.structuredContent, kind).length, 50);
+    assert.equal(paged.structuredContent.catalog.hasMore, true);
   }
 
   assert.ok(
@@ -1127,5 +1138,112 @@ test("WebMCP: vfx_catalog(type='template') supports 2,600+ filtered/paginated te
   assert.equal(created.structuredContent.file.name, "WebMCP 3D 模板实例");
   assert.equal(created.structuredContent.file.pipeline, "mc3d");
 
+  mcp.dispose();
+});
+
+test("WebMCP: vfx_catalog supports 8,200+ asset search, family/tag filters, pagination, and custom overlays", async () => {
+  const customPalettes = [
+    { id: "webmcp_custom_pal", name: "WebMCP 定制青金", colors: ["#080a10", "#162030", "#283c58", "#42648a", "#6e98c0", "#aad0ec", "#f2fbff"] }
+  ];
+  const mcp = createVfxWebMcp({
+    env: {},
+    exposeGlobal: false,
+    getCustomPalettes: () => customPalettes
+  });
+
+  const allRes = await mcp.executeTool("vfx_catalog", { type: "all", compact: true });
+  assertW3cEnvelope(allRes, "vfx_catalog(all, 8200+)");
+  assert.equal(allRes.structuredContent.catalog.assetCount, 8201);
+  assert.equal(allRes.structuredContent.catalog.assetStats.custom, 1);
+  assert.ok(allRes.structuredContent.catalog.palettes.some(p => p.id === "webmcp_custom_pal"));
+  assert.equal(allRes.structuredContent.catalog.palettes.length, 24);
+  assert.equal(allRes.structuredContent.catalog.bodies.length, 14);
+
+  const palQuery = await mcp.executeTool("vfx_catalog", {
+    type: "palette",
+    family: "azure",
+    tag: "razor",
+    offset: 0,
+    limit: 6
+  });
+  assertW3cEnvelope(palQuery, "vfx_catalog(palette, family+tag)");
+  assert.notEqual(palQuery.isError, true);
+  const palCat = palQuery.structuredContent.catalog;
+  assert.equal(palCat.total, 2301);
+  assert.ok(palCat.filtered > 0 && palCat.filtered <= 100);
+  assert.ok(palCat.palettes.length > 0 && palCat.palettes.length <= 6);
+  assert.ok(palCat.palettes.every(p => p.family === "azure" && p.id.includes("razor")));
+
+  const palQueryCached = await mcp.executeTool("vfx_catalog", {
+    type: "palette",
+    family: "azure",
+    tag: "razor",
+    offset: 0,
+    limit: 6
+  });
+  assert.equal(palQueryCached.structuredContent.cached, true);
+
+  const postfxQuery = await mcp.executeTool("vfx_catalog", {
+    type: "mc_postfx",
+    family: "mc_bloom",
+    q: "flare",
+    limit: 5,
+    compact: false
+  });
+  assertW3cEnvelope(postfxQuery, "vfx_catalog(mc_postfx, family+q)");
+  assert.notEqual(postfxQuery.isError, true);
+  const pfCat = postfxQuery.structuredContent.catalog;
+  assert.equal(pfCat.total, 600);
+  assert.ok(pfCat.mcPostFx.length > 0 && pfCat.mcPostFx.length <= 5);
+  assert.ok(pfCat.mcPostFx.every(p => p.stage === "bloom" && p.family === "mc_bloom"));
+
+  mcp.dispose();
+});
+
+test("WebMCP regressions: cache key delimiter safety, pagination boundaries, and type='all' cold template cache flag", async () => {
+  const acc = new WebMcpAccelerator();
+
+  // 1. Pipe delimiter in q vs family must never collide in catalog cache
+  const pipeQ = acc.getCatalogSnapshot("palette", { q: "|azure", family: "", limit: 5 });
+  const famOnly = acc.getCatalogSnapshot("palette", { q: "", family: "azure", limit: 5 });
+  assert.notEqual(pipeQ.cacheKey, famOnly.cacheKey);
+  assert.equal(famOnly.cached, false);
+  assert.equal(pipeQ.data.filtered, 0);
+  assert.equal(famOnly.data.filtered, 100);
+  assert.equal(famOnly.data.palettes.length, 5);
+
+  // 2. limit: "" defaults to 50 (not 0)
+  const emptyLimit = acc.getCatalogSnapshot("palette", { limit: "" });
+  assert.equal(emptyLimit.data.limit, 50);
+  assert.equal(emptyLimit.data.palettes.length, 50);
+  assert.equal(emptyLimit.data.hasMore, true);
+
+  // 3. Huge offset overflowing to +Infinity clamps to end (never wraps to page 0)
+  const hugeOff = acc.getCatalogSnapshot("palette", { offset: "9".repeat(310), limit: 10 });
+  assert.equal(hugeOff.data.offset, hugeOff.data.filtered);
+  assert.equal(hugeOff.data.palettes.length, 0);
+  assert.equal(hugeOff.data.hasMore, false);
+
+  // 4. limit: 0 reports hasMore: true when matching items remain
+  const zeroLimit = acc.getCatalogSnapshot("palette", { limit: 0 });
+  assert.equal(zeroLimit.data.limit, 0);
+  assert.equal(zeroLimit.data.palettes.length, 0);
+  assert.equal(zeroLimit.data.hasMore, true);
+
+  // 5. type: "all" cold template query returns cached: false even after base snapshot is warm
+  const mcp = createVfxWebMcp({ env: {}, exposeGlobal: false });
+  const all1 = await mcp.executeTool("vfx_catalog", { type: "all", q: "fire", limit: 4 });
+  assert.equal(all1.structuredContent.cached, false);
+  const all2Cold = await mcp.executeTool("vfx_catalog", { type: "all", q: "ice", limit: 4 });
+  assert.equal(all2Cold.structuredContent.cached, false, "Cold template query in type='all' must report cached: false");
+  const all2Warm = await mcp.executeTool("vfx_catalog", { type: "all", q: "ice", limit: 4 });
+  assert.equal(all2Warm.structuredContent.cached, true, "Repeated identical type='all' query must hit envelope cache");
+
+  // 6. After accelerator.clearCaches(), vfx_catalog(type='all') must report cached: false on cold miss, then cached: true
+  mcp.accelerator.clearCaches();
+  const afterClearCold = await mcp.executeTool("vfx_catalog", { type: "all", q: "ice", limit: 4 });
+  assert.equal(afterClearCold.structuredContent.cached, false, "type='all' after clearCaches() must report cached: false");
+  const afterClearWarm = await mcp.executeTool("vfx_catalog", { type: "all", q: "ice", limit: 4 });
+  assert.equal(afterClearWarm.structuredContent.cached, true, "Subsequent type='all' call must hit cache");
   mcp.dispose();
 });

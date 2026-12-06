@@ -1302,3 +1302,614 @@ test("WebMCP bridge, SidebarController quick-menu cap & ProjectFS server mode: p
   const mainSrc = fs.readFileSync(path.join(STUDIO_DIR, "app", "main.js"), "utf8");
   assert.match(mainSrc, /_remixModal\?\.isOpen\s*\|\|\s*_templateModal\?\.isOpen/, "main.js global keydown guard must include _templateModal?.isOpen");
 });
+
+// @section make_fake_dom | 为 Node 侧边栏组件行为测试提供轻量级伪 DOM 环境
+function makeFakeDom() {
+  class FakeClassList {
+    constructor(el) { this._el = el; this._set = new Set(); }
+    add(...cls) { for (const c of cls) if (c) this._set.add(c); this._sync(); }
+    remove(...cls) { for (const c of cls) this._set.delete(c); this._sync(); }
+    contains(c) { return this._set.has(c); }
+    toggle(c, force) {
+      const next = force === undefined ? !this._set.has(c) : Boolean(force);
+      if (next) this._set.add(c);
+      else this._set.delete(c);
+      this._sync();
+      return next;
+    }
+    _fromStr(str) {
+      this._set = new Set(String(str || "").split(/\s+/).filter(Boolean));
+    }
+    _sync() { this._el._className = [...this._set].join(" "); }
+  }
+
+  class FakeElement {
+    constructor(tag) {
+      this.tagName = String(tag || "div").toUpperCase();
+      this.children = [];
+      this.parentElement = null;
+      this.style = {};
+      this.dataset = {};
+      this.attributes = new Map();
+      this.listeners = new Map();
+      this._className = "";
+      this.classList = new FakeClassList(this);
+      this._innerHTML = "";
+      this._textContent = "";
+      this.value = "";
+      this.draggable = false;
+      this.title = "";
+      this.type = "";
+    }
+    get className() { return this._className; }
+    set className(v) { this._className = String(v || ""); this.classList._fromStr(this._className); }
+    get textContent() {
+      if (this.children.length > 0) return this.children.map(c => c.textContent).join("");
+      return this._textContent;
+    }
+    set textContent(v) {
+      this.children = [];
+      this._innerHTML = "";
+      this._textContent = String(v ?? "");
+    }
+    get innerHTML() { return this._innerHTML; }
+    set innerHTML(html) {
+      this._innerHTML = String(html || "");
+      this.children = [];
+      this._textContent = "";
+      if (!this._innerHTML.trim()) return;
+      const tagRe = /<(button|span|div|i)\b([^>]*)>([\s\S]*?)<\/\1>/gi;
+      const parseAttrs = (el, attrStr) => {
+        const attrRe = /([a-z0-9_-]+)(?:="([^"]*)")?/gi;
+        let am;
+        while ((am = attrRe.exec(attrStr)) !== null) {
+          const k = am[1];
+          const v = am[2] ?? "";
+          el.attributes.set(k, v);
+          if (k === "class") el.className = v;
+          else if (k.startsWith("data-")) {
+            const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+            el.dataset[camel] = v;
+          }
+        }
+      };
+      const parseInto = (parent, markup) => {
+        let m;
+        const re = new RegExp(tagRe.source, "gi");
+        while ((m = re.exec(markup)) !== null) {
+          const child = new FakeElement(m[1]);
+          parseAttrs(child, m[2]);
+          const body = m[3];
+          if (/<(?:button|span|div|i)\b/i.test(body)) {
+            parseInto(child, body);
+          } else {
+            child._textContent = body.replace(/<[^>]+>/g, "");
+          }
+          parent.appendChild(child);
+        }
+      };
+      parseInto(this, this._innerHTML);
+    }
+    appendChild(child) {
+      child.parentElement = this;
+      this.children.push(child);
+      return child;
+    }
+    addEventListener(ev, fn) {
+      if (!this.listeners.has(ev)) this.listeners.set(ev, []);
+      this.listeners.get(ev).push(fn);
+    }
+    dispatch(ev, extra = {}) {
+      const event = {
+        target: this,
+        currentTarget: this,
+        stopPropagation() {},
+        preventDefault() {},
+        dataTransfer: { _data: {}, setData(k, v) { this._data[k] = v; }, getData(k) { return this._data[k] || ""; } },
+        ...extra
+      };
+      for (const fn of this.listeners.get(ev) || []) fn(event);
+      return event;
+    }
+    click() { return this.dispatch("click"); }
+    contains(node) {
+      if (node === this) return true;
+      return this.children.some(c => c.contains(node));
+    }
+    getBoundingClientRect() { return { left: 0, top: 0, right: 100, bottom: 24, width: 100, height: 24 }; }
+    _matches(sel) {
+      const s = sel.trim();
+      if (s.startsWith(".")) return this.classList.contains(s.slice(1));
+      const attrVal = s.match(/^\[([a-z0-9_-]+)="([^"]*)"\]$/i);
+      if (attrVal) return this.attributes.get(attrVal[1]) === attrVal[2] || this._datasetMatch(attrVal[1], attrVal[2]);
+      const attrOnly = s.match(/^\[([a-z0-9_-]+)\]$/i);
+      if (attrOnly) return this.attributes.has(attrOnly[1]) || this._datasetHas(attrOnly[1]);
+      return this.tagName.toLowerCase() === s.toLowerCase();
+    }
+    _datasetKey(attr) {
+      return attr.startsWith("data-") ? attr.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase()) : null;
+    }
+    _datasetHas(attr) {
+      const k = this._datasetKey(attr);
+      return Boolean(k && Object.prototype.hasOwnProperty.call(this.dataset, k));
+    }
+    _datasetMatch(attr, val) {
+      const k = this._datasetKey(attr);
+      return Boolean(k && String(this.dataset[k]) === val);
+    }
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = node => {
+        for (const c of node.children) {
+          if (c._matches(sel)) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  }
+
+  return {
+    createElement: tag => new FakeElement(tag)
+  };
+}
+
+test("SidebarController: 8,200-node O(1) paginated catalog, search debounce, family filter, load more, curated toggle & mock fallback", async () => {
+  const { SidebarController } = await import("./app/file-tree.js");
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  const fakeDoc = makeFakeDom();
+  globalThis.document = fakeDoc;
+  globalThis.window = { addEventListener() {}, innerWidth: 1280, innerHeight: 800 };
+
+  try {
+    const reg = createRegistry();
+    const spawned = [];
+    const treeEl = fakeDoc.createElement("div");
+    const searchEl = fakeDoc.createElement("input");
+    const libSearchEl = fakeDoc.createElement("input");
+    const libListEl = fakeDoc.createElement("div");
+    const ctxMenuEl = fakeDoc.createElement("div");
+    ctxMenuEl.classList.add("hidden");
+
+    const sidebar = new SidebarController({
+      treeEl,
+      searchEl,
+      libSearchEl,
+      libListEl,
+      ctxMenuEl,
+      registry: reg,
+      callbacks: {
+        onSpawnAsset: (kind, assetId) => spawned.push({ kind, assetId }),
+        onOpenFile() {},
+        onMoveEntry() {}
+      }
+    });
+    sidebar.renderLibrary();
+
+    const allScopeBtn = libListEl.querySelector('[data-lib-scope="all"]');
+    const curatedScopeBtn = libListEl.querySelector('[data-lib-scope="curated"]');
+    const summaryBadge = libListEl.querySelector("[data-lib-summary]");
+    assert.ok(allScopeBtn && allScopeBtn.textContent.includes("8,200"), `Expected 8,200 on All button, got ${allScopeBtn?.textContent}`);
+    assert.ok(curatedScopeBtn && curatedScopeBtn.textContent.includes("82"), `Expected 82 on Curated button, got ${curatedScopeBtn?.textContent}`);
+    assert.equal(summaryBadge?.textContent, "8,200 节点");
+    assert.equal(libListEl.querySelectorAll(".nd-row").length, 0, "Collapsed groups should render 0 rows");
+
+    const countByGroup = () => Object.fromEntries(
+      libListEl.querySelectorAll(".nd-group").map(g => [g.dataset.groupId, g.querySelector(".nd-count")?.textContent])
+    );
+    assert.deepEqual(countByGroup(), {
+      shapes: "1,411",
+      textures: "900",
+      traits: "1,300",
+      elements: "1,100",
+      palettes: "2,300",
+      mc_shaders: "600",
+      mc_postfx: "600"
+    });
+
+    const palGroup = libListEl.querySelector('[data-group-id="palettes"]');
+    palGroup.querySelector(".nd-head").click();
+    const palRows1 = libListEl.querySelectorAll(".nd-row");
+    assert.equal(palRows1.length, 30, `Expected 30 paginated palette rows, got ${palRows1.length}`);
+    assert.ok(palRows1.length <= 35);
+    assert.ok(palRows1[0].innerHTML.includes("nd-swatch"), "Palette rows must render 7-step color swatches");
+    const loadMoreBtn1 = libListEl.querySelector('[data-load-more="palettes"]');
+    assert.ok(loadMoreBtn1 && loadMoreBtn1.textContent.includes("30 / 2,300"), `Unexpected load-more label: ${loadMoreBtn1?.textContent}`);
+
+    loadMoreBtn1.click();
+    const palRows2 = libListEl.querySelectorAll(".nd-row");
+    assert.equal(palRows2.length, 60);
+    assert.ok(libListEl.querySelector('[data-load-more="palettes"]')?.textContent.includes("60 / 2,300"));
+
+    const fireChip = libListEl.querySelector('[data-family="elem_fire"]');
+    assert.ok(fireChip, "Expected elem_fire family chip in palettes strip");
+    fireChip.click();
+    assert.equal(countByGroup().palettes, "100");
+    const fireRows = libListEl.querySelectorAll(".nd-row");
+    assert.equal(fireRows.length, 30);
+    assert.ok(
+      fireRows.every(r => r.dataset.assetId === "elem_fire" || r.dataset.assetId.startsWith("elem_fire_")),
+      "All visible rows must belong to elem_fire family"
+    );
+    assert.ok(libListEl.querySelectorAll(".nd-fam-chip").length > 2, "Sibling family chips must remain visible after selection");
+
+    const variantRow = fireRows.find(r => r.dataset.assetId !== "elem_fire");
+    assert.ok(variantRow);
+    variantRow.querySelector(".nd-add").click();
+    assert.deepEqual(spawned[0], { kind: "palette", assetId: variantRow.dataset.assetId });
+
+    libListEl.querySelector('[data-lib-scope="curated"]').click();
+    assert.equal(countByGroup().palettes, "23");
+    assert.equal(countByGroup().shapes, "25");
+    assert.equal(libListEl.querySelectorAll(".nd-row").length, 23);
+    assert.equal(libListEl.querySelector(".nd-family-strip"), null, "Family strip should be hidden in curated-only mode");
+
+    libListEl.querySelector('[data-lib-scope="all"]').click();
+    libSearchEl.value = "dimensional_slash";
+    libSearchEl.dispatch("input");
+    assert.equal(sidebar.libQuery, "");
+    await new Promise(r => setTimeout(r, 160));
+    assert.equal(sidebar.libQuery, "dimensional_slash");
+    assert.equal(countByGroup().shapes, "100");
+    assert.equal(libListEl.querySelectorAll(".nd-row").length, 30);
+    assert.equal(libListEl.querySelector("[data-lib-summary]")?.textContent, "匹配 100");
+
+    const mockReg = {
+      list: type => (type === "palette"
+        ? [{ id: "mock_pal", name: "测试色板", colors: ["#111111", "#222222", "#333333", "#555555", "#888888", "#cccccc", "#ffffff"] }]
+        : [])
+    };
+    const mockListEl = fakeDoc.createElement("div");
+    const mockSidebar = new SidebarController({
+      treeEl: fakeDoc.createElement("div"),
+      searchEl: fakeDoc.createElement("input"),
+      libSearchEl: fakeDoc.createElement("input"),
+      libListEl: mockListEl,
+      ctxMenuEl,
+      registry: mockReg,
+      callbacks: { onSpawnAsset() {}, onOpenFile() {}, onMoveEntry() {} }
+    });
+    mockSidebar.expandedGroups.add("palettes");
+    mockSidebar.renderLibrary();
+    assert.equal(mockListEl.querySelectorAll(".nd-row").length, 1);
+  } finally {
+    if (origDoc === undefined) delete globalThis.document;
+    else globalThis.document = origDoc;
+    if (origWin === undefined) delete globalThis.window;
+    else globalThis.window = origWin;
+  }
+});
+
+test("SidebarController regressions: search clears stale family, curated override count, 自定义/火粒子 search, hidden family chips", async () => {
+  const { SidebarController } = await import("./app/file-tree.js");
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  const fakeDoc = makeFakeDom();
+  globalThis.document = fakeDoc;
+  globalThis.window = { addEventListener() {}, innerWidth: 1280, innerHeight: 800 };
+
+  try {
+    const customPalettes = [
+      {
+        id: "azure",
+        name: "苍蓝覆写",
+        colors: ["#081020", "#122444", "#204074", "#3868aa", "#6298dc", "#a4ccf8", "#f0f9ff"]
+      },
+      {
+        id: "solo_custom_pal",
+        name: "独享霓虹",
+        colors: ["#100818", "#28143c", "#4c2470", "#7c3eb0", "#b268e4", "#dca8ff", "#ffffff"]
+      }
+    ];
+    const reg = createRegistry(customPalettes);
+    const libSearchEl = fakeDoc.createElement("input");
+    const libListEl = fakeDoc.createElement("div");
+    const ctxMenuEl = fakeDoc.createElement("div");
+    ctxMenuEl.classList.add("hidden");
+
+    const sidebar = new SidebarController({
+      treeEl: fakeDoc.createElement("div"),
+      searchEl: fakeDoc.createElement("input"),
+      libSearchEl,
+      libListEl,
+      ctxMenuEl,
+      registry: reg,
+      callbacks: { onSpawnAsset() {}, onOpenFile() {}, onMoveEntry() {} }
+    });
+
+    // 1. Stale groupFamilies must not trap global search for static shapes (orb / 激光 / shield)
+    sidebar.expandedGroups.add("shapes");
+    sidebar.groupFamilies.shapes = "hit_burst";
+    sidebar.renderLibrary();
+    for (const term of ["orb", "激光", "shield"]) {
+      sidebar.groupFamilies.shapes = "hit_burst";
+      libSearchEl.value = term;
+      libSearchEl.dispatch("input");
+      await new Promise(r => setTimeout(r, 150));
+      assert.equal(sidebar.groupFamilies.shapes, undefined, `Search "${term}" must reset groupFamilies`);
+      const ids = libListEl.querySelectorAll(".nd-row").map(r => r.dataset.assetId);
+      assert.ok(ids.length > 0, `Search "${term}" must find matching static shape`);
+    }
+    // Even if libQuery is set directly with stale groupFamilies still populated, _queryGroup ignores family during search
+    sidebar.groupFamilies.shapes = "hit_burst";
+    sidebar.libQuery = "orb";
+    sidebar.renderLibrary();
+    assert.ok(libListEl.querySelectorAll(".nd-row").some(r => r.dataset.assetId === "orb"));
+    sidebar.libQuery = "";
+    sidebar.groupFamilies = Object.create(null);
+
+    // 2. Curated mode excludes non-curated custom/parametric overlays while keeping curated overrides once
+    sidebar.expandedGroups.clear();
+    sidebar.expandedGroups.add("palettes");
+    sidebar.libCuratedOnly = true;
+    sidebar.renderLibrary();
+    const palGroupCurated = libListEl.querySelector('[data-group-id="palettes"]');
+    const palRowsCurated = libListEl.querySelectorAll(".nd-row");
+    // 23 curated (azure overridden in-place); non-curated solo_custom_pal must NOT leak into 精选 mode
+    assert.equal(palGroupCurated?.querySelector(".nd-count")?.textContent, "23");
+    assert.equal(palRowsCurated.length, 23);
+    assert.ok(palRowsCurated.some(r => r.dataset.assetId === "azure"));
+    assert.ok(!palRowsCurated.some(r => r.dataset.assetId === "solo_custom_pal"));
+    assert.equal(libListEl.querySelector('[data-load-more="palettes"]'), null, "Curated palettes must not show stuck 加载更多");
+
+    // 3. Searching "自定义" and "火粒子" returns accurate counts and matching rows
+    sidebar.libCuratedOnly = false;
+    sidebar.libQuery = "自定义";
+    sidebar.renderLibrary();
+    const customPalGroup = libListEl.querySelector('[data-group-id="palettes"]');
+    const customPalRows = customPalGroup?.querySelectorAll(".nd-row") || [];
+    assert.equal(customPalRows.length, 2, "Searching 自定义 should show both custom palettes");
+    assert.equal(customPalGroup?.querySelector(".nd-count")?.textContent, "2");
+    assert.ok(customPalRows.some(r => r.dataset.assetId === "solo_custom_pal"));
+
+    sidebar.libQuery = "火粒子";
+    sidebar.renderLibrary();
+    const fireElGroup = libListEl.querySelector('[data-group-id="elements"]');
+    assert.ok(fireElGroup, "Searching 火粒子 must display elements group");
+    const fireElRows = fireElGroup.querySelectorAll(".nd-row");
+    assert.ok(fireElRows.some(r => r.dataset.assetId === "fire"), "Searching 火粒子 must find curated fire element");
+    const expectedFireTotal = reg.query("element", { q: "火" }).total;
+    assert.ok(expectedFireTotal >= 100);
+    assert.equal(fireElGroup.querySelector(".nd-count")?.textContent, String(expectedFireTotal));
+
+    // 4. Hidden nodes subtract from family chip counts and remove 0-count chips
+    sidebar.libQuery = "";
+    sidebar.expandedGroups.clear();
+    sidebar.expandedGroups.add("palettes");
+    sidebar.hiddenNodes = new Set(["palette:elem_fire", "palette:elem_fire_razor_fine", "palette:solo_custom_pal"]);
+    sidebar.renderLibrary();
+    const fireChip = libListEl.querySelector('[data-family="elem_fire"]');
+    assert.ok(fireChip && fireChip.textContent.includes("(98)"), `Expected elem_fire (98) after hiding 2 nodes, got ${fireChip?.textContent}`);
+    assert.equal(libListEl.querySelector('[data-family="custom"]'), null, "0-count custom family chip must be removed");
+  } finally {
+    if (origDoc === undefined) delete globalThis.document;
+    else globalThis.document = origDoc;
+    if (origWin === undefined) delete globalThis.window;
+    else globalThis.window = origWin;
+  }
+});
+
+test("SidebarController round-2 regressions: search family chips, hidden active family fallback, overlay search parity, and curated-only isolation", async () => {
+  const { SidebarController } = await import("./app/file-tree.js");
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  const fakeDoc = makeFakeDom();
+  globalThis.document = fakeDoc;
+  globalThis.window = { addEventListener() {}, innerWidth: 1280, innerHeight: 800 };
+
+  try {
+    const customPalettes = [
+      {
+        id: "azure",
+        name: "苍蓝覆写",
+        colors: ["#081020", "#122444", "#204074", "#3868aa", "#6298dc", "#a4ccf8", "#f0f9ff"]
+      },
+      {
+        id: "azure_razor_fine",
+        name: "苍蓝变体覆写",
+        colors: ["#091122", "#142648", "#244478", "#3c6cb0", "#669ce0", "#a8d0fa", "#f2faff"]
+      },
+      {
+        id: "solo_custom_pal",
+        name: "独享霓虹",
+        colors: ["#100818", "#28143c", "#4c2470", "#7c3eb0", "#b268e4", "#dca8ff", "#ffffff"]
+      }
+    ];
+    const extraAssets = [
+      {
+        id: "fire",
+        type: "element",
+        name: "炎火覆写",
+        audioKit: "fire",
+        motion: { rise: 1, jitter: 0.4, breakup: 0.3, hollowCore: false },
+        palette: ["#100808", "#301008", "#682010", "#a83818", "#e06820", "#f8b448", "#fff6d8"],
+        decorate() {}
+      },
+      {
+        id: "ai_spark_el",
+        type: "element",
+        name: "星火",
+        tags: ["火"],
+        audioKit: "fire",
+        motion: { rise: 0.8, jitter: 0.5, breakup: 0.4, hollowCore: false },
+        palette: ["#100808", "#301008", "#682010", "#a83818", "#e06820", "#f8b448", "#fff6d8"],
+        decorate() {}
+      }
+    ];
+    const reg = createRegistry(customPalettes, extraAssets);
+    const libSearchEl = fakeDoc.createElement("input");
+    const libListEl = fakeDoc.createElement("div");
+    const ctxMenuEl = fakeDoc.createElement("div");
+    ctxMenuEl.classList.add("hidden");
+
+    const sidebar = new SidebarController({
+      treeEl: fakeDoc.createElement("div"),
+      searchEl: fakeDoc.createElement("input"),
+      libSearchEl,
+      libListEl,
+      ctxMenuEl,
+      registry: reg,
+      callbacks: { onSpawnAsset() {}, onOpenFile() {}, onMoveEntry() {} }
+    });
+
+    // 1. Clicking a visible family chip during search actively filters search results
+    libSearchEl.value = "razor";
+    libSearchEl.dispatch("input");
+    await new Promise(r => setTimeout(r, 150));
+    const palSearchGrp = libListEl.querySelector('[data-group-id="palettes"]');
+    assert.ok(palSearchGrp, "Expected palettes group in razor search");
+    const beforeCount = Number(palSearchGrp.querySelector(".nd-count")?.textContent.replace(/,/g, ""));
+    const fireSearchChip = palSearchGrp.querySelector('[data-family="elem_fire"]');
+    assert.ok(fireSearchChip, "Expected elem_fire family chip during razor search");
+    fireSearchChip.click();
+    const palFilteredGrp = libListEl.querySelector('[data-group-id="palettes"]');
+    const afterCount = Number(palFilteredGrp.querySelector(".nd-count")?.textContent.replace(/,/g, ""));
+    const filteredRows = palFilteredGrp.querySelectorAll(".nd-row");
+    assert.ok(afterCount > 0 && afterCount < beforeCount, `Expected family chip click to narrow search (${afterCount} < ${beforeCount})`);
+    assert.equal(filteredRows.length, afterCount);
+    assert.ok(filteredRows.every(r => r.dataset.assetId.startsWith("elem_fire_")), "All rows must belong to clicked elem_fire family");
+    // Typing a fresh search clears the search-time family chip
+    libSearchEl.value = "orb";
+    libSearchEl.dispatch("input");
+    await new Promise(r => setTimeout(r, 150));
+    assert.equal(sidebar.groupFamilies.palettes, undefined);
+    assert.ok(libListEl.querySelectorAll(".nd-row").some(r => r.dataset.assetId === "orb"));
+
+    // 2. Hiding all nodes of active family falls back to unfiltered group (both expanded & collapsed)
+    const getGroup = id => libListEl.querySelector(`[data-group-id="${id}"]`);
+    sidebar.libQuery = "";
+    sidebar.expandedGroups.clear();
+    sidebar.expandedGroups.add("palettes");
+    sidebar.groupFamilies.palettes = "custom";
+    sidebar.renderLibrary();
+    assert.equal(getGroup("palettes")?.querySelector(".nd-count")?.textContent, "1");
+    sidebar.hiddenNodes = new Set(["palette:solo_custom_pal"]);
+    sidebar.renderLibrary();
+    assert.equal(sidebar.groupFamilies.palettes, undefined, "Empty active family must auto-clear");
+    assert.equal(getGroup("palettes")?.querySelector(".nd-count")?.textContent, "2,300");
+    assert.equal(getGroup("palettes")?.querySelectorAll(".nd-row").length, 30);
+    // Also when collapsed (needItems: false)
+    sidebar.expandedGroups.clear();
+    sidebar.groupFamilies.palettes = "custom";
+    sidebar.renderLibrary();
+    assert.equal(sidebar.groupFamilies.palettes, undefined, "Empty active family must auto-clear even when collapsed");
+    assert.equal(getGroup("palettes")?.querySelector(".nd-count")?.textContent, "2,300");
+
+    // 3. Unified overlay search: "自定义", "火粒子", and "curated" match overlays & family chip counts
+    sidebar.hiddenNodes = new Set();
+    sidebar.libCuratedOnly = false;
+
+    sidebar.libQuery = "自定义";
+    sidebar.renderLibrary();
+    const customGrp = getGroup("palettes");
+    const customRows = customGrp?.querySelectorAll(".nd-row") || [];
+    assert.equal(customGrp?.querySelector(".nd-count")?.textContent, "3");
+    assert.equal(customRows.length, 3);
+    const customChipCounts = customGrp.querySelectorAll(".nd-fam-chip")
+      .filter(c => c.dataset.family)
+      .map(c => Number((c.textContent.match(/\((\d+)\)/) || [])[1] || 0));
+    assert.equal(customChipCounts.reduce((a, b) => a + b, 0), 3, "Family chip counts must equal visible custom items");
+
+    sidebar.libQuery = "火粒子";
+    sidebar.renderLibrary();
+    const fireElGrp = getGroup("elements");
+    const fireElRows = fireElGrp?.querySelectorAll(".nd-row") || [];
+    assert.ok(fireElRows.some(r => r.dataset.assetId === "fire"), "Overridden curated fire element must appear in 火粒子 search");
+    assert.ok(fireElRows.some(r => r.dataset.assetId === "ai_spark_el"), "AI element must appear in 火粒子 search");
+    const fireElTotal = Number(fireElGrp?.querySelector(".nd-count")?.textContent.replace(/,/g, ""));
+    const fireElChipSum = fireElGrp.querySelectorAll(".nd-fam-chip")
+      .filter(c => c.dataset.family)
+      .map(c => Number((c.textContent.match(/\((\d+)\)/) || [])[1] || 0))
+      .reduce((a, b) => a + b, 0);
+    assert.equal(fireElChipSum, fireElTotal, "Elements family chip counts must sum to total for 火粒子");
+
+    sidebar.libQuery = "curated";
+    sidebar.renderLibrary();
+    const curatedSearchGrp = getGroup("palettes");
+    const curatedSearchRows = curatedSearchGrp?.querySelectorAll(".nd-row") || [];
+    assert.equal(curatedSearchGrp?.querySelector(".nd-count")?.textContent, "23");
+    assert.equal(curatedSearchRows.length, 23);
+    assert.ok(curatedSearchRows.some(r => r.dataset.assetId === "azure"), "Curated override azure must not be dropped from curated search");
+    assert.ok(!curatedSearchRows.some(r => r.dataset.assetId === "solo_custom_pal"));
+    assert.ok(!curatedSearchRows.some(r => r.dataset.assetId === "azure_razor_fine"));
+
+    // 4. libCuratedOnly excludes non-curated custom, parametric override, and AI assets (expanded & collapsed)
+    sidebar.libQuery = "";
+    sidebar.libCuratedOnly = true;
+    sidebar.expandedGroups.clear();
+    sidebar.renderLibrary();
+    assert.equal(getGroup("palettes")?.querySelector(".nd-count")?.textContent, "23");
+    assert.equal(getGroup("elements")?.querySelector(".nd-count")?.textContent, "11");
+    sidebar.expandedGroups.add("palettes");
+    sidebar.expandedGroups.add("elements");
+    sidebar.renderLibrary();
+    const curPalRows = getGroup("palettes")?.querySelectorAll(".nd-row") || [];
+    const curElRows = getGroup("elements")?.querySelectorAll(".nd-row") || [];
+    assert.equal(curPalRows.length, 23);
+    assert.ok(curPalRows.some(r => r.dataset.assetId === "azure"));
+    assert.ok(!curPalRows.some(r => r.dataset.assetId === "azure_razor_fine"));
+    assert.ok(!curPalRows.some(r => r.dataset.assetId === "solo_custom_pal"));
+    assert.equal(curElRows.length, 11);
+    assert.ok(curElRows.some(r => r.dataset.assetId === "fire"));
+    assert.ok(!curElRows.some(r => r.dataset.assetId === "ai_spark_el"));
+  } finally {
+    if (origDoc === undefined) delete globalThis.document;
+    else globalThis.document = origDoc;
+    if (origWin === undefined) delete globalThis.window;
+    else globalThis.window = origWin;
+  }
+});
+
+test("Browser AI Engine: BYOK prompt stays compact (curated-only candidates, never dumps 8,200 nodes)", async () => {
+  const bfs = makeMemoryBrowserFs();
+  await bfs.init();
+  saveBrowserAiConfig({
+    provider: "openai",
+    baseUrl: "https://openrouter.ai/api/v1",
+    apiKey: "sk-test-compact-prompt-123456",
+    model: "openai/gpt-4o-mini"
+  });
+  let capturedBody = null;
+  try {
+    await withMockedFetch(async (_url, init) => {
+      capturedBody = JSON.parse(init.body);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          model: "openai/gpt-4o-mini",
+          choices: [{
+            message: {
+              content: JSON.stringify({
+                name: "炽炎月牙斩",
+                summary: "火焰斩击方案",
+                templateId: "attack_flame_slash",
+                elementId: "fire",
+                traitIds: ["afterimage"],
+                paletteId: "elem_fire"
+              })
+            }
+          }]
+        })
+      };
+    }, async () => {
+      const res = await generateBrowserAsset("vfx", "烈焰斩击", { browserFs: bfs });
+      assert.equal(res.ok, true);
+      assert.equal(res.file.format, "vfx-file/1");
+    });
+
+    assert.ok(capturedBody && Array.isArray(capturedBody.messages));
+    const systemMsg = capturedBody.messages.find(m => m.role === "system")?.content || "";
+    assert.ok(systemMsg.length > 100 && systemMsg.length < 2500, `Expected compact BYOK system prompt (<2500 chars), got ${systemMsg.length}`);
+    assert.ok(systemMsg.includes("elem_fire"), "BYOK prompt must include curated palette IDs");
+    assert.ok(systemMsg.includes("afterimage"), "BYOK prompt must include curated trait IDs");
+    assert.ok(!systemMsg.includes("elem_fire_razor_fine"), "BYOK prompt must not dump parametric variant IDs");
+    assert.ok(!systemMsg.includes("fire_razor_fine"), "BYOK prompt must not dump 1,100 parametric elements");
+    assert.ok(!systemMsg.includes("afterimage_razor_fine"), "BYOK prompt must not dump 1,300 parametric traits");
+  } finally {
+    saveBrowserAiConfig({ provider: "offline", apiKey: "", anthropicApiKey: "" });
+  }
+});

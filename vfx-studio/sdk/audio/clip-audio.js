@@ -16,6 +16,8 @@ import {
 } from "./dsp_core.js";
 import { addElementImpactHits, addEnvelopeFollowedBed, envelopeActiveRange, getElementKit } from "./element_kits.js";
 import { TRAIT_AUDIO_FX } from "./trait_fx.js";
+import "../assets/registry.js";
+import { getCatalogMeta } from "../assets/catalog/index.js";
 import { traitParams } from "../core/pipeline.js";
 import {
   HAS_WASM_AUDIO,
@@ -700,15 +702,43 @@ function materialIdForElement(elementId, fallback) {
   }
 }
 
+// @section resolve_audio_lookups | 安全解析物理材质、特性音频处理器与参数化元素声学包
+function getMaterial(key, fallback = MATERIALS.steel) {
+  return typeof key === "string" && Object.hasOwn(MATERIALS, key) ? MATERIALS[key] : fallback;
+}
+
+function resolveTraitAudioKey(id) {
+  const clean = typeof id === "string" ? id.trim() : "";
+  if (!clean) return null;
+  if (Object.hasOwn(TRAIT_AUDIO_FX, clean)) return clean;
+  const baseId = getCatalogMeta("trait", clean)?.baseId;
+  if (typeof baseId === "string" && Object.hasOwn(TRAIT_AUDIO_FX, baseId)) return baseId;
+  return null;
+}
+
+function getTraitAudioFx(id) {
+  const key = resolveTraitAudioKey(id);
+  return key ? TRAIT_AUDIO_FX[key] : null;
+}
+
+function resolveElementKit(id) {
+  const clean = typeof id === "string" ? id.trim() : "";
+  if (!clean) return null;
+  const direct = getElementKit(clean);
+  if (direct) return direct;
+  const baseId = getCatalogMeta("element", clean)?.baseId;
+  return typeof baseId === "string" ? getElementKit(baseId) : null;
+}
+
 // @section resolve_layer_material | 按图层类型与绑定资产或元素解析物理材质
 function resolveLayerMaterial(layer, registry) {
   const kind = layer.kind || "ribbon";
   if (kind === "body") {
     const body = registry.get("body", layer.bodyId);
-    return MATERIALS[body?.audio?.material] || MATERIALS.steel;
+    return getMaterial(body?.audio?.material, MATERIALS.steel);
   }
   const tex = layer.textureId ? registry.get("texture", layer.textureId) : null;
-  if (tex?.audio?.material && MATERIALS[tex.audio.material]) {
+  if (typeof tex?.audio?.material === "string" && Object.hasOwn(MATERIALS, tex.audio.material)) {
     return MATERIALS[tex.audio.material];
   }
   if (kind === "ribbon" || kind === "curve") {
@@ -718,10 +748,12 @@ function resolveLayerMaterial(layer, registry) {
     return MATERIALS.arc;
   }
   if (kind === "emitter" || kind === "projectile") {
-    return MATERIALS[materialIdForElement(layer.elementId, "air")] || MATERIALS.air;
+    const elBase = layer.elementId ? (registry.get("element", layer.elementId)?.baseElementId || layer.elementId) : null;
+    return getMaterial(materialIdForElement(elBase, "air"), MATERIALS.air);
   }
   if (kind === "custom_shape") {
-    return MATERIALS[materialIdForElement(layer.elementId, "steel")] || MATERIALS.steel;
+    const elBase = layer.elementId ? (registry.get("element", layer.elementId)?.baseElementId || layer.elementId) : null;
+    return getMaterial(materialIdForElement(elBase, "steel"), MATERIALS.steel);
   }
   return MATERIALS.steel;
 }
@@ -1060,11 +1092,28 @@ function mixSubCoreBusDcCh(sub, core, bus, dst, wet0, wet1, comp, hasBus) {
 
 // @section compose_audio | 分频保护下零分配与活动窗口裁剪的元素及特性总线组合
 export function composeAudio(dry, wired, elementIds) {
-  const n = dry.len;
+  const n = Number.isFinite(dry?.len) && dry.len >= 0
+    ? dry.len
+    : Math.min(dry?.L?.length || 0, dry?.R?.length || 0);
   if (!wired.length && !elementIds.length) {
-    const L = new Float32Array(dry.L);
-    const R = new Float32Array(dry.R);
-    const cachedDryPeaks = _peaksCache.get(dry.L);
+    const L = new Float32Array(n);
+    const R = new Float32Array(n);
+    const srcL = dry.L;
+    const srcR = dry.R;
+    let scrubbed = false;
+    for (let i = 0; i < n; i++) {
+      let vl = srcL[i];
+      if (!Number.isFinite(vl)) { vl = 0; scrubbed = true; }
+      else if (vl < -1) { vl = -1; scrubbed = true; }
+      else if (vl > 1) { vl = 1; scrubbed = true; }
+      let vr = srcR[i];
+      if (!Number.isFinite(vr)) { vr = 0; scrubbed = true; }
+      else if (vr < -1) { vr = -1; scrubbed = true; }
+      else if (vr > 1) { vr = 1; scrubbed = true; }
+      L[i] = vl;
+      R[i] = vr;
+    }
+    const cachedDryPeaks = !scrubbed ? _peaksCache.get(dry.L) : null;
     if (cachedDryPeaks) _peaksCache.set(L, new Float32Array(cachedDryPeaks));
     return { L, R };
   }
@@ -1077,8 +1126,8 @@ export function composeAudio(dry, wired, elementIds) {
   if (d0 >= d1 && (!dry.impacts || dry.impacts.length === 0) && !envelopeActiveRange(dry.env, n)) {
     let allSafeSilent = true;
     for (let i = 0; i < wired.length; i++) {
-      const tid = wired[i].traitId;
-      if (TRAIT_AUDIO_FX[tid] && !_SILENT_SAFE_TRAITS.has(tid)) { allSafeSilent = false; break; }
+      const tid = resolveTraitAudioKey(wired[i].audioTraitId || wired[i].traitId);
+      if (tid && !_SILENT_SAFE_TRAITS.has(tid)) { allSafeSilent = false; break; }
     }
     if (allSafeSilent) {
       const L = new Float32Array(n), R = new Float32Array(n);
@@ -1095,8 +1144,8 @@ export function composeAudio(dry, wired, elementIds) {
     pinned = !reentrant && pinWasmArena(n);
     let hasInsert = false, needsMid = elementIds.length > 0;
     for (let i = 0; i < wired.length; i++) {
-      const tid = wired[i].traitId;
-      const fx = TRAIT_AUDIO_FX[tid];
+      const tid = resolveTraitAudioKey(wired[i].audioTraitId || wired[i].traitId);
+      const fx = tid ? TRAIT_AUDIO_FX[tid] : null;
       if (!fx) continue;
       if (fx.kind === "insert") { hasInsert = true; needsMid = true; }
       else if (!_NO_MID_TRAITS.has(tid)) needsMid = true;
@@ -1122,7 +1171,7 @@ export function composeAudio(dry, wired, elementIds) {
       const blend = clamp(0.42 / Math.sqrt(elementIds.length), 0.20, 0.44);
       const oneMinusBlend = 1 - blend;
       if (elementIds.length === 1) {
-        const kit = getElementKit(elementIds[0]);
+        const kit = resolveElementKit(elementIds[0]);
         if (kit) {
           let e0 = sub0, e1 = sub1;
           if (kit.id === "holy") {
@@ -1149,7 +1198,7 @@ export function composeAudio(dry, wired, elementIds) {
         const cTmpL = alloc(14), cTmpR = alloc(15);
         const w = 1 / elementIds.length;
         for (const id of elementIds) {
-          const kit = getElementKit(id);
+          const kit = resolveElementKit(id);
           if (!kit) continue;
           const c = kit.colorAudio(midL, midR, 0.82, cTmpL, cTmpR, 0, n);
           const cL = c.L, cR = c.R;
@@ -1196,7 +1245,7 @@ export function composeAudio(dry, wired, elementIds) {
     let bus0 = n, bus1 = 0;
     let busGainMul = 1;
     let sends = 0;
-    const singleSendNoElem = !elementIds.length && wired.length === 1 && TRAIT_AUDIO_FX[wired[0].traitId]?.kind === "send";
+    const singleSendNoElem = !elementIds.length && wired.length === 1 && getTraitAudioFx(wired[0].audioTraitId || wired[0].traitId)?.kind === "send";
 
     if (!singleSendNoElem) {
       busL = alloc(8, true);
@@ -1205,20 +1254,21 @@ export function composeAudio(dry, wired, elementIds) {
 
     for (let idx = 0; idx < wired.length; idx++) {
       const wt = wired[idx];
-      const fx = TRAIT_AUDIO_FX[wt.traitId];
+      const tid = resolveTraitAudioKey(wt.audioTraitId || wt.traitId);
+      const fx = tid ? TRAIT_AUDIO_FX[tid] : null;
       if (!fx) continue;
-      if (wt.traitId === "power_outline") {
+      if (tid === "power_outline") {
         if (!skipCrossover) {
           if (sub0 > 0) { midL.fill(0, 0, sub0); midR.fill(0, 0, sub0); }
           if (sub1 < n) { midL.fill(0, sub1, n); midR.fill(0, sub1, n); }
         }
-      } else if (!_RANGE_AWARE_TRAITS.has(wt.traitId)) {
+      } else if (!_RANGE_AWARE_TRAITS.has(tid)) {
         ensureFullCoreAndSub();
       }
       const ctx = {
         midL, midR, coreL, coreR, subL, subR,
         meta: { ...meta, seed: meta.seed + idx * 131 },
-        elemKit: wt.elementId ? getElementKit(wt.elementId) : null,
+        elemKit: wt.elementId ? resolveElementKit(wt.elementId) : null,
         params: wt.params || {},
         alloc,
         act0: fx.kind === "insert" ? core0 : sub0,
@@ -1259,7 +1309,7 @@ export function composeAudio(dry, wired, elementIds) {
       const invSq = 1 / Math.sqrt(elementIds.length);
       const bed = 0.20 * invSq, hit = 0.34 * invSq;
       for (let idx = 0; idx < elementIds.length; idx++) {
-        const kit = getElementKit(elementIds[idx]);
+        const kit = resolveElementKit(elementIds[idx]);
         if (!kit) continue;
         addEnvelopeFollowedBed(busL, busR, kit, dry.env, bed, idx * 0.37);
         addElementImpactHits(busL, busR, kit, dry.impacts, hit, meta.seed + 777 + idx * 53);
@@ -1380,10 +1430,11 @@ export function bakeClipAudio(render, project, registry) {
       const elId = slot.elementId || layer.elementId || null;
       if (slot.elementId) elementIds.add(kitOf(slot.elementId));
       const p = traitParams(def, slot);
-      if (typeof def.audioFx === "function" && !TRAIT_AUDIO_FX[slot.traitId]) {
+      const audioTraitId = def.audioTraitId || def.baseTraitId || slot.traitId;
+      if (typeof def.audioFx === "function" && !getTraitAudioFx(audioTraitId)) {
         customAudioHooks.push({ fn: def.audioFx, params: p, seedOffset: 67 });
       }
-      wired.push({ instanceId: `${layer.id}:${slot.instanceId}`, traitId: slot.traitId, elementId: elId ? kitOf(elId) : null, params: p });
+      wired.push({ instanceId: `${layer.id}:${slot.instanceId}`, traitId: slot.traitId, audioTraitId, elementId: elId ? kitOf(elId) : null, params: p });
     }
   }
 

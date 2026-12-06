@@ -7,7 +7,16 @@ import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
-import { createRegistry, ASSET_TYPES } from "../assets/registry.js";
+import { createRegistry, resolveCustomPaletteBatch, isBuiltinAssetRef, ASSET_TYPES, BUILTIN } from "../assets/registry.js";
+import { mulberry32 } from "./math.js";
+import {
+  getCatalogAsset,
+  getCatalogMeta,
+  hasCatalogAsset,
+  listAllCatalogAssets,
+  listCuratedAssets,
+  queryCatalogType
+} from "../assets/catalog/index.js";
 import { PIPELINE_MODES, MC_NODE_TYPES } from "./categories.js";
 import { renderClip, renderClipFrame, renderClipFrames, remapLayerFrame } from "./pipeline.js";
 import {
@@ -697,8 +706,10 @@ test("MC3D registry assets, presets, schema 3D stage fields, and wire validation
   assert.equal(MC_NODE_TYPES.has("mc_postfx"), true);
 
   const registry = createRegistry();
-  assert.equal(registry.list("mc_shader").length, 6);
-  assert.equal(registry.list("mc_postfx").length, 6);
+  assert.equal(registry.listCurated("mc_shader").length, 6);
+  assert.equal(registry.listCurated("mc_postfx").length, 6);
+  assert.equal(registry.list("mc_shader").length, 600);
+  assert.equal(registry.list("mc_postfx").length, 600);
   assert.ok(registry.get("mc_shader", "mc_energy_mesh"));
   assert.ok(registry.get("mc_shader", "mc_ink_gold"));
   assert.ok(registry.get("mc_postfx", "mc_bloom"));
@@ -2376,4 +2387,513 @@ test("declarative stateful trait warms up automatically in renderClipFrame witho
   const single = renderClipFrame(proj, registry, 5);
   assert.deepEqual(single.front, full.frames[5].front);
   assert.deepEqual(single.back, full.frames[5].back);
+});
+
+test("100x built-in node library supports O(custom) overlays, fast metadata query, stats, and full runtime pipelines", () => {
+  const reg = createRegistry();
+  assert.equal(reg.cacheKey, "builtin:0");
+
+  const stats = reg.getStats();
+  assert.equal(stats.total, 8200);
+  assert.equal(stats.curated, 82);
+  assert.equal(stats.procedural, 8118);
+  assert.equal(stats.byType.texture.total, 900);
+  assert.equal(stats.byType.body.total, 1400);
+  assert.equal(stats.byType.trait.total, 1300);
+  assert.equal(stats.byType.element.total, 1100);
+  assert.equal(stats.byType.palette.total, 2300);
+  assert.equal(stats.byType.mc_shader.total, 600);
+  assert.equal(stats.byType.mc_postfx.total, 600);
+
+  const tOv0 = performance.now();
+  let customReg = null;
+  for (let i = 0; i < 20; i++) {
+    customReg = createRegistry([{ id: `custom_pal_${i}`, name: `自定义色板 ${i}`, basePaletteId: "azure", derive: { hueShift: 30 + i } }]);
+  }
+  const ovMs = performance.now() - tOv0;
+  assert.ok(ovMs < 50, `Expected fast O(custom) overlay creation, took ${ovMs.toFixed(2)}ms`);
+  assert.equal(customReg.listCustom("palette").length, 1);
+  assert.equal(customReg.getStats().total, 8201);
+  assert.equal(customReg.get("palette", "custom_pal_19")?.colors?.length, 7);
+
+  const qRes = reg.query("palette", { family: "azure", limit: 12, offset: 0 });
+  assert.equal(qRes.total, 100);
+  assert.equal(qRes.items.length, 12);
+  assert.equal(qRes.items[0].id, "azure");
+  assert.equal(qRes.items[0].curated, true);
+  assert.equal(qRes.facets.families.azure, 100);
+  assert.equal(qRes.facets.curatedCount, 1);
+
+  const qSearch = reg.query("texture", { q: "crescent_blade razor", limit: 20 });
+  assert.ok(qSearch.total >= 11);
+  assert.ok(qSearch.items.every(item => item.family === "crescent_blade"));
+
+  const extTexId = reg.query("texture", { family: "flame_ribbon", curated: false, limit: 1 }).items[0].id;
+  const extPalId = reg.query("palette", { family: "solar_flare", curated: false, limit: 1 }).items[0].id;
+  const extElId = reg.query("element", { family: "fire", curated: false, limit: 1 }).items[0].id;
+  const extTraitId = reg.query("trait", { family: "shock_rings", curated: false, limit: 1 }).items[0].id;
+  const extBodyId = reg.query("body", { family: "dimensional_slash", curated: false, limit: 1 }).items[0].id;
+  const extShaderId = reg.query("mc_shader", { family: "mc_ink_gold", curated: false, limit: 1 }).items[0].id;
+  const extPostId = reg.query("mc_postfx", { family: "mc_space_warp", curated: false, limit: 1 }).items[0].id;
+
+  const file = createVfxFile("curve", { name: "100x-ext-test", playback: { frames: 16, fps: 24, mode: "oneshot" } });
+  const rib = file.graph.nodes.find(n => n.type === "ribbon" || n.type === "curve");
+  file.graph.nodes.find(n => n.type === "texture").data.assetId = extTexId;
+  file.graph.nodes.find(n => n.type === "palette").data.assetId = extPalId;
+  file.graph.nodes.push(
+    { id: "n_el_100x", type: "element", x: 70, y: 310, data: { assetId: extElId } },
+    { id: "n_tr_100x", type: "trait", x: 190, y: 310, data: { assetId: extTraitId, params: {} } },
+    { id: "n_bd_100x", type: "body", x: 370, y: 310, data: { assetId: extBodyId, frameStart: 0, seed: 55 } }
+  );
+  file.graph.wires.push(
+    { id: "w_el_100x", from: "n_el_100x", to: rib.id, port: "element" },
+    { id: "w_tr_100x", from: "n_tr_100x", to: rib.id, port: "trait" }
+  );
+
+  const check = validateVfxFile(file, reg);
+  assert.equal(check.ok, true, `Extended 100x graph failed validation: ${check.errors.join("; ")}`);
+  const compiled = compileVfxFile(file, reg);
+  const clipA = renderClip(compiled, reg);
+  const clipB = renderClip(compiled, reg);
+  assert.deepEqual(clipA.frames[10].front, clipB.frames[10].front);
+  const sparse = renderClipFrame(compiled, reg, 12);
+  assert.deepEqual(sparse.front, clipA.frames[12].front);
+  assert.deepEqual(sparse.back, clipA.frames[12].back);
+
+  const audio = bakeClipAudio(clipA, compiled, reg);
+  assert.ok(audio.wetL.length > 0);
+  let maxAmp = 0;
+  for (let i = 0; i < audio.wetL.length; i++) {
+    assert.ok(Number.isFinite(audio.wetL[i]) && Number.isFinite(audio.wetR[i]));
+    const a = Math.max(Math.abs(audio.wetL[i]), Math.abs(audio.wetR[i]));
+    if (a > maxAmp) maxAmp = a;
+  }
+  assert.ok(maxAmp > 0.01, `Expected audible wet DSP output, got peak=${maxAmp}`);
+
+  const mcFile = createVfxFile("mc3d_slash", { name: "100x-mc3d-ext" });
+  mcFile.graph.nodes.find(n => n.type === "mc_shader").data.assetId = extShaderId;
+  mcFile.graph.nodes.push({ id: "n_pp_ext", type: "mc_postfx", x: 690, y: 400, data: { assetId: extPostId, params: {} } });
+  const scene = compileMc3dScene(mcFile, reg);
+  assert.equal(scene.layers[0].mcShader.shaderKind, "mc_ink_gold");
+  assert.equal(scene.postfx.spaceWarp.enabled, true);
+});
+
+test("100x asset registry preserves curated flags on curated-ID overrides and keeps pagination disjoint with custom overlays", () => {
+  const customColors = ["#08090f", "#1a2038", "#323d69", "#4f62a3", "#7793d6", "#b2c8f7", "#f2f7ff"];
+  const reg = createRegistry([
+    { id: "custom_page_check_pal", name: "自定义分页色板", colors: customColors },
+    { id: "azure", name: "自定义覆写霁蓝", colors: customColors }
+  ]);
+
+  assert.equal(reg.get("palette", "azure").curated, true);
+  assert.equal(reg.getMeta("palette", "azure").curated, true);
+  assert.equal(reg.listCurated("palette").length, 23);
+  assert.equal(reg.query("palette", { curated: true, limit: 100 }).total, 23);
+  assert.equal(reg.getStats().byType.palette.curated, 23);
+  assert.equal(reg.getStats().byType.palette.total, 2301);
+
+  const p1 = reg.query("palette", { offset: 0, limit: 30 });
+  const p2 = reg.query("palette", { offset: 30, limit: 30 });
+  const pLast = reg.query("palette", { offset: 2280, limit: 30 });
+  assert.equal(p1.total, 2301);
+  assert.ok(p1.items.some(it => it.id === "custom_page_check_pal"), "Custom palette must appear on page 1");
+  assert.ok(!pLast.items.some(it => it.id === "custom_page_check_pal"), "Custom palette must not duplicate on last page");
+  const ids1 = new Set(p1.items.map(it => it.id));
+  for (const it of p2.items) {
+    assert.ok(!ids1.has(it.id), `Page 1 and Page 2 overlapped on ${it.id}`);
+  }
+  const full = reg.query("palette", { offset: 0, limit: 2500 });
+  assert.equal(full.items.length, 2301);
+  assert.equal(new Set(full.items.map(it => it.id)).size, 2301);
+  assert.deepEqual(
+    [...p1.items, ...p2.items].map(it => it.id),
+    full.items.slice(0, 60).map(it => it.id)
+  );
+});
+
+test("catalog rejects prototype keys and non-string types, clamps +Infinity offset, and matches element Chinese search", () => {
+  for (const badType of ["__proto__", "constructor", "toString", null, 123, undefined]) {
+    assert.equal(hasCatalogAsset(badType, "azure"), false);
+    assert.equal(getCatalogMeta(badType, "azure"), null);
+    assert.equal(getCatalogAsset(badType, "azure"), null);
+    assert.deepEqual(listCuratedAssets(badType), []);
+    assert.deepEqual(listAllCatalogAssets(badType), []);
+    assert.deepEqual(queryCatalogType(badType, { q: "a" }).items, []);
+  }
+  assert.equal(hasCatalogAsset("palette", "__proto__"), false);
+  assert.equal(getCatalogAsset("palette", "constructor"), null);
+
+  const reg = createRegistry();
+  const fireSearch = reg.query("element", { q: "火粒子", limit: 20 });
+  assert.ok(fireSearch.total >= 100, `Expected >=100 matches for 火粒子, got ${fireSearch.total}`);
+  assert.equal(fireSearch.items[0].id, "fire");
+
+  const infPage = reg.query("palette", { offset: Number.POSITIVE_INFINITY, limit: 10 });
+  assert.equal(infPage.offset, infPage.total);
+  assert.deepEqual(infPage.items, []);
+});
+
+test("BUILTIN getter returns isolated copies, built-in assets are frozen, and register rejects invalid/prototype IDs", () => {
+  const bodiesCopy = BUILTIN.body;
+  const origFirst = bodiesCopy[0];
+  bodiesCopy[0] = null;
+  assert.equal(BUILTIN.body[0], origFirst);
+
+  const regA = createRegistry();
+  const pal = regA.get("palette", "azure");
+  assert.throws(() => { pal.name = "poisoned"; }, TypeError);
+  assert.throws(() => { pal.colors[0] = "#000000"; }, TypeError);
+  assert.throws(() => { pal.rgb[0][0] = 0; }, TypeError);
+  assert.throws(() => { pal.tags.push("x"); }, TypeError);
+
+  const variantEl = regA.get("element", "fire_razor_fine");
+  assert.throws(() => { variantEl.motion.rise = 999; }, TypeError);
+  const variantShader = regA.get("mc_shader", "mc_ink_gold_razor_fine");
+  assert.throws(() => { variantShader.params.meshMode.value = "bad"; }, TypeError);
+
+  const regB = createRegistry();
+  assert.equal(regB.get("palette", "azure").name, pal.name);
+
+  const customReg = createRegistry();
+  for (const badId of [null, undefined, 123, "", "   ", "__proto__", "constructor", "prototype"]) {
+    customReg.register("palette", { id: badId, colors: pal.colors });
+  }
+  assert.equal(customReg.listCustom("palette").length, 0);
+
+  customReg.register("palette", { id: "my_pal_tag", name: "测试色板", custom: true, colors: pal.colors });
+  customReg.register("element", { id: "my_el_tag", name: "测试元素", palette: pal.palette || pal.colors, decorate() {} });
+  assert.ok(customReg.getMeta("palette", "my_pal_tag").tags.includes("自定义"));
+  assert.ok(customReg.getMeta("element", "my_el_tag").tags.includes("粒子"));
+});
+
+test("audio and MC3D compiler survive prototype-key IDs without crashing", () => {
+  const n = 256;
+  const dryL = new Float32Array(n).fill(0.25);
+  const dryR = new Float32Array(n).fill(0.25);
+  const dry = {
+    L: dryL, R: dryR, len: n, sr: SR, durationSec: n / SR,
+    impacts: [{ t: 0.002, strength: 0.9 }],
+    peakSec: 0.002,
+    env: extractEnvelope(dryL, dryR, SR, 16)
+  };
+  const wet = composeAudio(
+    dry,
+    [
+      { instanceId: "p1", traitId: "__proto__", elementId: "constructor", params: {} },
+      { instanceId: "p2", traitId: "toString", elementId: "__proto__", params: {} },
+      { instanceId: "p3", traitId: "constructor", elementId: "toString", params: {} }
+    ],
+    ["__proto__", "constructor", "toString"]
+  );
+  assert.equal(wet.L.length, n);
+  assert.equal(wet.L.every(Number.isFinite), true);
+
+  const reg = createRegistry();
+  reg.register("body", {
+    id: "proto_mat_body",
+    type: "body",
+    name: "proto material body",
+    durationSec: 0.25,
+    audio: { material: "constructor" },
+    draw(surf) {
+      surf.disk(32, 32, 8, 6);
+      return { impact: 0.9, energy: 0.8, headX: 32, headY: 32 };
+    }
+  });
+  const proj = {
+    stage: { width: 64, height: 64 },
+    clip: { frameCount: 6, fps: 24 },
+    layers: [{ id: "l1", kind: "body", bodyId: "proto_mat_body", frameStart: 0, seed: 1, traits: [] }]
+  };
+  const ren = renderClip(proj, reg);
+  const baked = bakeClipAudio(ren, proj, reg);
+  assert.equal(baked.wetL.every(Number.isFinite), true);
+
+  const mcFile = createVfxFile("mc3d_slash", { name: "proto-mc3d" });
+  mcFile.elements = ["constructor"];
+  mcFile.graph.nodes.push({ id: "n_pp_proto", type: "mc_postfx", x: 0, y: 0, data: { assetId: "toString", params: {} } });
+  const scene = compileMc3dScene(mcFile, reg);
+  assert.ok(scene.layers.length >= 1);
+  assert.equal(scene.postfx.hasExplicitPostFx, true);
+});
+
+test("flagship body variants preserve bespoke audioFx synthesis", () => {
+  const reg = createRegistry();
+  const flagshipBases = [
+    "celestial_sword_array",
+    "heavenly_thunder_dragon",
+    "dragon_flame_cleave",
+    "dragon_flame_cleave_pro",
+    "singularity_eclipse"
+  ];
+  let variantAudioCount = 0;
+  for (const baseId of flagshipBases) {
+    const q = reg.query("body", { family: baseId, curated: false, limit: 200 });
+    assert.equal(q.total, 99);
+    for (const m of q.items) {
+      const b = reg.get("body", m.id);
+      assert.equal(typeof b.audioFx, "function", `Flagship variant ${m.id} lost audioFx`);
+      variantAudioCount++;
+    }
+  }
+  assert.equal(variantAudioCount, 495);
+
+  const sampleBody = reg.get("body", "celestial_sword_array_razor_fine");
+  const L = new Float32Array(SR);
+  const R = new Float32Array(SR);
+  sampleBody.audioFx(L, R, { sr: SR, durationSec: 1.0, impacts: [{ t: 0.2, strength: 0.9 }], peakSec: 0.2, seed: 42 });
+  let peak = 0;
+  for (let i = 0; i < L.length; i++) {
+    assert.ok(Number.isFinite(L[i]) && Number.isFinite(R[i]));
+    peak = Math.max(peak, Math.abs(L[i]), Math.abs(R[i]));
+  }
+  assert.ok(peak > 0.01, `Expected audible flagship variant audioFx, got peak=${peak}`);
+});
+
+test("direct composeAudio resolves parametric traitId and elementId to match base kits", () => {
+  const n = Math.floor(SR * 0.25);
+  const dryL = new Float32Array(n);
+  const dryR = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const env = Math.sin((i / n) * Math.PI);
+    const s = Math.sin(i * 0.08) * 0.4 * env;
+    dryL[i] = s;
+    dryR[i] = s * 0.9;
+  }
+  const dry = {
+    L: dryL, R: dryR, len: n, sr: SR, durationSec: n / SR,
+    impacts: [{ t: 0.05, strength: 0.9 }],
+    peakSec: 0.05,
+    env: extractEnvelope(dryL, dryR, SR, 256)
+  };
+  const baseWet = composeAudio(dry, [{ instanceId: "t1", traitId: "afterimage", params: {} }], ["fire"]);
+  const paramWet = composeAudio(dry, [{ instanceId: "t1", traitId: "afterimage_razor_fine", params: {} }], ["fire_razor_fine"]);
+  assert.deepEqual(paramWet.L, baseWet.L);
+  assert.deepEqual(paramWet.R, baseWet.R);
+});
+
+test("compileMc3dScene supports null registry fallback and derived customPalettes with basePaletteId", () => {
+  const file = createVfxFile("mc3d_slash", { name: "null-reg-probe" });
+  const shNode = file.graph.nodes.find(n => n.type === "mc_shader");
+  shNode.data.assetId = "mc_ink_gold_razor_fine";
+  const palNode = file.graph.nodes.find(n => n.type === "palette");
+  palNode.data.assetId = "derived_fire_custom";
+  file.customPalettes = [{
+    id: "derived_fire_custom",
+    name: "派生火色板",
+    basePaletteId: "elem_fire",
+    derive: { hueShift: 120, saturation: 1.2 }
+  }];
+
+  const scene = compileMc3dScene(file, null);
+  assert.equal(scene.layers[0].mcShader.shaderKind, "mc_ink_gold");
+  assert.equal(scene.postfx.bloom.enabled, true);
+
+  const reg = createRegistry();
+  const expectedColors = derivePaletteColors(reg.get("palette", "elem_fire").colors, { hueShift: 120, saturation: 1.2 });
+  assert.deepEqual(scene.layers[0].palette.colorsHex, expectedColors);
+});
+
+test("prepareProject preserves aiGenerated:false on non-AI custom traits and enforces file > opts > registry palette precedence", () => {
+  const palReg = ["#010203", "#101820", "#203040", "#304860", "#406080", "#80a0c0", "#e0f0ff"];
+  const palOpts = ["#050102", "#201018", "#402030", "#603048", "#804060", "#c080a0", "#ffe0f0"];
+  const palFile = ["#020501", "#182010", "#304020", "#486030", "#608040", "#a0c080", "#f0ffe0"];
+
+  const baseReg = createRegistry([{ id: "shared_pal", name: "reg", colors: palReg }]);
+  baseReg.register("trait", {
+    id: "non_ai_custom_trait",
+    type: "trait",
+    stage: "overlay",
+    name: "手工自定义特性",
+    aiGenerated: false,
+    params: {},
+    apply() {}
+  });
+
+  const file = createVfxFile("curve", { name: "precedence-probe" });
+  file.graph.nodes.find(n => n.type === "palette").data.assetId = "shared_pal";
+  file.customPalettes = [{ id: "shared_pal", name: "file", colors: palFile }];
+
+  const prepAll = prepareProject(file, {
+    registry: baseReg,
+    customPalettes: [{ id: "shared_pal", name: "opts", colors: palOpts }]
+  });
+  assert.equal(prepAll.registry.get("trait", "non_ai_custom_trait").aiGenerated, false);
+  assert.deepEqual(prepAll.registry.get("palette", "shared_pal").colors, palFile);
+
+  const fileWithoutCustom = createVfxFile("curve", { name: "precedence-opts" });
+  fileWithoutCustom.graph.nodes.find(n => n.type === "palette").data.assetId = "shared_pal";
+  const prepOpts = prepareProject(fileWithoutCustom, {
+    registry: baseReg,
+    customPalettes: [{ id: "shared_pal", name: "opts", colors: palOpts }]
+  });
+  assert.deepEqual(prepOpts.registry.get("palette", "shared_pal").colors, palOpts);
+  assert.equal(prepOpts.registry.get("trait", "non_ai_custom_trait").aiGenerated, false);
+});
+
+test("scaled custom body omitting headX and headY returns finite telemetry", () => {
+  const reg = createRegistry();
+  reg.register("body", {
+    id: "no_head_body",
+    type: "body",
+    name: "headless body",
+    durationSec: 0.4,
+    draw(surf) {
+      surf.disk(32, 32, 10, 6);
+      return { impact: 0.85, energy: 0.9 };
+    }
+  });
+  const proj = {
+    stage: { width: 64, height: 64 },
+    clip: { frameCount: 4, fps: 24 },
+    layers: [{ id: "b1", kind: "body", bodyId: "no_head_body", frameStart: 0, scale: 1.5, offsetX: 4, offsetY: -3, seed: 1, traits: [] }]
+  };
+  const res = renderClip(proj, reg);
+  assert.ok(res.telemetry.length > 0);
+  for (const t of res.telemetry) {
+    assert.ok(Number.isFinite(t.headX), `Expected finite headX, got ${t.headX}`);
+    assert.ok(Number.isFinite(t.headY), `Expected finite headY, got ${t.headY}`);
+  }
+});
+
+test("Round 2 Track 1: multi-hop & out-of-order customPalettes, satScale override in mc3d, WeakSet duck-typed registry, flagship audioFx sync, trimmed IDs & composeAudio NaN scrub", () => {
+  // 1. Multi-hop & out-of-order customPalettes in resolveCustomPaletteBatch, createRegistry, and compileMc3dScene
+  const baseReg = createRegistry();
+  const fireColors = baseReg.get("palette", "elem_fire").colors;
+  const expectedParent = derivePaletteColors(fireColors, { hueShift: 60 });
+  const expectedChild = derivePaletteColors(expectedParent, { hueShift: 60, saturation: 1.25 });
+
+  const outOfOrder = [
+    { id: "pal_child", name: "Child", basePaletteId: "pal_parent", derive: { hueShift: 60, satScale: 1.25 } },
+    { id: "pal_parent", name: "Parent", basePaletteId: "elem_fire", derive: { hueShift: 60 } },
+    { id: "pal_cycle_a", basePaletteId: "pal_cycle_b", derive: { hueShift: 15 } },
+    { id: "pal_cycle_b", basePaletteId: "pal_cycle_a", derive: { hueShift: 25 } }
+  ];
+  const resolvedBatch = resolveCustomPaletteBatch(outOfOrder);
+  const childResolved = resolvedBatch.find(p => p.id === "pal_child");
+  assert.deepEqual(childResolved.colors, expectedChild);
+  assert.equal(childResolved.derive, undefined);
+  assert.equal(resolvedBatch.find(p => p.id === "pal_cycle_a").colors.length, 7);
+
+  const regOutOfOrder = createRegistry(outOfOrder);
+  assert.deepEqual(regOutOfOrder.get("palette", "pal_child").colors, expectedChild);
+
+  const mcFile = createVfxFile("mc3d_slash", { id: "mc3d_chain_probe", name: "MC3D Chain Probe" });
+  mcFile.customPalettes = outOfOrder.slice(0, 2);
+  const palNode = mcFile.graph.nodes.find(n => n.type === "palette");
+  palNode.data.assetId = "pal_child";
+  const mcSceneChain = compileMc3dScene(mcFile, null);
+  assert.deepEqual(mcSceneChain.layers[0].palette.colorsHex, expectedChild);
+
+  // satScale on layer paletteTransform must override saturation on palette node derive
+  const mcSatFile = createVfxFile("mc3d_slash", { id: "mc3d_sat_probe", name: "MC3D Sat Probe" });
+  const satPalNode = mcSatFile.graph.nodes.find(n => n.type === "palette");
+  satPalNode.data.assetId = "elem_fire";
+  satPalNode.data.derive = { saturation: 1.8, hueShift: 20 };
+  const satLayer = mcSatFile.graph.nodes.find(n => n.type === "ribbon" || n.type === "curve");
+  satLayer.data.paletteTransform = { satScale: 0.35 };
+  const mcSceneSat = compileMc3dScene(mcSatFile, baseReg);
+  const expectedSatOverride = derivePaletteColors(fireColors, { hueShift: 20, saturation: 0.35 });
+  assert.deepEqual(mcSceneSat.layers[0].palette.colorsHex, expectedSatOverride);
+
+  // 2. WeakSet built-in identity keeps duck-typed registries (without listCustom) free of LRU false-positives
+  const duckReg = {
+    get: (t, id) => baseReg.get(t, id),
+    has: (t, id) => baseReg.has(t, id),
+    list: t => baseReg.list(t)
+  };
+  const allPals = duckReg.list("palette");
+  assert.ok(allPals.length > 300);
+  assert.equal(isBuiltinAssetRef(allPals[0]), true);
+  assert.equal(isBuiltinAssetRef(allPals[allPals.length - 1]), true);
+  assert.deepEqual(extractAllBuiltinPalettes(duckReg), []);
+
+  const prepDuck = prepareProject(createVfxFile("curve", { name: "duck-probe" }), {
+    registry: duckReg,
+    customPalettes: [{ id: "only_custom_pal", colors: fireColors }]
+  });
+  assert.deepEqual(prepDuck.registry.listCustom("palette").map(p => p.id), ["only_custom_pal"]);
+  assert.equal(prepDuck.registry.listCustom("body").length, 0);
+  assert.equal(prepDuck.registry.listCustom("texture").length, 0);
+
+  // 3. Flagship body variant audioFx differs from base and aligns audio peak with visual peak
+  const baseBody = baseReg.get("body", "celestial_sword_array");
+  for (const variantId of ["celestial_sword_array_razor_drift", "celestial_sword_array_astral_veil"]) {
+    const vBody = baseReg.get("body", variantId);
+    const fps = 24;
+    const fc = Math.max(12, Math.round(vBody.durationSec * fps));
+    const proj = {
+      id: "flagship_sync",
+      name: variantId,
+      stage: { width: 128, height: 128 },
+      clip: { frameCount: fc, fps },
+      layers: [{ id: "l1", kind: "body", bodyId: variantId, paletteId: "azure", frameStart: 0, offsetX: 0, offsetY: 0, scale: 1, seed: 101, traits: [] }]
+    };
+    const rendered = renderClip(proj, baseReg);
+    const peakTele = rendered.telemetry.reduce((best, t) => ((t.impact || 0) > (best.impact || 0) ? t : best), { impact: -1, frame: 0 });
+    const visPeakSec = peakTele.frame / fps;
+
+    const n = Math.ceil((vBody.durationSec + 0.55) * SR);
+    const L = new Float32Array(n);
+    const R = new Float32Array(n);
+    vBody.audioFx(L, R, { sr: SR, durationSec: vBody.durationSec + 0.55, seed: 9173, rng: mulberry32(9173) });
+    const win = Math.round(0.05 * SR);
+    const step = Math.round(0.01 * SR);
+    let maxE = -1;
+    let bestI = 0;
+    for (let i = 0; i + win <= n; i += step) {
+      let e = 0;
+      for (let k = 0; k < win; k++) e += L[i + k] * L[i + k] + R[i + k] * R[i + k];
+      if (e > maxE) { maxE = e; bestI = i + (win >> 1); }
+    }
+    const audioPeakSec = bestI / SR;
+    assert.ok(Math.abs(visPeakSec - audioPeakSec) < 0.08, `${variantId}: visPeak=${visPeakSec}s vs audioPeak=${audioPeakSec}s`);
+  }
+  const razorBody = baseReg.get("body", "celestial_sword_array_razor_drift");
+  const cmpN = Math.round(baseBody.durationSec * SR);
+  const bL = new Float32Array(cmpN), bR = new Float32Array(cmpN);
+  const vL = new Float32Array(cmpN), vR = new Float32Array(cmpN);
+  baseBody.audioFx(bL, bR, { sr: SR, seed: 1234, rng: mulberry32(1234) });
+  razorBody.audioFx(vL, vR, { sr: SR, seed: 1234, rng: mulberry32(1234) });
+  let maxAudioDiff = 0;
+  for (let i = 0; i < cmpN; i++) maxAudioDiff = Math.max(maxAudioDiff, Math.abs(bL[i] - vL[i]));
+  assert.ok(maxAudioDiff > 0.05, `Expected variant audioFx to differ from base, got maxDiff=${maxAudioDiff}`);
+
+  // 4. Trimmed ID lookup in registry.get/has/getMeta and finite scrubbing in composeAudio(badDry, [], [])
+  const trimReg = createRegistry([{ id: "  padded_pal  ", name: "Padded", colors: fireColors }]);
+  assert.equal(trimReg.has("palette", "  padded_pal  "), true);
+  assert.equal(trimReg.get("palette", "  padded_pal  ")?.id, "padded_pal");
+  assert.equal(trimReg.getMeta("palette", "  padded_pal  ")?.id, "padded_pal");
+  assert.equal(trimReg.has("palette", " azure "), true);
+  assert.equal(trimReg.get("palette", "   "), null);
+
+  const badDry = {
+    len: 8,
+    L: new Float32Array([0.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 2.5, -2.5, 0, -0.25]),
+    R: new Float32Array([-0.5, Number.POSITIVE_INFINITY, Number.NaN, 0.25, -3.0, 3.0, Number.NEGATIVE_INFINITY, 0.1])
+  };
+  const clean = composeAudio(badDry, [], []);
+  for (let i = 0; i < badDry.len; i++) {
+    assert.ok(Number.isFinite(clean.L[i]) && clean.L[i] >= -1 && clean.L[i] <= 1, `bad L[${i}]=${clean.L[i]}`);
+    assert.ok(Number.isFinite(clean.R[i]) && clean.R[i] >= -1 && clean.R[i] <= 1, `bad R[${i}]=${clean.R[i]}`);
+  }
+  assert.equal(clean.L[1], 0);
+  assert.equal(clean.L[2], 0);
+  assert.equal(clean.L[3], 0);
+  assert.equal(clean.L[4], 1);
+  assert.equal(clean.L[5], -1);
+
+  const padPal = { id: "inline_jade_pal", colors: ["#061410", "#00aa00", "#00cc00", "#00dd00", "#00ee00", "#66ff66", "#ffffff"] };
+  const padFile = createVfxFile("curve", { playback: { mode: "oneshot", frames: 20, fps: 24 } });
+  padFile.customPalettes = [padPal];
+  padFile.graph.nodes.find(n => n.type === "palette").data.assetId = "  inline_jade_pal  ";
+  padFile.graph.nodes.push({ id: "n_tr_pad", type: "trait", x: 50, y: 50, data: { assetId: "  afterimage  ", params: {} } });
+  padFile.graph.wires.push({ id: "w_tr_pad", from: "n_tr_pad", to: padFile.graph.nodes.find(n => n.type === "ribbon").id, port: "trait" });
+  const padReg = createRegistry([padPal]);
+  assert.equal(validateVfxFile(padFile, padReg).ok, true);
+  const compiledPad = compileVfxFile(padFile, padReg);
+  assert.equal(compiledPad.layers[0].paletteId, "inline_jade_pal");
+  assert.equal(compiledPad.layers[0].traits[0].traitId, "afterimage");
+  const mcPad = compileMc3dScene(padFile, padReg);
+  assert.deepEqual(Object.keys(mcPad.layers[0].traits), ["afterimage"]);
 });

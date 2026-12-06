@@ -1136,6 +1136,7 @@ export function buildPages({ repoRoot = REPO_ROOT, outDir = path.join(REPO_ROOT,
     const pkgObj = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
     if (pkgObj?.version) pkgVersion = pkgObj.version;
   } catch { /* fallback to default version */ }
+  const assetStats = registry.getStats();
   const manifest = {
     version: pkgVersion,
     generatedAt: new Date().toISOString(),
@@ -1144,13 +1145,15 @@ export function buildPages({ repoRoot = REPO_ROOT, outDir = path.join(REPO_ROOT,
       pixelTemplates: tplStats.pixel,
       mc3dTemplates: tplStats.mc3d,
       curatedTemplates: tplStats.curated,
-      bodies: registry.list("body").length,
-      textures: registry.list("texture").length,
-      traits: registry.list("trait").length,
-      elements: registry.list("element").length,
-      palettes: registry.list("palette").length,
-      mcShaders: registry.list("mc_shader").length,
-      mcPostFx: registry.list("mc_postfx").length
+      assets: assetStats.total,
+      curatedAssets: assetStats.curated,
+      bodies: assetStats.byType.body.total,
+      textures: assetStats.byType.texture.total,
+      traits: assetStats.byType.trait.total,
+      elements: assetStats.byType.element.total,
+      palettes: assetStats.byType.palette.total,
+      mcShaders: assetStats.byType.mc_shader.total,
+      mcPostFx: assetStats.byType.mc_postfx.total
     },
     facets: tplStats.facets,
     templates: allTemplates.map(t => ({

@@ -17,7 +17,7 @@ import { renderClip } from "./sdk/core/pipeline.js";
 import { bakeClipAudio } from "./sdk/audio/clip-audio.js";
 import { inspectVfxRender } from "./sdk/core/inspector.js";
 import { remixVfxFile } from "./sdk/core/remix.js";
-import { createRegistry } from "./sdk/assets/registry.js";
+import { ASSET_TYPES, createRegistry, getAssetCatalogStats } from "./sdk/assets/registry.js";
 import {
   getTemplateById,
   getTemplateMeta,
@@ -789,6 +789,120 @@ function queryTemplates(searchParams = null) {
   };
 }
 
+// @section serialize_http_asset | 将物化后的节点资产序列化为安全的 HTTP JSON 载荷
+function serializeHttpAsset(type, item) {
+  const base = {
+    id: item.id,
+    type,
+    name: item.name || item.id,
+    description: item.description || "",
+    family: item.family || item.baseId || item.id,
+    baseId: item.baseId || item.id,
+    curated: Boolean(item.curated),
+    tags: Array.isArray(item.tags) ? item.tags.slice() : [],
+    ...(item.custom ? { custom: true } : {}),
+    ...(item.aiGenerated ? { aiGenerated: true } : {})
+  };
+  if (type === "texture") {
+    return { ...base, material: item.audio?.material || null };
+  }
+  if (type === "body") {
+    return { ...base, archetype: item.archetype, durationSec: item.durationSec, material: item.audio?.material || null };
+  }
+  if (type === "trait") {
+    return { ...base, stage: item.stage, params: item.params || {} };
+  }
+  if (type === "element") {
+    return { ...base, palette: item.palette, audioKit: item.audioKit, motion: item.motion };
+  }
+  if (type === "palette") {
+    return { ...base, colors: item.palette || item.colors };
+  }
+  if (type === "mc_shader") {
+    return { ...base, tag: item.tag, shaderKind: item.shaderKind, blendMode: item.blendMode, params: item.params || {} };
+  }
+  if (type === "mc_postfx") {
+    return { ...base, tag: item.tag, stage: item.stage, params: item.params || {} };
+  }
+  return base;
+}
+
+// @section query_http_assets | 校验查询参数并从服务端注册表分页检索 8,200+ 内置与自定义节点
+function queryHttpAssets(registry, searchParams) {
+  const getParam = key => {
+    const raw = searchParams?.get(key);
+    return typeof raw === "string" ? raw.trim() : "";
+  };
+  const assetType = getParam("type");
+  if (!assetType || !ASSET_TYPES.includes(assetType)) {
+    throw Object.assign(
+      new Error(`Invalid or missing query parameter "type". Expected one of: ${ASSET_TYPES.join(", ")}`),
+      { status: 400 }
+    );
+  }
+  const rawOffset = getParam("offset");
+  let offset = 0;
+  if (rawOffset !== "") {
+    if (!/^\d+$/.test(rawOffset)) {
+      throw Object.assign(new Error('Invalid query parameter "offset": expected a non-negative integer'), { status: 400 });
+    }
+    const parsedOffset = Number.parseInt(rawOffset, 10);
+    if (!Number.isSafeInteger(parsedOffset)) {
+      throw Object.assign(new Error('Invalid query parameter "offset": integer out of safe range'), { status: 400 });
+    }
+    offset = parsedOffset;
+  }
+  const rawLimit = getParam("limit");
+  let limit = 50;
+  if (rawLimit !== "") {
+    if (!/^\d+$/.test(rawLimit)) {
+      throw Object.assign(new Error('Invalid query parameter "limit": expected a non-negative integer'), { status: 400 });
+    }
+    const parsedLimit = Number.parseInt(rawLimit, 10);
+    if (!Number.isSafeInteger(parsedLimit)) {
+      throw Object.assign(new Error('Invalid query parameter "limit": integer out of safe range'), { status: 400 });
+    }
+    limit = Math.min(500, parsedLimit);
+  }
+  const rawCurated = getParam("curated").toLowerCase();
+  let curated;
+  if (rawCurated === "true" || rawCurated === "1") curated = true;
+  else if (rawCurated === "false" || rawCurated === "0") curated = false;
+  else if (rawCurated !== "") {
+    throw Object.assign(new Error('Invalid query parameter "curated": expected true or false'), { status: 400 });
+  }
+
+  const q = getParam("q");
+  const family = getParam("family");
+  const tag = getParam("tag");
+  const page = registry.query(assetType, {
+    ...(q ? { q } : {}),
+    ...(family ? { family } : {}),
+    ...(tag ? { tag } : {}),
+    ...(curated !== undefined ? { curated } : {}),
+    offset: limit === 0 ? 0 : offset,
+    limit: limit === 0 ? 1 : limit
+  });
+  const effectiveOffset = limit === 0 ? Math.min(offset, page.total) : page.offset;
+  const rawItems = limit === 0
+    ? []
+    : page.items.map(meta => registry.get(assetType, meta.id)).filter(Boolean);
+  const items = rawItems.map(item => serializeHttpAsset(assetType, item));
+  const stats = getAssetCatalogStats(registry);
+  const typeTotal = stats.byType[assetType].total;
+  const hasMore = effectiveOffset + items.length < page.total;
+  return {
+    type: assetType,
+    total: typeTotal,
+    filtered: page.total,
+    offset: effectiveOffset,
+    limit,
+    hasMore,
+    facets: page.facets,
+    items
+  };
+}
+
 // @section atomic_write_json | 通过跨平台临时文件原子写入 JSON 数据
 function atomicWriteJson(fullPath, obj) {
   writeFileAtomic(fullPath, JSON.stringify(obj, null, 2), "utf8");
@@ -941,6 +1055,16 @@ async function handleApi(req, res, urlObj) {
 
     if (pathname === "/api/templates/stats" && method === "GET") {
       return sendJson(res, 200, { ok: true, ...getTemplateStats() });
+    }
+
+    if (pathname === "/api/assets/stats" && method === "GET") {
+      const srvRegistry = await buildServerRegistry();
+      return sendJson(res, 200, { ok: true, ...getAssetCatalogStats(srvRegistry) });
+    }
+
+    if (pathname === "/api/assets" && method === "GET") {
+      const srvRegistry = await buildServerRegistry();
+      return sendJson(res, 200, { ok: true, ...queryHttpAssets(srvRegistry, urlObj.searchParams) });
     }
 
     if (pathname === "/api/catalog" && method === "GET") {

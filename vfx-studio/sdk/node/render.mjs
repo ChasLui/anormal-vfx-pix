@@ -5,7 +5,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
-import { BUILTIN, createRegistry } from "../assets/registry.js";
+import { createRegistry, isBuiltinAssetRef } from "../assets/registry.js";
 import { compileVfxFile, validateVfxFile, VFX_FILE_FORMAT } from "../core/vfx-file.js";
 import { renderClip, renderClipFrames } from "../core/pipeline.js";
 import { bakeClipAudio } from "../audio/clip-audio.js";
@@ -507,28 +507,37 @@ export function loadVfxInput(input) {
 // @section merge_registry_with_palettes | 在保留原注册表全部资产的前提下合并额外自定义色板
 function mergeRegistryWithPalettes(baseReg, extraPalettes, extraAssets = []) {
   if (!extraPalettes.length && !extraAssets.length) return baseReg;
-  const builtinPalMap = new Map(BUILTIN.palette.map(p => [p.id, p]));
+  const preserveAi = a => ({ ...a, aiGenerated: Boolean(a.aiGenerated) });
+  if (typeof baseReg.listCustom === "function") {
+    const baseCustomPalettes = baseReg.listCustom("palette").filter(Boolean);
+    const baseExtras = [];
+    for (const type of ["texture", "body", "trait", "element", "mc_shader", "mc_postfx"]) {
+      for (const a of baseReg.listCustom(type)) {
+        if (a) baseExtras.push(preserveAi(a));
+      }
+    }
+    return createRegistry([...baseCustomPalettes, ...extraPalettes], [...baseExtras, ...extraAssets]);
+  }
   const baseCustomPalettes = typeof baseReg.list === "function"
-    ? baseReg.list("palette").filter(p => p && builtinPalMap.get(p.id) !== p)
+    ? baseReg.list("palette").filter(p => p && !(isBuiltinAssetRef(p) && p.type === "palette"))
     : [];
   const baseExtras = [];
   if (typeof baseReg.list === "function") {
     for (const type of ["texture", "body", "trait", "element", "mc_shader", "mc_postfx"]) {
-      const biMap = new Map((BUILTIN[type] || []).map(a => [a.id, a]));
       for (const a of baseReg.list(type)) {
-        if (a && biMap.get(a.id) !== a) baseExtras.push(a);
+        if (a && !(isBuiltinAssetRef(a) && a.type === type)) baseExtras.push(preserveAi(a));
       }
     }
   }
-  return createRegistry([...extraPalettes, ...baseCustomPalettes], [...baseExtras, ...extraAssets]);
+  return createRegistry([...baseCustomPalettes, ...extraPalettes], [...baseExtras, ...extraAssets]);
 }
 
 // @section prepare_project | 校验并编译 VFX 工程与资产注册表
 export function prepareProject(input, { registry = null, customPalettes = [], extraAssets = [] } = {}) {
   const raw = loadVfxInput(input);
   const palettes = [
-    ...(Array.isArray(raw.customPalettes) ? raw.customPalettes : []),
-    ...customPalettes
+    ...customPalettes,
+    ...(Array.isArray(raw.customPalettes) ? raw.customPalettes : [])
   ];
   const reg = registry
     ? (palettes.length > 0 || extraAssets.length > 0 ? mergeRegistryWithPalettes(registry, palettes, extraAssets) : registry)

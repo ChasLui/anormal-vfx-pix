@@ -7,7 +7,7 @@
  *   - Pure ESM with standard Web APIs (Uint8Array, DataView, TextEncoder/TextDecoder)
  *   - Deterministic SHA-256 v4-formatted UUIDs, noise/flow PNGs, WAV audio, and ZIP output
  */
-import { BUILTIN, createRegistry } from "../assets/registry.js";
+import { createRegistry, isBuiltinAssetRef } from "../assets/registry.js";
 import { compileVfxFile } from "../core/vfx-file.js";
 import { renderClip } from "../core/pipeline.js";
 import { bakeClipAudio } from "../audio/clip-audio.js";
@@ -59,13 +59,6 @@ const PNG_CACHE_LIMIT = 16;
 const _noisePngCache = new Map();
 const _flowPngCache = new Map();
 let _defaultRegistry = null;
-
-const BUILTIN_MAP = {};
-for (const [type, list] of Object.entries(BUILTIN)) {
-  const m = new Map();
-  for (let i = 0; i < list.length; i++) m.set(list[i].id, list[i]);
-  BUILTIN_MAP[type] = m;
-}
 
 // @section pack_default_registry | 惰性获取内置资产默认注册表单例
 function getDefaultRegistry() {
@@ -292,15 +285,24 @@ function getCachedFlowPng(seed) {
 // @section pack_clip_registry | 合并基础注册表与工程自定义色板集合
 function buildClipRegistry(baseReg, customPalettes) {
   if (!Array.isArray(customPalettes) || customPalettes.length === 0) return baseReg;
+  const preserveAi = a => ({ ...a, aiGenerated: Boolean(a.aiGenerated) });
   const extra = [];
+  if (typeof baseReg.listCustom === "function") {
+    for (const type of ["texture", "body", "trait", "element", "mc_shader", "mc_postfx"]) {
+      const customList = baseReg.listCustom(type);
+      for (let i = 0; i < customList.length; i++) {
+        if (customList[i]) extra.push(preserveAi(customList[i]));
+      }
+    }
+    const existingCustomPals = baseReg.listCustom("palette").filter(Boolean);
+    return createRegistry([...existingCustomPals, ...customPalettes], extra);
+  }
   for (const type of ["texture", "body", "trait", "element", "mc_shader", "mc_postfx"]) {
-    const biMap = BUILTIN_MAP[type];
     for (const a of baseReg.list(type)) {
-      if (!a || biMap.get(a.id) !== a) extra.push(a);
+      if (a && !(isBuiltinAssetRef(a) && a.type === type)) extra.push(preserveAi(a));
     }
   }
-  const biPalMap = BUILTIN_MAP.palette;
-  const existingCustomPals = baseReg.list("palette").filter(p => p && biPalMap.get(p.id) !== p);
+  const existingCustomPals = baseReg.list("palette").filter(p => p && !(isBuiltinAssetRef(p) && p.type === "palette"));
   return createRegistry([...existingCustomPals, ...customPalettes], extra);
 }
 

@@ -11,9 +11,29 @@ const SVG_FOLDER = `<svg class="ft-ico" viewBox="0 0 16 16"><path d="M2 4.2A1.2 
 const SVG_FILE = `<svg class="ft-ico" viewBox="0 0 16 16"><path d="M4 2.5h5.2L12.5 5.8v7.7a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1z" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="M9 2.5v3.5h3.5" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>`;
 const SVG_CHEV = `<svg class="ft-chev" viewBox="0 0 12 12"><path d="M4.2 2.8L7.8 6L4.2 9.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
+const LIB_PAGE_SIZE = 30;
+const LIB_SEARCH_DEBOUNCE_MS = 120;
+
+const fmtNum = n => Number(n || 0).toLocaleString("en-US");
+
+const STATIC_SHAPES = Object.freeze([
+  Object.freeze({ kind: "ribbon", assetId: "ribbon", name: "条带斩击", tag: "条带", desc: "沿内置运动曲线扫出动态刀光（内置预设笔触）", color: "#86d3b2" }),
+  Object.freeze({ kind: "projectile", assetId: "orb", name: "能量法球", tag: "弹道", desc: "抛物线/自定义曲线飞行法球与拖尾", color: "#f59e0b" }),
+  Object.freeze({ kind: "projectile", assetId: "arrow", name: "穿刺箭矢", tag: "弹道", desc: "高速直线/曲线箭矢与尾羽拖尾", color: "#f59e0b" }),
+  Object.freeze({ kind: "projectile", assetId: "bolt", name: "波动能量弹", tag: "弹道", desc: "正弦波动追踪弹道", color: "#f59e0b" }),
+  Object.freeze({ kind: "projectile", assetId: "shard", name: "晶刺飞镖", tag: "弹道", desc: "多面体晶刺投射物", color: "#f59e0b" }),
+  Object.freeze({ kind: "beam", assetId: "beam", name: "激光射线", tag: "激光", desc: "蓄力瞄准 → 爆发光柱 → 消散", color: "#f59e0b" }),
+  Object.freeze({ kind: "emitter", assetId: "shield", name: "球形护盾", tag: "循环", desc: "无缝循环呼吸护盾与扫光", color: "#58d6ff" }),
+  Object.freeze({ kind: "emitter", assetId: "orbit", name: "环绕光环", tag: "循环", desc: "前后景分层环绕轨道灵球", color: "#58d6ff" }),
+  Object.freeze({ kind: "emitter", assetId: "rise", name: "升腾灼烧", tag: "循环", desc: "无缝上升火焰/毒雾微粒", color: "#58d6ff" }),
+  Object.freeze({ kind: "emitter", assetId: "frost", name: "寒霜冰晶", tag: "循环", desc: "环绕浮游棱晶与闪烁高光", color: "#58d6ff" }),
+  Object.freeze({ kind: "emitter", assetId: "heal", name: "治疗星尘", tag: "循环", desc: "底座光圈与上升十字星", color: "#58d6ff" })
+]);
+
 const NODE_GROUPS = [
   {
     id: "shapes",
+    assetType: "body",
     label: "形态对象",
     color: "#86d3b2",
     desc: "自定义多曲线形态、条带、主体、弹道、激光与循环",
@@ -21,6 +41,7 @@ const NODE_GROUPS = [
   },
   {
     id: "textures",
+    assetType: "texture",
     label: "笔触纹理",
     color: "#a8b3cf",
     desc: "白模笔触纹理节点（可连至条带、弹道或激光）",
@@ -28,6 +49,7 @@ const NODE_GROUPS = [
   },
   {
     id: "traits",
+    assetType: "trait",
     label: "动态修饰",
     color: "#6ca6f8",
     desc: "残影 / 电弧 / 侵蚀 / 故障 / 冲击帧 / 冲击波",
@@ -35,6 +57,7 @@ const NODE_GROUPS = [
   },
   {
     id: "elements",
+    assetType: "element",
     label: "元素粒子",
     color: "#e09f67",
     desc: "纯物理微粒与声学材质（可接色板输入）",
@@ -42,6 +65,7 @@ const NODE_GROUPS = [
   },
   {
     id: "palettes",
+    assetType: "palette",
     label: "色板",
     color: "#c4a7e7",
     desc: "7 阶白模自由映射色板（可连元素或主体）",
@@ -49,6 +73,7 @@ const NODE_GROUPS = [
   },
   {
     id: "mc_shaders",
+    assetType: "mc_shader",
     label: "MC 3D 着色器",
     color: "#e5b567",
     desc: "网易 MC 3D 网格着色器（连至任意形态节点升级 3D）",
@@ -56,12 +81,22 @@ const NODE_GROUPS = [
   },
   {
     id: "mc_postfx",
+    assetType: "mc_postfx",
     label: "MC 后处理",
     color: "#eb6f92",
     desc: "5-Pass 深度泛光/地形打光/轮廓/压暗/空间扭曲/冲击帧",
     icon: `<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="3" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M12.6 3.4l-1.4 1.4M4.8 11.2l-1.4 1.4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>`
   }
 ];
+
+function matchesTokens(haystack, tokens) {
+  if (!tokens.length) return true;
+  const low = String(haystack || "").toLowerCase();
+  for (let i = 0; i < tokens.length; i++) {
+    if (!low.includes(tokens[i])) return false;
+  }
+  return true;
+}
 
 // @section sidebar_controller_class | 管理左侧项目文件树与正交节点库侧边栏控制器
 export class SidebarController {
@@ -85,6 +120,10 @@ export class SidebarController {
     this.libQuery = "";
     this.expanded = new Set();
     this.expandedGroups = new Set(); // All node catalog groups collapsed by default
+    this.libCuratedOnly = false;
+    this.groupLimits = Object.create(null);
+    this.groupFamilies = Object.create(null);
+    this._libSearchTimer = null;
     this.draggedPath = null;
     this._initializedExpand = false;
 
@@ -99,12 +138,19 @@ export class SidebarController {
       this.renderTree();
     });
     this.libSearchEl?.addEventListener("input", () => {
-      this.libQuery = this.libSearchEl.value.trim().toLowerCase();
-      this.renderLibrary();
+      clearTimeout(this._libSearchTimer);
+      this._libSearchTimer = setTimeout(() => {
+        this._libSearchTimer = null;
+        this.libQuery = this.libSearchEl.value.trim().toLowerCase();
+        this.groupLimits = Object.create(null);
+        this.groupFamilies = Object.create(null);
+        this.renderLibrary();
+      }, LIB_SEARCH_DEBOUNCE_MS);
     });
   }
 
   _bindTreeRootEvents() {
+    if (!this.treeEl) return;
     // Allow right-clicking empty tree area to create folder/effect at root
     this.treeEl.addEventListener("contextmenu", e => {
       if (e.target !== this.treeEl) return;
@@ -130,6 +176,7 @@ export class SidebarController {
   }
 
   _bindGlobalCloseMenu() {
+    if (typeof window === "undefined" || !this.ctxMenuEl) return;
     window.addEventListener("pointerdown", e => {
       if (!this.ctxMenuEl.classList.contains("hidden") && !this.ctxMenuEl.contains(e.target)) {
         this.hideContextMenu();
@@ -460,105 +507,456 @@ export class SidebarController {
     this.ctxMenuEl.classList.add("hidden");
   }
 
-  // =========================================================================
-  // 3-GROUP ORTHOGONAL NODE CATALOG (形态对象 / 效果加工 / 色板)
-  // =========================================================================
-  _getGroupItems(groupId) {
-    let raw = [];
-    if (groupId === "shapes") {
-      const aiTextures = this.registry.list("texture").filter(t => t.aiGenerated).map(t => ({
-        kind: "ribbon", assetId: t.id, brushId: t.id, name: t.name, tag: "AI", aiGenerated: true, aiKind: "texture",
-        desc: t.description || "AI 生成条带斩击笔触", color: "#86d3b2"
-      }));
-      raw = [
-        ...this.customShapes.map(sh => ({
-          kind: "custom_shape", assetId: sh.id, name: sh.name, tag: "自定义",
-          desc: `${sh.curves?.length || 0} 条自定义曲线 · ${sh.frameCount || 24} 帧`,
-          color: "#34d399", customShape: sh
-        })),
-        ...aiTextures,
-        { kind: "ribbon", assetId: "ribbon", name: "条带斩击", tag: "条带", desc: "沿内置运动曲线扫出动态刀光（内置预设笔触）", color: "#86d3b2" },
-        ...this.registry.list("body").map(a => ({
-          kind: "body", assetId: a.id, name: a.name, tag: a.aiGenerated ? "AI" : "主体",
-          aiGenerated: Boolean(a.aiGenerated), aiKind: a.aiGenerated ? "body" : null,
-          sketchData: a.sketchData || null, hasBackup: Boolean(a.hasBackup),
-          desc: a.description || "独立爆发主体", color: "#86d3b2"
-        })),
-        { kind: "projectile", assetId: "orb", name: "能量法球", tag: "弹道", desc: "抛物线/自定义曲线飞行法球与拖尾", color: "#f59e0b" },
-        { kind: "projectile", assetId: "arrow", name: "穿刺箭矢", tag: "弹道", desc: "高速直线/曲线箭矢与尾羽拖尾", color: "#f59e0b" },
-        { kind: "projectile", assetId: "bolt", name: "波动能量弹", tag: "弹道", desc: "正弦波动追踪弹道", color: "#f59e0b" },
-        { kind: "projectile", assetId: "shard", name: "晶刺飞镖", tag: "弹道", desc: "多面体晶刺投射物", color: "#f59e0b" },
-        { kind: "beam", assetId: "beam", name: "激光射线", tag: "激光", desc: "蓄力瞄准 → 爆发光柱 → 消散", color: "#f59e0b" },
-        { kind: "emitter", assetId: "shield", name: "球形护盾", tag: "循环", desc: "无缝循环呼吸护盾与扫光", color: "#58d6ff" },
-        { kind: "emitter", assetId: "orbit", name: "环绕光环", tag: "循环", desc: "前后景分层环绕轨道灵球", color: "#58d6ff" },
-        { kind: "emitter", assetId: "rise", name: "升腾灼烧", tag: "循环", desc: "无缝上升火焰/毒雾微粒", color: "#58d6ff" },
-        { kind: "emitter", assetId: "frost", name: "寒霜冰晶", tag: "循环", desc: "环绕浮游棱晶与闪烁高光", color: "#58d6ff" },
-        { kind: "emitter", assetId: "heal", name: "治疗星尘", tag: "循环", desc: "底座光圈与上升十字星", color: "#58d6ff" }
-      ];
-    } else if (groupId === "textures") {
-      raw = this.registry.list("texture").map(a => ({
-        kind: "texture", assetId: a.id, name: a.name, tag: a.aiGenerated ? "AI" : "笔触",
-        aiGenerated: Boolean(a.aiGenerated), aiKind: a.aiGenerated ? "texture" : null,
-        desc: a.description || "可连线白模笔触纹理（条带 / 弹道 / 激光）", color: "#a8b3cf"
-      }));
-    } else if (groupId === "traits") {
-      raw = this.registry.list("trait").map(a => ({
-        kind: "trait", assetId: a.id, name: a.name, tag: a.aiGenerated ? "AI" : "修饰",
-        aiGenerated: Boolean(a.aiGenerated), aiKind: a.aiGenerated ? "trait" : null,
-        desc: a.description || "像素动态修饰", color: "#6ca6f8"
-      }));
-    } else if (groupId === "elements") {
-      raw = this.registry.list("element").map(a => ({
-        kind: "element", assetId: a.id, name: `${a.name}粒子`, tag: a.aiGenerated ? "AI" : "元素",
-        aiGenerated: Boolean(a.aiGenerated), aiKind: a.aiGenerated ? "element" : null,
-        desc: a.description || "物理微粒与声学材质（可接色板独立上色）", color: "#e09f67"
-      }));
-    } else if (groupId === "palettes") {
-      const allPals = this.registry.list("palette");
-      const customPals = allPals.filter(p => p.custom);
-      const builtinPals = allPals.filter(p => !p.custom);
-      raw = [
-        ...customPals.map(a => ({
-          kind: "palette", assetId: a.id, name: a.name, tag: a.aiGenerated ? "AI" : "自定义",
-          aiGenerated: Boolean(a.aiGenerated),
-          desc: a.description || "自定义 7 阶色板", swatch: a.colors || null, color: "#c4a7e7", customPalette: a
-        })),
-        ...builtinPals.map(a => ({
-          kind: "palette", assetId: a.id, name: a.name, tag: "色板",
-          desc: a.description || "7 阶白模自由映射色板", swatch: a.colors || null, color: "#c4a7e7"
-        }))
-      ];
-    } else if (groupId === "mc_shaders") {
-      raw = this.registry.list("mc_shader").map(a => ({
-        kind: "mc_shader", assetId: a.id, name: a.name, tag: a.tag || "3D",
-        desc: a.description || "MC 3D 网格着色器", color: "#e5b567"
-      }));
-    } else if (groupId === "mc_postfx") {
-      raw = this.registry.list("mc_postfx").map(a => ({
-        kind: "mc_postfx", assetId: a.id, name: a.name, tag: a.tag || "后处理",
-        desc: a.description || "MC 深度后处理阶段", color: "#eb6f92"
-      }));
+  _getCustomForType(assetType) {
+    if (!this.registry) return [];
+    if (typeof this.registry.listCustom === "function") {
+      return this.registry.listCustom(assetType) || [];
     }
-    return raw.filter(it => !this.hiddenNodes.has(`${it.kind}:${it.assetId}`));
+    const all = typeof this.registry.list === "function" ? (this.registry.list(assetType) || []) : [];
+    return all.filter(a => a?.custom || a?.aiGenerated);
+  }
+
+  _getLibraryTotals() {
+    if (typeof this.registry?.getStats === "function") {
+      const stats = this.registry.getStats();
+      return {
+        allTotal: stats?.total || 0,
+        curatedTotal: stats?.curated || 0,
+        stats
+      };
+    }
+    let allTotal = 0;
+    let curatedTotal = 0;
+    for (const grp of NODE_GROUPS) {
+      const list = typeof this.registry?.list === "function" ? (this.registry.list(grp.assetType) || []) : [];
+      allTotal += list.length;
+      curatedTotal += list.filter(a => a?.curated !== false && !a?.custom && !a?.aiGenerated).length;
+    }
+    return { allTotal, curatedTotal, stats: null };
+  }
+
+  _itemFromAsset(groupId, asset, meta = null) {
+    const id = meta?.id || asset?.id || "";
+    const curated = meta ? Boolean(meta.curated) : (asset?.curated !== false && !asset?.custom && !asset?.aiGenerated);
+    const rawName = meta?.name || asset?.name || id;
+    const rawDesc = meta?.description || asset?.description || "";
+
+    if (groupId === "shapes") {
+      const isAi = Boolean(asset?.aiGenerated);
+      return {
+        kind: "body",
+        assetId: id,
+        name: rawName,
+        tag: isAi ? "AI" : (curated ? "主体" : "变体"),
+        aiGenerated: isAi,
+        aiKind: isAi ? "body" : null,
+        sketchData: asset?.sketchData || null,
+        hasBackup: Boolean(asset?.hasBackup),
+        desc: rawDesc || "独立爆发主体",
+        color: "#86d3b2"
+      };
+    }
+    if (groupId === "textures") {
+      const isAi = Boolean(asset?.aiGenerated);
+      return {
+        kind: "texture",
+        assetId: id,
+        name: rawName,
+        tag: isAi ? "AI" : (curated ? "笔触" : "变体"),
+        aiGenerated: isAi,
+        aiKind: isAi ? "texture" : null,
+        desc: rawDesc || "可连线白模笔触纹理（条带 / 弹道 / 激光）",
+        color: "#a8b3cf"
+      };
+    }
+    if (groupId === "traits") {
+      const isAi = Boolean(asset?.aiGenerated);
+      return {
+        kind: "trait",
+        assetId: id,
+        name: rawName,
+        tag: isAi ? "AI" : (curated ? "修饰" : "变体"),
+        aiGenerated: isAi,
+        aiKind: isAi ? "trait" : null,
+        desc: rawDesc || "像素动态修饰",
+        color: "#6ca6f8"
+      };
+    }
+    if (groupId === "elements") {
+      const isAi = Boolean(asset?.aiGenerated);
+      return {
+        kind: "element",
+        assetId: id,
+        name: `${rawName}粒子`,
+        tag: isAi ? "AI" : (curated ? "元素" : "变体"),
+        aiGenerated: isAi,
+        aiKind: isAi ? "element" : null,
+        desc: rawDesc || "物理微粒与声学材质（可接色板独立上色）",
+        color: "#e09f67"
+      };
+    }
+    if (groupId === "palettes") {
+      const pal = asset || (typeof this.registry?.get === "function" ? this.registry.get("palette", id) : null);
+      const isCustom = Boolean(pal?.custom);
+      const isAi = Boolean(pal?.aiGenerated);
+      return {
+        kind: "palette",
+        assetId: id,
+        name: rawName,
+        tag: isCustom ? (isAi ? "AI" : "自定义") : (curated ? "色板" : "变体"),
+        aiGenerated: isAi,
+        desc: rawDesc || (isCustom ? "自定义 7 阶色板" : "7 阶白模自由映射色板"),
+        swatch: pal?.colors || pal?.palette || null,
+        color: "#c4a7e7",
+        customPalette: isCustom ? pal : null
+      };
+    }
+    if (groupId === "mc_shaders") {
+      const def = asset || (typeof this.registry?.get === "function" ? this.registry.get("mc_shader", id) : null);
+      return {
+        kind: "mc_shader",
+        assetId: id,
+        name: rawName,
+        tag: def?.tag || "3D",
+        desc: rawDesc || "MC 3D 网格着色器",
+        color: "#e5b567"
+      };
+    }
+    const def = asset || (typeof this.registry?.get === "function" ? this.registry.get("mc_postfx", id) : null);
+    return {
+      kind: "mc_postfx",
+      assetId: id,
+      name: rawName,
+      tag: def?.tag || "后处理",
+      desc: rawDesc || "MC 深度后处理阶段",
+      color: "#eb6f92"
+    };
+  }
+
+  _matchesMetaTokens(meta, assetType, tokens) {
+    if (!tokens.length) return true;
+    const blob = `${meta?.id || ""} ${meta?.type || assetType} ${meta?.name || ""} ${meta?.description || ""} ${meta?.family || ""} ${meta?.baseId || ""} ${(meta?.tags || []).join(" ")}`;
+    return matchesTokens(blob, tokens);
+  }
+
+  _matchesOverlayAsset(asset, item, meta, fam, assetType, tokens) {
+    if (!tokens.length) return true;
+    const tags = Array.isArray(meta?.tags)
+      ? meta.tags.join(" ")
+      : (Array.isArray(asset?.tags) ? asset.tags.join(" ") : "");
+    const blob = `${item.name || ""} ${item.tag || ""} ${item.desc || ""} ${item.assetId || ""} ${fam || ""} ${meta?.id || ""} ${meta?.type || assetType} ${meta?.name || ""} ${meta?.description || ""} ${meta?.family || ""} ${meta?.baseId || asset?.baseId || ""} ${tags} ${asset?.custom ? "自定义 custom" : ""} ${asset?.aiGenerated ? "ai" : ""} ${asset?.curated ? "curated" : ""}`;
+    return matchesTokens(blob, tokens);
+  }
+
+  _countHiddenInQuery(assetType, kind, tokens, activeFamily, curatedOnly) {
+    if (!this.hiddenNodes.size) return 0;
+    const prefix = `${kind}:`;
+    let count = 0;
+    for (const key of this.hiddenNodes) {
+      if (!key.startsWith(prefix)) continue;
+      const id = key.slice(prefix.length);
+      const meta = typeof this.registry?.getMeta === "function"
+        ? this.registry.getMeta(assetType, id)
+        : (typeof this.registry?.get === "function" ? this.registry.get(assetType, id) : null);
+      if (!meta) continue;
+      const isCurated = Boolean(meta.curated);
+      if (curatedOnly && !isCurated) continue;
+      if (activeFamily && (meta.family || meta.baseId || "other") !== activeFamily) continue;
+      if (!this._matchesMetaTokens(meta, assetType, tokens)) continue;
+      count++;
+    }
+    return count;
+  }
+
+  _getShapesNonRegPrefix(tokens, activeFamily) {
+    if (activeFamily) return [];
+    const out = [];
+    if (!this.libCuratedOnly) {
+      for (const sh of this.customShapes) {
+        const it = {
+          kind: "custom_shape",
+          assetId: sh.id,
+          name: sh.name,
+          tag: "自定义",
+          desc: `${sh.curves?.length || 0} 条自定义曲线 · ${sh.frameCount || 24} 帧`,
+          color: "#34d399",
+          customShape: sh
+        };
+        if (this.hiddenNodes.has(`${it.kind}:${it.assetId}`)) continue;
+        if (tokens.length && !matchesTokens(`${it.name} ${it.tag} ${it.desc} ${it.assetId}`, tokens)) continue;
+        out.push(it);
+      }
+      const customTextures = this._getCustomForType("texture").filter(t => t?.aiGenerated);
+      for (const t of customTextures) {
+        const it = {
+          kind: "ribbon",
+          assetId: t.id,
+          brushId: t.id,
+          name: t.name,
+          tag: "AI",
+          aiGenerated: true,
+          aiKind: "texture",
+          desc: t.description || "AI 生成条带斩击笔触",
+          color: "#86d3b2"
+        };
+        if (this.hiddenNodes.has(`${it.kind}:${it.assetId}`)) continue;
+        if (tokens.length && !matchesTokens(`${it.name} ${it.tag} ${it.desc} ${it.assetId}`, tokens)) continue;
+        out.push(it);
+      }
+    }
+    for (const it of STATIC_SHAPES) {
+      if (this.hiddenNodes.has(`${it.kind}:${it.assetId}`)) continue;
+      if (tokens.length && !matchesTokens(`${it.name} ${it.tag} ${it.desc} ${it.assetId} ${it.kind}`, tokens)) continue;
+      out.push(it);
+    }
+    return out;
+  }
+
+  _subtractHiddenFromFamilies(families, assetType, kind, tokens) {
+    if (!families) return null;
+    if (!this.hiddenNodes.size) return families;
+    const adjusted = Object.create(null);
+    for (const [famKey, cnt] of Object.entries(families)) adjusted[famKey] = cnt;
+    const prefix = `${kind}:`;
+    for (const key of this.hiddenNodes) {
+      if (!key.startsWith(prefix)) continue;
+      const id = key.slice(prefix.length);
+      const meta = typeof this.registry?.getMeta === "function"
+        ? this.registry.getMeta(assetType, id)
+        : (typeof this.registry?.get === "function" ? this.registry.get(assetType, id) : null);
+      if (!meta) continue;
+      if (!this._matchesMetaTokens(meta, assetType, tokens)) continue;
+      const fam = meta.family || meta.baseId || "other";
+      if (adjusted[fam] !== undefined) {
+        adjusted[fam] -= 1;
+        if (adjusted[fam] <= 0) delete adjusted[fam];
+      }
+    }
+    return adjusted;
+  }
+
+  _queryGroup(grp, q, { needItems = false, stats = null } = {}) {
+    const hasQueryApi = typeof this.registry?.query === "function";
+    const trimmedQ = typeof q === "string" ? q.trim().toLowerCase() : "";
+    let activeFamily = this.libCuratedOnly ? "" : (this.groupFamilies[grp.id] || "");
+    const limit = this.groupLimits[grp.id] || LIB_PAGE_SIZE;
+    const grpHit = Boolean(trimmedQ) && grp.label.toLowerCase().includes(trimmedQ);
+    const effectiveQ = grpHit ? "" : trimmedQ;
+    const tokens = effectiveQ ? effectiveQ.split(/\s+/).filter(Boolean) : [];
+    const regQ = (grp.id === "elements" && effectiveQ.includes("粒子"))
+      ? effectiveQ.replace(/粒子/g, " ").trim().replace(/\s+/g, " ")
+      : effectiveQ;
+    const regTokens = regQ ? regQ.split(/\s+/).filter(Boolean) : [];
+    const kind = grp.assetType;
+
+    if (!needItems && !trimmedQ && !activeFamily && this.hiddenNodes.size === 0 && stats?.byType?.[grp.assetType]) {
+      const tStats = stats.byType[grp.assetType];
+      const customCount = this._getCustomForType(grp.assetType).length;
+      if (!this.libCuratedOnly || customCount === 0) {
+        const regCount = this.libCuratedOnly ? tStats.curated : tStats.total;
+        const extraShapes = grp.id === "shapes"
+          ? ((this.libCuratedOnly ? 0 : (this.customShapes.length + this._getCustomForType("texture").filter(t => t?.aiGenerated).length)) + STATIC_SHAPES.length)
+          : 0;
+        return {
+          total: regCount + extraShapes,
+          items: [],
+          families: null,
+          activeFamily: "",
+          limit
+        };
+      }
+    }
+
+    const allCustom = this._getCustomForType(grp.assetType);
+    const overlayIdSet = new Set(allCustom.map(a => a?.id).filter(Boolean));
+    const matchedOverlays = [];
+    for (const a of allCustom) {
+      if (!a?.id) continue;
+      if (this.libCuratedOnly && a.curated !== true) continue;
+      if (this.hiddenNodes.has(`${kind}:${a.id}`)) continue;
+      const meta = typeof this.registry?.getMeta === "function"
+        ? this.registry.getMeta(grp.assetType, a.id)
+        : a;
+      const fam = meta?.family || a.family || meta?.baseId || a.baseId || "custom";
+      const it = this._itemFromAsset(grp.id, a, null);
+      if (!this._matchesOverlayAsset(a, it, meta, fam, grp.assetType, regTokens)) continue;
+      const inRegRes = Boolean(meta)
+        && (!this.libCuratedOnly || Boolean(meta.curated))
+        && this._matchesMetaTokens(meta, grp.assetType, regTokens);
+      matchedOverlays.push({ item: it, fam, inRegRes });
+    }
+
+    if (hasQueryApi) {
+      const finalizeFamilies = rawFamilies => {
+        const adj = this._subtractHiddenFromFamilies(rawFamilies || null, grp.assetType, kind, regTokens);
+        let out = adj;
+        let cloned = adj !== rawFamilies;
+        for (const ov of matchedOverlays) {
+          if (!ov.inRegRes) {
+            if (!out) {
+              out = Object.create(null);
+              cloned = true;
+            } else if (!cloned) {
+              const copy = Object.create(null);
+              for (const [k, v] of Object.entries(out)) copy[k] = v;
+              out = copy;
+              cloned = true;
+            }
+            out[ov.fam] = (out[ov.fam] || 0) + 1;
+          }
+        }
+        return out;
+      };
+
+      let families = null;
+      if (activeFamily) {
+        const famRes = this.registry.query(grp.assetType, { q: regQ, offset: 0, limit: 1 });
+        families = finalizeFamilies(famRes?.facets?.families || null);
+        if (!families || !families[activeFamily]) {
+          delete this.groupFamilies[grp.id];
+          activeFamily = "";
+        }
+      }
+
+      const nonRegPrefix = grp.id === "shapes" ? this._getShapesNonRegPrefix(tokens, activeFamily) : [];
+      const overlayItems = [];
+      let visibleOverlayInRes = 0;
+      for (const ov of matchedOverlays) {
+        if (activeFamily && ov.fam !== activeFamily) continue;
+        overlayItems.push(ov.item);
+        if (ov.inRegRes) visibleOverlayInRes++;
+      }
+
+      const hiddenInQuery = this._countHiddenInQuery(grp.assetType, kind, regTokens, activeFamily, this.libCuratedOnly);
+      const prefixCount = nonRegPrefix.length + overlayItems.length;
+      const neededFromQuery = needItems ? Math.max(1, limit - prefixCount) : 1;
+      const queryLimit = needItems ? (neededFromQuery + hiddenInQuery + overlayIdSet.size) : 1;
+      const res = this.registry.query(grp.assetType, {
+        q: regQ,
+        family: activeFamily || undefined,
+        curated: this.libCuratedOnly ? true : undefined,
+        offset: 0,
+        limit: queryLimit
+      });
+      const nonOverlayVisibleInRes = Math.max(0, (res?.total || 0) - hiddenInQuery - visibleOverlayInRes);
+      const total = nonRegPrefix.length + overlayItems.length + nonOverlayVisibleInRes;
+
+      if (needItems && !this.libCuratedOnly && families === null) {
+        families = finalizeFamilies(res?.facets?.families || null);
+      }
+
+      const items = [];
+      if (needItems) {
+        for (const it of nonRegPrefix) {
+          if (items.length >= limit) break;
+          items.push(it);
+        }
+        for (const it of overlayItems) {
+          if (items.length >= limit) break;
+          items.push(it);
+        }
+        for (const meta of res?.items || []) {
+          if (items.length >= limit) break;
+          if (!meta?.id || overlayIdSet.has(meta.id)) continue;
+          if (this.hiddenNodes.has(`${kind}:${meta.id}`)) continue;
+          items.push(this._itemFromAsset(grp.id, null, meta));
+        }
+      }
+      return { total, items, families, activeFamily, limit };
+    }
+
+    const rawList = typeof this.registry?.list === "function" ? (this.registry.list(grp.assetType) || []) : [];
+    const families = Object.create(null);
+    for (const ov of matchedOverlays) {
+      families[ov.fam] = (families[ov.fam] || 0) + 1;
+    }
+    const allRegMatches = [];
+    for (const a of rawList) {
+      if (!a?.id || overlayIdSet.has(a.id)) continue;
+      if (this.hiddenNodes.has(`${kind}:${a.id}`)) continue;
+      const isCurated = a.curated !== false && !a.custom && !a.aiGenerated;
+      if (this.libCuratedOnly && !isCurated) continue;
+      const fam = a.family || a.baseId || a.id;
+      const it = this._itemFromAsset(grp.id, a, null);
+      if (!this._matchesOverlayAsset(a, it, a, fam, grp.assetType, regTokens)) continue;
+      families[fam] = (families[fam] || 0) + 1;
+      allRegMatches.push({ item: it, fam });
+    }
+    if (activeFamily && !families[activeFamily]) {
+      delete this.groupFamilies[grp.id];
+      activeFamily = "";
+    }
+    const nonRegPrefix = grp.id === "shapes" ? this._getShapesNonRegPrefix(tokens, activeFamily) : [];
+    const overlayItems = activeFamily
+      ? matchedOverlays.filter(ov => ov.fam === activeFamily).map(ov => ov.item)
+      : matchedOverlays.map(ov => ov.item);
+    const matchedReg = activeFamily
+      ? allRegMatches.filter(r => r.fam === activeFamily).map(r => r.item)
+      : allRegMatches.map(r => r.item);
+    const allMatched = [...nonRegPrefix, ...overlayItems, ...matchedReg];
+    return {
+      total: allMatched.length,
+      items: needItems ? allMatched.slice(0, limit) : [],
+      families: !this.libCuratedOnly ? families : null,
+      activeFamily,
+      limit
+    };
+  }
+
+  _getGroupItems(groupId) {
+    const grp = NODE_GROUPS.find(g => g.id === groupId);
+    if (!grp) return [];
+    return this._queryGroup(grp, this.libQuery, { needItems: true }).items;
+  }
+
+  _familyLabel(assetType, famId) {
+    if (famId === "custom") return "自定义";
+    const meta = typeof this.registry?.getMeta === "function"
+      ? this.registry.getMeta(assetType, famId)
+      : (typeof this.registry?.get === "function" ? this.registry.get(assetType, famId) : null);
+    return meta?.name || famId;
   }
 
   renderLibrary() {
+    if (!this.libListEl) return;
     this.libListEl.innerHTML = "";
-    const q = this.libQuery;
+    const q = typeof this.libQuery === "string" ? this.libQuery.trim().toLowerCase() : "";
+    const { allTotal, curatedTotal, stats } = this._getLibraryTotals();
+
+    const scopeBar = document.createElement("div");
+    scopeBar.className = "nd-scope-bar";
+    scopeBar.innerHTML = `
+      <div class="nd-scope-seg" role="group" aria-label="节点库范围切换">
+        <button type="button" class="nd-scope-btn ${!this.libCuratedOnly ? "active" : ""}" data-lib-scope="all" aria-pressed="${!this.libCuratedOnly}">全部 (${fmtNum(allTotal)})</button>
+        <button type="button" class="nd-scope-btn ${this.libCuratedOnly ? "active" : ""}" data-lib-scope="curated" aria-pressed="${this.libCuratedOnly}">精选 (${fmtNum(curatedTotal)})</button>
+      </div>
+      <span class="nd-lib-badge" data-lib-summary>${fmtNum(this.libCuratedOnly ? curatedTotal : allTotal)} 节点</span>
+    `;
+    scopeBar.querySelectorAll("[data-lib-scope]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const nextCurated = btn.dataset.libScope === "curated";
+        if (this.libCuratedOnly === nextCurated) return;
+        this.libCuratedOnly = nextCurated;
+        if (nextCurated) this.groupFamilies = Object.create(null);
+        this.groupLimits = Object.create(null);
+        this.renderLibrary();
+      });
+    });
+    this.libListEl.appendChild(scopeBar);
+
+    let totalMatched = 0;
 
     for (const grp of NODE_GROUPS) {
-      let items = this._getGroupItems(grp.id);
-      if (q) {
-        const grpHit = grp.label.toLowerCase().includes(q) || grp.desc.toLowerCase().includes(q);
-        if (!grpHit) {
-          items = items.filter(it => `${it.name} ${it.tag || ""} ${it.desc} ${it.assetId}`.toLowerCase().includes(q));
-        }
-        if (!items.length) continue;
-      }
+      const wantOpen = q ? true : this.expandedGroups.has(grp.id);
+      const groupRes = this._queryGroup(grp, q, { needItems: wantOpen, stats });
+      totalMatched += groupRes.total;
 
-      const isOpen = q ? true : this.expandedGroups.has(grp.id);
+      if (q && groupRes.total === 0) continue;
+
+      const isOpen = wantOpen;
       const sec = document.createElement("div");
       sec.className = `nd-group ${isOpen ? "open" : ""}`;
+      sec.dataset.groupId = grp.id;
 
       const head = document.createElement("div");
       head.className = "nd-head";
@@ -568,7 +966,7 @@ export class SidebarController {
           <div class="nd-head-title">${grp.label}</div>
           <div class="nd-head-sub">${grp.desc}</div>
         </div>
-        <span class="nd-count">${items.length}</span>
+        <span class="nd-count">${fmtNum(groupRes.total)}</span>
         ${SVG_CHEV}
       `;
       head.addEventListener("click", () => {
@@ -598,11 +996,60 @@ export class SidebarController {
           list.appendChild(act);
         }
 
-        for (const it of items) {
+        if (!this.libCuratedOnly && groupRes.families) {
+          const famEntries = Object.entries(groupRes.families)
+            .filter(([, cnt]) => cnt > 0)
+            .sort((a, b) => b[1] - a[1]);
+          if (famEntries.length > 1) {
+            const strip = document.createElement("div");
+            strip.className = "nd-family-strip";
+            strip.dataset.familyGroup = grp.id;
+
+            const allBtn = document.createElement("button");
+            allBtn.type = "button";
+            allBtn.className = `nd-fam-chip ${!groupRes.activeFamily ? "active" : ""}`;
+            allBtn.dataset.family = "";
+            allBtn.textContent = "全部族";
+            allBtn.addEventListener("click", e => {
+              e.stopPropagation();
+              if (!this.groupFamilies[grp.id]) return;
+              delete this.groupFamilies[grp.id];
+              this.groupLimits[grp.id] = LIB_PAGE_SIZE;
+              this.renderLibrary();
+            });
+            strip.appendChild(allBtn);
+
+            for (const [famId, cnt] of famEntries.slice(0, 24)) {
+              const famName = this._familyLabel(grp.assetType, famId);
+              const chip = document.createElement("button");
+              chip.type = "button";
+              chip.className = `nd-fam-chip ${groupRes.activeFamily === famId ? "active" : ""}`;
+              chip.dataset.family = famId;
+              chip.title = `${famName} (${famId})`;
+              chip.textContent = `${famName} (${cnt})`;
+              chip.addEventListener("click", e => {
+                e.stopPropagation();
+                if (this.groupFamilies[grp.id] === famId) {
+                  delete this.groupFamilies[grp.id];
+                } else {
+                  this.groupFamilies[grp.id] = famId;
+                }
+                this.groupLimits[grp.id] = LIB_PAGE_SIZE;
+                this.renderLibrary();
+              });
+              strip.appendChild(chip);
+            }
+            list.appendChild(strip);
+          }
+        }
+
+        for (const it of groupRes.items) {
           const row = document.createElement("div");
           row.className = "nd-row compat";
           row.draggable = true;
           row.title = it.desc;
+          row.dataset.kind = it.kind;
+          row.dataset.assetId = it.assetId;
           const swHtml = it.swatch
             ? `<div class="nd-swatch">${it.swatch.slice(1).map(c => `<i style="background:${safeHex(c)}"></i>`).join("")}</div>`
             : "";
@@ -656,9 +1103,38 @@ export class SidebarController {
           });
           list.appendChild(row);
         }
+
+        if (groupRes.total > groupRes.items.length) {
+          const moreBtn = document.createElement("button");
+          moreBtn.type = "button";
+          moreBtn.className = "nd-load-more";
+          moreBtn.dataset.loadMore = grp.id;
+          moreBtn.textContent = `加载更多 (已显示 ${groupRes.items.length} / ${fmtNum(groupRes.total)})`;
+          moreBtn.addEventListener("click", e => {
+            e.stopPropagation();
+            this.groupLimits[grp.id] = groupRes.limit + LIB_PAGE_SIZE;
+            this.renderLibrary();
+          });
+          list.appendChild(moreBtn);
+        }
+
         sec.appendChild(list);
       }
       this.libListEl.appendChild(sec);
+    }
+
+    const summaryEl = scopeBar.querySelector("[data-lib-summary]");
+    if (summaryEl) {
+      summaryEl.textContent = q
+        ? `匹配 ${fmtNum(totalMatched)}`
+        : `${fmtNum(this.libCuratedOnly ? curatedTotal : allTotal)} 节点`;
+    }
+
+    if (q && totalMatched === 0) {
+      const empty = document.createElement("div");
+      empty.className = "nd-empty";
+      empty.textContent = "未找到匹配节点，可切换至「全部」或清空搜索词";
+      this.libListEl.appendChild(empty);
     }
 
     if (this.hiddenNodes.size > 0) {

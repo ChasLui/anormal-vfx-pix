@@ -45,6 +45,10 @@ export function makeCurveLayerData(name = "主运动曲线", W = 128, H = 128, o
   };
 }
 
+function trimAssetId(v) {
+  return (typeof v === "string" ? v.trim() : "") || null;
+}
+
 // @section resolve_element_palette | 解析元素节点上游绑定的独立色板标识与派生参数
 function resolveElementPalette(graph, byId, elemNodeId) {
   const pw = graph.wires.find(x => x.to === elemNodeId && x.port === "palette");
@@ -53,7 +57,7 @@ function resolveElementPalette(graph, byId, elemNodeId) {
   const derive = (pn.data?.derive && typeof pn.data.derive === "object" && !Array.isArray(pn.data.derive))
     ? pn.data.derive
     : null;
-  return { id: pn.data?.assetId || null, derive };
+  return { id: trimAssetId(pn.data?.assetId), derive };
 }
 
 // @section collect_layer_inputs | 收集单图层节点全部上游纹理色板元素与特性输入
@@ -72,14 +76,14 @@ function collectLayerInputs(graph, byId, targetId) {
     if (!src || src.bypass) continue;
     if (w.port === "texture" && src.type === "texture") {
       hasTexture = true;
-      textureId = src.data?.assetId || "crescent_blade";
+      textureId = trimAssetId(src.data?.assetId) || "crescent_blade";
     } else if (w.port === "palette" && src.type === "palette") {
-      paletteId = src.data?.assetId || null;
+      paletteId = trimAssetId(src.data?.assetId);
       paletteDerive = (src.data?.derive && typeof src.data.derive === "object" && !Array.isArray(src.data.derive))
         ? src.data.derive
         : null;
     } else if (w.port === "element" && src.type === "element") {
-      elementId = src.data?.assetId || null;
+      elementId = trimAssetId(src.data?.assetId);
       const ep = resolveElementPalette(graph, byId, src.id);
       elementPaletteId = ep.id;
       elementPaletteDerive = ep.derive;
@@ -90,8 +94,8 @@ function collectLayerInputs(graph, byId, targetId) {
       const tp = validEl ? resolveElementPalette(graph, byId, en.id) : { id: null, derive: null };
       traits.push({
         instanceId: src.id,
-        traitId: src.data?.assetId,
-        elementId: validEl ? en.data?.assetId : null,
+        traitId: trimAssetId(src.data?.assetId),
+        elementId: validEl ? trimAssetId(en.data?.assetId) : null,
         paletteId: tp.id,
         ...(tp.derive ? { paletteDerive: tp.derive } : {}),
         params: { ...(src.data?.params || {}) }
@@ -158,7 +162,7 @@ export function compileStandaloneCurveNode(graph, curveNode) {
       name: d.name || "运动曲线",
       hidden: false,
       seed: d.seed || 101,
-      textureId: inp.hasTexture ? inp.textureId : (d.brushId || inp.textureId || "crescent_blade"),
+      textureId: inp.hasTexture ? inp.textureId : (trimAssetId(d.brushId) || inp.textureId || "crescent_blade"),
       paletteId: inp.paletteId,
       elementId: inp.elementId,
       elementPaletteId: inp.elementPaletteId,
@@ -177,7 +181,7 @@ export function compileStandaloneCurveNode(graph, curveNode) {
 export function compileStandaloneBodyNode(graph, bodyNode, registry) {
   const byId = new Map(graph.nodes.map(n => [n.id, n]));
   const inp = collectLayerInputs(graph, byId, bodyNode.id);
-  const bodyId = bodyNode.data?.assetId || "hit_burst";
+  const bodyId = trimAssetId(bodyNode.data?.assetId) || "hit_burst";
   const def = registry?.get("body", bodyId);
   const extras = pickStandaloneExtras(bodyNode.data, inp.paletteDerive);
   if (inp.elementPaletteDerive) extras.elementPaletteDerive = inp.elementPaletteDerive;

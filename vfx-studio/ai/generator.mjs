@@ -28,7 +28,7 @@ const CONFIG_PATH = path.join(PROJECTS_DIR, ".ai-config.json");
 const SDK_CORE_DIR = path.join(STUDIO_DIR, "sdk", "core");
 const SUBSKILLS_DIR = path.resolve(STUDIO_DIR, "../.agents/skills/craft-pixel-vfx-composable/subskills");
 const MATERIAL_IDS = Object.keys(MATERIALS);
-const ELEMENT_KIT_IDS = [...new Set(createRegistry().list("element").map(e => e.audioKit || e.id))];
+const ELEMENT_KIT_IDS = [...new Set(createRegistry().listCurated("element").map(e => e.audioKit || e.id))];
 const PROJECTILE_SHAPES = new Set(["orb", "arrow", "bolt", "shard"]);
 const PROJECTILE_PATHS = new Set(["linear", "arc", "wave", "curve"]);
 const PROJECTILE_EASINGS = new Set(["linear", "accel", "easeOut", "easeInOut"]);
