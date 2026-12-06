@@ -26,11 +26,15 @@ const DEFAULT_BLOB_MAX_BYTES = 32 * 1024 * 1024;
 // @section is_lock_error | 判定异常是否属于 OPFS SyncAccessHandle 多标签页独占锁冲突
 export function isOpfsLockError(err) {
   const name = String(err?.name || "");
-  const msg = String(err?.message || "");
+  if (name === "NoModificationAllowedError" || name === "InvalidStateError") {
+    return true;
+  }
+  const lower = String(err?.message || "").toLowerCase();
   return (
-    name === "NoModificationAllowedError"
-    || name === "InvalidStateError"
-    || /NoModificationAllowed|access handle.*open|already.*locked|cannot be modified/i.test(msg)
+    lower.includes("nomodificationallowed")
+    || (lower.includes("access handle") && lower.includes("open"))
+    || (lower.includes("already") && lower.includes("locked"))
+    || lower.includes("cannot be modified")
   );
 }
 
