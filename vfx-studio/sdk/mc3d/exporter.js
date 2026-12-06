@@ -131,11 +131,13 @@ function validateNamespace(rawNs) {
   if (rawNs.includes("\0") || rawNs.includes("/") || rawNs.includes("\\") || rawNs.includes("..")) {
     throw new Error(`Invalid namespace "${rawNs}": path separators, traversal, and null bytes are forbidden`);
   }
-  const clean = rawNs
+  let clean = rawNs
     .trim()
     .toLowerCase()
-    .replace(/[^a-z0-9_]+/g, "_")
-    .replace(/_+$/g, "");
+    .replace(/[^a-z0-9_]+/g, "_");
+  let end = clean.length;
+  while (end > 0 && clean.charCodeAt(end - 1) === 95) end -= 1;
+  clean = clean.slice(0, end);
   if (!clean || !/^[a-z][a-z0-9_]*$/.test(clean) || WIN_RESERVED_RE.test(clean)) {
     throw new Error(`Invalid namespace "${rawNs}": must start with a lowercase letter (a-z), match /^[a-z][a-z0-9_]*$/, and not be a reserved name`);
   }

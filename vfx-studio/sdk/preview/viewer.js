@@ -779,7 +779,12 @@ function exportSdkWav() {
 // @section get_sdk_export_base | 生成当前 SDK 实时预览的安全导出文件名前缀
 function getSdkExportBase() {
   const raw = state.sdkVfxFile?.id || state.sdkVfxFile?.name || state.sdkRender?.name || "vfx_preview";
-  return String(raw).replace(/[^a-z0-9_-]+/gi, "_").replace(/^_+|_+$/g, "") || "vfx_preview";
+  const clean = String(raw).replace(/[^a-z0-9_-]+/gi, "_");
+  let start = 0;
+  let end = clean.length;
+  while (start < end && clean.charCodeAt(start) === 95) start += 1;
+  while (end > start && clean.charCodeAt(end - 1) === 95) end -= 1;
+  return clean.slice(start, end) || "vfx_preview";
 }
 
 // @section export_sdk_gif | 纯浏览器直出当前 SDK 组合的 GIF89a 像素动图
