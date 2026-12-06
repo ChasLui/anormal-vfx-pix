@@ -2543,9 +2543,156 @@ function loop(now) {
   }
 }
 
+let _webmcpHandle = null;
+let _webmcpInitPromise = null;
+let _webmcpDisposed = false;
+
+// @section open_file_by_path | 按工作区相对路径打开或切换至指定特效标签页
+async function openFileByPath(relPath) {
+  const existing = tabs.getTab(relPath);
+  if (existing) {
+    tabs.switchTab(relPath);
+    return existing;
+  }
+  const data = await fsClient.readFile(relPath);
+  return tabs.openTab(relPath, data);
+}
+
+// @section load_template_by_file | 按模板标识加载内置模板至新建或当前标签页并预览
+async function loadTemplateByFile(fileNameOrId, { target = "new_tab", name = null, autoplay = true } = {}) {
+  const templates = sidebar.templates?.length ? sidebar.templates : await fsClient.fetchTemplates();
+  const matched = resolveTemplateParam(fileNameOrId, templates);
+  if (!matched?.data) {
+    throw new Error(`Template not found: ${fileNameOrId}`);
+  }
+  const tplCopy = structuredClone(matched.data);
+  if (typeof name === "string" && name.trim()) {
+    tplCopy.name = name.trim();
+  }
+  if (target === "active_tab" && tabs.activeTab) {
+    const store = tabs.activeTab.store;
+    store.pushHistory();
+    store.file.name = tplCopy.name || matched.name || store.file.name;
+    if (tplCopy.category !== undefined) store.file.category = tplCopy.category;
+    if (tplCopy.pipeline !== undefined) store.file.pipeline = tplCopy.pipeline;
+    if (Array.isArray(tplCopy.elements)) store.file.elements = [...tplCopy.elements];
+    else delete store.file.elements;
+    if (Array.isArray(tplCopy.customPalettes)) store.file.customPalettes = structuredClone(tplCopy.customPalettes);
+    else delete store.file.customPalettes;
+    store.file.graph = structuredClone(tplCopy.graph);
+    if (tplCopy.stage !== undefined) store.file.stage = structuredClone(tplCopy.stage);
+    if (tplCopy.playback !== undefined) store.file.playback = structuredClone(tplCopy.playback);
+    if (tplCopy.anchor !== undefined) store.file.anchor = structuredClone(tplCopy.anchor);
+    store._pruneTransientRefs();
+    store.emit("graph");
+    if (autoplay) {
+      playing = true;
+      stagePanel.syncMeta();
+    }
+    return { tab: tabs.activeTab, template: matched, target: "active_tab" };
+  }
+  const tplId = safeFileBase(
+    (typeof name === "string" && name.trim())
+      || matched.id
+      || String(matched.fileName || matched.file || "").replace(/\.vfx\.json$/i, "")
+      || matched.name
+  );
+  let targetPath = `samples/${tplId}.vfx.json`;
+  const treePaths = collectTreePaths(await fsClient.fetchTree());
+  if (typeof name === "string" && name.trim() && treePaths.has(targetPath)) {
+    for (let n = 2; treePaths.has(targetPath); n++) {
+      targetPath = `samples/${tplId}_${n}.vfx.json`;
+    }
+  }
+  if (!treePaths.has(targetPath)) {
+    tplCopy.id = makeFileId();
+    tplCopy.meta = { ...(tplCopy.meta || {}), source: "template", updatedAt: new Date().toISOString() };
+    await fsClient.writeFile(targetPath, tplCopy);
+    await refreshTree();
+  }
+  const data = await fsClient.readFile(targetPath);
+  const tab = tabs.openTab(targetPath, data);
+  if (autoplay) {
+    playing = true;
+    stagePanel.syncMeta();
+  }
+  return { tab, template: matched, target: "new_tab" };
+}
+
+// @section save_active_file | 立即持久化指定或当前激活标签页并刷新项目树
+async function saveActiveFile(relPath = null) {
+  const tab = relPath ? tabs.getTab(relPath) : tabs.activeTab;
+  if (!tab) return false;
+  const ok = await fsClient.saveNow(tab.path, tab.store.file);
+  if (ok) await refreshTree();
+  return ok;
+}
+
+// @section schedule_webmcp_bridge | 惰性按需挂载 W3C WebMCP 工作室桥接且不阻塞首屏
+function scheduleStudioWebMcp() {
+  if (_webmcpDisposed || _webmcpInitPromise) return;
+  const load = () => {
+    if (_webmcpDisposed || _webmcpInitPromise) return;
+    _webmcpInitPromise = import("./webmcp-bridge.js")
+      .then(async ({ initStudioWebMcp }) => {
+        if (_webmcpDisposed) return null;
+        const handle = await initStudioWebMcp({
+          fsClient,
+          tabs,
+          sidebar,
+          canvas,
+          stagePanel,
+          bakePool,
+          getRegistry: () => registry,
+          getCustomPalettes: () => getEffectiveCustomPalettes(tabs.activeTab?.store?.file),
+          getExtraAssets: () => loadedGenAssets,
+          getGeneratedModules: () => generatedManifest.filter(g => typeof g?.url === "string" && g.url.trim()),
+          getRuntimes: () => runtimes,
+          getPlaybackState: () => ({ playing, muted, whitebox, speed: playbackSpeed, pingPong }),
+          setPlaying: next => {
+            playing = Boolean(next);
+            stagePanel.syncMeta();
+          },
+          ensureActiveTab,
+          openFileByPath,
+          loadTemplateByFile,
+          saveActiveFile,
+          refreshTree,
+          triggerBake: (sync = false) => rebakeActiveFile(Boolean(sync)),
+          loadClipAudio
+        });
+        if (_webmcpDisposed) {
+          handle?.dispose?.();
+          return null;
+        }
+        _webmcpHandle = handle;
+        return handle;
+      })
+      .catch(err => {
+        _webmcpInitPromise = null;
+        console.warn("[main] WebMCP bridge init skipped:", err?.message || err);
+        return null;
+      });
+  };
+  const hasNativeHost = Boolean(
+    (typeof document !== "undefined" && document?.modelContext)
+    || (typeof navigator !== "undefined" && navigator?.modelContext)
+  );
+  if (hasNativeHost) {
+    Promise.resolve().then(load);
+  } else if (typeof window.requestIdleCallback === "function") {
+    window.requestIdleCallback(load, { timeout: 150 });
+  } else {
+    setTimeout(load, 0);
+  }
+}
+
 window.addEventListener("pagehide", () => {
   document.removeEventListener("visibilitychange", handleVisibilityChange);
   stopLoop();
+  _webmcpDisposed = true;
+  _webmcpHandle?.dispose?.();
+  _webmcpHandle = null;
   if (mc3dExportAbortCtrl) {
     mc3dExportAbortCtrl.abort();
     mc3dExportAbortCtrl = null;
@@ -2557,6 +2704,7 @@ window.addEventListener("pagehide", () => {
 });
 
 boot();
+scheduleStudioWebMcp();
 startLoop();
 
 window.__vfxStudio = {
@@ -2568,5 +2716,6 @@ window.__vfxStudio = {
   get remixModal() { return _remixModal; },
   get paletteModal() { return _paletteModal; },
   get sketchModal() { return _sketchModal; },
+  get webmcp() { return _webmcpHandle; },
   registry, runtimes
 };

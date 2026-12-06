@@ -235,6 +235,13 @@ const out = vfx.renderFile(file, { outDir: "out/thunder", gif: true, atlas: ["as
 MCP 工具（16 项）：`vfx_catalog` / `vfx_validate` / `vfx_create` / `vfx_render` / `vfx_export_mc3d` / `vfx_preview` / `vfx_inspect` / `vfx_remix` / `vfx_batch` / `vfx_derive_palette` / `vfx_check_asset` / `vfx_install_asset` / `vfx_install_palette` / `vfx_generate`（支持 `resumeThinking` / `resumeCode` 思考草稿续跑）/ `vfx_job`（支持轮询、取消与 `handoff` 手动接管直出代码）/ `vfx_run`。
 Node 批量离线渲染还可直接导入 `vfx-studio/sdk/node/parallel.mjs` 调用多核并行管线。Agent 契约见 [AGENTS.md](AGENTS.md)，API 参考见 [vfx-studio/agent/README.md](vfx-studio/agent/README.md)。修改 `vfx-studio/sdk` 后运行 `npm run skill:sync` 同步 Skill 副本，或直接执行 `npm run check` 运行全量门禁。
 
+#### 浏览器原生 W3C WebMCP 集成（在线 Studio & 演练台）
+
+项目内置零依赖、严格浏览器安全的 W3C WebMCP 引擎与 LRU/并发去重加速器（[vfx-studio/sdk/webmcp/index.js](vfx-studio/sdk/webmcp/index.js)，包导出 `"anormal-vfx-pix/webmcp"`），优先对接 `document.modelContext` 并兼容 `navigator.modelContext`：
+
+- **10 项核心工具**：`vfx_catalog` / `vfx_validate` / `vfx_create` / `vfx_derive_palette` / `vfx_preview` / `vfx_inspect` / `vfx_remix` / `vfx_export` / `vfx_batch_execute` / `vfx_webmcp_stats`。
+- **零首屏回退惰性桥接**：在线 VFX Studio（[vfx-studio/app/webmcp-bridge.js](vfx-studio/app/webmcp-bridge.js)）与 GitHub Pages 演练台（[site/webmcp-bridge.js](site/webmcp-bridge.js)）均在首屏后按宿主优先或浏览器空闲时机懒加载注册实时工具（`studio_*` / `site_*`），共享 `BakePool` / `clipCache` 与模板合集缓存。
+
 更多版本迭代与 Bug 修复记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
@@ -319,6 +326,7 @@ shutdownWorkerPool();
 │   │   ├── audio/                  # 遥测驱动三层程序化 DSP 音频合成引擎与 wasm-audio SIMD128 核
 │   │   ├── mc3d/                   # Minecraft 3D 参数化网格、ES100/ES300 GLSL、Python 运行时、浏览器安全 pack-builder 与校验器
 │   │   ├── templates/              # 26 套内置特效工程模板（22 套 2D + 4 套 MC 3D）
+│   │   ├── webmcp/                 # 零依赖浏览器安全 W3C WebMCP 核心运行时、10 项工具与 LRU/并发加速器
 │   │   ├── cli/                    # CLI 批量校验、渲染、体检、变体、批处理、色板派生、doctor 与 MC 2D/3D 导出
 │   │   └── node/                   # Node 渲染、PNG/WAV/GIF/APNG/Atlas 编码与 worker_threads 多核并行后端（parallel.mjs）
 │   ├── agent/                      # Agent API、MCP server 与 Code Mode worker

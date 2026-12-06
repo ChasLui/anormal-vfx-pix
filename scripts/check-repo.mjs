@@ -31,6 +31,7 @@ const BROWSER_SAFE_PREFIXES = [
   "vfx-studio/sdk/schema/",
   "vfx-studio/sdk/stage/",
   "vfx-studio/sdk/templates/",
+  "vfx-studio/sdk/webmcp/",
   "vfx-studio/app/",
   "site/"
 ];
@@ -51,6 +52,7 @@ const SECTION_REQUIRED_PREFIXES = [
   "vfx-studio/sdk/audio/",
   "vfx-studio/sdk/character/",
   "vfx-studio/sdk/stage/",
+  "vfx-studio/sdk/webmcp/",
   "vfx-studio/sdk/cli/",
   "vfx-studio/agent/"
 ];

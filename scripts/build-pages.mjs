@@ -8,10 +8,10 @@
  * Output layout (100% relative paths, subpath-safe for /<repo>/):
  *   <out>/
  *     .nojekyll
- *     index.html / site.css / site.js / sw.js
+ *     index.html / site.css / site.js / webmcp-bridge.js / sw.js
  *     assets/*                     (from docs/assets/)
  *     studio/*                     (from vfx-studio/app/, full browser VFX Studio)
- *     sdk/{assets,audio,character,core,export,preview,schema,stage,templates}/
+ *     sdk/{assets,audio,character,core,export,preview,schema,stage,templates,webmcp}/
  *     sdk/mc3d/{compiler,glsl-templates,mesh-builder,pack-builder,python-templates}.js
  *     sdk/templates/index.json     (generated manifest of built-in templates)
  *     sdk/templates/bundle.json    (single-fetch bundle of all built-in templates)
@@ -33,7 +33,7 @@ import {
 const SCRIPTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPTS_DIR, "..");
 
-const BROWSER_SDK_SUBDIRS = ["assets", "audio", "character", "core", "export", "preview", "schema", "stage", "templates"];
+const BROWSER_SDK_SUBDIRS = ["assets", "audio", "character", "core", "export", "preview", "schema", "stage", "templates", "webmcp"];
 const BROWSER_MC3D_FILES = [
   "compiler.js",
   "glsl-templates.js",
@@ -1160,6 +1160,20 @@ export function buildPages({ repoRoot = REPO_ROOT, outDir = path.join(REPO_ROOT,
     const relFromOut = path.relative(absOut, absTarget).split(path.sep).join("/");
     if (relFromOut && !relFromOut.startsWith("..")) precacheSet.add(`./${relFromOut}`);
   }
+  const siteWebMcpPath = path.join(absOut, "webmcp-bridge.js");
+  if (fs.existsSync(siteWebMcpPath)) {
+    const siteWebMcpGraph = traceStaticEsmGraph(siteWebMcpPath, absOut, absOut);
+    for (const href of siteWebMcpGraph.hrefs) precacheSet.add(href);
+  }
+  const studioWebMcpPath = path.join(studioOutDir, "webmcp-bridge.js");
+  if (fs.existsSync(studioWebMcpPath)) {
+    const studioWebMcpGraph = traceStaticEsmGraph(studioWebMcpPath, absOut, studioOutDir);
+    for (const href of studioWebMcpGraph.hrefs) {
+      const absTarget = path.resolve(studioOutDir, href);
+      const relFromOut = path.relative(absOut, absTarget).split(path.sep).join("/");
+      if (relFromOut && !relFromOut.startsWith("..")) precacheSet.add(`./${relFromOut}`);
+    }
+  }
   const swStamped = stampServiceWorker(absOut, cacheVersion, [...precacheSet], issues);
   if (swStamped) {
     const swPath = path.join(absOut, "sw.js");
@@ -1197,7 +1211,16 @@ export function buildPages({ repoRoot = REPO_ROOT, outDir = path.join(REPO_ROOT,
 
     issues.push(...scanBrowserSdkNodeImports(path.join(absOut, "sdk"), [...BROWSER_SDK_SUBDIRS, "mc3d"], "sdk/"));
     issues.push(...scanBrowserSdkNodeImports(studioOutDir, [""], "studio/"));
-    for (const rootScript of ["site.js", "sw.js"]) {
+    for (const requiredFile of ["webmcp-bridge.js", "sdk/webmcp/index.js"]) {
+      try {
+        if (!fs.statSync(path.join(absOut, requiredFile)).isFile()) {
+          issues.push(`Missing required WebMCP asset in dist-pages: ${requiredFile}`);
+        }
+      } catch {
+        issues.push(`Missing required WebMCP asset in dist-pages: ${requiredFile}`);
+      }
+    }
+    for (const rootScript of ["site.js", "webmcp-bridge.js", "sw.js"]) {
       const rootJsPath = path.join(absOut, rootScript);
       try {
         const rootSrc = fs.readFileSync(rootJsPath, "utf8");

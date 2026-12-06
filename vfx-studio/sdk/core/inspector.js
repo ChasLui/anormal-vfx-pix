@@ -92,7 +92,7 @@ function sampleExactLevelHistogram(project, registry, W, H, N) {
   return hist;
 }
 
-// @section compute_loop_seamless_score | 计算首帧与末帧循环接缝连续性评分
+// @section compute_loop_seamless_score | 计算首帧与末帧循环接缝连续性评分（32 位零块快跳）
 function computeLoopSeamlessScore(frames, W, H) {
   const N = frames.length;
   if (N <= 1) return 1;
@@ -104,32 +104,107 @@ function computeLoopSeamlessScore(frames, W, H) {
   const backB = fLast?.back;
   const totalPx = W * H;
 
+  const fa32 = frontA && frontA.length >= totalPx * 4 && (frontA.byteOffset & 3) === 0
+    ? new Uint32Array(frontA.buffer, frontA.byteOffset, totalPx)
+    : null;
+  const fb32 = frontB && frontB.length >= totalPx * 4 && (frontB.byteOffset & 3) === 0
+    ? new Uint32Array(frontB.buffer, frontB.byteOffset, totalPx)
+    : null;
+  const ba32 = backA && backA.length >= totalPx * 4 && (backA.byteOffset & 3) === 0
+    ? new Uint32Array(backA.buffer, backA.byteOffset, totalPx)
+    : null;
+  const bb32 = backB && backB.length >= totalPx * 4 && (backB.byteOffset & 3) === 0
+    ? new Uint32Array(backB.buffer, backB.byteOffset, totalPx)
+    : null;
+
   let unionCount = 0;
   let interCount = 0;
   let diffSum = 0;
 
-  for (let p = 0; p < totalPx; p++) {
-    const o = p << 2;
-    const fa = frontA ? frontA[o + 3] : 0;
-    const fb = frontB ? frontB[o + 3] : 0;
-    const ba = backA ? backA[o + 3] : 0;
-    const bb = backB ? backB[o + 3] : 0;
-    const aActive = fa > 0 || ba > 0;
-    const bActive = fb > 0 || bb > 0;
-    if (!aActive && !bActive) continue;
-    unionCount++;
-    if (aActive && bActive) interCount++;
-    const aUseFront = fa > 0;
-    const bUseFront = fb > 0;
-    const ar = aUseFront ? frontA[o] : (backA ? backA[o] : 0);
-    const ag = aUseFront ? frontA[o + 1] : (backA ? backA[o + 1] : 0);
-    const ab = aUseFront ? frontA[o + 2] : (backA ? backA[o + 2] : 0);
-    const aa = aUseFront ? fa : ba;
-    const br = bUseFront ? frontB[o] : (backB ? backB[o] : 0);
-    const bg = bUseFront ? frontB[o + 1] : (backB ? backB[o + 1] : 0);
-    const bbC = bUseFront ? frontB[o + 2] : (backB ? backB[o + 2] : 0);
-    const bAlpha = bUseFront ? fb : bb;
-    diffSum += Math.abs(ar - br) + Math.abs(ag - bg) + Math.abs(ab - bbC) + Math.abs(aa - bAlpha);
+  if (fa32 && fb32 && ba32 && bb32) {
+    const n4 = totalPx & ~3;
+    let p = 0;
+    for (; p < n4; p += 4) {
+      if ((fa32[p] | fb32[p] | ba32[p] | bb32[p]
+        | fa32[p + 1] | fb32[p + 1] | ba32[p + 1] | bb32[p + 1]
+        | fa32[p + 2] | fb32[p + 2] | ba32[p + 2] | bb32[p + 2]
+        | fa32[p + 3] | fb32[p + 3] | ba32[p + 3] | bb32[p + 3]) === 0) {
+        continue;
+      }
+      for (let j = 0; j < 4; j++) {
+        const idx = p + j;
+        if ((fa32[idx] | fb32[idx] | ba32[idx] | bb32[idx]) === 0) continue;
+        const o = idx << 2;
+        const fa = frontA[o + 3];
+        const fb = frontB[o + 3];
+        const ba = backA[o + 3];
+        const bb = backB[o + 3];
+        const aActive = fa > 0 || ba > 0;
+        const bActive = fb > 0 || bb > 0;
+        if (!aActive && !bActive) continue;
+        unionCount++;
+        if (aActive && bActive) interCount++;
+        const aUseFront = fa > 0;
+        const bUseFront = fb > 0;
+        const ar = aUseFront ? frontA[o] : backA[o];
+        const ag = aUseFront ? frontA[o + 1] : backA[o + 1];
+        const ab = aUseFront ? frontA[o + 2] : backA[o + 2];
+        const aa = aUseFront ? fa : ba;
+        const br = bUseFront ? frontB[o] : backB[o];
+        const bg = bUseFront ? frontB[o + 1] : backB[o + 1];
+        const bbC = bUseFront ? frontB[o + 2] : backB[o + 2];
+        const bAlpha = bUseFront ? fb : bb;
+        diffSum += Math.abs(ar - br) + Math.abs(ag - bg) + Math.abs(ab - bbC) + Math.abs(aa - bAlpha);
+      }
+    }
+    for (; p < totalPx; p++) {
+      if ((fa32[p] | fb32[p] | ba32[p] | bb32[p]) === 0) continue;
+      const o = p << 2;
+      const fa = frontA[o + 3];
+      const fb = frontB[o + 3];
+      const ba = backA[o + 3];
+      const bb = backB[o + 3];
+      const aActive = fa > 0 || ba > 0;
+      const bActive = fb > 0 || bb > 0;
+      if (!aActive && !bActive) continue;
+      unionCount++;
+      if (aActive && bActive) interCount++;
+      const aUseFront = fa > 0;
+      const bUseFront = fb > 0;
+      const ar = aUseFront ? frontA[o] : backA[o];
+      const ag = aUseFront ? frontA[o + 1] : backA[o + 1];
+      const ab = aUseFront ? frontA[o + 2] : backA[o + 2];
+      const aa = aUseFront ? fa : ba;
+      const br = bUseFront ? frontB[o] : backB[o];
+      const bg = bUseFront ? frontB[o + 1] : backB[o + 1];
+      const bbC = bUseFront ? frontB[o + 2] : backB[o + 2];
+      const bAlpha = bUseFront ? fb : bb;
+      diffSum += Math.abs(ar - br) + Math.abs(ag - bg) + Math.abs(ab - bbC) + Math.abs(aa - bAlpha);
+    }
+  } else {
+    for (let p = 0; p < totalPx; p++) {
+      const o = p << 2;
+      const fa = frontA ? frontA[o + 3] : 0;
+      const fb = frontB ? frontB[o + 3] : 0;
+      const ba = backA ? backA[o + 3] : 0;
+      const bb = backB ? backB[o + 3] : 0;
+      const aActive = fa > 0 || ba > 0;
+      const bActive = fb > 0 || bb > 0;
+      if (!aActive && !bActive) continue;
+      unionCount++;
+      if (aActive && bActive) interCount++;
+      const aUseFront = fa > 0;
+      const bUseFront = fb > 0;
+      const ar = aUseFront ? frontA[o] : (backA ? backA[o] : 0);
+      const ag = aUseFront ? frontA[o + 1] : (backA ? backA[o + 1] : 0);
+      const ab = aUseFront ? frontA[o + 2] : (backA ? backA[o + 2] : 0);
+      const aa = aUseFront ? fa : ba;
+      const br = bUseFront ? frontB[o] : (backB ? backB[o] : 0);
+      const bg = bUseFront ? frontB[o + 1] : (backB ? backB[o + 1] : 0);
+      const bbC = bUseFront ? frontB[o + 2] : (backB ? backB[o + 2] : 0);
+      const bAlpha = bUseFront ? fb : bb;
+      diffSum += Math.abs(ar - br) + Math.abs(ag - bg) + Math.abs(ab - bbC) + Math.abs(aa - bAlpha);
+    }
   }
 
   if (unionCount === 0) return 1;
@@ -259,11 +334,20 @@ export function inspectVfxRender(render, { audio = null, project = null, registr
   let rimLumaSum = 0, rimCount = 0;
   let coreLumaSum = 0, coreCount = 0;
   let activeMinLuma = 255, activeMaxLuma = 0;
+  let lastColor = -1;
 
   for (let f = 0; f < N; f++) {
     const fr = frames[f] || {};
     const front = fr.front;
     const back = fr.back;
+    const hasFront = Boolean(front && front.length >= totalPx * 4);
+    const hasBack = Boolean(back && back.length >= totalPx * 4);
+    const front32 = hasFront && (front.byteOffset & 3) === 0
+      ? new Uint32Array(front.buffer, front.byteOffset, totalPx)
+      : null;
+    const back32 = hasBack && (back.byteOffset & 3) === 0
+      ? new Uint32Array(back.buffer, back.byteOffset, totalPx)
+      : null;
     let fActive = 0;
     let fFront = 0;
     let fBack = 0;
@@ -274,18 +358,113 @@ export function inspectVfxRender(render, { audio = null, project = null, registr
     let fEnergy = 0;
     let sumX = 0, sumY = 0, sumA = 0;
 
-    for (let y = 0; y < H; y++) {
-      const row = y * W;
-      const yBorder = y <= 1 || y >= H - 2;
-      for (let x = 0; x < W; x++) {
-        const idx = row + x;
+    if (!hasFront && !hasBack) {
+      fallbackHist[0] += totalPx;
+    } else if (front32 !== null && back32 !== null) {
+      // @section inspect_fast32_unrolled | 四像素展开 32 位零块快跳与扁平扫描快路径
+      let emptyRun = 0;
+      const totalPx4 = totalPx & ~3;
+      const wm1 = W - 1;
+      const hm1 = H - 1;
+      const wm2 = W - 2;
+      const hm2 = H - 2;
+      let idx = 0;
+      for (; idx < totalPx4; idx += 4) {
+        if ((front32[idx] | back32[idx]
+          | front32[idx + 1] | back32[idx + 1]
+          | front32[idx + 2] | back32[idx + 2]
+          | front32[idx + 3] | back32[idx + 3]) === 0) {
+          emptyRun += 4;
+          continue;
+        }
+        for (let j = 0; j < 4; j++) {
+          const p = idx + j;
+          if ((front32[p] | back32[p]) === 0) {
+            emptyRun++;
+            continue;
+          }
+          const o = p << 2;
+          const fa = front[o + 3];
+          const ba = back[o + 3];
+          if (fa > 0) fFront++;
+          if (ba > 0) fBack++;
+          if (fa === 0 && ba === 0) {
+            emptyRun++;
+            continue;
+          }
+          fActive++;
+          const useFront = fa > 0;
+          const src = useFront ? front : back;
+          const r = src[o];
+          const g = src[o + 1];
+          const b = src[o + 2];
+          const a = useFront ? fa : ba;
+          if (a >= 250) fOpaque++;
+          else fGlow++;
+
+          const rgbKey = (r << 16) | (g << 8) | b;
+          if (rgbKey !== lastColor) {
+            lastColor = rgbKey;
+            uniqueColors.add(rgbKey);
+          }
+          const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+          const lumNorm = lum * INV_255;
+          fallbackHist[
+            lumNorm < 0.22 ? 1
+              : lumNorm < 0.38 ? 2
+                : lumNorm < 0.54 ? 3
+                  : lumNorm < 0.72 ? 4
+                    : lumNorm < 0.90 ? 5
+                      : 6
+          ]++;
+
+          if (lum < activeMinLuma) activeMinLuma = lum;
+          if (lum > activeMaxLuma) activeMaxLuma = lum;
+          const wa = a * INV_255;
+          fEnergy += lumNorm * wa;
+          const y = (p / W) | 0;
+          const x = p - y * W;
+          sumX += x * wa;
+          sumY += y * wa;
+          sumA += wa;
+
+          if (x < fMinX) fMinX = x;
+          if (x > fMaxX) fMaxX = x;
+          if (y < fMinY) fMinY = y;
+          if (y > fMaxY) fMaxY = y;
+
+          if (a >= 128 && (y <= 1 || y >= hm2 || x <= 1 || x >= wm2)) {
+            fClipped = true;
+          }
+
+          if (useFront && fa >= 180) {
+            const isEdge = x === 0 || x === wm1 || y === 0 || y === hm1
+              || front[((p - 1) << 2) | 3] < 180
+              || front[((p + 1) << 2) | 3] < 180
+              || front[((p - W) << 2) | 3] < 180
+              || front[((p + W) << 2) | 3] < 180;
+            if (isEdge) {
+              rimLumaSum += lum;
+              rimCount++;
+            } else {
+              coreLumaSum += lum;
+              coreCount++;
+            }
+          }
+        }
+      }
+      for (; idx < totalPx; idx++) {
+        if ((front32[idx] | back32[idx]) === 0) {
+          emptyRun++;
+          continue;
+        }
         const o = idx << 2;
-        const fa = front ? front[o + 3] : 0;
-        const ba = back ? back[o + 3] : 0;
+        const fa = front[o + 3];
+        const ba = back[o + 3];
         if (fa > 0) fFront++;
         if (ba > 0) fBack++;
         if (fa === 0 && ba === 0) {
-          fallbackHist[0]++;
+          emptyRun++;
           continue;
         }
         fActive++;
@@ -298,15 +477,28 @@ export function inspectVfxRender(render, { audio = null, project = null, registr
         if (a >= 250) fOpaque++;
         else fGlow++;
 
-        uniqueColors.add((r << 16) | (g << 8) | b);
-        fallbackHist[lumaBucketFromRgb(r, g, b)]++;
-
+        const rgbKey = (r << 16) | (g << 8) | b;
+        if (rgbKey !== lastColor) {
+          lastColor = rgbKey;
+          uniqueColors.add(rgbKey);
+        }
         const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        const lumNorm = lum * INV_255;
+        fallbackHist[
+          lumNorm < 0.22 ? 1
+            : lumNorm < 0.38 ? 2
+              : lumNorm < 0.54 ? 3
+                : lumNorm < 0.72 ? 4
+                  : lumNorm < 0.90 ? 5
+                    : 6
+        ]++;
+
         if (lum < activeMinLuma) activeMinLuma = lum;
         if (lum > activeMaxLuma) activeMaxLuma = lum;
-        fEnergy += (lum * INV_255) * (a * INV_255);
-
         const wa = a * INV_255;
+        fEnergy += lumNorm * wa;
+        const y = (idx / W) | 0;
+        const x = idx - y * W;
         sumX += x * wa;
         sumY += y * wa;
         sumA += wa;
@@ -316,16 +508,16 @@ export function inspectVfxRender(render, { audio = null, project = null, registr
         if (y < fMinY) fMinY = y;
         if (y > fMaxY) fMaxY = y;
 
-        if (a >= 128 && (yBorder || x <= 1 || x >= W - 2)) {
+        if (a >= 128 && (y <= 1 || y >= hm2 || x <= 1 || x >= wm2)) {
           fClipped = true;
         }
 
         if (useFront && fa >= 180) {
-          const isEdge = x === 0 || x === W - 1 || y === 0 || y === H - 1
-            || front[(idx - 1) << 2 | 3] < 180
-            || front[(idx + 1) << 2 | 3] < 180
-            || front[(idx - W) << 2 | 3] < 180
-            || front[(idx + W) << 2 | 3] < 180;
+          const isEdge = x === 0 || x === wm1 || y === 0 || y === hm1
+            || front[((idx - 1) << 2) | 3] < 180
+            || front[((idx + 1) << 2) | 3] < 180
+            || front[((idx - W) << 2) | 3] < 180
+            || front[((idx + W) << 2) | 3] < 180;
           if (isEdge) {
             rimLumaSum += lum;
             rimCount++;
@@ -335,6 +527,91 @@ export function inspectVfxRender(render, { audio = null, project = null, registr
           }
         }
       }
+      fallbackHist[0] += emptyRun;
+    } else {
+      let emptyRun = 0;
+      for (let y = 0; y < H; y++) {
+        const row = y * W;
+        const yBorder = y <= 1 || y >= H - 2;
+        for (let x = 0; x < W; x++) {
+          const idx = row + x;
+          if (front32 !== null && !hasBack && front32[idx] === 0) {
+            emptyRun++;
+            continue;
+          }
+          if (back32 !== null && !hasFront && back32[idx] === 0) {
+            emptyRun++;
+            continue;
+          }
+          const o = idx << 2;
+          const fa = hasFront ? front[o + 3] : 0;
+          const ba = hasBack ? back[o + 3] : 0;
+          if (fa > 0) fFront++;
+          if (ba > 0) fBack++;
+          if (fa === 0 && ba === 0) {
+            emptyRun++;
+            continue;
+          }
+          fActive++;
+          const useFront = fa > 0;
+          const src = useFront ? front : back;
+          const r = src[o];
+          const g = src[o + 1];
+          const b = src[o + 2];
+          const a = useFront ? fa : ba;
+          if (a >= 250) fOpaque++;
+          else fGlow++;
+
+          const rgbKey = (r << 16) | (g << 8) | b;
+          if (rgbKey !== lastColor) {
+            lastColor = rgbKey;
+            uniqueColors.add(rgbKey);
+          }
+          const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+          const lumNorm = lum * INV_255;
+          fallbackHist[
+            lumNorm < 0.22 ? 1
+              : lumNorm < 0.38 ? 2
+                : lumNorm < 0.54 ? 3
+                  : lumNorm < 0.72 ? 4
+                    : lumNorm < 0.90 ? 5
+                      : 6
+          ]++;
+
+          if (lum < activeMinLuma) activeMinLuma = lum;
+          if (lum > activeMaxLuma) activeMaxLuma = lum;
+          const wa = a * INV_255;
+          fEnergy += lumNorm * wa;
+          sumX += x * wa;
+          sumY += y * wa;
+          sumA += wa;
+
+          if (x < fMinX) fMinX = x;
+          if (x > fMaxX) fMaxX = x;
+          if (y < fMinY) fMinY = y;
+          if (y > fMaxY) fMaxY = y;
+
+          if (a >= 128 && (yBorder || x <= 1 || x >= W - 2)) {
+            fClipped = true;
+          }
+
+          if (useFront && fa >= 180) {
+            const isEdge = x === 0 || x === W - 1 || y === 0 || y === H - 1
+              || front[((idx - 1) << 2) | 3] < 180
+              || front[((idx + 1) << 2) | 3] < 180
+              || front[((idx - W) << 2) | 3] < 180
+              || front[((idx + W) << 2) | 3] < 180;
+            if (isEdge) {
+              rimLumaSum += lum;
+              rimCount++;
+            } else {
+              coreLumaSum += lum;
+              coreCount++;
+            }
+          }
+        }
+      }
+      fallbackHist[0] += emptyRun;
     }
 
     totalFrontActive += fFront;

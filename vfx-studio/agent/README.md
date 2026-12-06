@@ -90,6 +90,24 @@ Environment toggles:
 - `VFX_NO_WASM=1`: disable embedded WASM SIMD128 kernels and force pure-JS fallback.
 - `VFX_WORKERS=0|N`: disable worker pool (`0`) or set explicit worker thread count (`N`).
 
+## Browser W3C WebMCP (`vfx-studio/sdk/webmcp/`)
+
+Zero-dependency, strictly browser-safe W3C WebMCP runtime & accelerator ([vfx-studio/sdk/webmcp/index.js](../sdk/webmcp/index.js), also exported as `"anormal-vfx-pix/webmcp"`):
+
+- **Dual-host spec compliance**: prefers `document.modelContext` (Chrome 150+ W3C spec) with per-tool `AbortSignal` registration, falling back cleanly to `navigator.modelContext` (Chrome 146–149 / polyfill) and exposing a non-invasive `globalThis.__VFX_WEBMCP__` handle when no native host is present.
+- **10 core tools**: `vfx_catalog`, `vfx_validate`, `vfx_create`, `vfx_derive_palette`, `vfx_preview`, `vfx_inspect`, `vfx_remix`, `vfx_export`, `vfx_batch_execute`, and `vfx_webmcp_stats` — backed by an LRU clip/artifact/meta cache, single-flight in-flight coalescing, and lazy-imported heavy modules.
+- **Live app bridges (lazy-loaded with zero first-paint regression)**:
+  - **VFX Studio** ([vfx-studio/app/webmcp-bridge.js](../app/webmcp-bridge.js)): shares `BakePool`, `ProjectFS`, `GraphStore`, and adds `studio_*` live editor tools.
+  - **GitHub Pages Playground** ([site/webmcp-bridge.js](../../site/webmcp-bridge.js)): shares `templateBundle`, `clipCache`, overrides, telemetry, and benchmark runner, adding `site_get_state`, `site_list_templates`, `site_select_template`, `site_set_overrides`, and `site_run_benchmark`.
+
+```js
+import { createVfxWebMcp } from "anormal-vfx-pix/webmcp";
+
+const webmcp = createVfxWebMcp({ namespace: "vfx-app" });
+const res = await webmcp.executeTool("vfx_catalog", { type: "palette", compact: true });
+webmcp.dispose();
+```
+
 ## Notes
 
 - Relative paths resolve from `process.cwd()`; pass absolute paths when unsure.
