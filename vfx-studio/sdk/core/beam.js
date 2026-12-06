@@ -26,30 +26,34 @@ export function beamTotalFrames(cfg) {
   return Math.max(4, (cfg.chargeFrames ?? 4) + (cfg.holdFrames ?? 8) + (cfg.fadeFrames ?? 5));
 }
 
-// @section render_beam_frame | 渲染激光蓄力、持续与消散三阶段单帧
+// @section render_beam_frame | 渲染激光蓄力、持续与消散三阶段单帧（内联像素直写）
 export function renderBeamFrame(surf, layer, tex, frame) {
-  const cfg = { ...BEAM_DEFAULTS, ...(layer.beam || layer) };
-  const fStart = cfg.frameStart ?? 1;
-  const chargeF = Math.max(0, cfg.chargeFrames ?? 4);
-  const holdF = Math.max(1, cfg.holdFrames ?? 8);
-  const fadeF = Math.max(1, cfg.fadeFrames ?? 5);
+  const src = layer.beam || layer;
+  const fStart = src.frameStart ?? BEAM_DEFAULTS.frameStart;
+  const chargeF = Math.max(0, src.chargeFrames ?? BEAM_DEFAULTS.chargeFrames);
+  const holdF = Math.max(1, src.holdFrames ?? BEAM_DEFAULTS.holdFrames);
+  const fadeF = Math.max(1, src.fadeFrames ?? BEAM_DEFAULTS.fadeFrames);
   const localF = frame - fStart;
   const totalF = chargeF + holdF + fadeF;
   if (localF < 0 || localF >= totalF) return null;
 
-  const [x0, y0] = cfg.start || BEAM_DEFAULTS.start;
-  const [x1, y1] = cfg.end || BEAM_DEFAULTS.end;
+  const startPt = src.start || BEAM_DEFAULTS.start;
+  const endPt = src.end || BEAM_DEFAULTS.end;
+  const x0 = startPt[0], y0 = startPt[1];
+  const x1 = endPt[0], y1 = endPt[1];
   const dx = x1 - x0;
   const dy = y1 - y0;
-  const len = Math.max(1, Math.hypot(dx, dy));
-  const tx = dx / len;
-  const ty = dy / len;
+  const len = Math.max(1, Math.sqrt(dx * dx + dy * dy));
+  const invLen = 1 / len;
+  const tx = dx * invLen;
+  const ty = dy * invLen;
   const nx = -ty;
   const ny = tx;
-  const maxW = clamp(cfg.width ?? 14, 4, 28);
-  const jagged = clamp(cfg.jagged ?? 0.15, 0, 1);
-  const pulseFreq = clamp(cfg.pulseFreq ?? 2, 0.5, 6);
-  const seed = layer.seed || cfg.seed || 307;
+  const maxW = clamp(src.width ?? BEAM_DEFAULTS.width, 4, 28);
+  const jagged = clamp(src.jagged ?? BEAM_DEFAULTS.jagged, 0, 1);
+  const pulseFreq = clamp(src.pulseFreq ?? BEAM_DEFAULTS.pulseFreq, 0.5, 6);
+  const endFlare = src.endFlare ?? BEAM_DEFAULTS.endFlare;
+  const seed = layer.seed || src.seed || BEAM_DEFAULTS.seed;
 
   let phase = "hold";
   let widthFrac = 1;
@@ -66,9 +70,10 @@ export function renderBeamFrame(surf, layer, tex, frame) {
     // Muzzle gather rings shrinking inward
     const ringR = lerp(maxW * 1.15, maxW * 0.25, p);
     const segs = 24;
+    const lvRing = p > 0.5 ? 5 : 3;
     for (let s = 0; s < segs; s++) {
       const a = (s / segs) * Math.PI * 2;
-      surf.put(x0 + Math.cos(a) * ringR, y0 + Math.sin(a) * ringR, p > 0.5 ? 5 : 3, tx, ty);
+      surf.put(x0 + Math.cos(a) * ringR, y0 + Math.sin(a) * ringR, lvRing, tx, ty);
     }
     surf.disk(x0, y0, maxW * 0.28 * p, 6, tx, ty);
     surf.addLight(x0, y0, maxW * 1.3 * p, 0.7 * p);
@@ -103,18 +108,30 @@ export function renderBeamFrame(surf, layer, tex, frame) {
   const hasTex = Boolean(tex && typeof tex.sample === "function");
   const isPositionalTex = hasTex && tex.sample.length >= 2;
   const texErode = phase === "fade" ? clamp(1 - widthFrac) : 0;
-  const texCtx = hasTex
-    ? { s: 0, v: 0, rel: 0, cross: 0, life: localF / totalF, erode: texErode, reveal: 1, seed, frame, u: 0, dist: 0 }
-    : null;
+  const texLife = localF / totalF;
+
+  const { w, h, level, tint, zone: zoneArr, flowX, flowY, ucoord, activeTint } = surf;
+  const wm1 = w - 1, hm1 = h - 1;
+  const hasFlow = Boolean(tx || ty);
+  let fMinY = h, fMaxY = -1;
+  let uMinY = h, uMaxY = -1;
+  const coreCut = 0.32 * coreBoost;
+  const seed19 = seed + 19;
+  const seed83 = seed + 83;
+  const f11 = frame * 1.1;
+  const f07 = frame * 0.7;
+  const f043 = frame * 0.43;
+  const f13 = frame * 1.3;
+  const isHold = phase === "hold";
 
   for (let i = 0; i <= steps; i++) {
     const u = i / steps;
-    let cx = lerp(x0, x1, u);
-    let cy = lerp(y0, y1, u);
+    let cx = x0 + dx * u;
+    let cy = y0 + dy * u;
 
     if (jagged > 0.01) {
       const jEnv = Math.sin(u * Math.PI);
-      const jOff = (fbm2(u * 9 - frame * 0.7, frame * 0.43, seed, 2) - 0.5) * 2 * jagged * maxW * 0.9 * jEnv;
+      const jOff = (fbm2(u * 9 - f07, f043, seed, 2) - 0.5) * 2 * jagged * maxW * 0.9 * jEnv;
       cx += nx * jOff;
       cy += ny * jOff;
     }
@@ -123,28 +140,24 @@ export function renderBeamFrame(surf, layer, tex, frame) {
     const endTaper = u < 0.05 ? (0.7 + 0.3 * (u / 0.05)) : 1;
     const localHalfW = Math.max(1, halfW * endTaper);
     const wSteps = Math.max(1, Math.ceil(localHalfW * 1.4));
-
-    const coreCut = 0.32 * coreBoost;
-    const uStreak = u * 10 - frame * 1.1;
-    if (texCtx) {
-      texCtx.s = (u * 2 + frame * 0.15) % 1;
-      texCtx.rel = u;
-      texCtx.cross = localHalfW * 2;
-      texCtx.u = u;
-    }
+    const uStreak = u * 10 - f11;
+    const nxW = nx * localHalfW;
+    const nyW = ny * localHalfW;
+    const texS = hasTex ? ((u * 2 + frame * 0.15) % 1) : 0;
+    const texCross = localHalfW * 2;
 
     for (let j = -wSteps; j <= wSteps; j++) {
-      const vNorm = j / Math.max(1, wSteps);
-      const dist = Math.abs(vNorm);
-      const px = cx + nx * localHalfW * vNorm;
-      const py = cy + ny * localHalfW * vNorm;
+      const vNorm = j / wSteps;
+      const dist = vNorm < 0 ? -vNorm : vNorm;
+      const px = cx + nxW * vNorm;
+      const py = cy + nyW * vNorm;
 
       // Fast traveling energy streaks along beam (skip fbm2 inside solid hot core)
       let lv = 0;
       if (dist < coreCut) {
         lv = 6;
       } else {
-        const streak = fbm2(uStreak, vNorm * 2.2, seed + 19, 2);
+        const streak = fbm2(uStreak, vNorm * 2.2, seed19, 2);
         if (dist < 0.62) {
           lv = streak > 0.55 ? 6 : 5;
         } else if (dist < 0.88) {
@@ -155,29 +168,52 @@ export function renderBeamFrame(surf, layer, tex, frame) {
       }
 
       if (hasTex && dist > 0.3) {
-        texCtx.v = (vNorm + 1) * 0.5;
-        texCtx.dist = dist;
-        const ts = isPositionalTex ? tex.sample(texCtx.s, texCtx.v, texCtx) : tex.sample(texCtx);
+        const tv = (vNorm + 1) * 0.5;
+        const tc = { s: texS, v: tv, rel: u, cross: texCross, life: texLife, erode: texErode, reveal: 1, seed, frame, u, dist };
+        const ts = isPositionalTex ? tex.sample(texS, tv, tc) : tex.sample(tc);
         if (ts > 0) lv = Math.max(lv, Math.min(5, Math.round(ts)));
       }
 
       if (lv > 0) {
-        surf.put(px, py, lv, tx, ty, u, 0);
+        const xi = Math.round(px);
+        const yi = Math.round(py);
+        if (xi >= 1 && yi >= 1 && xi < wm1 && yi < hm1) {
+          const idx = yi * w + xi;
+          if (lv > level[idx]) {
+            level[idx] = lv;
+            tint[idx] = activeTint;
+            zoneArr[idx] = 0;
+            if (hasFlow) {
+              flowX[idx] = tx;
+              flowY[idx] = ty;
+              if (yi < fMinY) fMinY = yi;
+              if (yi > fMaxY) fMaxY = yi;
+            }
+            ucoord[idx] = u;
+            if (yi < uMinY) uMinY = yi;
+            if (yi > uMaxY) uMaxY = yi;
+          }
+        }
       }
     }
 
     // Outer crackle sparks during hold
-    if (phase === "hold" && i % 5 === 0) {
-      const r = fbm2(i * 0.9, frame * 1.3, seed + 83, 2);
+    if (isHold && i % 5 === 0) {
+      const r = fbm2(i * 0.9, f13, seed83, 2);
       if (r > 0.62) {
         const side = r > 0.78 ? 1 : -1;
-        surf.put(cx + nx * (localHalfW + 2 + (r - 0.6) * 14) * side, cy + ny * (localHalfW + 2 + (r - 0.6) * 14) * side, 5, tx, ty);
+        const off = (localHalfW + 2 + (r - 0.6) * 14) * side;
+        surf.put(cx + nx * off, cy + ny * off, 5, tx, ty);
       }
     }
   }
+  if (fMinY < surf._fMinY) surf._fMinY = fMinY;
+  if (fMaxY > surf._fMaxY) surf._fMaxY = fMaxY;
+  if (uMinY < surf._uMinY) surf._uMinY = uMinY;
+  if (uMaxY > surf._uMaxY) surf._uMaxY = uMaxY;
 
   // Muzzle and impact flares
-  if (cfg.endFlare !== false && widthFrac > 0.15) {
+  if (endFlare !== false && widthFrac > 0.15) {
     const flareR = maxW * 0.68 * widthFrac;
     surf.disk(x0, y0, flareR * 0.85, 5, tx, ty);
     surf.disk(x0, y0, flareR * 0.45, 6, tx, ty);
@@ -202,7 +238,7 @@ export function renderBeamFrame(surf, layer, tex, frame) {
     headY: y1,
     dirX: tx,
     dirY: ty,
-    speed: phase === "hold" ? 1 : 0.4,
+    speed: isHold ? 1 : 0.4,
     area: clamp(widthFrac * (maxW / 18), 0.15, 1),
     impact
   };

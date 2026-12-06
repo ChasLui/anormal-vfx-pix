@@ -6,12 +6,103 @@
  *     Ice ghosts freeze with sharp crystalline needles;
  *     Void ghosts invert to dark obsidian core with bright magenta rim!
  */
-import { BAYER4, clamp, fbm2 } from "../../core/math.js";
+import { BAYER4, fbm2 } from "../../core/math.js";
+
+const INV_2_32 = 1 / 4294967296;
+const INV_NORM4 = 1 / 0.9375;
 
 // Reusable per-frame jitter noise cache (same fbm2 across all ghosts in one frame)
 let _jitBuf = new Float64Array(0);
 let _jitStamp = new Uint32Array(0);
 let _jitGen = 0;
+
+// @section heat_level | 按残影冷却热阶映射白模等级
+function heatToLv(heat) {
+  return heat > 0.72 ? 5 : (heat > 0.48 ? 4 : (heat > 0.28 ? 3 : (heat > 0.14 ? 2 : 1)));
+}
+
+// @section ghost_level | 逐层短路计算残影密度与白模等级
+function evalGhostLv(x, y, seed, baseDen, breakupTerm, bayerTh, heatMul, hollow) {
+  let sd = seed | 0;
+  let sx = x, sy = y;
+
+  let ix = Math.floor(sx), iy = Math.floor(sy), fx = sx - ix, fy = sy - iy;
+  let ux = fx * fx * (3 - 2 * fx), uy = fy * fy * (3 - 2 * fy);
+  let hx0 = Math.imul(ix | 0, 374761393), hx1 = (hx0 + 374761393) | 0;
+  let hy0 = (Math.imul(iy | 0, 668265263) + Math.imul(sd, 982451653)) | 0, hy1 = (hy0 + 668265263) | 0;
+  let h = (hx0 + hy0) | 0; h = Math.imul(h ^ (h >>> 13), 1274126177); let a = ((h ^ (h >>> 16)) >>> 0) * INV_2_32;
+  h = (hx1 + hy0) | 0; h = Math.imul(h ^ (h >>> 13), 1274126177); let b = ((h ^ (h >>> 16)) >>> 0) * INV_2_32;
+  h = (hx0 + hy1) | 0; h = Math.imul(h ^ (h >>> 13), 1274126177); let c = ((h ^ (h >>> 16)) >>> 0) * INV_2_32;
+  h = (hx1 + hy1) | 0; h = Math.imul(h ^ (h >>> 13), 1274126177); let d = ((h ^ (h >>> 16)) >>> 0) * INV_2_32;
+  let ab = a + (b - a) * ux, cd = c + (d - c) * ux;
+  let sum = 0.5 * (ab + (cd - ab) * uy);
+
+  let dLo = baseDen * (0.55 + 0.72 * (sum * INV_NORM4)) - breakupTerm;
+  let dHi = baseDen * (0.55 + 0.72 * ((sum + 0.4375) * INV_NORM4)) - breakupTerm;
+  if (dHi < bayerTh - 1e-9) return 0;
+  if (dLo >= bayerTh + 1e-9) {
+    if (hollow) return 1;
+    const lvLo = heatToLv(dLo * heatMul - 1e-9), lvHi = heatToLv(dHi * heatMul + 1e-9);
+    if (lvLo === lvHi) return lvLo;
+  }
+
+  sx *= 2.03; sy *= 2.03; sd = (sd + 17) | 0;
+  ix = Math.floor(sx); iy = Math.floor(sy); fx = sx - ix; fy = sy - iy;
+  ux = fx * fx * (3 - 2 * fx); uy = fy * fy * (3 - 2 * fy);
+  hx0 = Math.imul(ix | 0, 374761393); hx1 = (hx0 + 374761393) | 0;
+  hy0 = (Math.imul(iy | 0, 668265263) + Math.imul(sd, 982451653)) | 0; hy1 = (hy0 + 668265263) | 0;
+  h = (hx0 + hy0) | 0; h = Math.imul(h ^ (h >>> 13), 1274126177); a = ((h ^ (h >>> 16)) >>> 0) * INV_2_32;
+  h = (hx1 + hy0) | 0; h = Math.imul(h ^ (h >>> 13), 1274126177); b = ((h ^ (h >>> 16)) >>> 0) * INV_2_32;
+  h = (hx0 + hy1) | 0; h = Math.imul(h ^ (h >>> 13), 1274126177); c = ((h ^ (h >>> 16)) >>> 0) * INV_2_32;
+  h = (hx1 + hy1) | 0; h = Math.imul(h ^ (h >>> 13), 1274126177); d = ((h ^ (h >>> 16)) >>> 0) * INV_2_32;
+  ab = a + (b - a) * ux; cd = c + (d - c) * ux;
+  sum += 0.25 * (ab + (cd - ab) * uy);
+
+  dLo = baseDen * (0.55 + 0.72 * (sum * INV_NORM4)) - breakupTerm;
+  dHi = baseDen * (0.55 + 0.72 * ((sum + 0.1875) * INV_NORM4)) - breakupTerm;
+  if (dHi < bayerTh - 1e-9) return 0;
+  if (dLo >= bayerTh + 1e-9) {
+    if (hollow) return 1;
+    const lvLo = heatToLv(dLo * heatMul - 1e-9), lvHi = heatToLv(dHi * heatMul + 1e-9);
+    if (lvLo === lvHi) return lvLo;
+  }
+
+  sx *= 2.03; sy *= 2.03; sd = (sd + 17) | 0;
+  ix = Math.floor(sx); iy = Math.floor(sy); fx = sx - ix; fy = sy - iy;
+  ux = fx * fx * (3 - 2 * fx); uy = fy * fy * (3 - 2 * fy);
+  hx0 = Math.imul(ix | 0, 374761393); hx1 = (hx0 + 374761393) | 0;
+  hy0 = (Math.imul(iy | 0, 668265263) + Math.imul(sd, 982451653)) | 0; hy1 = (hy0 + 668265263) | 0;
+  h = (hx0 + hy0) | 0; h = Math.imul(h ^ (h >>> 13), 1274126177); a = ((h ^ (h >>> 16)) >>> 0) * INV_2_32;
+  h = (hx1 + hy0) | 0; h = Math.imul(h ^ (h >>> 13), 1274126177); b = ((h ^ (h >>> 16)) >>> 0) * INV_2_32;
+  h = (hx0 + hy1) | 0; h = Math.imul(h ^ (h >>> 13), 1274126177); c = ((h ^ (h >>> 16)) >>> 0) * INV_2_32;
+  h = (hx1 + hy1) | 0; h = Math.imul(h ^ (h >>> 13), 1274126177); d = ((h ^ (h >>> 16)) >>> 0) * INV_2_32;
+  ab = a + (b - a) * ux; cd = c + (d - c) * ux;
+  sum += 0.125 * (ab + (cd - ab) * uy);
+
+  dLo = baseDen * (0.55 + 0.72 * (sum * INV_NORM4)) - breakupTerm;
+  dHi = baseDen * (0.55 + 0.72 * ((sum + 0.0625) * INV_NORM4)) - breakupTerm;
+  if (dHi < bayerTh - 1e-9) return 0;
+  if (dLo >= bayerTh + 1e-9) {
+    if (hollow) return 1;
+    const lvLo = heatToLv(dLo * heatMul - 1e-9), lvHi = heatToLv(dHi * heatMul + 1e-9);
+    if (lvLo === lvHi) return lvLo;
+  }
+
+  sx *= 2.03; sy *= 2.03; sd = (sd + 17) | 0;
+  ix = Math.floor(sx); iy = Math.floor(sy); fx = sx - ix; fy = sy - iy;
+  ux = fx * fx * (3 - 2 * fx); uy = fy * fy * (3 - 2 * fy);
+  hx0 = Math.imul(ix | 0, 374761393); hx1 = (hx0 + 374761393) | 0;
+  hy0 = (Math.imul(iy | 0, 668265263) + Math.imul(sd, 982451653)) | 0; hy1 = (hy0 + 668265263) | 0;
+  h = (hx0 + hy0) | 0; h = Math.imul(h ^ (h >>> 13), 1274126177); a = ((h ^ (h >>> 16)) >>> 0) * INV_2_32;
+  h = (hx1 + hy0) | 0; h = Math.imul(h ^ (h >>> 13), 1274126177); b = ((h ^ (h >>> 16)) >>> 0) * INV_2_32;
+  h = (hx0 + hy1) | 0; h = Math.imul(h ^ (h >>> 13), 1274126177); c = ((h ^ (h >>> 16)) >>> 0) * INV_2_32;
+  h = (hx1 + hy1) | 0; h = Math.imul(h ^ (h >>> 13), 1274126177); d = ((h ^ (h >>> 16)) >>> 0) * INV_2_32;
+  ab = a + (b - a) * ux; cd = c + (d - c) * ux;
+  const n = (sum + 0.0625 * (ab + (cd - ab) * uy)) * INV_NORM4;
+  const density = baseDen * (0.55 + 0.72 * n) - breakupTerm;
+  if (density < bayerTh) return 0;
+  return hollow ? 1 : heatToLv(density * heatMul);
+}
 
 export default {
   id: "afterimage",
@@ -116,19 +207,18 @@ export default {
             const bayerTh = BAYER4[bayerRow | (x & 3)] * 0.78;
             if (maxPossibleDen < bayerTh) continue;
 
-            // Organic wispy FBM + Bayer 4x4 breakup (eliminates solid blocky bricks!)
-            const n = fbm2(x * 0.20, y020, seedG);
-            const density = baseDen * (0.55 + 0.72 * n) - breakupTerm;
-            if (density < bayerTh) continue;
-
+            // Organic wispy FBM + Bayer 4x4 breakup (progressive octave short-circuit!)
             let lv;
-            if (hollow) {
+            if (hollow && baseDen * 0.55 - breakupTerm >= bayerTh) {
               const isRim = snapLv[si - 1] < 2 || snapLv[si + 1] < 2 || snapLv[si - w] < 2 || snapLv[si + w] < 2;
               lv = isRim ? (frac > 0.5 ? 5 : 4) : 1;
             } else {
-              // Smooth heat cooling by age & noise density: bright core -> mid -> dark ember ash!
-              const heat = density * (lv0 / 6) * 1.45;
-              lv = heat > 0.72 ? 5 : (heat > 0.48 ? 4 : (heat > 0.28 ? 3 : (heat > 0.14 ? 2 : 1)));
+              lv = evalGhostLv(x * 0.20, y020, seedG, baseDen, breakupTerm, bayerTh, (lv0 / 6) * 1.45, hollow);
+              if (lv === 0) continue;
+              if (hollow) {
+                const isRim = snapLv[si - 1] < 2 || snapLv[si + 1] < 2 || snapLv[si - w] < 2 || snapLv[si + w] < 2;
+                lv = isRim ? (frac > 0.5 ? 5 : 4) : 1;
+              }
             }
 
             level[i] = lv;

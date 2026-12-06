@@ -18,9 +18,9 @@ import { compileVfxFile } from "../core/vfx-file.js";
 import { renderClip } from "../core/pipeline.js";
 import { bakeClipAudio } from "../audio/clip-audio.js";
 import { bakeSeamlessNoiseRgba, bakeSeamlessCurlFlowmapRgba } from "../core/noise-baker.js";
-import { encodePngRgba, encodeWavPcm16 } from "../node/media-encode.mjs";
+import { encodePngRgba, encodePngRgbaCompositeSheet, encodeWavPcm16 } from "../node/media-encode.mjs";
 import { compileMc3dScene } from "./compiler.js";
-import { buildBedrockPolyMeshGeo } from "./mesh-builder.js";
+import { serializeBedrockPolyMeshGeo } from "./mesh-builder.js";
 import {
   SHADER_MODE_IDS,
   MESH_MODE_IDS,
@@ -41,6 +41,48 @@ import {
 import { validateMc3dExport } from "./validator.js";
 
 const WIN_RESERVED_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+const PNG_CACHE_LIMIT = 16;
+const _noisePngCache = new Map();
+const _flowPngCache = new Map();
+let _defaultRegistry = null;
+
+// @section get_default_registry | 惰性获取内置资产默认注册表单例
+function getDefaultRegistry() {
+  if (!_defaultRegistry) _defaultRegistry = createRegistry();
+  return _defaultRegistry;
+}
+
+// @section get_cached_noise_png | 读取或烘焙并缓存 256x256 无缝噪声 32 位 PNG
+function getCachedNoisePng(seed) {
+  const safeSeed = Number.isFinite(seed) ? (seed | 0) : 1337;
+  const hit = _noisePngCache.get(safeSeed);
+  if (hit) {
+    _noisePngCache.delete(safeSeed);
+    _noisePngCache.set(safeSeed, hit);
+    return hit;
+  }
+  const rgba = bakeSeamlessNoiseRgba(256, safeSeed);
+  const png = encodePngRgba(256, 256, rgba, { level: 0 });
+  if (_noisePngCache.size >= PNG_CACHE_LIMIT) _noisePngCache.delete(_noisePngCache.keys().next().value);
+  _noisePngCache.set(safeSeed, png);
+  return png;
+}
+
+// @section get_cached_flow_png | 读取或烘焙并缓存 256x256 旋度流场 32 位 PNG
+function getCachedFlowPng(seed) {
+  const safeSeed = Number.isFinite(seed) ? (seed | 0) : 2048;
+  const hit = _flowPngCache.get(safeSeed);
+  if (hit) {
+    _flowPngCache.delete(safeSeed);
+    _flowPngCache.set(safeSeed, hit);
+    return hit;
+  }
+  const rgba = bakeSeamlessCurlFlowmapRgba(256, safeSeed);
+  const png = encodePngRgba(256, 256, rgba, { level: 0 });
+  if (_flowPngCache.size >= PNG_CACHE_LIMIT) _flowPngCache.delete(_flowPngCache.keys().next().value);
+  _flowPngCache.set(safeSeed, png);
+  return png;
+}
 
 // @section sanitize_id | 清洗为安全的小写下划线标识符并避开保留名
 function sanitizeId(raw, fallback = "vfx") {
@@ -97,22 +139,89 @@ function validateOutDir(rawOutDir, allowedRoot) {
   return resolved;
 }
 
+// @section resolve_canonical_root | 解析根目录规范路径并拒绝悬空符号链接
+function resolveCanonicalRoot(rootPath) {
+  const resolved = path.resolve(rootPath);
+  let cur = resolved;
+  while (true) {
+    let st = null;
+    try {
+      st = fs.lstatSync(cur);
+    } catch (err) {
+      if (!err || err.code !== "ENOENT") throw err;
+    }
+    if (st) {
+      let realAnc;
+      try {
+        realAnc = fs.realpathSync(cur);
+      } catch (err) {
+        throw new Error(`Invalid root path (dangling symlink): ${rootPath}`);
+      }
+      const tail = path.relative(cur, resolved);
+      return tail ? path.resolve(realAnc, tail) : realAnc;
+    }
+    const next = path.dirname(cur);
+    if (next === cur) return resolved;
+    cur = next;
+  }
+}
+
 // @section assert_contained_path | 确保所有导出子路径严格位于输出根目录内
-function assertContainedPath(realRoot, targetPath) {
+function assertContainedPath(realRoot, targetPath, verifiedDirs = null) {
   const resolved = path.resolve(targetPath);
   const lexRel = path.relative(realRoot, resolved);
   if (lexRel.startsWith("..") || path.isAbsolute(lexRel)) {
     throw new Error(`Export target escapes output root: ${targetPath}`);
   }
-  const parent = path.dirname(resolved);
-  if (fs.existsSync(parent)) {
-    const realParent = fs.realpathSync(parent);
-    const parentRel = path.relative(realRoot, realParent);
-    if (parentRel.startsWith("..") || path.isAbsolute(parentRel)) {
-      throw new Error(`Symlink parent escapes output root: ${targetPath}`);
-    }
+  if (lexRel === "") {
+    return resolved;
   }
-  if (fs.existsSync(resolved)) {
+
+  let targetStat = null;
+  try {
+    targetStat = fs.lstatSync(resolved);
+  } catch (err) {
+    if (!err || err.code !== "ENOENT") throw err;
+  }
+  if (targetStat && targetStat.isSymbolicLink()) {
+    throw new Error(`Symlink target escapes output root: ${targetPath}`);
+  }
+
+  const parent = path.dirname(resolved);
+  let deepestExisting = targetStat ? resolved : null;
+  if (!verifiedDirs || !verifiedDirs.has(parent)) {
+    let cur = parent;
+    const newlyChecked = [];
+    while (cur !== realRoot) {
+      if (verifiedDirs && verifiedDirs.has(cur)) break;
+      let st = null;
+      try {
+        st = fs.lstatSync(cur);
+      } catch (err) {
+        if (!err || err.code !== "ENOENT") throw err;
+      }
+      if (st) {
+        if (st.isSymbolicLink()) {
+          throw new Error(`Symlink parent escapes output root: ${targetPath}`);
+        }
+        if (!deepestExisting) deepestExisting = cur;
+        if (st.isDirectory()) newlyChecked.push(cur);
+      }
+      const next = path.dirname(cur);
+      if (next === cur) break;
+      cur = next;
+    }
+    if (deepestExisting) {
+      const realAnc = fs.realpathSync(deepestExisting);
+      const ancRel = path.relative(realRoot, realAnc);
+      if (ancRel.startsWith("..") || path.isAbsolute(ancRel)) {
+        throw new Error(`Symlink parent escapes output root: ${targetPath}`);
+      }
+      if (verifiedDirs) {
+        for (const d of newlyChecked) verifiedDirs.add(d);
+      }
+    }
+  } else if (targetStat) {
     const realTarget = fs.realpathSync(resolved);
     const realRel = path.relative(realRoot, realTarget);
     if (realRel.startsWith("..") || path.isAbsolute(realRel)) {
@@ -129,14 +238,29 @@ function deterministicUuid(seedStr) {
 }
 
 // @section ensure_dir | 递归创建受根目录约束的导出目录
-function ensureDir(realRoot, dirPath) {
-  assertContainedPath(realRoot, dirPath);
-  fs.mkdirSync(dirPath, { recursive: true });
+function ensureDir(realRoot, dirPath, verifiedDirs = null) {
+  const resolved = assertContainedPath(realRoot, dirPath, verifiedDirs);
+  fs.mkdirSync(resolved, { recursive: true });
+  const realDir = fs.realpathSync(resolved);
+  const rel = path.relative(realRoot, realDir);
+  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new Error(`Symlink directory escapes output root: ${dirPath}`);
+  }
+  if (verifiedDirs) {
+    let cur = resolved;
+    while (cur !== realRoot) {
+      if (verifiedDirs.has(cur)) break;
+      verifiedDirs.add(cur);
+      const next = path.dirname(cur);
+      if (next === cur) break;
+      cur = next;
+    }
+  }
 }
 
 // @section write_safe_file | 校验目录边界后写入导出文件
-function writeSafeFile(realRoot, filePath, data, encoding) {
-  const safePath = assertContainedPath(realRoot, filePath);
+function writeSafeFile(realRoot, filePath, data, encoding, verifiedDirs = null) {
+  const safePath = assertContainedPath(realRoot, filePath, verifiedDirs);
   if (encoding) {
     fs.writeFileSync(safePath, data, encoding);
   } else {
@@ -145,8 +269,8 @@ function writeSafeFile(realRoot, filePath, data, encoding) {
 }
 
 // @section load_json_incremental | 增量读取 JSON 并在损坏时自动备份后重建
-function loadJsonIncremental(realRoot, filePath, defaultObj) {
-  const safePath = assertContainedPath(realRoot, filePath);
+function loadJsonIncremental(realRoot, filePath, defaultObj, verifiedDirs = null) {
+  const safePath = assertContainedPath(realRoot, filePath, verifiedDirs);
   if (!fs.existsSync(safePath)) return structuredClone(defaultObj);
   const raw = fs.readFileSync(safePath, "utf8");
   try {
@@ -154,7 +278,7 @@ function loadJsonIncremental(realRoot, filePath, defaultObj) {
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
   } catch {
     // Back up corrupt existing file before recreating
-    writeSafeFile(realRoot, `${safePath}.bak`, raw, "utf8");
+    writeSafeFile(realRoot, `${safePath}.bak`, raw, "utf8", verifiedDirs);
   }
   return structuredClone(defaultObj);
 }
@@ -186,34 +310,8 @@ function compileClipForAudioAndRelief(fileObj, registry) {
   };
 }
 
-// @section stitch_frames_horizontal | 将前后景序列帧水平拼接为单张条带 RGBA 缓冲
-function stitchFramesHorizontal(frames, W, H) {
-  const N = frames.length;
-  const out = new Uint8Array(W * N * H * 4);
-  for (let f = 0; f < N; f++) {
-    const front = frames[f].front;
-    const back = frames[f].back;
-    for (let y = 0; y < H; y++) {
-      for (let x = 0; x < W; x++) {
-        const si = (y * W + x) * 4;
-        const di = (y * W * N + f * W + x) * 4;
-        const fa = front[si + 3] / 255;
-        const ba = back[si + 3] / 255;
-        const a = fa + ba * (1 - fa);
-        out[di + 3] = Math.round(a * 255);
-        if (a > 0) {
-          out[di] = Math.round((front[si] * fa + back[si] * ba * (1 - fa)) / a);
-          out[di + 1] = Math.round((front[si + 1] * fa + back[si + 1] * ba * (1 - fa)) / a);
-          out[di + 2] = Math.round((front[si + 2] * fa + back[si + 2] * ba * (1 - fa)) / a);
-        }
-      }
-    }
-  }
-  return out;
-}
-
 // @section write_manifests_if_needed | 按需生成基岩版资源包与行为包 manifest.json
-function writeManifestsIfNeeded(realRoot, rpDir, bpDir, ns) {
+function writeManifestsIfNeeded(realRoot, rpDir, bpDir, ns, verifiedDirs = null) {
   const rpManifestPath = path.join(rpDir, "manifest.json");
   const bpManifestPath = path.join(bpDir, "manifest.json");
   const rpUuid = deterministicUuid(`${ns}:rp:header`);
@@ -242,7 +340,8 @@ function writeManifestsIfNeeded(realRoot, rpDir, bpDir, ns) {
           }
         ]
       }, null, 2),
-      "utf8"
+      "utf8",
+      verifiedDirs
     );
   }
 
@@ -273,7 +372,8 @@ function writeManifestsIfNeeded(realRoot, rpDir, bpDir, ns) {
           }
         ]
       }, null, 2),
-      "utf8"
+      "utf8",
+      verifiedDirs
     );
   }
 }
@@ -296,20 +396,27 @@ export function exportVfxToMc3d(fileObjs, registry, options = {}) {
   const ns = validateNamespace(opts.namespace);
   const outDir = validateOutDir(opts.outDir, opts.allowedRoot);
   const includeManifests = opts.includeManifests !== false;
-  const reg = registry || createRegistry();
+  const reg = registry || getDefaultRegistry();
+
+  let realAllowed = null;
+  if (opts.allowedRoot !== undefined && opts.allowedRoot !== null) {
+    const resolvedAllowed = path.resolve(opts.allowedRoot);
+    realAllowed = resolveCanonicalRoot(resolvedAllowed);
+    const relFromAllowed = path.relative(resolvedAllowed, outDir);
+    const candidateOutDir = relFromAllowed ? path.resolve(realAllowed, relFromAllowed) : realAllowed;
+    assertContainedPath(realAllowed, candidateOutDir);
+  }
 
   fs.mkdirSync(outDir, { recursive: true });
   const realOutDir = fs.realpathSync(outDir);
-  if (opts.allowedRoot !== undefined && opts.allowedRoot !== null) {
-    const realAllowed = fs.existsSync(opts.allowedRoot)
-      ? fs.realpathSync(opts.allowedRoot)
-      : path.resolve(opts.allowedRoot);
+  if (realAllowed !== null) {
     const rel = path.relative(realAllowed, realOutDir);
     if (rel.startsWith("..") || path.isAbsolute(rel)) {
       throw new Error(`Resolved output directory "${realOutDir}" escapes allowedRoot "${realAllowed}"`);
     }
   }
 
+  const verifiedDirs = new Set([realOutDir]);
   const rpDir = path.join(realOutDir, "RP");
   const bpDir = path.join(realOutDir, "BP");
   const pkgName = `${ns}_vfx`;
@@ -324,26 +431,26 @@ export function exportVfxToMc3d(fileObjs, registry, options = {}) {
     path.join(rpDir, "sounds", ns),
     path.join(bpDir, "scripts", pkgName)
   ];
-  for (const d of dirs) ensureDir(realOutDir, d);
+  for (const d of dirs) ensureDir(realOutDir, d, verifiedDirs);
 
   // Shared GLSL header & fullscreen post quad vertex
   const commonHPath = path.join(rpDir, "shaders", "glsl", `${ns}_vfx_common.h`);
   const ppQuadPath = path.join(rpDir, "shaders", "glsl", `${ns}_pp_quad.vertex`);
-  writeSafeFile(realOutDir, commonHPath, generateCommonHeader(ns), "utf8");
-  writeSafeFile(realOutDir, ppQuadPath, generatePostQuadVertex(ns), "utf8");
+  writeSafeFile(realOutDir, commonHPath, generateCommonHeader(ns), "utf8", verifiedDirs);
+  writeSafeFile(realOutDir, ppQuadPath, generatePostQuadVertex(ns), "utf8", verifiedDirs);
 
   // Incremental material & sound definition files
   const entityMatPath = path.join(rpDir, "materials", "entity.material");
   const postMatPath = path.join(rpDir, "materials", "postprocess.material");
   const soundDefsPath = path.join(rpDir, "sounds", "sound_definitions.json");
 
-  const entityMatJson = loadJsonIncremental(realOutDir, entityMatPath, { materials: { version: "1.0.0" } });
+  const entityMatJson = loadJsonIncremental(realOutDir, entityMatPath, { materials: { version: "1.0.0" } }, verifiedDirs);
   if (!entityMatJson.materials || typeof entityMatJson.materials !== "object") entityMatJson.materials = { version: "1.0.0" };
 
-  const postMatJson = loadJsonIncremental(realOutDir, postMatPath, { materials: { version: "1.0.0" } });
+  const postMatJson = loadJsonIncremental(realOutDir, postMatPath, { materials: { version: "1.0.0" } }, verifiedDirs);
   if (!postMatJson.materials || typeof postMatJson.materials !== "object") postMatJson.materials = { version: "1.0.0" };
 
-  const soundDefsJson = loadJsonIncremental(realOutDir, soundDefsPath, { format_version: "1.14.0", sound_definitions: {} });
+  const soundDefsJson = loadJsonIncremental(realOutDir, soundDefsPath, { format_version: "1.14.0", sound_definitions: {} }, verifiedDirs);
   if (!soundDefsJson.sound_definitions || typeof soundDefsJson.sound_definitions !== "object") soundDefsJson.sound_definitions = {};
 
   const usedSlugs = new Set();
@@ -380,27 +487,31 @@ export function exportVfxToMc3d(fileObjs, registry, options = {}) {
     const postName = `${ns}_${slug}_pp`;
     const soundName = `${ns}.${slug}`;
 
-    // 1. Bedrock parametric curved 3D voxel-volume poly_mesh .geo.json
+    // 1. Bedrock parametric curved 3D voxel-volume poly_mesh .geo.json (pre-serialized static poly_mesh)
     const geoPath = path.join(rpDir, "models", "entity", `${ns}_${slug}.geo.json`);
-    const geoJson = buildBedrockPolyMeshGeo(geometryId, scene.boundsBlocks);
-    writeSafeFile(realOutDir, geoPath, JSON.stringify(geoJson, null, 2), "utf8");
+    writeSafeFile(realOutDir, geoPath, serializeBedrockPolyMeshGeo(geometryId, scene.boundsBlocks), "utf8", verifiedDirs);
 
     // 2. Seamless 3-channel noise PNG (A=255, slot 1) + 2D Curl Flowmap PNG (A=255, slot 2) + Crisp pixel-art flipbook strip PNG (slot 0)
     const noisePath = path.join(rpDir, "textures", ns, `${slug}_noise.png`);
     const noiseSeed = (primaryLayer?.seed || 1337) + idx * 31;
-    const noiseRgba = bakeSeamlessNoiseRgba(256, noiseSeed);
-    writeSafeFile(realOutDir, noisePath, encodePngRgba(256, 256, noiseRgba));
+    const noisePng = getCachedNoisePng(noiseSeed);
+    writeSafeFile(realOutDir, noisePath, noisePng, undefined, verifiedDirs);
 
     const flowPath = path.join(rpDir, "textures", ns, `${slug}_flow.png`);
-    const flowRgba = bakeSeamlessCurlFlowmapRgba(256, noiseSeed + 77);
-    writeSafeFile(realOutDir, flowPath, encodePngRgba(256, 256, flowRgba));
+    const flowPng = getCachedFlowPng(noiseSeed + 77);
+    writeSafeFile(realOutDir, flowPath, flowPng, undefined, verifiedDirs);
 
     const framesPath = path.join(rpDir, "textures", ns, `${slug}_frames.png`);
     if (renderRes?.frames?.length) {
-      const strip = stitchFramesHorizontal(renderRes.frames, renderRes.width, renderRes.height);
-      writeSafeFile(realOutDir, framesPath, encodePngRgba(renderRes.width * renderRes.frames.length, renderRes.height, strip));
+      writeSafeFile(
+        realOutDir,
+        framesPath,
+        encodePngRgbaCompositeSheet(renderRes.frames, renderRes.width, renderRes.height),
+        undefined,
+        verifiedDirs
+      );
     } else {
-      writeSafeFile(realOutDir, framesPath, encodePngRgba(256, 256, noiseRgba));
+      writeSafeFile(realOutDir, framesPath, noisePng, undefined, verifiedDirs);
     }
     const entityFramesRel = `textures/${ns}/${slug}_frames`;
     const entityNoiseRel = `textures/${ns}/${slug}_noise`;
@@ -409,8 +520,8 @@ export function exportVfxToMc3d(fileObjs, registry, options = {}) {
     // 3. GLSL Shaders (entity vertex/fragment + 5 post-process fragment passes)
     const vertPath = path.join(rpDir, "shaders", "glsl", `${ns}_${slug}.vertex`);
     const fragPath = path.join(rpDir, "shaders", "glsl", `${ns}_${slug}.fragment`);
-    writeSafeFile(realOutDir, vertPath, generateEntityVertex(ns, slug, scene), "utf8");
-    writeSafeFile(realOutDir, fragPath, generateEntityFragment(ns, slug, scene), "utf8");
+    writeSafeFile(realOutDir, vertPath, generateEntityVertex(ns, slug, scene), "utf8", verifiedDirs);
+    writeSafeFile(realOutDir, fragPath, generateEntityFragment(ns, slug, scene), "utf8", verifiedDirs);
 
     const ppShaders = generatePostProcessShaders(ns, slug, scene);
     const ppMainPath = path.join(rpDir, "shaders", "glsl", `${ns}_${slug}_pp_main.fragment`);
@@ -418,11 +529,11 @@ export function exportVfxToMc3d(fileObjs, registry, options = {}) {
     const ppBlurHPath = path.join(rpDir, "shaders", "glsl", `${ns}_${slug}_pp_blur_h.fragment`);
     const ppBlurVPath = path.join(rpDir, "shaders", "glsl", `${ns}_${slug}_pp_blur_v.fragment`);
     const ppComposePath = path.join(rpDir, "shaders", "glsl", `${ns}_${slug}_pp_compose.fragment`);
-    writeSafeFile(realOutDir, ppMainPath, ppShaders.ppMain, "utf8");
-    writeSafeFile(realOutDir, ppExtractPath, ppShaders.ppExtract, "utf8");
-    writeSafeFile(realOutDir, ppBlurHPath, ppShaders.ppBlurH, "utf8");
-    writeSafeFile(realOutDir, ppBlurVPath, ppShaders.ppBlurV, "utf8");
-    writeSafeFile(realOutDir, ppComposePath, ppShaders.ppCompose, "utf8");
+    writeSafeFile(realOutDir, ppMainPath, ppShaders.ppMain, "utf8", verifiedDirs);
+    writeSafeFile(realOutDir, ppExtractPath, ppShaders.ppExtract, "utf8", verifiedDirs);
+    writeSafeFile(realOutDir, ppBlurHPath, ppShaders.ppBlurH, "utf8", verifiedDirs);
+    writeSafeFile(realOutDir, ppBlurVPath, ppShaders.ppBlurV, "utf8", verifiedDirs);
+    writeSafeFile(realOutDir, ppComposePath, ppShaders.ppCompose, "utf8", verifiedDirs);
 
     // 4. Incremental entity.material entries (Dual-Pass: Solid Pixel-Art Body + Selective Hot-Core Glow)
     entityMatJson.materials[bodyMaterialKey] = {
@@ -519,7 +630,7 @@ export function exportVfxToMc3d(fileObjs, registry, options = {}) {
       }
     };
     const rcPath = path.join(rpDir, "render_controllers", `${ns}_${slug}.render_controllers.json`);
-    writeSafeFile(realOutDir, rcPath, JSON.stringify(rcObj, null, 2), "utf8");
+    writeSafeFile(realOutDir, rcPath, JSON.stringify(rcObj, null, 2), "utf8", verifiedDirs);
 
     const entityDesc = {
       identifier: entityId,
@@ -533,13 +644,14 @@ export function exportVfxToMc3d(fileObjs, registry, options = {}) {
       realOutDir,
       entityPath,
       JSON.stringify({ format_version: "1.10.0", "minecraft:client_entity": { description: entityDesc } }, null, 2),
-      "utf8"
+      "utf8",
+      verifiedDirs
     );
 
     // 7. DSP WAV audio + incremental sound_definitions.json
     const wavPath = path.join(rpDir, "sounds", ns, `${slug}.wav`);
     const audio = renderRes ? bakeClipAudio(renderRes, clipProj, clipReg) : { wetL: new Float32Array(4410), wetR: new Float32Array(4410) };
-    writeSafeFile(realOutDir, wavPath, encodeWavPcm16(audio.wetL, audio.wetR));
+    writeSafeFile(realOutDir, wavPath, encodeWavPcm16(audio.wetL, audio.wetR), undefined, verifiedDirs);
     soundDefsJson.sound_definitions[soundName] = {
       category: "neutral",
       sounds: [{ name: `sounds/${ns}/${slug}`, volume: 1.0, pitch: 1.0 }]
@@ -607,9 +719,9 @@ export function exportVfxToMc3d(fileObjs, registry, options = {}) {
   }
 
   // Write merged materials & sound definitions
-  writeSafeFile(realOutDir, entityMatPath, JSON.stringify(entityMatJson, null, 2), "utf8");
-  writeSafeFile(realOutDir, postMatPath, JSON.stringify(postMatJson, null, 2), "utf8");
-  writeSafeFile(realOutDir, soundDefsPath, JSON.stringify(soundDefsJson, null, 2), "utf8");
+  writeSafeFile(realOutDir, entityMatPath, JSON.stringify(entityMatJson, null, 2), "utf8", verifiedDirs);
+  writeSafeFile(realOutDir, postMatPath, JSON.stringify(postMatJson, null, 2), "utf8", verifiedDirs);
+  writeSafeFile(realOutDir, soundDefsPath, JSON.stringify(soundDefsJson, null, 2), "utf8", verifiedDirs);
 
   // Write BP Python 2.7 runtime scripts
   const pyDir = path.join(bpDir, "scripts", pkgName);
@@ -624,12 +736,12 @@ export function exportVfxToMc3d(fileObjs, registry, options = {}) {
   const pyFiles = [];
   for (const [fname, content] of Object.entries(pyFilesMap)) {
     const fp = path.join(pyDir, fname);
-    writeSafeFile(realOutDir, fp, content, "utf8");
+    writeSafeFile(realOutDir, fp, content, "utf8", verifiedDirs);
     pyFiles.push(fp);
   }
 
   if (includeManifests) {
-    writeManifestsIfNeeded(realOutDir, rpDir, bpDir, ns);
+    writeManifestsIfNeeded(realOutDir, rpDir, bpDir, ns, verifiedDirs);
   }
 
   const exportResult = {

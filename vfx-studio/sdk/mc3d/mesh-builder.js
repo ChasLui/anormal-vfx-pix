@@ -584,17 +584,12 @@ export function buildSparkShardsPreviewMesh(count = 48) {
   return acc.finish({ mode: "sparks" });
 }
 
-// @section build_bedrock_poly_mesh_geo | 生成基岩版参数化 poly_mesh 几何体定义
-/**
- * Generate a valid NetEase Bedrock 1.12.0 parametric `poly_mesh` `.geo.json`.
- * Mirrors `daozhan_fx` encoding:
- *   POSITION.x / 16 = s (0..1), POSITION.z / 16 = w (0..1), POSITION.y = slot index
- *   TEXCOORD_0.x = kind / 64.0 + 0.004  (kind 0 = 64-seg ribbon/tube, 1 = 48 sparks, 2 = flare quad, 3 = 3D shell)
- */
-export function buildBedrockPolyMeshGeo(identifier, bounds = { width: 10, height: 10 }) {
-  if (typeof identifier !== "string" || !identifier.trim()) {
-    throw new TypeError("Bedrock geometry identifier must be a non-empty string");
-  }
+let _cachedStaticPolyMesh = null;
+let _cachedStaticPolyMeshJson = null;
+
+// @section get_static_poly_mesh | 惰性构建并缓存静态参数化 poly_mesh 几何数据
+function getStaticPolyMesh() {
+  if (_cachedStaticPolyMesh) return _cachedStaticPolyMesh;
   const positions = [];
   const normals = [[0.0, 1.0, 0.0]];
   const uvs = [];
@@ -675,6 +670,27 @@ export function buildBedrockPolyMeshGeo(identifier, bounds = { width: 10, height
     }
   }
 
+  _cachedStaticPolyMesh = {
+    normalized_uvs: true,
+    positions,
+    normals,
+    uvs,
+    polys
+  };
+  return _cachedStaticPolyMesh;
+}
+
+// @section build_bedrock_poly_mesh_geo | 生成基岩版参数化 poly_mesh 几何体定义
+/**
+ * Generate a valid NetEase Bedrock 1.12.0 parametric `poly_mesh` `.geo.json`.
+ * Mirrors `daozhan_fx` encoding:
+ *   POSITION.x / 16 = s (0..1), POSITION.z / 16 = w (0..1), POSITION.y = slot index
+ *   TEXCOORD_0.x = kind / 64.0 + 0.004  (kind 0 = 64-seg ribbon/tube, 1 = 48 sparks, 2 = flare quad, 3 = 3D shell)
+ */
+export function buildBedrockPolyMeshGeo(identifier, bounds = { width: 10, height: 10 }) {
+  if (typeof identifier !== "string" || !identifier.trim()) {
+    throw new TypeError("Bedrock geometry identifier must be a non-empty string");
+  }
   const bw = Number.isFinite(bounds?.width) ? bounds.width : 10;
   const bh = Number.isFinite(bounds?.height) ? bounds.height : 10;
 
@@ -694,16 +710,31 @@ export function buildBedrockPolyMeshGeo(identifier, bounds = { width: 10, height
           {
             name: "root",
             pivot: [0, 0, 0],
-            poly_mesh: {
-              normalized_uvs: true,
-              positions,
-              normals,
-              uvs,
-              polys
-            }
+            poly_mesh: structuredClone(getStaticPolyMesh())
           }
         ]
       }
     ]
   };
+}
+
+// @section serialize_bedrock_poly_mesh_geo | 复用静态网格 JSON 片段零重算序列化 .geo.json
+export function serializeBedrockPolyMeshGeo(identifier, bounds = { width: 10, height: 10 }) {
+  if (typeof identifier !== "string" || !identifier.trim()) {
+    throw new TypeError("Bedrock geometry identifier must be a non-empty string");
+  }
+  if (_cachedStaticPolyMeshJson === null) {
+    _cachedStaticPolyMeshJson = JSON.stringify(getStaticPolyMesh());
+  }
+  const bw = Number.isFinite(bounds?.width) ? bounds.width : 10;
+  const bh = Number.isFinite(bounds?.height) ? bounds.height : 10;
+  const desc = JSON.stringify({
+    identifier,
+    texture_width: 16,
+    texture_height: 16,
+    visible_bounds_width: Math.max(6, Math.ceil(bw)),
+    visible_bounds_height: Math.max(6, Math.ceil(bh)),
+    visible_bounds_offset: [0, 1.5, 0]
+  });
+  return `{"format_version":"1.12.0","minecraft:geometry":[{"description":${desc},"bones":[{"name":"root","pivot":[0,0,0],"poly_mesh":${_cachedStaticPolyMeshJson}}]}]}`;
 }

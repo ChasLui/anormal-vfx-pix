@@ -199,7 +199,18 @@ export function compileMc3dScene(fileObj, registry, renderRes = null) {
   const graph = fileObj?.graph || { nodes: [], wires: [] };
   const nodes = Array.isArray(graph.nodes) ? graph.nodes.filter(n => n && typeof n === "object") : [];
   const wires = Array.isArray(graph.wires) ? graph.wires.filter(w => w && typeof w === "object") : [];
-  const byId = new Map(nodes.filter(n => typeof n.id === "string").map(n => [n.id, n]));
+  const byId = new Map();
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
+    if (typeof n.id === "string") byId.set(n.id, n);
+  }
+  const wiresByTo = new Map();
+  for (let i = 0; i < wires.length; i++) {
+    const w = wires[i];
+    const list = wiresByTo.get(w.to);
+    if (list) list.push(w);
+    else wiresByTo.set(w.to, [w]);
+  }
   const fps = Math.round(clamp(safeNum(fileObj?.playback?.fps, 24), 1, 60));
   let frameCount = Math.round(clamp(safeNum(fileObj?.playback?.frames, 20), 1, 240));
   const anchorType = fileObj?.anchor?.type || "weapon";
@@ -211,7 +222,7 @@ export function compileMc3dScene(fileObj, registry, renderRes = null) {
 
   for (const n of nodes) {
     if (n.bypass || !LAYER_NODE_TYPES.has(n.type)) continue;
-    const incoming = wires.filter(w => w.to === n.id);
+    const incoming = wiresByTo.get(n.id) || [];
     let textureId = (n.type === "ribbon" || n.type === "curve") ? (n.data?.brushId || "crescent_blade") : null;
     let paletteId = null;
     let elementId = null;
@@ -229,7 +240,8 @@ export function compileMc3dScene(fileObj, registry, renderRes = null) {
       } else if (w.port === "element" && src.type === "element") {
         elementId = src.data?.assetId || null;
         if (!paletteId) {
-          const epw = wires.find(x => x.to === src.id && x.port === "palette");
+          const elemWires = wiresByTo.get(src.id);
+          const epw = elemWires ? elemWires.find(x => x.port === "palette") : null;
           const epn = epw ? byId.get(epw.from) : null;
           if (epn && !epn.bypass && epn.type === "palette") paletteId = epn.data?.assetId || null;
         }

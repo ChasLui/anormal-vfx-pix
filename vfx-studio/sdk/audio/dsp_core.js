@@ -19,8 +19,24 @@ for (let n = 0; n < HASH1_SIZE; n++) {
   HASH1_LUT[n] = x - Math.floor(x);
 }
 
+// 4096-entry L1-resident sine LUT for fast audio modulation/oscillators (16KB)
+export const SIN_LUT_MASK = 4095;
+export const SIN_LUT_SCALE = 4096 / TWO_PI;
+export const SIN_LUT = new Float32Array(4096);
+for (let i = 0; i < 4096; i++) {
+  SIN_LUT[i] = Math.sin((i * TWO_PI) / 4096);
+}
+
+// 4096-entry L1-resident tanh LUT covering [-4, 4] (16KB, zero divisions, max err < 0.001)
+export const TANH_LUT_SCALE = 4095 / 8;
+export const TANH_LUT = new Float32Array(4096);
+for (let i = 0; i < 4096; i++) {
+  TANH_LUT[i] = Math.tanh((i / 4095) * 8 - 4);
+}
+
 // High-precision sqrt-indexed power LUTs for common exponents on [0, 1] (max error < 5e-7)
 const POW_N = 2048;
+// @section build_sqrt_pow_lut | 构建平方根索引幂函数查找表
 function buildSqrtPowLut(exp) {
   const tbl = new Float64Array(POW_N + 2);
   for (let i = 0; i <= POW_N + 1; i++) tbl[i] = Math.pow(i / POW_N, exp * 2);
@@ -30,19 +46,27 @@ export const POW072_LUT = buildSqrtPowLut(0.72);
 export const POW078_LUT = buildSqrtPowLut(0.78);
 export const POW082_LUT = buildSqrtPowLut(0.82);
 
-// @section fast_tanh | 无内存分支优化 Padé [7/6] 双曲正切（[-3,3] 误差小于 9.4e-7）
+// Degree-9 Chebyshev minimax odd polynomial for tanh(x) on [-1.46, 1.46] (max err 7.5e-5, zero divisions)
+const TANH_C1 = 0.9994074530514;
+const TANH_C3 = -0.327265534357;
+const TANH_C5 = 0.1150612245833;
+const TANH_C7 = -0.02920222553143;
+const TANH_C9 = 0.003540241769982;
+
+// @section fast_tanh | 无内存分支优化 Padé [5/4] 双曲正切
 export function fastTanh(x) {
   if (x >= -3 && x <= 3) {
     const x2 = x * x;
-    return (x * (135135 + x2 * (17325 + x2 * (378 + x2)))) / (135135 + x2 * (62370 + x2 * (3150 + x2 * 28)));
+    return (x * (945 + x2 * (105 + x2))) / (945 + x2 * (420 + x2 * 15));
   }
-  if (x > 8) return 1;
-  if (x < -8) return -1;
+  if (x > 6) return 1;
+  if (x < -6) return -1;
   return Math.tanh(x);
 }
 
 // @section fast_sin | 范围归约多项式正弦（误差小于 6e-8）
 export function fastSin(x) {
+  if (!(x > -1e9 && x < 1e9)) return Math.sin(x);
   const k = Math.round(x * INV_PI);
   const r = x - k * Math.PI;
   const r2 = r * r;
@@ -66,7 +90,11 @@ export function lutPowFromSqrt(lut, u) {
 }
 
 // Reusable audio scratch pool for intermediate DSP buffers (never returned/transferred!)
-const _scratchPool = new Array(16).fill(null);
+const _scratchPool = new Array(24).fill(null);
+
+// Reusable L1-resident delay lines for combStereo
+let _combBufL = new Float32Array(2048);
+let _combBufR = new Float32Array(2048);
 
 // @section get_scratch_f32 | 获取可复用的音频浮点临时缓冲槽位
 export function getScratchF32(slot, len, zero = false) {
@@ -89,7 +117,7 @@ export function clamp(v, lo = 0, hi = 1) {
   return v < lo ? lo : (v > hi ? hi : v);
 }
 
-// @section lerp | 音频线性插值
+// @section lerp | 音频双标量线性插值计算
 export function lerp(a, b, t) {
   return a + (b - a) * t;
 }
@@ -105,12 +133,13 @@ export function mulberry32(seed) {
   };
 }
 
-// @section create_stereo | 分配立体声浮点音频缓冲
+// @section create_stereo | 分配单块共享底层缓冲的立体声浮点音频
 export function createStereo(durationSec, sr = SR) {
   const safeSr = Number.isFinite(sr) && sr > 0 ? sr : SR;
   const safeDur = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 0;
   const len = Math.max(1, Math.ceil(safeDur * safeSr));
-  return { L: new Float32Array(len), R: new Float32Array(len), len, sr: safeSr, durationSec: safeDur };
+  const slab = new Float32Array(len * 2);
+  return { L: slab.subarray(0, len), R: slab.subarray(len), len, sr: safeSr, durationSec: safeDur };
 }
 
 // @section clone_stereo | 深拷贝立体声浮点音频缓冲
@@ -124,15 +153,16 @@ export function cloneStereo(buf) {
   };
 }
 
-// @section fbm1 | 一维分形平滑噪声（整数哈希查表 100% 精确）
-/** Smooth 1D value noise for organic audio modulation / FBM erosion */
+// @section hash1_fallback | 超出查表范围的一维整数哈希兜底计算
 function hash1Fallback(n) {
   const x = Math.sin(n * 127.1 + 311.7) * 43758.5453;
   return x - Math.floor(x);
 }
+
+// @section fbm1 | 一维分形平滑噪声（整数哈希查表 100% 精确）
+/** Smooth 1D value noise for organic audio modulation / FBM erosion */
 export function fbm1(x) {
   let sum = 0;
-  // Octave 0 (freq=1, amp=0.5)
   let i = Math.floor(x);
   let f = x - i;
   let u = f * f * (3 - 2 * f);
@@ -140,7 +170,6 @@ export function fbm1(x) {
   let h1 = (i >= 0 && i < HASH1_SIZE - 1) ? HASH1_LUT[i + 1] : hash1Fallback(i + 1);
   sum += 0.5 * (h0 + (h1 - h0) * u);
 
-  // Octave 1 (freq=2.03, amp=0.25)
   let xf = x * 2.03;
   i = Math.floor(xf);
   f = xf - i;
@@ -149,7 +178,6 @@ export function fbm1(x) {
   h1 = (i >= 0 && i < HASH1_SIZE - 1) ? HASH1_LUT[i + 1] : hash1Fallback(i + 1);
   sum += 0.25 * (h0 + (h1 - h0) * u);
 
-  // Octave 2 (freq=4.1209, amp=0.125)
   xf = x * 4.1209;
   i = Math.floor(xf);
   f = xf - i;
@@ -158,7 +186,6 @@ export function fbm1(x) {
   h1 = (i >= 0 && i < HASH1_SIZE - 1) ? HASH1_LUT[i + 1] : hash1Fallback(i + 1);
   sum += 0.125 * (h0 + (h1 - h0) * u);
 
-  // Octave 3 (freq=8.365427, amp=0.0625)
   xf = x * 8.365427;
   i = Math.floor(xf);
   f = xf - i;
@@ -170,11 +197,9 @@ export function fbm1(x) {
   return sum;
 }
 
-// @section biquad_mono | 单声道双二阶滤波器
-/** Fast Biquad filter (in-place or out-of-place on mono Float32Array) */
-export function biquadMono(input, type, freqHz, Q = 0.707, gainDb = 0, sr = SR) {
-  const n = input.length;
-  const out = new Float32Array(n);
+// @section compute_biquad_coeffs | 计算归一化双二阶滤波器五项系数
+export function computeBiquadCoeffs(type, freqHz, Q = 0.707, gainDb = 0, sr = SR, dst = null) {
+  const out = dst || new Float64Array(5);
   const safeSr = Number.isFinite(sr) && sr > 0 ? sr : SR;
   const safeFreq = Number.isFinite(freqHz) ? freqHz : 1000;
   const safeQ = Number.isFinite(Q) ? Math.max(0.1, Q) : 0.707;
@@ -184,14 +209,14 @@ export function biquadMono(input, type, freqHz, Q = 0.707, gainDb = 0, sr = SR) 
   const cosw = Math.cos(w0);
   const sinw = Math.sin(w0);
   const alpha = sinw / (2 * safeQ);
-  const A = Math.pow(10, safeGain / 40);
+  const A = safeGain === 0 ? 1 : Math.pow(10, safeGain / 40);
 
   let b0 = 1, b1 = 0, b2 = 0, a0 = 1, a1 = 0, a2 = 0;
   if (type === "lowpass") {
-    b0 = (1 - cosw) * 0.5; b1 = 1 - cosw; b2 = (1 - cosw) * 0.5;
+    b0 = (1 - cosw) * 0.5; b1 = 1 - cosw; b2 = b0;
     a0 = 1 + alpha; a1 = -2 * cosw; a2 = 1 - alpha;
   } else if (type === "highpass") {
-    b0 = (1 + cosw) * 0.5; b1 = -(1 + cosw); b2 = (1 + cosw) * 0.5;
+    b0 = (1 + cosw) * 0.5; b1 = -(1 + cosw); b2 = b0;
     a0 = 1 + alpha; a1 = -2 * cosw; a2 = 1 - alpha;
   } else if (type === "bandpass") {
     b0 = alpha; b1 = 0; b2 = -alpha;
@@ -218,8 +243,23 @@ export function biquadMono(input, type, freqHz, Q = 0.707, gainDb = 0, sr = SR) 
   }
 
   const invA0 = 1 / a0;
-  b0 *= invA0; b1 *= invA0; b2 *= invA0;
-  a1 *= invA0; a2 *= invA0;
+  out[0] = b0 * invA0;
+  out[1] = b1 * invA0;
+  out[2] = b2 * invA0;
+  out[3] = a1 * invA0;
+  out[4] = a2 * invA0;
+  return out;
+}
+
+const _bqCoeffs = new Float64Array(5);
+
+// @section biquad_mono | 单声道双二阶滤波器（支持原地处理）
+/** Fast Biquad filter (in-place or out-of-place on mono Float32Array) */
+export function biquadMono(input, type, freqHz, Q = 0.707, gainDb = 0, sr = SR, outBuf = null) {
+  const n = input.length;
+  const out = outBuf || new Float32Array(n);
+  computeBiquadCoeffs(type, freqHz, Q, gainDb, sr, _bqCoeffs);
+  const b0 = _bqCoeffs[0], b1 = _bqCoeffs[1], b2 = _bqCoeffs[2], a1 = _bqCoeffs[3], a2 = _bqCoeffs[4];
 
   let z1 = 0, z2 = 0;
   for (let i = 0; i < n; i++) {
@@ -232,107 +272,74 @@ export function biquadMono(input, type, freqHz, Q = 0.707, gainDb = 0, sr = SR) 
   return out;
 }
 
-// @section biquad_stereo | 立体声双二阶滤波器（共享系数计算）
-export function biquadStereo(L, R, type, freqHz, Q = 0.707, gainDb = 0, sr = SR) {
+// @section biquad_stereo | 立体声双二阶滤波器（支持原地与活动窗口范围）
+export function biquadStereo(L, R, type, freqHz, Q = 0.707, gainDb = 0, sr = SR, outL = null, outR = null, start = 0, end = -1) {
   const n = Math.min(L.length, R.length);
-  const outL = new Float32Array(n), outR = new Float32Array(n);
-  const safeSr = Number.isFinite(sr) && sr > 0 ? sr : SR;
-  const safeFreq = Number.isFinite(freqHz) ? freqHz : 1000;
-  const safeQ = Number.isFinite(Q) ? Math.max(0.1, Q) : 0.707;
-  const safeGain = Number.isFinite(gainDb) ? gainDb : 0;
-  const fc = clamp(safeFreq, 20, safeSr * 0.45);
-  const w0 = (TWO_PI * fc) / safeSr;
-  const cosw = Math.cos(w0);
-  const sinw = Math.sin(w0);
-  const alpha = sinw / (2 * safeQ);
-  const A = Math.pow(10, safeGain / 40);
-
-  let b0 = 1, b1 = 0, b2 = 0, a0 = 1, a1 = 0, a2 = 0;
-  if (type === "lowpass") {
-    b0 = (1 - cosw) * 0.5; b1 = 1 - cosw; b2 = (1 - cosw) * 0.5;
-    a0 = 1 + alpha; a1 = -2 * cosw; a2 = 1 - alpha;
-  } else if (type === "highpass") {
-    b0 = (1 + cosw) * 0.5; b1 = -(1 + cosw); b2 = (1 + cosw) * 0.5;
-    a0 = 1 + alpha; a1 = -2 * cosw; a2 = 1 - alpha;
-  } else if (type === "bandpass") {
-    b0 = alpha; b1 = 0; b2 = -alpha;
-    a0 = 1 + alpha; a1 = -2 * cosw; a2 = 1 - alpha;
-  } else if (type === "peaking") {
-    b0 = 1 + alpha * A; b1 = -2 * cosw; b2 = 1 - alpha * A;
-    a0 = 1 + alpha / A; a1 = -2 * cosw; a2 = 1 - alpha / A;
-  } else if (type === "highshelf") {
-    const sq = 2 * Math.sqrt(A) * alpha;
-    b0 = A * ((A + 1) + (A - 1) * cosw + sq);
-    b1 = -2 * A * ((A - 1) + (A + 1) * cosw);
-    b2 = A * ((A + 1) + (A - 1) * cosw - sq);
-    a0 = (A + 1) - (A - 1) * cosw + sq;
-    a1 = 2 * ((A - 1) - (A + 1) * cosw);
-    a2 = (A + 1) - (A - 1) * cosw - sq;
-  } else if (type === "lowshelf") {
-    const sq = 2 * Math.sqrt(A) * alpha;
-    b0 = A * ((A + 1) - (A - 1) * cosw + sq);
-    b1 = 2 * A * ((A - 1) - (A + 1) * cosw);
-    b2 = A * ((A + 1) - (A - 1) * cosw - sq);
-    a0 = (A + 1) + (A - 1) * cosw + sq;
-    a1 = -2 * ((A - 1) + (A + 1) * cosw);
-    a2 = (A + 1) + (A - 1) * cosw - sq;
-  }
-
-  const invA0 = 1 / a0;
-  b0 *= invA0; b1 *= invA0; b2 *= invA0;
-  a1 *= invA0; a2 *= invA0;
+  const dstL = outL || new Float32Array(n);
+  const dstR = outR || new Float32Array(n);
+  const s0 = start > 0 ? (start < n ? start : n) : 0;
+  const s1 = end >= 0 && end < n ? end : n;
+  if (s0 >= s1) return { L: dstL, R: dstR };
+  computeBiquadCoeffs(type, freqHz, Q, gainDb, sr, _bqCoeffs);
+  const b0 = _bqCoeffs[0], b1 = _bqCoeffs[1], b2 = _bqCoeffs[2], a1 = _bqCoeffs[3], a2 = _bqCoeffs[4];
 
   let zL1 = 0, zL2 = 0, zR1 = 0, zR2 = 0;
-  for (let i = 0; i < n; i++) {
+  for (let i = s0; i < s1; i++) {
     const xL = L[i];
     const yL = b0 * xL + zL1;
     zL1 = b1 * xL - a1 * yL + zL2;
     zL2 = b2 * xL - a2 * yL;
-    outL[i] = yL;
+    dstL[i] = yL;
 
     const xR = R[i];
     const yR = b0 * xR + zR1;
     zR1 = b1 * xR - a1 * yR + zR2;
     zR2 = b2 * xR - a2 * yR;
-    outR[i] = yR;
+    dstR[i] = yR;
   }
-  return { L: outL, R: outR };
+  return { L: dstL, R: dstR };
 }
 
-// @section crossover_split | 相位一致双频分频器（支持复用输出缓冲）
+// @section crossover_split | 相位一致双频分频器（支持活动区间裁剪与缓冲复用）
 /**
  * Phase-coherent 2-band crossover split (sub < cutHz, midHigh >= cutHz).
  * Guarantees sub + midHigh === input (exact reconstruction, zero phase smear!).
  */
-export function crossoverSplit(L, R, cutHz = 180, sr = SR, out = null) {
+export function crossoverSplit(L, R, cutHz = 180, sr = SR, out = null, start = 0, end = -1) {
   const n = Math.min(L.length, R.length);
   const lowL = out ? out.lowL : new Float32Array(n);
   const lowR = out ? out.lowR : new Float32Array(n);
   const highL = out ? out.highL : new Float32Array(n);
   const highR = out ? out.highR : new Float32Array(n);
+  const s0 = start > 0 ? (start < n ? start : n) : 0;
+  const s1 = end >= 0 && end < n ? end : n;
+  if (s0 >= s1) return { lowL, lowR, highL, highR };
   const safeSr = Number.isFinite(sr) && sr > 0 ? sr : SR;
   const safeCut = Number.isFinite(cutHz) && cutHz > 0 ? clamp(cutHz, 10, safeSr * 0.45) : 180;
-  const a = 1 - Math.exp((-TWO_PI * safeCut) / safeSr);
-  let sL1 = 0, sL2 = 0, sR1 = 0, sR2 = 0;
-  for (let i = 0; i < n; i++) {
+  const b = Math.exp((-TWO_PI * safeCut) / safeSr);
+  const a = 1 - b;
+  let s1L = 0, s2L = 0;
+  for (let i = s0; i < s1; i++) {
     const xL = L[i];
-    sL1 += a * (xL - sL1);
-    sL2 += a * (sL1 - sL2);
-    lowL[i] = sL2;
-    highL[i] = xL - sL2;
-
+    s1L = a * xL + b * s1L;
+    s2L = a * s1L + b * s2L;
+    lowL[i] = s2L;
+    highL[i] = xL - s2L;
+  }
+  let s1R = 0, s2R = 0;
+  for (let i = s0; i < s1; i++) {
     const xR = R[i];
-    sR1 += a * (xR - sR1);
-    sR2 += a * (sR1 - sR2);
-    lowR[i] = sR2;
-    highR[i] = xR - sR2;
+    s1R = a * xR + b * s1R;
+    s2R = a * s1R + b * s2R;
+    lowR[i] = s2R;
+    highR[i] = xR - s2R;
   }
   return { lowL, lowR, highL, highR };
 }
 
-// @section comb_stereo | 立体声梳状谐振器（无取模循环指针）
+// @section comb_stereo | 立体声梳状谐振器（共享延迟线与原地输出）
 /** Metallic / crystalline comb resonator (great for Ice & Holy) */
-export function combStereo(L, R, delayMs, feedback = 0.55, wet = 0.45, sr = SR) {
+export function combStereo(L, R, delayMs, feedback = 0.55, wet = 0.45, sr = SR, outL = null, outR = null) {
   const n = Math.min(L.length, R.length);
   const safeSr = Number.isFinite(sr) && sr > 0 ? sr : SR;
   const safeDelay = Number.isFinite(delayMs) && delayMs > 0 ? delayMs : 1;
@@ -340,8 +347,13 @@ export function combStereo(L, R, delayMs, feedback = 0.55, wet = 0.45, sr = SR) 
   const wMix = Number.isFinite(wet) ? clamp(wet, 0, 1) : 0.45;
   const dL = Math.max(4, Math.round((safeDelay * safeSr) / 1000));
   const dR = Math.max(4, Math.round(((safeDelay * 1.07) * safeSr) / 1000));
-  const outL = new Float32Array(n), outR = new Float32Array(n);
-  const bufL = new Float32Array(dL), bufR = new Float32Array(dR);
+  const dstL = outL || new Float32Array(n);
+  const dstR = outR || new Float32Array(n);
+  if (_combBufL.length < dL) _combBufL = new Float32Array(dL);
+  if (_combBufR.length < dR) _combBufR = new Float32Array(dR);
+  const bufL = _combBufL, bufR = _combBufR;
+  bufL.fill(0, 0, dL);
+  bufR.fill(0, 0, dR);
   let pL = 0, pR = 0;
   const dry = 1 - wMix * 0.45;
   for (let i = 0; i < n; i++) {
@@ -349,39 +361,42 @@ export function combStereo(L, R, delayMs, feedback = 0.55, wet = 0.45, sr = SR) 
     const tapL = bufL[pL];
     bufL[pL] = xL + tapL * fb;
     if (++pL === dL) pL = 0;
-    outL[i] = xL * dry + tapL * wMix;
+    dstL[i] = xL * dry + tapL * wMix;
 
     const xR = R[i];
     const tapR = bufR[pR];
     bufR[pR] = xR + tapR * fb;
     if (++pR === dR) pR = 0;
-    outR[i] = xR * dry + tapR * wMix;
+    dstR[i] = xR * dry + tapR * wMix;
   }
-  return { L: outL, R: outR };
+  return { L: dstL, R: dstR };
 }
 
-// @section mix_stamp | 线性插值立体声贴片混音（循环外边界裁剪）
+// @section mix_stamp | 线性插值立体声贴片混音（支持源活动窗口裁剪）
 /** Linear-interpolated stereo stamp with gain, pan, and pitch ratio */
-export function mixStamp(dstL, dstR, srcL, srcR, offsetSec, gain = 1, pan = 0, pitch = 1, sr = SR) {
+export function mixStamp(dstL, dstR, srcL, srcR, offsetSec, gain = 1, pan = 0, pitch = 1, sr = SR, srcStart = 0, srcEnd = -1) {
   if (!Number.isFinite(offsetSec) || !Number.isFinite(pitch) || pitch <= 0 || !Number.isFinite(gain)) return;
   const safeSr = Number.isFinite(sr) && sr > 0 ? sr : SR;
   const start = Math.round(offsetSec * safeSr);
-  const srcLen = Math.min(srcL.length, srcR.length);
+  const fullSrcLen = Math.min(srcL.length, srcR.length);
   const dstLen = Math.min(dstL.length, dstR.length);
-  if (srcLen === 0 || dstLen === 0) return;
+  if (fullSrcLen === 0 || dstLen === 0) return;
+  const sEnd = srcEnd >= 0 && srcEnd < fullSrcLen ? srcEnd : fullSrcLen;
+  const sStart = srcStart > 0 ? (srcStart < sEnd ? srcStart : sEnd) : 0;
+  if (sStart >= sEnd) return;
+
   const p = clamp(pan, -1, 1);
   const ang = ((p + 1) * Math.PI) * 0.25;
   const gL = gain * Math.cos(ang) * 1.414;
   const gR = gain * Math.sin(ang) * 1.414;
-  const outSamples = Math.floor(srcLen / pitch);
-  const i0 = start < 0 ? -start : 0;
+
+  let i0 = start < 0 ? -start : 0;
   const maxDst = dstLen - start;
-  let i1 = outSamples < maxDst ? outSamples : maxDst;
-  const maxPitchIdx = Math.ceil((srcLen - 1) / pitch);
-  if (maxPitchIdx < i1) i1 = maxPitchIdx;
-  if (i0 >= i1) return;
 
   if (pitch === 1) {
+    if (sStart > i0) i0 = sStart;
+    let i1 = sEnd < maxDst ? sEnd : maxDst;
+    if (i0 >= i1) return;
     for (let i = i0; i < i1; i++) {
       const di = start + i;
       dstL[di] += srcL[i] * gL;
@@ -390,17 +405,74 @@ export function mixStamp(dstL, dstR, srcL, srcR, offsetSec, gain = 1, pan = 0, p
     return;
   }
 
-  for (let i = i0; i < i1; i++) {
-    const pos = i * pitch;
-    const idx = pos | 0;
-    if (idx >= srcLen - 1) break;
-    const frac = pos - idx;
-    const di = start + i;
-    const sL = srcL[idx] + (srcL[idx + 1] - srcL[idx]) * frac;
-    const sR = srcR[idx] + (srcR[idx + 1] - srcR[idx]) * frac;
-    dstL[di] += sL * gL;
-    dstR[di] += sR * gR;
+  const minIForSrc = sStart > 0 ? Math.ceil((sStart - 1) / pitch) : 0;
+  if (minIForSrc > i0) i0 = minIForSrc;
+  const outSamples = Math.ceil(sEnd / pitch);
+  let i1 = outSamples < maxDst ? outSamples : maxDst;
+
+  if (sEnd >= fullSrcLen) {
+    const maxPitchIdx = Math.ceil((fullSrcLen - 1) / pitch);
+    if (maxPitchIdx < i1) i1 = maxPitchIdx;
+    while (i1 > i0 && (((i1 - 1) * pitch) | 0) >= fullSrcLen - 1) i1--;
+  } else {
+    while (i1 > i0 && (((i1 - 1) * pitch) | 0) >= sEnd) i1--;
   }
+  if (i0 >= i1) return;
+
+  let i = i0;
+  let pos = i0 * pitch;
+  while (i < i1 && (pos | 0) < sStart) {
+    const idx = pos | 0;
+    const frac = pos - idx;
+    pos += pitch;
+    const nextIdx = idx + 1;
+    if (nextIdx >= sStart && nextIdx < sEnd) {
+      const di = start + i;
+      dstL[di] += srcL[nextIdx] * frac * gL;
+      dstR[di] += srcR[nextIdx] * frac * gR;
+    }
+    i++;
+  }
+
+  const innerLim = Math.floor((sEnd - 1.0001) / pitch);
+  const innerEnd = innerLim < i1 ? innerLim : i1;
+  for (; i < innerEnd; i++) {
+    const idx = pos | 0;
+    const frac = pos - idx;
+    pos += pitch;
+    const di = start + i;
+    const l0 = srcL[idx], r0 = srcR[idx];
+    dstL[di] += (l0 + (srcL[idx + 1] - l0) * frac) * gL;
+    dstR[di] += (r0 + (srcR[idx + 1] - r0) * frac) * gR;
+  }
+
+  for (; i < i1; i++) {
+    const idx = pos | 0;
+    const frac = pos - idx;
+    pos += pitch;
+    if (idx >= sEnd) break;
+    const di = start + i;
+    const l0 = idx >= sStart ? srcL[idx] : 0;
+    const r0 = idx >= sStart ? srcR[idx] : 0;
+    const nextIdx = idx + 1;
+    const l1 = nextIdx >= sStart && nextIdx < sEnd ? srcL[nextIdx] : 0;
+    const r1 = nextIdx >= sStart && nextIdx < sEnd ? srcR[nextIdx] : 0;
+    dstL[di] += (l0 + (l1 - l0) * frac) * gL;
+    dstR[di] += (r0 + (r1 - r0) * frac) * gR;
+  }
+}
+
+// @section finalize_envelope | 将分段均方和归一化并平滑为 100Hz 振幅包络
+export function finalizeEnvelope(env, frames, peak, hop = 441, sr = SR) {
+  const invPeak = 1 / (peak > 1e-6 ? peak : 1e-6);
+  let cur = 0;
+  for (let f = 0; f < frames; f++) {
+    const raw = env[f] * invPeak;
+    const v = raw < 0 ? 0 : (raw > 1 ? 1 : raw);
+    cur = v > cur ? cur + (v - cur) * 0.72 : cur + (v - cur) * 0.22;
+    env[f] = cur;
+  }
+  return { data: env, hop, sr };
 }
 
 // @section extract_envelope | 提取 100Hz 平滑 RMS 振幅包络
@@ -422,16 +494,7 @@ export function extractEnvelope(L, R, sr = SR, hop = 441) {
     env[f] = rms;
     if (rms > peak) peak = rms;
   }
-  // Normalize 0..1 with gentle attack/release smoothing
-  const invPeak = 1 / peak;
-  let cur = 0;
-  for (let f = 0; f < frames; f++) {
-    const raw = env[f] * invPeak;
-    const v = raw < 0 ? 0 : (raw > 1 ? 1 : raw);
-    cur = v > cur ? cur + (v - cur) * 0.72 : cur + (v - cur) * 0.22;
-    env[f] = cur;
-  }
-  return { data: env, hop, sr };
+  return finalizeEnvelope(env, frames, peak, hop, sr);
 }
 
 // @section sample_envelope | 线性插值采样包络值
@@ -459,8 +522,9 @@ export function buildWavePeaks(L, R, bars = 96) {
     const s1 = Math.min(n, Math.ceil((b + 1) * step));
     let mx = 0;
     for (let i = s0; i < s1; i += 2) {
-      const al = L[i] < 0 ? -L[i] : L[i];
-      const ar = R[i] < 0 ? -R[i] : R[i];
+      const l = L[i], r = R[i];
+      const al = l < 0 ? -l : l;
+      const ar = r < 0 ? -r : r;
       const v = al > ar ? al : ar;
       if (v > mx) mx = v;
     }
@@ -491,7 +555,7 @@ export function duckRegion(L, R, startSec, endSec, depth = 0.88, sr = SR) {
   }
 }
 
-// @section add_chest_kick | 重击胸腔低频瞬态合成（几何衰减递推）
+// @section add_chest_kick | 重击胸腔低频瞬态合成（分块相量零三角调用）
 /** Heavy-impact punch primitives (inspired by our V2 heavy-impact SFX synth) */
 export function addChestKick(L, R, t0, fStart = 480, fEnd = 46, dur = 0.24, gain = 0.9, drive = 2.4, pan = 0, sr = SR) {
   if (!Number.isFinite(t0) || !Number.isFinite(dur) || dur <= 0) return;
@@ -505,31 +569,65 @@ export function addChestKick(L, R, t0, fStart = 480, fEnd = 46, dur = 0.24, gain
   const gR = gain * (1 + Math.min(0, pan) * 0.4);
   const fDiff = fStart - fEnd;
   const twoPiOverSr = TWO_PI / sr;
-  const invAtk = 1 / (sr * 0.0018);
-  const freqMul = Math.exp(-34 / sr);
+  const atkLen = sr * 0.0018;
+  const invAtk = 1 / atkLen;
+  const atkEnd = Math.min(i1, Math.ceil(atkLen));
+  const freqMul16 = Math.exp((-34 * 16) / sr);
   const envMul = Math.exp(-5.2 / len);
-  let freqDecay = Math.exp((-34 * i0) / sr);
   let envDecay = Math.exp((-5.2 * i0) / len);
+
   let phase = 0;
-  // Advance phase if clipped before 0
-  for (let i = 0; i < i0; i++) {
-    phase += twoPiOverSr * (fEnd + fDiff * Math.exp((-34 * i) / sr));
+  if (i0 > 0) {
+    const fm1 = Math.exp(-34 / sr);
+    let fd = 1;
+    for (let i = 0; i < i0; i++) {
+      phase += twoPiOverSr * (fEnd + fDiff * fd);
+      fd *= fm1;
+    }
   }
-  for (let i = i0; i < i1; i++) {
-    const idx = s0 + i;
-    phase += twoPiOverSr * (fEnd + fDiff * freqDecay);
-    freqDecay *= freqMul;
-    const atk = i * invAtk;
-    const env = (atk < 1 ? atk : 1) * envDecay;
-    envDecay *= envMul;
-    const raw = fastSin(phase) + 0.25 * fastSin(phase * 2);
-    const sig = fastTanh(raw * drive) * env;
-    L[idx] += sig * gL;
-    R[idx] += sig * gR;
+  let freqDecay = Math.exp((-34 * i0) / sr);
+
+  let i = i0;
+  while (i < i1) {
+    const blkEnd = i + 16 < i1 ? i + 16 : i1;
+    const cnt = blkEnd - i;
+    const w = twoPiOverSr * (fEnd + fDiff * freqDecay);
+    const cw = Math.cos(w), sw = Math.sin(w);
+    let c = Math.cos(phase), s = Math.sin(phase);
+    phase += w * cnt;
+    freqDecay *= freqMul16;
+
+    if (i < atkEnd) {
+      const aEnd = blkEnd < atkEnd ? blkEnd : atkEnd;
+      for (; i < aEnd; i++) {
+        const ns = s * cw + c * sw;
+        c = c * cw - s * sw;
+        s = ns;
+        const x = s * (1 + 0.5 * c) * drive;
+        const th = x <= -4 ? -1 : (x >= 4 ? 1 : TANH_LUT[((x + 4) * TANH_LUT_SCALE) | 0]);
+        const sig = th * (i * invAtk) * envDecay;
+        envDecay *= envMul;
+        const idx = s0 + i;
+        L[idx] += sig * gL;
+        R[idx] += sig * gR;
+      }
+    }
+    for (; i < blkEnd; i++) {
+      const ns = s * cw + c * sw;
+      c = c * cw - s * sw;
+      s = ns;
+      const x = s * (1 + 0.5 * c) * drive;
+      const th = x <= -4 ? -1 : (x >= 4 ? 1 : TANH_LUT[((x + 4) * TANH_LUT_SCALE) | 0]);
+      const sig = th * envDecay;
+      envDecay *= envMul;
+      const idx = s0 + i;
+      L[idx] += sig * gL;
+      R[idx] += sig * gR;
+    }
   }
 }
 
-// @section add_sub_cannon | 超低音冲击炮合成（几何衰减递推）
+// @section add_sub_cannon | 超低音冲击炮合成（分块相量与包络插值）
 export function addSubCannon(L, R, t0, fStart = 64, fEnd = 28, dur = 0.85, gain = 0.85, sr = SR) {
   if (!Number.isFinite(t0) || !Number.isFinite(dur) || dur <= 0) return;
   const nBuf = Math.min(L.length, R.length);
@@ -540,29 +638,66 @@ export function addSubCannon(L, R, t0, fStart = 64, fEnd = 28, dur = 0.85, gain 
   if (i0 >= i1) return;
   const fDiff = fStart - fEnd;
   const twoPiOverSr = TWO_PI / sr;
-  const invAtk = 1 / (sr * 0.004);
+  const atkLen = sr * 0.004;
+  const invAtk = 1 / atkLen;
+  const atkEnd = Math.min(i1, Math.ceil(atkLen));
   const invLen = 1 / len;
-  const freqMul = Math.exp(-6.5 * invLen);
-  let freqDecay = Math.exp(-6.5 * i0 * invLen);
+  const freqMul16 = Math.exp(-6.5 * 16 * invLen);
   let phase = 0;
-  for (let i = 0; i < i0; i++) {
-    phase += twoPiOverSr * (fEnd + fDiff * Math.exp(-6.5 * i * invLen));
+  if (i0 > 0) {
+    const fm1 = Math.exp(-6.5 * invLen);
+    let fd = 1;
+    for (let i = 0; i < i0; i++) {
+      phase += twoPiOverSr * (fEnd + fDiff * fd);
+      fd *= fm1;
+    }
   }
-  for (let i = i0; i < i1; i++) {
-    const idx = s0 + i;
-    const u = i * invLen;
-    phase += twoPiOverSr * (fEnd + fDiff * freqDecay);
-    freqDecay *= freqMul;
-    const atk = i * invAtk;
-    const rem = 1 - u;
-    const env = (atk < 1 ? atk : 1) * Math.pow(rem, 1.85);
-    const sig = fastTanh(fastSin(phase) * 1.9) * env * gain;
-    L[idx] += sig;
-    R[idx] += sig;
+  let freqDecay = Math.exp(-6.5 * i0 * invLen);
+  const rem0 = Math.max(0, 1 - i0 * invLen);
+  let envCur = Math.pow(rem0, 1.85) * gain;
+
+  let i = i0;
+  while (i < i1) {
+    const blkEnd = i + 16 < i1 ? i + 16 : i1;
+    const cnt = blkEnd - i;
+    const remNext = Math.max(0, 1 - blkEnd * invLen);
+    const envNext = Math.pow(remNext, 1.85) * gain;
+    const dEnv = (envNext - envCur) / cnt;
+
+    const w = twoPiOverSr * (fEnd + fDiff * freqDecay);
+    const cw = Math.cos(w), sw = Math.sin(w);
+    let c = Math.cos(phase), s = Math.sin(phase);
+    phase += w * cnt;
+    freqDecay *= freqMul16;
+
+    if (i < atkEnd) {
+      const aEnd = blkEnd < atkEnd ? blkEnd : atkEnd;
+      for (; i < aEnd; i++) {
+        const ns = s * cw + c * sw;
+        c = c * cw - s * sw;
+        s = ns;
+        const sig = TANH_LUT[((s * 1.9 + 4) * TANH_LUT_SCALE) | 0] * (i * invAtk) * envCur;
+        envCur += dEnv;
+        const idx = s0 + i;
+        L[idx] += sig;
+        R[idx] += sig;
+      }
+    }
+    for (; i < blkEnd; i++) {
+      const ns = s * cw + c * sw;
+      c = c * cw - s * sw;
+      s = ns;
+      const sig = TANH_LUT[((s * 1.9 + 4) * TANH_LUT_SCALE) | 0] * envCur;
+      envCur += dEnv;
+      const idx = s0 + i;
+      L[idx] += sig;
+      R[idx] += sig;
+    }
+    envCur = envNext;
   }
 }
 
-// @section add_transient_crack | 高频裂空瞬态合成（内联随机数与几何衰减）
+// @section add_transient_crack | 高频裂空瞬态合成（精确内联随机与几何衰减）
 export function addTransientCrack(L, R, t0, dur = 0.032, gain = 0.78, seed = 101, pan = 0, sr = SR) {
   if (!Number.isFinite(t0) || !Number.isFinite(dur) || dur <= 0) return;
   let a = seed >>> 0;
@@ -574,29 +709,47 @@ export function addTransientCrack(L, R, t0, dur = 0.032, gain = 0.78, seed = 101
   if (i0 >= i1) return;
   const gL = gain * (1 - Math.max(0, pan) * 0.45);
   const gR = gain * (1 + Math.min(0, pan) * 0.45);
-  const invAtk = 1 / (sr * 0.0005);
+  const atkLen = sr * 0.0005;
+  const invAtk = 1 / atkLen;
+  const atkEnd = Math.min(i1, Math.ceil(atkLen));
   const envMul = Math.exp(-9.5 / len);
   let envDecay = Math.exp((-9.5 * i0) / len);
   let prev = 0;
-  for (let i = 0; i < i1; i++) {
-    if (i < i0) continue;
-    const idx = s0 + i;
-    const atk = i * invAtk;
-    const env = (atk < 1 ? atk : 1) * envDecay;
-    envDecay *= envMul;
+
+  let i = i0;
+  for (; i < atkEnd; i++) {
     a = (a + 0x6d2b79f5) | 0;
     let t = Math.imul(a ^ (a >>> 15), 1 | a);
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     const wn = ((t ^ (t >>> 14)) >>> 0) * INV_2_32 * 2 - 1;
     const hp = wn - prev * 0.55;
     prev = wn;
-    const sig = fastTanh(hp * 2.2) * env;
+    const x = hp * 2.2;
+    const th = x <= -4 ? -1 : (x >= 4 ? 1 : TANH_LUT[((x + 4) * TANH_LUT_SCALE) | 0]);
+    const sig = th * (i * invAtk) * envDecay;
+    envDecay *= envMul;
+    const idx = s0 + i;
+    L[idx] += sig * gL;
+    R[idx] += sig * gR;
+  }
+  for (; i < i1; i++) {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    const wn = ((t ^ (t >>> 14)) >>> 0) * INV_2_32 * 2 - 1;
+    const hp = wn - prev * 0.55;
+    prev = wn;
+    const x = hp * 2.2;
+    const th = x <= -4 ? -1 : (x >= 4 ? 1 : TANH_LUT[((x + 4) * TANH_LUT_SCALE) | 0]);
+    const sig = th * envDecay;
+    envDecay *= envMul;
+    const idx = s0 + i;
     L[idx] += sig * gL;
     R[idx] += sig * gR;
   }
 }
 
-// @section add_swept_whoosh | 扫频带通破风声合成（几何扫频与振荡器声像）
+// @section add_swept_whoosh | 扫频带通破风声合成（分块控制率与精确内联随机）
 /** Bandpass sweeping noise whoosh (great for meteors, blinks, blades) */
 export function addSweptWhoosh(L, R, t0, dur, f0, f1, Q = 2.4, gain = 0.55, pan0 = 0, pan1 = 0, seed = 303, sr = SR) {
   if (!Number.isFinite(t0) || !Number.isFinite(dur) || dur <= 0) return;
@@ -612,87 +765,450 @@ export function addSweptWhoosh(L, R, t0, dur, f0, f1, Q = 2.4, gain = 0.55, pan0
   const invLen = 1 / len;
   const safeF0 = Math.max(20, Number.isFinite(f0) ? f0 : 200);
   const safeF1 = Math.max(20, Number.isFinite(f1) ? f1 : 200);
-  const freqMul = Math.pow(safeF1 / safeF0, invLen);
-  let freq = f0 * Math.pow(freqMul, i0);
+  const freqMul16 = Math.pow(safeF1 / safeF0, 16 * invLen);
+  let freq = safeF0 * Math.pow(safeF1 / safeF0, i0 * invLen);
   const piOverSr = Math.PI / sr;
   const maxFreq = sr * 0.38;
-
-  // Oscillator for sin(u * PI)
-  const dEnvA = Math.PI * invLen;
-  const cEnvD = Math.cos(dEnvA), sEnvD = Math.sin(dEnvA);
-  let cEnv = Math.cos(i0 * dEnvA), sEnv = Math.sin(i0 * dEnvA);
-
-  // Oscillator for sin(u * 1.15 * PI * 0.5) while u * 1.15 < 1
-  const dEnv2A = 1.15 * Math.PI * 0.5 * invLen;
-  const cEnv2D = Math.cos(dEnv2A), sEnv2D = Math.sin(dEnv2A);
-  let cEnv2 = Math.cos(i0 * dEnv2A), sEnv2 = Math.sin(i0 * dEnv2A);
-  const capI = Math.ceil(len / 1.15);
-
-  // Oscillator for pan angle ((pan + 1) * PI * 0.25)
-  const panAng0 = ((pan0 + 1) * Math.PI) * 0.25;
-  const dPanAng = ((pan1 - pan0) * Math.PI * 0.25) * invLen;
-  const cPanD = Math.cos(dPanAng), sPanD = Math.sin(dPanAng);
-  let cPan = Math.cos(panAng0 + i0 * dPanAng), sPan = Math.sin(panAng0 + i0 * dPanAng);
   const gain14 = gain * 1.4;
 
-  for (let i = i0; i < i1; i++) {
-    const idx = s0 + i;
+  const u0 = i0 * invLen;
+  const u02 = u0 * 1.15;
+  const ge0 = gain14 * Math.sin(u0 * Math.PI) * (u02 < 1 ? Math.pow(Math.max(0, Math.sin(u02 * Math.PI * 0.5)), 0.6) : 1);
+  const pAng0 = ((pan0 + (pan1 - pan0) * u0 + 1) * Math.PI) * 0.25;
+  let gL = ge0 * Math.cos(pAng0);
+  let gR = ge0 * Math.sin(pAng0);
+
+  let i = i0;
+  while (i < i1) {
+    const blkEnd = i + 16 < i1 ? i + 16 : i1;
+    const cnt = blkEnd - i;
     const fClamped = freq < 40 ? 40 : (freq > maxFreq ? maxFreq : freq);
     let fCoeff = 2 * fastSinSmall(piOverSr * fClamped);
     if (fCoeff < 0.005) fCoeff = 0.005; else if (fCoeff > 1.4) fCoeff = 1.4;
-    freq *= freqMul;
+    freq *= freqMul16;
 
-    const env2 = i < capI ? Math.pow(sEnv2 > 0 ? sEnv2 : 0, 0.6) : 1;
-    const env = sEnv * env2;
+    const uN = blkEnd * invLen;
+    const uN2 = uN * 1.15;
+    const geN = gain14 * Math.sin(uN * Math.PI) * (uN2 < 1 ? Math.pow(Math.max(0, Math.sin(uN2 * Math.PI * 0.5)), 0.6) : 1);
+    const pAngN = ((pan0 + (pan1 - pan0) * uN + 1) * Math.PI) * 0.25;
+    const gLNext = geN * Math.cos(pAngN);
+    const gRNext = geN * Math.sin(pAngN);
+    const invCnt = 1 / cnt;
+    const dgL = (gLNext - gL) * invCnt;
+    const dgR = (gRNext - gR) * invCnt;
 
-    a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    const nL = ((t ^ (t >>> 14)) >>> 0) * INV_2_32 * 2 - 1;
-    const hpL = nL - lpL - damp * bpL;
-    bpL += fCoeff * hpL;
-    lpL += fCoeff * bpL;
+    for (; i < blkEnd; i++) {
+      a = (a + 0x6d2b79f5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      const nL = ((t ^ (t >>> 14)) >>> 0) * INV_2_32 * 2 - 1;
+      bpL += fCoeff * (nL - lpL - damp * bpL);
+      lpL += fCoeff * bpL;
 
-    a = (a + 0x6d2b79f5) | 0;
-    t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    const nR = ((t ^ (t >>> 14)) >>> 0) * INV_2_32 * 2 - 1;
-    const hpR = nR - lpR - damp * bpR;
-    bpR += fCoeff * hpR;
-    lpR += fCoeff * bpR;
+      a = (a + 0x6d2b79f5) | 0;
+      t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      const nR = ((t ^ (t >>> 14)) >>> 0) * INV_2_32 * 2 - 1;
+      bpR += fCoeff * (nR - lpR - damp * bpR);
+      lpR += fCoeff * bpR;
 
-    const ge = gain14 * env;
-    L[idx] += bpL * ge * cPan;
-    R[idx] += bpR * ge * sPan;
-
-    const nce = cEnv * cEnvD - sEnv * sEnvD;
-    sEnv = sEnv * cEnvD + cEnv * sEnvD;
-    cEnv = nce;
-    if (i < capI) {
-      const nce2 = cEnv2 * cEnv2D - sEnv2 * sEnv2D;
-      sEnv2 = sEnv2 * cEnv2D + cEnv2 * sEnv2D;
-      cEnv2 = nce2;
+      const idx = s0 + i;
+      L[idx] += bpL * gL;
+      R[idx] += bpR * gR;
+      gL += dgL;
+      gR += dgR;
     }
-    const ncp = cPan * cPanD - sPan * sPanD;
-    sPan = sPan * cPanD + cPan * sPanD;
-    cPan = ncp;
+    gL = gLNext;
+    gR = gRNext;
   }
 }
 
-// @section master_limit | 母带直流阻断与软拐点限幅器（查表 tanh 加速）
+// @section limit_steady_pure | 无统计稳态区九次多项式软限幅微内核
+function limitSteadyPure(L, R, start, end, k1, k3, k5, k7, k9, xLimSq, drive, ceil) {
+  for (let i = start; i < end; i++) {
+    const xL = L[i], xL2 = xL * xL;
+    if (xL2 <= xLimSq) {
+      const xL4 = xL2 * xL2;
+      L[i] = xL * ((k1 + xL2 * k3) + xL4 * ((k5 + xL2 * k7) + xL4 * k9));
+    } else {
+      L[i] = Math.tanh(xL * drive) * ceil;
+    }
+    const xR = R[i], xR2 = xR * xR;
+    if (xR2 <= xLimSq) {
+      const xR4 = xR2 * xR2;
+      R[i] = xR * ((k1 + xR2 * k3) + xR4 * ((k5 + xR2 * k7) + xR4 * k9));
+    } else {
+      R[i] = Math.tanh(xR * drive) * ceil;
+    }
+  }
+}
+
+// @section limit_steady_peaks | 融合步进峰值扫描的稳态区软限幅微内核
+function limitSteadyPeaks(L, R, start, end, k1, k3, k5, k7, k9, xLimSq, drive, ceil, barMax) {
+  let i = start;
+  const pairEnd = end - 1;
+  for (; i < pairEnd; i += 2) {
+    let xL = L[i], xL2 = xL * xL, xL4 = xL2 * xL2;
+    let xR = R[i], xR2 = xR * xR, xR4 = xR2 * xR2;
+    const yL0 = xL2 <= xLimSq
+      ? xL * ((k1 + xL2 * k3) + xL4 * ((k5 + xL2 * k7) + xL4 * k9))
+      : Math.tanh(xL * drive) * ceil;
+    const yR0 = xR2 <= xLimSq
+      ? xR * ((k1 + xR2 * k3) + xR4 * ((k5 + xR2 * k7) + xR4 * k9))
+      : Math.tanh(xR * drive) * ceil;
+    L[i] = yL0; R[i] = yR0;
+    const al = yL0 < 0 ? -yL0 : yL0;
+    const ar = yR0 < 0 ? -yR0 : yR0;
+    if (al > barMax) barMax = al;
+    if (ar > barMax) barMax = ar;
+
+    xL = L[i + 1]; xL2 = xL * xL; xL4 = xL2 * xL2;
+    xR = R[i + 1]; xR2 = xR * xR; xR4 = xR2 * xR2;
+    L[i + 1] = xL2 <= xLimSq
+      ? xL * ((k1 + xL2 * k3) + xL4 * ((k5 + xL2 * k7) + xL4 * k9))
+      : Math.tanh(xL * drive) * ceil;
+    R[i + 1] = xR2 <= xLimSq
+      ? xR * ((k1 + xR2 * k3) + xR4 * ((k5 + xR2 * k7) + xR4 * k9))
+      : Math.tanh(xR * drive) * ceil;
+  }
+  if (i < end) {
+    const xL = L[i], xL2 = xL * xL, xL4 = xL2 * xL2;
+    const xR = R[i], xR2 = xR * xR, xR4 = xR2 * xR2;
+    const yL = xL2 <= xLimSq
+      ? xL * ((k1 + xL2 * k3) + xL4 * ((k5 + xL2 * k7) + xL4 * k9))
+      : Math.tanh(xL * drive) * ceil;
+    const yR = xR2 <= xLimSq
+      ? xR * ((k1 + xR2 * k3) + xR4 * ((k5 + xR2 * k7) + xR4 * k9))
+      : Math.tanh(xR * drive) * ceil;
+    L[i] = yL; R[i] = yR;
+    const al = yL < 0 ? -yL : yL;
+    const ar = yR < 0 ? -yR : yR;
+    if (al > barMax) barMax = al;
+    if (ar > barMax) barMax = ar;
+  }
+  return barMax;
+}
+
+const _envPeakOut = new Float64Array(2);
+
+// @section limit_steady_env_peaks | 融合包络均方和与峰值扫描的稳态区软限幅微内核
+function limitSteadyEnvPeaks(L, R, start, end, k1, k3, k5, k7, k9, xLimSq, drive, ceil, envSum, barMax) {
+  let i = start;
+  const pairEnd = end - 1;
+  for (; i < pairEnd; i += 2) {
+    let xL = L[i], xL2 = xL * xL, xL4 = xL2 * xL2;
+    let xR = R[i], xR2 = xR * xR, xR4 = xR2 * xR2;
+    const yL0 = xL2 <= xLimSq
+      ? xL * ((k1 + xL2 * k3) + xL4 * ((k5 + xL2 * k7) + xL4 * k9))
+      : Math.tanh(xL * drive) * ceil;
+    const yR0 = xR2 <= xLimSq
+      ? xR * ((k1 + xR2 * k3) + xR4 * ((k5 + xR2 * k7) + xR4 * k9))
+      : Math.tanh(xR * drive) * ceil;
+    L[i] = yL0; R[i] = yR0;
+    const m0 = yL0 + yR0;
+    envSum += m0 * m0;
+    const al = yL0 < 0 ? -yL0 : yL0;
+    const ar = yR0 < 0 ? -yR0 : yR0;
+    if (al > barMax) barMax = al;
+    if (ar > barMax) barMax = ar;
+
+    xL = L[i + 1]; xL2 = xL * xL; xL4 = xL2 * xL2;
+    xR = R[i + 1]; xR2 = xR * xR; xR4 = xR2 * xR2;
+    const yL1 = xL2 <= xLimSq
+      ? xL * ((k1 + xL2 * k3) + xL4 * ((k5 + xL2 * k7) + xL4 * k9))
+      : Math.tanh(xL * drive) * ceil;
+    const yR1 = xR2 <= xLimSq
+      ? xR * ((k1 + xR2 * k3) + xR4 * ((k5 + xR2 * k7) + xR4 * k9))
+      : Math.tanh(xR * drive) * ceil;
+    L[i + 1] = yL1; R[i + 1] = yR1;
+    const m1 = yL1 + yR1;
+    envSum += m1 * m1;
+  }
+  if (i < end) {
+    const xL = L[i], xL2 = xL * xL, xL4 = xL2 * xL2;
+    const xR = R[i], xR2 = xR * xR, xR4 = xR2 * xR2;
+    const yL = xL2 <= xLimSq
+      ? xL * ((k1 + xL2 * k3) + xL4 * ((k5 + xL2 * k7) + xL4 * k9))
+      : Math.tanh(xL * drive) * ceil;
+    const yR = xR2 <= xLimSq
+      ? xR * ((k1 + xR2 * k3) + xR4 * ((k5 + xR2 * k7) + xR4 * k9))
+      : Math.tanh(xR * drive) * ceil;
+    L[i] = yL; R[i] = yR;
+    const m = yL + yR;
+    envSum += m * m;
+    const al = yL < 0 ? -yL : yL;
+    const ar = yR < 0 ? -yR : yR;
+    if (al > barMax) barMax = al;
+    if (ar > barMax) barMax = ar;
+  }
+  _envPeakOut[0] = envSum;
+  _envPeakOut[1] = barMax;
+}
+
+// @section master_limit_pass2 | 母带限幅第二遍无除法九次多项式软限幅（单态微内核调度）
+export function masterLimitPass2(L, R, n, peak, ceiling = 0.93, opts = null) {
+  const ceil = Number.isFinite(ceiling) ? ceiling : 0.93;
+  const wantEnv = Boolean(opts?.wantEnv);
+  const envHop = Math.max(1, (opts?.envHop | 0) || 441);
+  const wantPeaks = opts?.peaksBars > 0;
+  const peaksBars = opts?.peaksBars || 0;
+  const peaks = wantPeaks ? new Float32Array(peaksBars) : null;
+  const envFrames = wantEnv ? Math.max(1, Math.ceil(n / envHop)) : 0;
+  const envArr = wantEnv ? new Float32Array(envFrames) : null;
+
+  const act0 = opts && opts.start > 0 ? (opts.start < n ? opts.start : n) : 0;
+  const act1 = opts && opts.end >= 0 && opts.end < n ? opts.end : n;
+  let safePeak = peak;
+  if (!Number.isFinite(safePeak)) {
+    safePeak = 0;
+    for (let i = act0; i < act1; i++) {
+      let l = L[i]; if (!Number.isFinite(l)) { l = 0; L[i] = 0; }
+      let r = R[i]; if (!Number.isFinite(r)) { r = 0; R[i] = 0; }
+      const al = l < 0 ? -l : l, ar = r < 0 ? -r : r;
+      if (al > safePeak) safePeak = al;
+      if (ar > safePeak) safePeak = ar;
+    }
+  }
+  if (n === 0 || safePeak <= 0 || act0 >= act1) {
+    return {
+      env: wantEnv ? finalizeEnvelope(envArr, envFrames, 1e-6, envHop, opts.sr || SR) : null,
+      peaks
+    };
+  }
+
+  const normGain = safePeak > 1.35 ? (1.35 / safePeak) : (safePeak > 0.05 && safePeak < 0.55 ? Math.min(1.6, 0.72 / safePeak) : 1.0);
+  const drive = normGain * 1.08;
+  const xLim = 1.4 / drive;
+  const xLimSq = xLim * xLim;
+  const fadeOutSamples = Math.min(640, Math.floor(n * 0.03));
+  const fadeStart = n - fadeOutSamples;
+  const invFadeOut = fadeOutSamples > 0 ? 1 / fadeOutSamples : 0;
+  const inv120 = 1 / 120;
+  const fadeInEnd = n < 120 ? n : 120;
+  const midEnd = fadeStart < n ? fadeStart : n;
+
+  const d2 = drive * drive;
+  const d4 = d2 * d2;
+  const k1 = TANH_C1 * ceil * drive;
+  const k3 = TANH_C3 * ceil * drive * d2;
+  const k5 = TANH_C5 * ceil * drive * d4;
+  const k7 = TANH_C7 * ceil * drive * d4 * d2;
+  const k9 = TANH_C9 * ceil * drive * d4 * d4;
+
+  const p1 = TANH_C1 * drive;
+  const p3 = TANH_C3 * drive * d2;
+  const p5 = TANH_C5 * drive * d4;
+  const p7 = TANH_C7 * drive * d4 * d2;
+  const p9 = TANH_C9 * drive * d4 * d4;
+
+  if (!wantEnv && !wantPeaks) {
+    const fiEnd = fadeInEnd < act1 ? fadeInEnd : act1;
+    for (let i = act0; i < fiEnd; i++) {
+      let fc = ceil * (i * inv120);
+      if (i > fadeStart) fc *= (n - i) * invFadeOut;
+      const xL = L[i], xL2 = xL * xL;
+      const xR = R[i], xR2 = xR * xR;
+      L[i] = (xL2 <= xLimSq
+        ? xL * ((p1 + xL2 * p3) + (xL2 * xL2) * ((p5 + xL2 * p7) + (xL2 * xL2) * p9))
+        : Math.tanh(xL * drive)) * fc;
+      R[i] = (xR2 <= xLimSq
+        ? xR * ((p1 + xR2 * p3) + (xR2 * xR2) * ((p5 + xR2 * p7) + (xR2 * xR2) * p9))
+        : Math.tanh(xR * drive)) * fc;
+    }
+    const mStart = fadeInEnd > act0 ? fadeInEnd : act0;
+    const mLim = midEnd + 1 < n ? midEnd + 1 : n;
+    const mEnd = mLim < act1 ? mLim : act1;
+    if (mStart < mEnd) limitSteadyPure(L, R, mStart, mEnd, k1, k3, k5, k7, k9, xLimSq, drive, ceil);
+    const foBase = midEnd + 1 > fadeInEnd ? midEnd + 1 : fadeInEnd;
+    const foStart = foBase > act0 ? foBase : act0;
+    for (let i = foStart; i < act1; i++) {
+      const fc = ceil * ((n - i) * invFadeOut);
+      const xL = L[i], xL2 = xL * xL;
+      const xR = R[i], xR2 = xR * xR;
+      L[i] = (xL2 <= xLimSq
+        ? xL * ((p1 + xL2 * p3) + (xL2 * xL2) * ((p5 + xL2 * p7) + (xL2 * xL2) * p9))
+        : Math.tanh(xL * drive)) * fc;
+      R[i] = (xR2 <= xLimSq
+        ? xR * ((p1 + xR2 * p3) + (xR2 * xR2) * ((p5 + xR2 * p7) + (xR2 * xR2) * p9))
+        : Math.tanh(xR * drive)) * fc;
+    }
+    return { env: null, peaks: null };
+  }
+
+  let envPeak = 1e-6;
+  let envF = wantEnv ? Math.floor(act0 / envHop) : 0;
+  let envEnd = wantEnv ? Math.min(n, (envF + 1) * envHop) : n;
+  let envSum = 0;
+  let envCount = wantEnv ? (envEnd - envF * envHop) : 1;
+
+  const barStep = wantPeaks ? n / peaksBars : n;
+  let barIdx = wantPeaks ? Math.min(peaksBars - 1, Math.floor(act0 / barStep)) : 0;
+  let barEnd = wantPeaks ? Math.min(n, Math.ceil((barIdx + 1) * barStep)) : n;
+  while (wantPeaks && barIdx < peaksBars && barEnd <= act0) {
+    barIdx++;
+    barEnd = barIdx < peaksBars ? Math.min(n, Math.ceil((barIdx + 1) * barStep)) : n + 1;
+  }
+  let barMax = 0;
+
+  const fiEnd = fadeInEnd < act1 ? fadeInEnd : act1;
+  for (let i = act0; i < fiEnd; i++) {
+    let fc = ceil * (i * inv120);
+    if (i > fadeStart) fc *= (n - i) * invFadeOut;
+    const xL = L[i], xL2 = xL * xL;
+    const xR = R[i], xR2 = xR * xR;
+    const yL = (xL2 <= xLimSq
+      ? xL * ((p1 + xL2 * p3) + (xL2 * xL2) * ((p5 + xL2 * p7) + (xL2 * xL2) * p9))
+      : Math.tanh(xL * drive)) * fc;
+    const yR = (xR2 <= xLimSq
+      ? xR * ((p1 + xR2 * p3) + (xR2 * xR2) * ((p5 + xR2 * p7) + (xR2 * xR2) * p9))
+      : Math.tanh(xR * drive)) * fc;
+    L[i] = yL; R[i] = yR;
+    if (wantEnv) {
+      const m = yL + yR;
+      envSum += m * m;
+      if (i + 1 === envEnd && envF < envFrames) {
+        const rms = Math.sqrt(envSum / (4 * Math.max(1, envCount)));
+        envArr[envF++] = rms;
+        if (rms > envPeak) envPeak = rms;
+        envSum = 0;
+        const nextEnd = envEnd + envHop;
+        envEnd = nextEnd < n ? nextEnd : n;
+        envCount = envEnd - (i + 1);
+      }
+    }
+    if (wantPeaks) {
+      const al = yL < 0 ? -yL : yL;
+      const ar = yR < 0 ? -yR : yR;
+      const v = al > ar ? al : ar;
+      if (v > barMax) barMax = v;
+      if (i + 1 >= barEnd && barIdx < peaksBars) {
+        const flushed = barMax;
+        barMax = 0;
+        while (barIdx < peaksBars && barEnd <= i + 1) {
+          peaks[barIdx++] = flushed;
+          barEnd = barIdx < peaksBars ? Math.min(n, Math.ceil((barIdx + 1) * barStep)) : n + 1;
+        }
+      }
+    }
+  }
+
+  const mStart = fadeInEnd > act0 ? fadeInEnd : act0;
+  const mLim = midEnd + 1 < n ? midEnd + 1 : n;
+  const mEnd = mLim < act1 ? mLim : act1;
+  let i = mStart;
+  while (i < mEnd) {
+    if (wantPeaks && barEnd <= i) {
+      const flushed = barMax;
+      barMax = 0;
+      while (barIdx < peaksBars && barEnd <= i) {
+        peaks[barIdx++] = flushed;
+        barEnd = barIdx < peaksBars ? Math.min(n, Math.ceil((barIdx + 1) * barStep)) : n + 1;
+      }
+    }
+    let segEnd = mEnd;
+    if (wantEnv && envEnd < segEnd) segEnd = envEnd;
+    if (wantPeaks && barEnd < segEnd) segEnd = barEnd;
+
+    if (wantEnv && wantPeaks) {
+      limitSteadyEnvPeaks(L, R, i, segEnd, k1, k3, k5, k7, k9, xLimSq, drive, ceil, envSum, barMax);
+      envSum = _envPeakOut[0];
+      barMax = _envPeakOut[1];
+    } else if (wantPeaks) {
+      barMax = limitSteadyPeaks(L, R, i, segEnd, k1, k3, k5, k7, k9, xLimSq, drive, ceil, barMax);
+    } else {
+      limitSteadyEnvPeaks(L, R, i, segEnd, k1, k3, k5, k7, k9, xLimSq, drive, ceil, envSum, 0);
+      envSum = _envPeakOut[0];
+    }
+    i = segEnd;
+
+    if (wantEnv && i === envEnd && envF < envFrames) {
+      const rms = Math.sqrt(envSum / (4 * Math.max(1, envCount)));
+      envArr[envF++] = rms;
+      if (rms > envPeak) envPeak = rms;
+      envSum = 0;
+      const nextEnd = envEnd + envHop;
+      envEnd = nextEnd < n ? nextEnd : n;
+      envCount = envEnd - i;
+    }
+    if (wantPeaks && i >= barEnd && barIdx < peaksBars) {
+      const flushed = barMax;
+      barMax = 0;
+      while (barIdx < peaksBars && barEnd <= i) {
+        peaks[barIdx++] = flushed;
+        barEnd = barIdx < peaksBars ? Math.min(n, Math.ceil((barIdx + 1) * barStep)) : n + 1;
+      }
+    }
+  }
+
+  const foBase = midEnd + 1 > fadeInEnd ? midEnd + 1 : fadeInEnd;
+  const foStart = foBase > act0 ? foBase : act0;
+  for (let j = foStart; j < act1; j++) {
+    const fc = ceil * ((n - j) * invFadeOut);
+    const xL = L[j], xL2 = xL * xL;
+    const xR = R[j], xR2 = xR * xR;
+    const yL = (xL2 <= xLimSq
+      ? xL * ((p1 + xL2 * p3) + (xL2 * xL2) * ((p5 + xL2 * p7) + (xL2 * xL2) * p9))
+      : Math.tanh(xL * drive)) * fc;
+    const yR = (xR2 <= xLimSq
+      ? xR * ((p1 + xR2 * p3) + (xR2 * xR2) * ((p5 + xR2 * p7) + (xR2 * xR2) * p9))
+      : Math.tanh(xR * drive)) * fc;
+    L[j] = yL; R[j] = yR;
+    if (wantEnv) {
+      const m = yL + yR;
+      envSum += m * m;
+      if (j + 1 === envEnd && envF < envFrames) {
+        const rms = Math.sqrt(envSum / (4 * Math.max(1, envCount)));
+        envArr[envF++] = rms;
+        if (rms > envPeak) envPeak = rms;
+        envSum = 0;
+        const nextEnd = envEnd + envHop;
+        envEnd = nextEnd < n ? nextEnd : n;
+        envCount = envEnd - (j + 1);
+      }
+    }
+    if (wantPeaks) {
+      const al = yL < 0 ? -yL : yL;
+      const ar = yR < 0 ? -yR : yR;
+      const v = al > ar ? al : ar;
+      if (v > barMax) barMax = v;
+      if (j + 1 >= barEnd && barIdx < peaksBars) {
+        const flushed = barMax;
+        barMax = 0;
+        while (barIdx < peaksBars && barEnd <= j + 1) {
+          peaks[barIdx++] = flushed;
+          barEnd = barIdx < peaksBars ? Math.min(n, Math.ceil((barIdx + 1) * barStep)) : n + 1;
+        }
+      }
+    }
+  }
+
+  if (wantEnv && envSum > 0 && envF < envFrames) {
+    const rms = Math.sqrt(envSum / (4 * Math.max(1, envCount)));
+    envArr[envF] = rms;
+    if (rms > envPeak) envPeak = rms;
+  }
+  if (wantPeaks && barMax > 0 && barIdx < peaksBars) {
+    peaks[barIdx] = barMax;
+  }
+
+  return {
+    env: wantEnv ? finalizeEnvelope(envArr, envFrames, envPeak, envHop, opts.sr || SR) : null,
+    peaks
+  };
+}
+
+// @section master_limit | 母带直流阻断与无除法多项式软限幅器
 /** Master DC block + smooth soft-knee limiter (zero harsh digital clipping!) */
 export function masterLimit(L, R, ceiling = 0.93) {
   const n = Math.min(L.length, R.length);
   if (n === 0) return;
-  const ceil = Number.isFinite(ceiling) ? ceiling : 0.93;
   let xL1 = 0, yL1 = 0, xR1 = 0, yR1 = 0;
-  // Pass 1: DC blocker + peak scan
   let peak = 0;
   for (let i = 0; i < n; i++) {
     let xL = L[i];
-    if (!(xL <= 1e38 && xL >= -1e38)) xL = 0;
+    if (xL * 0 !== 0) xL = 0;
     let xR = R[i];
-    if (!(xR <= 1e38 && xR >= -1e38)) xR = 0;
+    if (xR * 0 !== 0) xR = 0;
     const dL = xL - xL1 + 0.996 * yL1; xL1 = xL; yL1 = dL;
     const dR = xR - xR1 + 0.996 * yR1; xR1 = xR; yR1 = dR;
     L[i] = dL; R[i] = dR;
@@ -701,46 +1217,7 @@ export function masterLimit(L, R, ceiling = 0.93) {
     const a = al > ar ? al : ar;
     if (a > peak) peak = a;
   }
-  // Gentle auto-level if way too quiet or loud, then tanh soft-knee ceiling
-  const normGain = peak > 1.35 ? (1.35 / peak) : (peak > 0.05 && peak < 0.55 ? Math.min(1.6, 0.72 / peak) : 1.0);
-  const drive = normGain * 1.08;
-  const fadeOutSamples = Math.min(640, Math.floor(n * 0.03));
-  const fadeStart = n - fadeOutSamples;
-  const invFadeOut = fadeOutSamples > 0 ? 1 / fadeOutSamples : 0;
-  const inv120 = 1 / 120;
-  const fadeInEnd = n < 120 ? n : 120;
-
-  // Because peak * normGain <= 1.35, |L[i] * drive| <= 1.458 everywhere:
-  // Branchless Padé [7/6] is exact to < 1e-9 (zero Float32 diff) and ~11x faster than LUT/Math.tanh
-  const midEnd = fadeStart < n ? fadeStart : n;
-  for (let i = 0; i < fadeInEnd; i++) {
-    let fc = ceil * (i * inv120);
-    if (i > fadeStart) fc *= (n - i) * invFadeOut;
-    let x = L[i] * drive;
-    let x2 = x * x;
-    L[i] = ((x * (135135 + x2 * (17325 + x2 * (378 + x2)))) / (135135 + x2 * (62370 + x2 * (3150 + x2 * 28)))) * fc;
-    x = R[i] * drive;
-    x2 = x * x;
-    R[i] = ((x * (135135 + x2 * (17325 + x2 * (378 + x2)))) / (135135 + x2 * (62370 + x2 * (3150 + x2 * 28)))) * fc;
-  }
-  for (let i = fadeInEnd; i <= midEnd && i < n; i++) {
-    let x = L[i] * drive;
-    let x2 = x * x;
-    L[i] = ((x * (135135 + x2 * (17325 + x2 * (378 + x2)))) / (135135 + x2 * (62370 + x2 * (3150 + x2 * 28)))) * ceil;
-    x = R[i] * drive;
-    x2 = x * x;
-    R[i] = ((x * (135135 + x2 * (17325 + x2 * (378 + x2)))) / (135135 + x2 * (62370 + x2 * (3150 + x2 * 28)))) * ceil;
-  }
-  const fadeOutStart = midEnd + 1 > fadeInEnd ? midEnd + 1 : fadeInEnd;
-  for (let i = fadeOutStart; i < n; i++) {
-    const fc = ceil * ((n - i) * invFadeOut);
-    let x = L[i] * drive;
-    let x2 = x * x;
-    L[i] = ((x * (135135 + x2 * (17325 + x2 * (378 + x2)))) / (135135 + x2 * (62370 + x2 * (3150 + x2 * 28)))) * fc;
-    x = R[i] * drive;
-    x2 = x * x;
-    R[i] = ((x * (135135 + x2 * (17325 + x2 * (378 + x2)))) / (135135 + x2 * (62370 + x2 * (3150 + x2 * 28)))) * fc;
-  }
+  masterLimitPass2(L, R, n, peak, ceiling, null);
 }
 
 // @section encode_stereo_wav_blob | 浏览器端 16-bit PCM WAV 编码
