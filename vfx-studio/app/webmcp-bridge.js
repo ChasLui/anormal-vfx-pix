@@ -94,7 +94,7 @@ function flattenTreeFiles(entries, out = []) {
   return out;
 }
 
-// @section match_template_entry | 按模板标识或文件名不区分大小写匹配内置模板
+// @section match_template_entry | 按模板标识历史 dataId 或文件名不区分大小写匹配内置模板
 function matchTemplateEntry(templates, queryRaw) {
   const raw = String(queryRaw || "").trim();
   if (!raw || !Array.isArray(templates) || !templates.length) return null;
@@ -105,11 +105,13 @@ function matchTemplateEntry(templates, queryRaw) {
     if (!t || typeof t !== "object") return false;
     const tFile = String(t.fileName || t.file || "");
     const tStem = tFile.replace(/\.vfx\.json$/i, "");
+    const tDataId = String(t.dataId || t.data?.id || "");
     return t.id === raw
       || t.id === stem
       || tFile === raw
       || tStem === stem
-      || t.data?.id === raw
+      || tDataId === raw
+      || tDataId.toLowerCase() === lower
       || String(t.id || "").toLowerCase() === lowerStem
       || tFile.toLowerCase() === lower
       || tStem.toLowerCase() === lowerStem;
@@ -418,17 +420,49 @@ export function createStudioWebMcpTools(ctx = {}, handleRef = { current: null })
     {
       name: "studio_list_files",
       title: "List Studio Workspace Files",
-      description: "List .vfx.json files in the current VFX Studio workspace and optionally built-in templates, with optional case-insensitive query filtering. Use before opening a file or template.",
+      description: "List .vfx.json files in the current VFX Studio workspace and optionally paginated/filtered built-in templates (2,600+ catalog, default limit 50). Use before opening a file or template.",
       inputSchema: {
         type: "object",
         properties: {
           query: {
             type: "string",
-            description: "Optional case-insensitive substring filter matched against path, name, id, or pipeline."
+            description: "Optional case-insensitive substring filter matched against path, name, id, category, element, or pipeline."
           },
           includeTemplates: {
             type: "boolean",
             description: "Include built-in VFX templates in the response (default true)."
+          },
+          pipeline: {
+            type: "string",
+            enum: ["pixel", "mc3d"],
+            description: "Optional template rendering pipeline filter."
+          },
+          category: {
+            type: "string",
+            description: "Optional template category filter."
+          },
+          element: {
+            type: "string",
+            description: "Optional template element filter."
+          },
+          featuredOnly: {
+            type: "boolean",
+            description: "If true, restrict templates to the 26 curated featured templates."
+          },
+          curatedOnly: {
+            type: "boolean",
+            description: "Alias of featuredOnly: restrict templates to the 26 curated featured templates."
+          },
+          offset: {
+            type: "integer",
+            minimum: 0,
+            description: "Pagination offset for templates (default 0)."
+          },
+          limit: {
+            type: "integer",
+            minimum: 1,
+            maximum: 200,
+            description: "Maximum templates to return per call (default 50, max 200)."
           }
         },
         additionalProperties: false
@@ -442,6 +476,10 @@ export function createStudioWebMcpTools(ctx = {}, handleRef = { current: null })
       execute: async (input = {}) => {
         const q = String(input?.query || "").trim().toLowerCase();
         const includeTemplates = input?.includeTemplates !== false;
+        const offset = Number.isInteger(input?.offset) && input.offset >= 0 ? input.offset : 0;
+        const limit = Number.isInteger(input?.limit) && input.limit >= 1
+          ? Math.min(200, input.limit)
+          : 50;
 
         let treeEntries = [];
         if (typeof ctx.fsClient?.fetchTree === "function") {
@@ -457,19 +495,59 @@ export function createStudioWebMcpTools(ctx = {}, handleRef = { current: null })
         }
 
         let templates = [];
+        let templateTotal = 0;
+        let templateFiltered = 0;
+        let templateHasMore = false;
         if (includeTemplates) {
-          const rawTemplates = await getTemplatesList();
-          templates = rawTemplates.map(t => ({
-            id: t.id || String(t.fileName || "").replace(/\.vfx\.json$/i, ""),
-            name: t.name || t.data?.name || t.id || "",
-            fileName: t.fileName || t.file || (t.id ? `${t.id}.vfx.json` : ""),
-            pipeline: t.pipeline || t.data?.pipeline || "pixel",
-            category: t.category || t.data?.category || ""
-          }));
-          if (q) {
-            templates = templates.filter(t =>
-              `${t.id} ${t.name} ${t.fileName} ${t.pipeline} ${t.category}`.toLowerCase().includes(q)
-            );
+          if (typeof ctx.fsClient?.queryTemplates === "function") {
+            const page = await ctx.fsClient.queryTemplates({
+              q: input?.query || "",
+              pipeline: input?.pipeline || "",
+              category: input?.category || "",
+              element: input?.element || "",
+              featuredOnly: Boolean(input?.featuredOnly || input?.curatedOnly),
+              curatedOnly: Boolean(input?.curatedOnly || input?.featuredOnly),
+              offset,
+              limit
+            });
+            templateTotal = page.total || 0;
+            templateFiltered = page.filtered || 0;
+            templateHasMore = Boolean(page.hasMore);
+            templates = (page.templates || []).map(t => ({
+              id: t.id || String(t.fileName || "").replace(/\.vfx\.json$/i, ""),
+              dataId: t.dataId || t.id || "",
+              name: t.name || t.id || "",
+              fileName: t.fileName || t.file || (t.id ? `${t.id}.vfx.json` : ""),
+              pipeline: t.pipeline || "pixel",
+              category: t.category || "",
+              elements: Array.isArray(t.elements) ? t.elements : [],
+              curated: Boolean(t.curated)
+            }));
+          } else {
+            const rawTemplates = await getTemplatesList();
+            let mapped = rawTemplates.map(t => ({
+              id: t.id || String(t.fileName || "").replace(/\.vfx\.json$/i, ""),
+              dataId: t.dataId || t.data?.id || t.id || "",
+              name: t.name || t.data?.name || t.id || "",
+              fileName: t.fileName || t.file || (t.id ? `${t.id}.vfx.json` : ""),
+              pipeline: t.pipeline || t.data?.pipeline || "pixel",
+              category: t.category || t.data?.category || "",
+              elements: Array.isArray(t.elements) ? t.elements : [],
+              curated: Boolean(t.curated)
+            }));
+            templateTotal = mapped.length;
+            if (input?.pipeline) mapped = mapped.filter(t => t.pipeline === input.pipeline);
+            if (input?.category) mapped = mapped.filter(t => t.category === input.category);
+            if (input?.element) mapped = mapped.filter(t => t.elements.includes(input.element));
+            if (input?.featuredOnly || input?.curatedOnly) mapped = mapped.filter(t => t.curated);
+            if (q) {
+              mapped = mapped.filter(t =>
+                `${t.id} ${t.dataId} ${t.name} ${t.fileName} ${t.pipeline} ${t.category} ${t.elements.join(" ")}`.toLowerCase().includes(q)
+              );
+            }
+            templateFiltered = mapped.length;
+            templates = mapped.slice(offset, offset + limit);
+            templateHasMore = offset + templates.length < templateFiltered;
           }
         }
 
@@ -479,6 +557,11 @@ export function createStudioWebMcpTools(ctx = {}, handleRef = { current: null })
           activePath: ctx.tabs?.activePath || ctx.tabs?.activeTab?.path || null,
           fileCount: files.length,
           files,
+          templateTotal,
+          templateFiltered,
+          templateOffset: offset,
+          templateLimit: limit,
+          templateHasMore,
           templateCount: templates.length,
           templates
         });
@@ -606,8 +689,14 @@ export function createStudioWebMcpTools(ctx = {}, handleRef = { current: null })
             });
           }
 
-          const templates = await getTemplatesList();
-          const matched = matchTemplateEntry(templates, query);
+          let matched = null;
+          if (typeof ctx.fsClient?.fetchTemplate === "function") {
+            matched = await ctx.fsClient.fetchTemplate(query).catch(() => null);
+          }
+          if (!matched?.data) {
+            const templates = await getTemplatesList();
+            matched = matchTemplateEntry(templates, query);
+          }
           if (!matched?.data) {
             return formatToolResult({ ok: false, error: `Template not found: ${query}` }, { isError: true });
           }
@@ -935,6 +1024,10 @@ export function initStudioWebMcp(ctx = {}, options = {}) {
   const getTemplateByFile = async (fileName) => {
     const raw = String(fileName || "").trim();
     if (!raw) return null;
+    if (typeof ctx.fsClient?.fetchTemplate === "function") {
+      const full = await ctx.fsClient.fetchTemplate(raw).catch(() => null);
+      if (full?.data) return structuredClone(full.data);
+    }
     const templates = Array.isArray(ctx.sidebar?.templates) && ctx.sidebar.templates.length
       ? ctx.sidebar.templates
       : (typeof ctx.fsClient?.fetchTemplates === "function" ? await ctx.fsClient.fetchTemplates() : []);

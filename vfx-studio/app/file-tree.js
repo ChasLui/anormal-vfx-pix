@@ -77,6 +77,7 @@ export class SidebarController {
 
     this.entries = [];
     this.templates = [];
+    this.templateTotal = 0;
     this.customShapes = [];
     this.hiddenNodes = new Set();
     this.activeFilePath = null;
@@ -143,7 +144,7 @@ export class SidebarController {
     });
   }
 
-  setData({ entries, templates, hiddenNodes, customShapes, registry }) {
+  setData({ entries, templates, templateTotal, hiddenNodes, customShapes, registry }) {
     if (registry) this.registry = registry;
     if (entries) {
       this.entries = entries;
@@ -155,10 +156,56 @@ export class SidebarController {
       }
     }
     if (templates) this.templates = templates;
+    if (Number.isInteger(templateTotal) && templateTotal >= 0) this.templateTotal = templateTotal;
+    else if (templates && this.templateTotal === 0) this.templateTotal = templates.length;
     if (customShapes) this.customShapes = customShapes;
     if (hiddenNodes) this.hiddenNodes = new Set(hiddenNodes);
     this.renderTree();
     this.renderLibrary();
+  }
+
+  // @section get_quick_featured_templates | 从模板列表中挑选最多 8 套常用精选模板用于右键菜单快捷新建
+  _getQuickFeaturedTemplates(maxCount = 8) {
+    if (!Array.isArray(this.templates) || !this.templates.length) return [];
+    const preferredIds = [
+      "attack_crescent",
+      "attack_flame_slash",
+      "projectile_fireball",
+      "aoe_gravity",
+      "impact_thunder_spark",
+      "status_frost_orbit",
+      "mc3d_molten_slash",
+      "mc3d_hex_aegis_beam"
+    ];
+    const byId = new Map();
+    for (const t of this.templates) {
+      if (t?.id) byId.set(t.id, t);
+    }
+    const picked = [];
+    const seen = new Set();
+    for (const id of preferredIds) {
+      const hit = byId.get(id);
+      if (hit && !seen.has(hit.id)) {
+        seen.add(hit.id);
+        picked.push(hit);
+      }
+      if (picked.length >= maxCount) return picked;
+    }
+    for (const t of this.templates) {
+      if (!t?.id || seen.has(t.id)) continue;
+      if (t.curated || t.featured) {
+        seen.add(t.id);
+        picked.push(t);
+      }
+      if (picked.length >= maxCount) return picked;
+    }
+    for (const t of this.templates) {
+      if (!t?.id || seen.has(t.id)) continue;
+      seen.add(t.id);
+      picked.push(t);
+      if (picked.length >= maxCount) return picked;
+    }
+    return picked;
   }
 
   setActiveFile(relPath) {
@@ -324,11 +371,16 @@ export class SidebarController {
 
     addBtn("空白画布特效", () => this.callbacks.onCreateBlank(folderPath, "blank"));
     addBtn("曲线刀光起步", () => this.callbacks.onCreateBlank(folderPath, "curve"));
-    if (this.templates.length) {
+    const totalCount = this.templateTotal || this.templates.length;
+    if (totalCount > 0) {
       addSep();
-      addHeader("从内置模板新建");
-      for (const tpl of this.templates) {
-        addBtn(tpl.name, () => this.callbacks.onCreateFromTemplate(folderPath, tpl));
+      addBtn(`浏览全部模板库 (${totalCount})…`, () => this.callbacks.onOpenTemplateBrowser?.(folderPath));
+      const quick = this._getQuickFeaturedTemplates(8);
+      if (quick.length) {
+        addHeader("精选快速新建");
+        for (const tpl of quick) {
+          addBtn(tpl.name, () => this.callbacks.onCreateFromTemplate(folderPath, tpl));
+        }
       }
     }
     this._positionMenu(x, y);
@@ -365,11 +417,16 @@ export class SidebarController {
 
     addBtn("新建空白特效", () => this.callbacks.onCreateBlank(parentFolder, "blank"));
     addBtn("曲线刀光起步", () => this.callbacks.onCreateBlank(parentFolder, "curve"));
-    if (this.templates.length) {
+    const totalCount = this.templateTotal || this.templates.length;
+    if (totalCount > 0) {
       addSep();
-      addHeader(`从模板新建 (${this.templates.length})`);
-      for (const tpl of this.templates) {
-        addBtn(tpl.name, () => this.callbacks.onCreateFromTemplate(parentFolder, tpl));
+      addBtn(`浏览全部模板库 (${totalCount})…`, () => this.callbacks.onOpenTemplateBrowser?.(parentFolder));
+      const quick = this._getQuickFeaturedTemplates(8);
+      if (quick.length) {
+        addHeader(`精选快速新建 (${quick.length}/${totalCount})`);
+        for (const tpl of quick) {
+          addBtn(tpl.name, () => this.callbacks.onCreateFromTemplate(parentFolder, tpl));
+        }
       }
     }
     addSep();

@@ -17,6 +17,12 @@ import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import { createRegistry } from "../sdk/assets/registry.js";
 import {
+  getTemplateById,
+  getTemplateMeta,
+  getTemplateStats,
+  listTemplateMeta
+} from "../sdk/templates/index.js";
+import {
   ASSET_ROLE_LABELS,
   ELEMENTS,
   LAYER_NODE_TYPES,
@@ -168,41 +174,64 @@ export function installPalette({ id, name, colors, description } = {}) {
   return { ok: true, palette, catalog };
 }
 
-// @section list_templates | 枚举内置模板文件及摘要信息
-function listTemplates() {
-  const dir = getPaths().templates;
-  if (!fs.existsSync(dir)) return [];
-  return fs.readdirSync(dir)
-    .filter(f => f.endsWith(".vfx.json"))
-    .sort()
-    .map(file => {
-      try {
-        const obj = JSON.parse(fs.readFileSync(path.join(dir, file), "utf8"));
-        return {
-          file,
-          id: obj.id,
-          name: obj.name,
-          pipeline: obj.pipeline || "pixel",
-          category: obj.category || "",
-          subtype: obj.subtype || "",
-          elements: obj.elements || [],
-          playback: obj.playback || null,
-          nodes: obj.graph?.nodes?.length || 0
-        };
-      } catch {
-        return { file, error: "invalid JSON" };
-      }
-    });
+// @section list_templates | 从统一模板目录查询内置模板摘要与分页统计
+function listTemplates(options = {}) {
+  const opts = options && typeof options === "object" ? options : {};
+  const hasExplicitLimit = opts.limit !== undefined && opts.limit !== null && opts.limit !== "";
+  const parsedLimit = hasExplicitLimit ? Number(opts.limit) : Number.NaN;
+  const limit = Number.isFinite(parsedLimit)
+    ? Math.max(0, Math.min(2600, Math.trunc(parsedLimit)))
+    : 50;
+  const parsedOffset = opts.offset !== undefined && opts.offset !== null && opts.offset !== ""
+    ? Number(opts.offset)
+    : 0;
+  const offset = Number.isFinite(parsedOffset) ? Math.max(0, Math.trunc(parsedOffset)) : 0;
+  return listTemplateMeta({
+    ...(typeof opts.q === "string" && opts.q.trim() ? { q: opts.q.trim() } : {}),
+    ...(typeof opts.pipeline === "string" && opts.pipeline.trim() ? { pipeline: opts.pipeline.trim() } : {}),
+    ...(typeof opts.category === "string" && opts.category.trim() ? { category: opts.category.trim() } : {}),
+    ...(typeof opts.subtype === "string" && opts.subtype.trim() ? { subtype: opts.subtype.trim() } : {}),
+    ...(typeof opts.element === "string" && opts.element.trim() ? { element: opts.element.trim() } : {}),
+    ...(typeof opts.palette === "string" && opts.palette.trim() ? { palette: opts.palette.trim() } : {}),
+    ...(typeof opts.trait === "string" && opts.trait.trim() ? { trait: opts.trait.trim() } : {}),
+    ...(typeof opts.shapeKind === "string" && opts.shapeKind.trim() ? { shapeKind: opts.shapeKind.trim() } : {}),
+    ...(typeof opts.playbackMode === "string" && opts.playbackMode.trim() ? { playbackMode: opts.playbackMode.trim() } : {}),
+    ...(typeof opts.tag === "string" && opts.tag.trim() ? { tag: opts.tag.trim() } : {}),
+    ...(opts.curatedOnly ? { curatedOnly: true } : {}),
+    ...(opts.featuredOnly ? { featuredOnly: true } : {}),
+    offset,
+    limit
+  });
+}
+
+// @section search_templates | 按条件筛选并分页检索内置 2,600+ 特效模板元数据
+export function searchTemplates(options = {}) {
+  return listTemplates(options);
+}
+
+// @section get_template | 按模板 ID、dataId 或文件名获取完整内置模板 vfx-file/1 工程
+export function getTemplate(idOrFile) {
+  if (typeof idOrFile !== "string" || !idOrFile.trim()) {
+    return { ok: false, error: "Template id or filename is required" };
+  }
+  const meta = getTemplateMeta(idOrFile.trim());
+  const file = meta ? getTemplateById(meta.id) : null;
+  if (!meta || !file) {
+    return { ok: false, error: `Unknown built-in template "${idOrFile}"` };
+  }
+  return { ok: true, template: meta, file };
 }
 
 // @section get_catalog | 按类型聚合内置与自定义资产目录
-export function getCatalog(type = "all", { extraAssets = [] } = {}) {
+export function getCatalog(type = "all", options = {}) {
+  const opts = options && typeof options === "object" ? options : {};
+  const extraAssets = Array.isArray(opts.extraAssets) ? opts.extraAssets : [];
   const resolvedType = type || "all";
   if (!CATALOG_TYPES.includes(resolvedType)) {
     throw new Error(`Invalid catalog type "${resolvedType}". Expected one of: ${CATALOG_TYPES.join(", ")}`);
   }
   const customPalettes = getCustomPalettes();
-  const reg = createRegistry(customPalettes, Array.isArray(extraAssets) ? extraAssets : []);
+  const reg = createRegistry(customPalettes, extraAssets);
   const all = resolvedType === "all";
   const pick = key => all || resolvedType === key;
   const catalog = {
@@ -273,16 +302,37 @@ export function getCatalog(type = "all", { extraAssets = [] } = {}) {
       ...(p.aiGenerated ? { aiGenerated: true } : {})
     }));
   }
-  if (pick("template")) catalog.templates = listTemplates();
+  if (pick("template")) {
+    const stats = getTemplateStats();
+    const page = listTemplates(opts);
+    catalog.templateCount = stats.total;
+    catalog.templateStats = stats;
+    catalog.templatePagination = {
+      total: page.total,
+      filtered: page.filtered,
+      offset: page.offset,
+      limit: page.limit,
+      hasMore: page.hasMore
+    };
+    catalog.templates = page.templates;
+  }
   if (pick("generated")) catalog.generated = readGeneratedManifest().assets;
   return catalog;
 }
 
-// @section load_input | 加载并基础校验 vfx 文件或路径输入
+// @section load_input | 加载并基础校验 vfx 文件、路径或 template:<id> 引用输入
 function loadInput(input) {
   if (typeof input === "string") {
     if (!input.trim() || input.includes("\0")) {
       throw new Error("Invalid file path");
+    }
+    if (input.startsWith("template:")) {
+      const tplId = input.slice("template:".length).trim();
+      const tpl = getTemplateById(tplId);
+      if (!tpl) {
+        throw new Error(`Unknown built-in template "${tplId}"`);
+      }
+      return tpl;
     }
     return JSON.parse(fs.readFileSync(path.resolve(input), "utf8"));
   }
@@ -327,20 +377,58 @@ export function compileFile(input, { extraAssets = [] } = {}) {
   };
 }
 
-// @section create_file | 按预设创建并校验 vfx-file 图谱对象
+// @section create_file | 按预设或内置模板创建并校验 vfx-file 图谱对象
 export function createFile(options = {}) {
   const opts = options && typeof options === "object" && !Array.isArray(options) ? options : {};
-  if (opts.preset !== undefined && !PRESETS.includes(opts.preset)) {
-    return {
-      ok: false,
-      file: null,
-      errors: [`Invalid preset "${opts.preset}". Expected one of: ${PRESETS.join(", ")}`],
-      warnings: []
-    };
-  }
-  const preset = opts.preset || "curve";
   const extraAssets = Array.isArray(opts.extraAssets) ? opts.extraAssets : [];
-  const file = createVfxFile(preset, { ...opts, preset, source: opts.source || "agent" });
+  let file;
+  if (opts.template !== undefined && opts.template !== null) {
+    if (typeof opts.template !== "string" || !opts.template.trim()) {
+      return {
+        ok: false,
+        file: null,
+        errors: ["Invalid template: must be a non-empty string"],
+        warnings: []
+      };
+    }
+    const base = getTemplateById(opts.template.trim());
+    if (!base) {
+      return {
+        ok: false,
+        file: null,
+        errors: [`Unknown template "${opts.template}"`],
+        warnings: []
+      };
+    }
+    file = structuredClone(base);
+    if (typeof opts.id === "string" && opts.id.trim()) file.id = opts.id.trim();
+    if (typeof opts.name === "string" && opts.name.trim()) file.name = opts.name.trim();
+    if (opts.category !== undefined) file.category = opts.category;
+    if (opts.subtype !== undefined) file.subtype = opts.subtype;
+    if (opts.pipeline !== undefined) file.pipeline = opts.pipeline;
+    if (Array.isArray(opts.elements)) file.elements = [...opts.elements];
+    if (opts.playback && typeof opts.playback === "object") file.playback = { ...(file.playback || {}), ...opts.playback };
+    if (opts.anchor && typeof opts.anchor === "object") file.anchor = { ...(file.anchor || {}), ...opts.anchor };
+    if (opts.stage && typeof opts.stage === "object") file.stage = { ...(file.stage || {}), ...opts.stage };
+    if (opts.graph && typeof opts.graph === "object") file.graph = structuredClone(opts.graph);
+    file.meta = {
+      ...(file.meta || {}),
+      source: opts.source || "agent",
+      ...(typeof opts.prompt === "string" && opts.prompt ? { prompt: opts.prompt } : {}),
+      updatedAt: new Date().toISOString()
+    };
+  } else {
+    if (opts.preset !== undefined && !PRESETS.includes(opts.preset)) {
+      return {
+        ok: false,
+        file: null,
+        errors: [`Invalid preset "${opts.preset}". Expected one of: ${PRESETS.join(", ")}`],
+        warnings: []
+      };
+    }
+    const preset = opts.preset || "curve";
+    file = createVfxFile(preset, { ...opts, preset, source: opts.source || "agent" });
+  }
   const check = validateVfxFile(file, createRegistry(getCustomPalettes(), extraAssets));
   return { ok: check.ok, file, errors: check.errors, warnings: check.warnings };
 }
@@ -381,7 +469,10 @@ export function renderFile(
   }
   parseAtlasFormats(atlas);
   validateSafeDir(outDir, { allowedRoot, label: "outDir" });
-  return renderToDir(input, outDir, {
+  const resolvedInput = typeof input === "string" && input.startsWith("template:")
+    ? loadInput(input)
+    : input;
+  return renderToDir(resolvedInput, outDir, {
     prefix,
     gif: Boolean(gif),
     apng: Boolean(apng),
@@ -537,8 +628,14 @@ export function batchRender({
     throw new RangeError("batchRender maxItems must be an integer between 1 and 64");
   }
   validateSafeDir(outDir, { allowedRoot, label: "outDir" });
+  const resolveBatchInput = item => (
+    typeof item === "string" && item.startsWith("template:") ? loadInput(item) : item
+  );
+  const resolvedInputs = Array.isArray(inputs)
+    ? inputs.map(resolveBatchInput)
+    : resolveBatchInput(inputs);
   return batchRenderMatrix({
-    inputs,
+    inputs: resolvedInputs,
     palettes,
     elements,
     seeds,
@@ -688,7 +785,10 @@ export function renderPreviewFile(input, options = {}) {
   const extraPalettes = Array.isArray(opts.customPalettes) ? opts.customPalettes.filter(isValidPalette) : [];
   const customPalettes = [...getCustomPalettes(), ...extraPalettes];
   const extraAssets = Array.isArray(opts.extraAssets) ? opts.extraAssets : [];
-  return renderPreview(input, { ...opts, customPalettes, extraAssets });
+  const resolvedInput = typeof input === "string" && input.startsWith("template:")
+    ? loadInput(input)
+    : input;
+  return renderPreview(resolvedInput, { ...opts, customPalettes, extraAssets });
 }
 
 // @section export_mc3d_file | 校验目录边界并导出单个工程为网易 Minecraft 3D 资源包与 ModSDK 包

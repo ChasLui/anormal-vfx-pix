@@ -59,13 +59,13 @@ const PALETTE_DERIVE_PRESET_NAMES = Object.keys(PALETTE_DERIVE_PRESETS);
 
 const FILE_INPUT_PROPS = {
   file: { type: "object", description: "A vfx-file/1 object." },
-  path: { type: "string", description: "Path to a .vfx.json file (alternative to `file`)." }
+  path: { type: "string", description: "Path to a .vfx.json file or `template:<id>` built-in template reference (alternative to `file`)." }
 };
 
 const TOOLS = [
   {
     name: "vfx_catalog",
-    description: "List VFX assets, node types, palettes, elements, Minecraft 3D shaders/postfx, templates, presets, and generated assets. Call this before composing or authoring.",
+    description: "List VFX assets, node types, palettes, elements, Minecraft 3D shaders/postfx, presets, generated assets, and 2,600 built-in templates (2,200 2D + 400 MC 3D) with filter and pagination support. Call this before composing or authoring.",
     inputSchema: {
       type: "object",
       properties: {
@@ -73,7 +73,18 @@ const TOOLS = [
           type: "string",
           enum: CATALOG_TYPES,
           default: "all"
-        }
+        },
+        q: { type: "string", description: "Optional search text for templates (matches name, id, category, subtype, tags)." },
+        pipeline: { type: "string", enum: ["pixel", "mc3d"], description: "Optional template pipeline filter." },
+        category: { type: "string", description: "Optional template category filter." },
+        element: { type: "string", description: "Optional template element filter." },
+        palette: { type: "string", description: "Optional template palette filter." },
+        trait: { type: "string", description: "Optional template trait filter." },
+        shapeKind: { type: "string", description: "Optional template shapeKind filter." },
+        playbackMode: { type: "string", description: "Optional template playbackMode filter." },
+        curatedOnly: { type: "boolean", description: "Return only the 26 curated flagship templates." },
+        offset: { type: "integer", minimum: 0, default: 0, description: "Pagination offset for templates." },
+        limit: { type: "integer", minimum: 0, maximum: 200, default: 50, description: "Max templates returned per call (0..200; default 50)." }
       },
       additionalProperties: false
     },
@@ -92,11 +103,12 @@ const TOOLS = [
   },
   {
     name: "vfx_create",
-    description: "Create a valid vfx-file/1 graph from a preset (curve/projectile/beam/emitter/status/body/impact/aoe/blank/mc3d_slash/mc3d_ink/mc3d_beam). Optionally write it to a .vfx.json path.",
+    description: "Create a valid vfx-file/1 graph from a preset (curve/projectile/beam/emitter/status/body/impact/aoe/blank/mc3d_slash/mc3d_ink/mc3d_beam) or any of the 2,600 built-in templates (`template`). Optionally write it to a .vfx.json path.",
     inputSchema: {
       type: "object",
       properties: {
         preset: { type: "string", enum: PRESETS, default: "curve" },
+        template: { type: "string", description: "Optional built-in template id, dataId, or filename to instantiate instead of preset." },
         id: { type: "string" },
         name: { type: "string" },
         category: { type: "string" },
@@ -695,7 +707,20 @@ export function makeProgressNotifier(notify, progressToken) {
 async function callTool(name, args = {}, signal = null, onProgress = null) {
   switch (name) {
     case "vfx_catalog":
-      return jsonResult(getCatalog(args.type || "all", { extraAssets: await loadGeneratedAssets() }));
+      return jsonResult(getCatalog(args.type || "all", {
+        q: args.q,
+        pipeline: args.pipeline,
+        category: args.category,
+        element: args.element,
+        palette: args.palette,
+        trait: args.trait,
+        shapeKind: args.shapeKind,
+        playbackMode: args.playbackMode,
+        curatedOnly: args.curatedOnly,
+        offset: args.offset,
+        limit: args.limit,
+        extraAssets: await loadGeneratedAssets()
+      }));
     case "vfx_validate":
       return jsonResult(validateFile(pickFile(args), { extraAssets: await loadGeneratedAssets() }));
     case "vfx_create": {

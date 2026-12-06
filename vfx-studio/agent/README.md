@@ -20,10 +20,12 @@ const out = vfx.renderFile(file, { outDir: "out/thunder" });
 | Function | Purpose |
 | :--- | :--- |
 | `getPaths()` | Return canonical repo, SDK, Skill, JSON Schema, templates, `.generated`, and `.catalog.json` paths. |
-| `getCatalog(type?)` | Assets (23 palettes, 11 elements, 13 traits, 9 textures, 14 bodies), node types, `mc_shader`, `mc_postfx`, 26 templates (22 2D + 4 MC 3D), generated assets, paths. |
+| `getCatalog(type?, opts?)` | Assets (23 palettes, 11 elements, 13 traits, 9 textures, 14 bodies), node types, `mc_shader`, `mc_postfx`, **2,600 built-in templates** (2,200 2D + 400 MC 3D, with `q`/`pipeline`/`category`/`element`/`palette`/`trait`/`offset`/`limit` filter & pagination), generated assets, paths. |
+| `searchTemplates(opts?)` | Filter and paginate all 2,600 built-in templates (`{ q, pipeline, category, element, palette, trait, shapeKind, playbackMode, curatedOnly, offset, limit }`). |
+| `getTemplate(idOrFile)` | Materialize any of the 2,600 built-in templates by `id`, `dataId`, or filename into a valid `vfx-file/1` object. |
 | `getSchema()` | Parsed `vfx-file/1` JSON Schema (includes expanded `elements` enum; open `node.data` carries optional pipeline multipliers `transform`, `blend`, `opacity`, `timeOffset`, `timeScale`, `seamlessLoop`, `paletteTransform`, `palette.data.derive`). |
-| `createFile(options)` | Build a valid graph from a preset (`curve`, `blank`, `projectile`, `beam`, `emitter`, `status`, `body`, `impact`, `aoe`, `mc3d_slash`, `mc3d_ink`, `mc3d_beam`). |
-| `validateFile(fileOrPath)` | Schema + asset-registry validation. |
+| `createFile(options)` | Build a valid graph from a preset (`curve`, `blank`, `projectile`, `beam`, `emitter`, `status`, `body`, `impact`, `aoe`, `mc3d_slash`, `mc3d_ink`, `mc3d_beam`) or any of the 2,600 built-in templates (`template: "<id>"`). |
+| `validateFile(fileOrPath)` | Schema + asset-registry validation (accepts object, `.vfx.json` path, or `template:<id>`). |
 | `compileFile(fileOrPath)` | Compile a vfx-file graph into pipeline layers. |
 | `renderFile(fileOrPath, { outDir, prefix, gif, apng, atlas, trim, fps, scale, allowedRoot })` | Write `<name>_front.png`, `<name>_back.png`, `<name>_sfx.wav`, `<name>_meta.json`, plus optional GIF89a, APNG, trimmed sprite sheet & engine manifests (`aseprite`, `godot`, `phaser`, `unity`, `css`). |
 | `renderPreviewFile(fileOrPath, { frameLimit, scale, layer })` | Base64 contact-sheet PNG for visual checks; `layer` = `front` or `back`, `scale` = `1..4`. |

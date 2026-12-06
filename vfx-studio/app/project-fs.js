@@ -117,6 +117,8 @@ export class ProjectFS {
     this._timers = new Map();
     this._inFlight = new Map();
     this._saveSeq = new Map();
+    this._serverTemplateCache = new Map();
+    this._serverTemplateStats = null;
   }
 
   get isBrowserMode() {
@@ -218,11 +220,127 @@ export class ProjectFS {
     return res.entries || res.roots || [];
   }
 
-  async fetchTemplates() {
+  // @section build_templates_query | 将模板过滤与分页参数序列化为查询字符串
+  _buildTemplatesQuery(opts = {}) {
+    const params = new URLSearchParams();
+    if (!opts || typeof opts !== "object") return "";
+    const scalarKeys = ["q", "pipeline", "category", "subtype", "element", "palette", "trait", "shapeKind", "playbackMode", "tag"];
+    for (const k of scalarKeys) {
+      if (typeof opts[k] === "string" && opts[k].trim()) {
+        params.set(k, opts[k].trim());
+      }
+    }
+    if (opts.curatedOnly) params.set("curatedOnly", "1");
+    if (opts.featuredOnly) params.set("featuredOnly", "1");
+    if (Number.isInteger(opts.offset) && opts.offset > 0) params.set("offset", String(opts.offset));
+    if (Number.isInteger(opts.limit) && opts.limit >= 0) params.set("limit", String(opts.limit));
+    if (opts.includeData) params.set("includeData", "1");
+    const qs = params.toString();
+    return qs ? `?${qs}` : "";
+  }
+
+  // @section query_templates | 双模式统一查询轻量级内置模板元数据列表与分面统计
+  async queryTemplates(opts = {}) {
     await this.init();
-    if (this.mode === "browser") return this._browserFs.fetchTemplates();
-    const res = await this._json("/api/templates");
-    return res.templates || [];
+    if (this.mode === "browser") return this._browserFs.queryTemplates(opts);
+    const qs = this._buildTemplatesQuery(opts);
+    const res = await this._json(`/api/templates${qs}`);
+    const templates = Array.isArray(res.templates) ? res.templates : [];
+    const total = Number.isInteger(res.total) ? res.total : templates.length;
+    const filtered = Number.isInteger(res.filtered) ? res.filtered : templates.length;
+    const offset = Number.isInteger(res.offset) ? res.offset : 0;
+    const limit = Number.isInteger(res.limit) ? res.limit : templates.length;
+    const facets = res.facets || {};
+    return {
+      total,
+      filtered,
+      offset,
+      limit,
+      hasMore: Boolean(res.hasMore),
+      facets,
+      templates
+    };
+  }
+
+  // @section fetch_templates | 返回内置模板轻量元数据数组（向后兼容返回类型）
+  async fetchTemplates(opts = {}) {
+    await this.init();
+    if (this.mode === "browser") return this._browserFs.fetchTemplates(opts);
+    const page = await this.queryTemplates(opts);
+    return page.templates || [];
+  }
+
+  // @section fetch_template | 双模式懒加载单个完整内置模板载荷并维护 64 项客户端 LRU 缓存
+  async fetchTemplate(idOrFile) {
+    await this.init();
+    const raw = String(idOrFile || "").trim();
+    if (!raw) return null;
+    if (this.mode === "browser") return this._browserFs.fetchTemplate(raw);
+    const cacheKey = raw.toLowerCase();
+    if (this._serverTemplateCache.has(cacheKey)) {
+      const hit = this._serverTemplateCache.get(cacheKey);
+      this._serverTemplateCache.delete(cacheKey);
+      this._serverTemplateCache.set(cacheKey, hit);
+      return structuredClone(hit);
+    }
+    try {
+      const res = await this._json(`/api/templates/item?id=${encodeURIComponent(raw)}`);
+      const tpl = res?.template || null;
+      if (tpl && typeof tpl === "object") {
+        if (this._serverTemplateCache.size >= 64) {
+          const oldest = this._serverTemplateCache.keys().next().value;
+          if (oldest !== undefined) this._serverTemplateCache.delete(oldest);
+        }
+        this._serverTemplateCache.set(cacheKey, structuredClone(tpl));
+        return tpl;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  // @section fetch_template_stats | 直接从服务端统计接口拉取全部内置模板总量管线与多维分面计数
+  async fetchTemplateStats() {
+    await this.init();
+    if (this.mode === "browser") return this._browserFs.fetchTemplateStats();
+    if (this._serverTemplateStats) return this._serverTemplateStats;
+    try {
+      const res = await this._json("/api/templates/stats");
+      const src = res?.stats && typeof res.stats === "object" ? res.stats : res;
+      if (src && Number.isInteger(src.total)) {
+        const pipelines = src.facets?.pipelines || {};
+        const mc3d = Number.isInteger(src.mc3d) ? src.mc3d : (Number(pipelines.mc3d) || 0);
+        const pixel = Number.isInteger(src.pixel) ? src.pixel : (Number(pipelines.pixel) || Math.max(0, src.total - mc3d));
+        const curated = Number.isInteger(src.curated) ? src.curated : Math.min(26, src.total);
+        const procedural = Number.isInteger(src.procedural) ? src.procedural : Math.max(0, src.total - curated);
+        this._serverTemplateStats = {
+          total: src.total,
+          pixel,
+          mc3d,
+          curated,
+          procedural,
+          facets: src.facets || {}
+        };
+        return this._serverTemplateStats;
+      }
+    } catch {
+      // Fallback to unfiltered metadata query when /api/templates/stats is unavailable
+    }
+    const page = await this.queryTemplates({ limit: 0 });
+    const pipelines = page.facets?.pipelines || {};
+    const mc3d = Number(pipelines.mc3d) || 0;
+    const pixel = Number(pipelines.pixel) || Math.max(0, page.total - mc3d);
+    const curated = Math.min(26, page.total);
+    this._serverTemplateStats = {
+      total: page.total,
+      pixel,
+      mc3d,
+      curated,
+      procedural: Math.max(0, page.total - curated),
+      facets: page.facets || {}
+    };
+    return this._serverTemplateStats;
   }
 
   async fetchCatalog() {

@@ -1,6 +1,6 @@
 ---
 name: craft-pixel-vfx-composable
-description: V9 白模音画四层可组合像素特效锻造 Skill（内置零依赖纯 ES Module SDK、CLI、16 项 MCP 工具与 Code Mode API）。采用「色板 → 元素粒子 → 动态修饰 → 形态对象」正交四层链路与对称/融合/时间重映射/无缝循环/色板派生倍增器；内置 23 色板 / 11 元素 / 13 修饰 / 9 笔触 / 14 主体 / 26 模板、零依赖 GIF/APNG/五引擎图集导出 SDK、质量遥测与程序化变体引擎、多曲线画板任务包（vfx-sketch-request/1）与遥测驱动三层 DSP 音效引擎。
+description: V9 白模音画四层可组合像素特效锻造 Skill（内置零依赖纯 ES Module SDK、CLI、16 项 MCP 工具与 Code Mode API）。采用「色板 → 元素粒子 → 动态修饰 → 形态对象」正交四层链路与对称/融合/时间重映射/无缝循环/色板派生倍增器；内置 23 色板 / 11 元素 / 13 修饰 / 9 笔触 / 14 主体 / 2,600 模板（2,200 2D + 400 MC 3D）、零依赖 GIF/APNG/五引擎图集导出 SDK、质量遥测与程序化变体引擎、多曲线画板任务包（vfx-sketch-request/1）与遥测驱动三层 DSP 音效引擎。
 ---
 
 # Craft Pixel VFX Composable (V9 · 统一四层对象体系 SDK 框架版)
@@ -13,7 +13,7 @@ description: V9 白模音画四层可组合像素特效锻造 Skill（内置零�
        └───────────────────────┴────────（也可直接接入形态对象）──────────────┘
 ```
 
-- **形态对象（Shape）**：特效的几何与运动骨架（`custom_shape` 多曲线自定义形态 / `ribbon` 条带斩击 / `body` 爆发主体 / `projectile` 弹道飞行 / `beam` 激光射线 / `emitter` 无缝循环状态），内置 **9 种预设笔触 + 14 种白模爆发主体**（共 23 种形态资产）与 **26 套模板**（22 套 2D + 4 套 MC 3D），统一写 `0..6` 灰阶白模；内置 `data.motion` 贝塞尔运动路径，并支持图层级 **空间对称 (`mirrorX/mirrorY/radialSymmetry`)、融合模式 (`over/max/add/subtract/mask`)、透明度 (`opacity`)、时间重映射 (`timeOffset/timeScale`) 与双相无缝循环 (`seamlessLoop`)**。
+- **形态对象（Shape）**：特效的几何与运动骨架（`custom_shape` 多曲线自定义形态 / `ribbon` 条带斩击 / `body` 爆发主体 / `projectile` 弹道飞行 / `beam` 激光射线 / `emitter` 无缝循环状态），内置 **9 种预设笔触 + 14 种白模爆发主体**（共 23 种形态资产）与 **2,600 套模板**（2,200 套 2D + 400 套 MC 3D，含 26 套核心磁盘 `.vfx.json` + 确定性目录引擎 `sdk/templates/index.js`），统一写 `0..6` 灰阶白模；内置 `data.motion` 贝塞尔运动路径，并支持图层级 **空间对称 (`mirrorX/mirrorY/radialSymmetry`)、融合模式 (`over/max/add/subtract/mask`)、透明度 (`opacity`)、时间重映射 (`timeOffset/timeScale`) 与双相无缝循环 (`seamlessLoop`)**。
 - **动态修饰（Trait）**：**13 种** 像素级阶段后置加工（残影 / 边缘电弧 / FBM 侵蚀 / 故障撕裂 / 冲击帧 / 十字星芒 / 冲击波纹 / 色差分离 / 速度线 / 引力拉扯 / 像素抖动 / 热浪折射 / 符文环），均配对应 DSP 声纹，可多接串联。
 - **元素粒子（Element）**：**11 种** 纯物理微粒与声学材质（火 / 冰 / 雷 / 毒 / 虚空 / 圣辉 / 风 / 水 / 土 / 血 / 奥术），**不再隐式覆盖主体色板**；可接收上游 `色板` 独立分色（未接色板时继承主体色板），既可连给动态修饰，也可直接连给形态对象。
 - **色板（Palette）**：唯一着色权；内置 **23 套** 7 阶像素色板（7 套经典 + 11 套元素 + 5 套高表现设计师色板），支持选主色自动生成亮度单调的自定义色板（`generateMonotonicPalette`）及 **程序化色板派生**（`sdk/core/palette-derive.js`：色相/饱和度/色温/对比度/反相 + 6 预设，自动保障 Rec.709 亮度单调递增）。
@@ -100,7 +100,7 @@ Step 6 离线渲染 / 内置预览器交付（严禁自写 HTML）
 - **Node.js 多核并行后端**：`sdk/node/parallel.mjs`（持久化 `.unref()` `worker_threads` + `SharedArrayBuffer`/`Atomics` 门铃槽，支持 `VFX_WORKERS=0|N`，默认 `min(7, cpus - 1)` worker + 主线程；提供 `registerNodeParallelBackend`、`renderClipsParallel`、`renderPipelineBatchParallel`、`bakeClipsAudioParallel`、`renderPreviewsParallel` 等接口）
 - **可执行命令行工具**：
   ```bash
-  # 1. 列出框架内已注册的全部节点类型与资产（9 笔触 / 14 主体 / 13 修饰 / 11 元素 / 23 色板 / 26 模板，另含 6 种 MC 3D 着色器与 6 种 MC 深度后处理）
+  # 1. 列出框架内已注册的全部节点类型与资产（9 笔触 / 14 主体 / 13 修饰 / 11 元素 / 23 色板 / 2,600 模板，另含 6 种 MC 3D 着色器与 6 种 MC 深度后处理）
   node sdk/cli/vfx.mjs list
 
   # 2. 自动化架构解耦、色阶单调性、音画齐备性与全部 .vfx.json 校验

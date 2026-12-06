@@ -18,6 +18,13 @@ import { bakeClipAudio } from "./sdk/audio/clip-audio.js";
 import { inspectVfxRender } from "./sdk/core/inspector.js";
 import { remixVfxFile } from "./sdk/core/remix.js";
 import { createRegistry } from "./sdk/assets/registry.js";
+import {
+  getTemplateById,
+  getTemplateMeta,
+  getTemplateStats,
+  hasTemplate,
+  listTemplateMeta
+} from "./sdk/templates/index.js";
 import { findFfmpegExecutable } from "./sdk/cli/doctor.mjs";
 import { withFileLock } from "./sdk/node/catalog-lock.mjs";
 import { readFileIfExists, writeFileAtomic } from "./sdk/node/fs-safe.mjs";
@@ -46,7 +53,6 @@ const DIR = path.dirname(fileURLToPath(import.meta.url));
 const PROJECTS_DIR = path.join(DIR, "projects");
 const APP_DIR = path.join(DIR, "app");
 const SDK_DIR = path.join(DIR, "sdk");
-const TEMPLATES_DIR = path.join(DIR, "sdk", "templates");
 const PORT = Number(process.env.PORT) || 4180;
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_MP4_FRAMES = 600;
@@ -704,33 +710,83 @@ function scanTree(dirPath, relPrefix = "", depth = 0) {
   return [...folders, ...files];
 }
 
-// @section list_templates | 枚举内置特效模板并按中文名称排序返回
-function listTemplates() {
-  let names;
-  try {
-    names = fs.readdirSync(TEMPLATES_DIR);
-  } catch (err) {
-    if (err?.code === "ENOENT") return [];
-    throw err;
+// @section query_templates | 基于统一内置模板目录执行筛选分页与按需载荷组装
+function queryTemplates(searchParams = null) {
+  const getParam = key => {
+    const raw = searchParams?.get(key);
+    return typeof raw === "string" ? raw.trim() : "";
+  };
+  const parseBoolFlag = key => {
+    const v = getParam(key).toLowerCase();
+    return v === "1" || v === "true";
+  };
+
+  const pipelineParam = getParam("pipeline");
+  const includeData = parseBoolFlag("includeData");
+  const rawOffset = getParam("offset");
+  const rawLimit = getParam("limit");
+  const offset = /^\d+$/.test(rawOffset) ? Number.parseInt(rawOffset, 10) : 0;
+  let limit;
+  if (rawLimit !== "") {
+    if (/^\d+$/.test(rawLimit)) {
+      const parsed = Number.parseInt(rawLimit, 10);
+      limit = includeData ? Math.min(parsed, 200) : parsed;
+    } else if (/^-\d+$/.test(rawLimit)) {
+      limit = 0;
+    } else {
+      limit = includeData ? 64 : 50;
+    }
+  } else if (includeData) {
+    limit = 64;
   }
-  const out = [];
-  for (const fname of names) {
-    if (!fname.endsWith(".vfx.json")) continue;
-    try {
-      const data = JSON.parse(fs.readFileSync(path.join(TEMPLATES_DIR, fname), "utf8"));
-      if (data.pipeline && !SUPPORTED_PIPELINES.includes(data.pipeline)) continue;
-      out.push({
-        id: fname.replace(/\.vfx\.json$/, ""),
-        fileName: fname,
-        name: data.name,
-        subtype: data.subtype || "",
-        elements: data.elements || [],
-        data
-      });
-    } catch {}
+
+  if (pipelineParam && !SUPPORTED_PIPELINES.includes(pipelineParam)) {
+    const stats = getTemplateStats();
+    return {
+      total: stats.total,
+      filtered: 0,
+      offset,
+      limit: limit ?? 0,
+      hasMore: false,
+      facets: {
+        pipelines: {},
+        categories: {},
+        elements: {},
+        palettes: {},
+        traits: {},
+        shapeKinds: {},
+        playbackModes: {}
+      },
+      templates: []
+    };
   }
-  out.sort((a, b) => a.name.localeCompare(b.name, "zh-CN"));
-  return out;
+
+  const opts = {
+    offset,
+    ...(limit !== undefined ? { limit } : {}),
+    ...(getParam("q") ? { q: getParam("q") } : {}),
+    ...(pipelineParam ? { pipeline: pipelineParam } : {}),
+    ...(getParam("category") ? { category: getParam("category") } : {}),
+    ...(getParam("subtype") ? { subtype: getParam("subtype") } : {}),
+    ...(getParam("element") ? { element: getParam("element") } : {}),
+    ...(getParam("palette") ? { palette: getParam("palette") } : {}),
+    ...(getParam("trait") ? { trait: getParam("trait") } : {}),
+    ...(getParam("shapeKind") ? { shapeKind: getParam("shapeKind") } : {}),
+    ...(getParam("playbackMode") ? { playbackMode: getParam("playbackMode") } : {}),
+    ...(getParam("tag") ? { tag: getParam("tag") } : {}),
+    ...(parseBoolFlag("curatedOnly") ? { curatedOnly: true } : {}),
+    ...(parseBoolFlag("featuredOnly") ? { featuredOnly: true } : {})
+  };
+
+  const result = listTemplateMeta(opts);
+  const templates = result.templates.filter(t => !t.pipeline || SUPPORTED_PIPELINES.includes(t.pipeline));
+  if (!includeData) {
+    return { ...result, templates };
+  }
+  return {
+    ...result,
+    templates: templates.map(meta => ({ ...meta, data: getTemplateById(meta.id) }))
+  };
 }
 
 // @section atomic_write_json | 通过跨平台临时文件原子写入 JSON 数据
@@ -864,7 +920,27 @@ async function handleApi(req, res, urlObj) {
     }
 
     if (pathname === "/api/templates" && method === "GET") {
-      return sendJson(res, 200, { ok: true, templates: listTemplates() });
+      return sendJson(res, 200, { ok: true, ...queryTemplates(urlObj.searchParams) });
+    }
+
+    if (pathname === "/api/templates/item" && method === "GET") {
+      const rawId = (urlObj.searchParams.get("id") || "").trim();
+      if (!rawId) {
+        return sendJson(res, 400, { ok: false, error: "Template id is required" });
+      }
+      const meta = getTemplateMeta(rawId);
+      if (!meta || (meta.pipeline && !SUPPORTED_PIPELINES.includes(meta.pipeline))) {
+        return sendJson(res, 404, { ok: false, error: "Template not found" });
+      }
+      const data = getTemplateById(meta.id);
+      if (!data) {
+        return sendJson(res, 404, { ok: false, error: "Template not found" });
+      }
+      return sendJson(res, 200, { ok: true, template: { ...meta, data } });
+    }
+
+    if (pathname === "/api/templates/stats" && method === "GET") {
+      return sendJson(res, 200, { ok: true, ...getTemplateStats() });
     }
 
     if (pathname === "/api/catalog" && method === "GET") {
@@ -1493,7 +1569,7 @@ export function createStudioServer() {
 
     if (reqPath === "/" || reqPath === "/app") {
       res.writeHead(302, {
-        Location: "/app/",
+        Location: `/app/${urlObj.search || ""}`,
         "Cache-Control": "no-store",
         ...SECURITY_HEADERS
       });
@@ -1535,6 +1611,31 @@ export function createStudioServer() {
       realRoot = fs.realpathSync(staticRoot);
       realFile = fs.realpathSync(lexical);
     } catch {
+      if (
+        staticRoot === SDK_DIR
+        && segments.length === 2
+        && segments[0] === "templates"
+        && segments[1].endsWith(".vfx.json")
+        && hasTemplate(segments[1])
+      ) {
+        const tplObj = getTemplateById(segments[1]);
+        if (tplObj) {
+          const buf = Buffer.from(JSON.stringify(tplObj), "utf8");
+          res.writeHead(200, {
+            "Content-Type": MIME[".json"],
+            "Content-Length": buf.length,
+            "Cache-Control": "no-store",
+            "Content-Security-Policy": STATIC_CSP,
+            ...SECURITY_HEADERS
+          });
+          if (method === "HEAD") {
+            res.end();
+          } else {
+            res.end(buf);
+          }
+          return;
+        }
+      }
       sendPlain(res, 404, "Not found");
       return;
     }

@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   BrowserProjectFS,
@@ -124,29 +124,91 @@ test("BrowserProjectFS: first-boot seeds starter samples and fetchTree returns v
   assert.equal(fallbackTree[0].children[0].path, "samples/attack_crescent.vfx.json");
 });
 
-test("BrowserProjectFS: fetchTemplates loads all 26 built-in templates with valid metadata and schema", async () => {
-  const bfs = makeMemoryBrowserFs();
+test("BrowserProjectFS: metadata-first 2,600+ catalog, curated-26 parity, legacy dataId deep links, pagination, and 64-entry LRU", async () => {
+  const loadedFromDisk = [];
+  const bfs = makeMemoryBrowserFs({
+    templateLoader: fileName => {
+      loadedFromDisk.push(fileName);
+      return loadLocalTemplate(fileName);
+    }
+  });
+  await bfs.init();
+  // First-boot seeding must ONLY load the 6 starter samples, never all 2,600 templates
+  assert.equal(loadedFromDisk.length, DEFAULT_STARTER_SAMPLES.length);
+
+  const stats = await bfs.fetchTemplateStats();
   const templates = await bfs.fetchTemplates();
   const reg = createRegistry();
 
   assert.equal(BUILTIN_TEMPLATE_FILES.length, 26);
-  assert.equal(templates.length, 26);
+  assert.ok(stats.total >= 2600, `Expected >= 2600 templates, got ${stats.total}`);
+  assert.ok(stats.pixel >= 2200, `Expected >= 2200 2D templates, got ${stats.pixel}`);
+  assert.ok(stats.mc3d >= 400, `Expected >= 400 MC 3D templates, got ${stats.mc3d}`);
+  assert.equal(stats.curated, 26);
+  assert.equal(templates.length, stats.total);
 
-  let mc3dCount = 0;
-  let pixelCount = 0;
-  for (const tpl of templates) {
+  // Default fetchTemplates() is metadata-first (no eager heavy .data payload)
+  for (let i = 0; i < Math.min(50, templates.length); i++) {
+    const tpl = templates[i];
     assert.ok(typeof tpl.id === "string" && tpl.id.length > 0);
+    assert.ok(typeof tpl.dataId === "string" && tpl.dataId.length > 0);
     assert.ok(typeof tpl.name === "string" && tpl.name.length > 0);
     assert.ok(tpl.fileName.endsWith(".vfx.json"));
     assert.ok(tpl.pipeline === "pixel" || tpl.pipeline === "mc3d");
-    assert.ok(tpl.data && typeof tpl.data === "object");
-    const check = validateVfxFile(tpl.data, reg);
-    assert.equal(check.ok, true, `Template ${tpl.id} failed validation: ${check.errors.join("; ")}`);
-    if (tpl.pipeline === "mc3d") mc3dCount++;
+    assert.equal(tpl.data, undefined, "Metadata-first list must omit heavy inline .data");
+  }
+
+  // Curated 26 ordered first (22 pixel + 4 mc3d) and all pass lazy fetchTemplate + schema validation
+  const curatedPage = await bfs.queryTemplates({ curatedOnly: true, limit: 50 });
+  assert.equal(curatedPage.filtered, 26);
+  assert.equal(curatedPage.templates.length, 26);
+  let mc3dCount = 0;
+  let pixelCount = 0;
+  for (const meta of curatedPage.templates) {
+    assert.equal(meta.curated, true);
+    const full = await bfs.fetchTemplate(meta.id);
+    assert.ok(full?.data && typeof full.data === "object");
+    const check = validateVfxFile(full.data, reg);
+    assert.equal(check.ok, true, `Curated template ${meta.id} failed validation: ${check.errors.join("; ")}`);
+    if (meta.pipeline === "mc3d") mc3dCount++;
     else pixelCount++;
   }
   assert.equal(pixelCount, 22);
   assert.equal(mc3dCount, 4);
+
+  // Legacy dataId deep-link aliases resolve cleanly via fetchTemplate()
+  for (const [alias, expectedStem] of [
+    ["tpl_attack_crescent", "attack_crescent"],
+    ["tpl_attack_flame", "attack_flame_slash"],
+    ["tpl_impact_thunder", "impact_thunder_spark"],
+    ["tpl_move_dash", "movement_dash"],
+    ["tpl_proj_fireball", "projectile_fireball"],
+    ["mc3d_molten_slash", "mc3d_molten_slash"]
+  ]) {
+    const hit = await bfs.fetchTemplate(alias);
+    assert.ok(hit?.data, `Expected legacy deep-link alias "${alias}" to resolve`);
+    assert.equal(hit.id, expectedStem);
+  }
+
+  // Pagination & facet filtering work deterministically
+  const mc3dPage = await bfs.queryTemplates({ pipeline: "mc3d", offset: 0, limit: 24 });
+  assert.equal(mc3dPage.templates.length, 24);
+  assert.ok(mc3dPage.filtered >= 400);
+  assert.equal(mc3dPage.hasMore, true);
+  assert.ok(mc3dPage.templates.every(t => t.pipeline === "mc3d"));
+
+  // Procedural sample validation + 64-entry LRU cache cap verification
+  const proceduralSample = templates.filter(t => !t.curated).slice(0, 72);
+  assert.equal(proceduralSample.length, 72);
+  for (let i = 0; i < proceduralSample.length; i++) {
+    const full = await bfs.fetchTemplate(proceduralSample[i].id);
+    assert.ok(full?.data && full.data.format === "vfx-file/1");
+    if (i < 16) {
+      const check = validateVfxFile(full.data, reg);
+      assert.equal(check.ok, true, `Procedural template ${full.id} failed validation: ${check.errors.join("; ")}`);
+    }
+  }
+  assert.ok(bfs._templateDataCache.size <= 64, `Expected LRU cache <= 64, got ${bfs._templateDataCache.size}`);
 });
 
 test("BrowserProjectFS: CRUD lifecycle, schema validation, path traversal guard, and resetBrowserWorkspace", async () => {
@@ -396,7 +458,13 @@ test("ProjectFS: explicit browser mode makes zero network calls; auto-probe fall
     const tree = await pfs.fetchTree();
     assert.equal(tree.length, 1);
     const templates = await pfs.fetchTemplates();
-    assert.equal(templates.length, 26);
+    assert.ok(templates.length >= 2600, `Expected >= 2600 templates in browser mode, got ${templates.length}`);
+    const page = await pfs.queryTemplates({ pipeline: "pixel", offset: 0, limit: 24 });
+    assert.equal(page.templates.length, 24);
+    assert.equal(page.hasMore, true);
+    const flame = await pfs.fetchTemplate("tpl_attack_flame");
+    assert.equal(flame?.id, "attack_flame_slash");
+    assert.equal(flame?.data?.format, "vfx-file/1");
     assert.equal(explicitFetchCalls, 0);
   });
 
@@ -566,7 +634,7 @@ test("Browser AI Engine: config defaults/persistence, offline test, deterministi
     const cat = await bfs.fetchCatalog();
     assert.ok(cat.customPalettes.some(p => p.id === palRes1.data.id));
 
-    // 2. Full vfx-file/1 synthesis passes validateVfxFile
+    // 2. Full vfx-file/1 synthesis passes validateVfxFile (including thunder/void/venom schema mapping & 3D routing)
     const vfxRes = await generateBrowserAsset("vfx", "烈焰斩击", { browserFs: bfs });
     assert.equal(vfxRes.ok, true);
     assert.equal(vfxRes.file.format, "vfx-file/1");
@@ -574,6 +642,31 @@ test("Browser AI Engine: config defaults/persistence, offline test, deterministi
     const vfxCheck = validateVfxFile(vfxRes.file, reg);
     assert.equal(vfxCheck.ok, true, `Generated VFX invalid: ${vfxCheck.errors.join("; ")}`);
     assert.equal(analyzePromptIntent("烈焰斩击").elementId, "fire");
+
+    const mappedCases = [
+      { prompt: "雷霆光束", expectedTag: "lightning", expectedPipeline: "pixel" },
+      { prompt: "虚空黑洞爆发", expectedTag: "dark", expectedPipeline: "pixel" },
+      { prompt: "剧毒毒雾持续", expectedTag: "poison", expectedPipeline: "pixel" },
+      { prompt: "3D 雷霆激光光束", expectedTag: "lightning", expectedPipeline: "mc3d", expectedArchetype: "beam" },
+      { prompt: "3D minecraft holy judgment pillar", expectedTag: "holy", expectedPipeline: "mc3d", expectedArchetype: "beam" }
+    ];
+    for (const tc of mappedCases) {
+      const intent = analyzePromptIntent(tc.prompt);
+      if (tc.expectedArchetype) {
+        assert.equal(intent.archetype, tc.expectedArchetype, `Expected archetype=${tc.expectedArchetype} for "${tc.prompt}", got ${intent.archetype}`);
+        assert.equal(intent.wants3d, true);
+      }
+      const res = await generateBrowserAsset("vfx", tc.prompt, { browserFs: bfs });
+      assert.equal(res.ok, true);
+      assert.equal(res.file.pipeline || "pixel", tc.expectedPipeline, `Pipeline mismatch for "${tc.prompt}"`);
+      assert.ok(
+        Array.isArray(res.file.elements) && res.file.elements.includes(tc.expectedTag),
+        `Expected mapped element tag "${tc.expectedTag}" for "${tc.prompt}", got ${JSON.stringify(res.file.elements)}`
+      );
+      assert.equal(res.file.meta?.prompt, tc.prompt, `Prompt "${tc.prompt}" must not fall back to untouched baseFile`);
+      const check = validateVfxFile(res.file, createRegistry(res.file.customPalettes || []));
+      assert.equal(check.ok, true, `Generated VFX invalid for "${tc.prompt}": ${check.errors.join("; ")}`);
+    }
 
     // 3. Multi-curve sketch-driven body synthesis returns valid custom_shape
     const sketchContext = {
@@ -654,6 +747,7 @@ test("Lazy code-splitting: main.js, project-fs.js, and browser-fs.js avoid eager
     "app/palette-modal.js",
     "app/remix-modal.js",
     "app/sketch-shape-modal.js",
+    "app/template-browser-modal.js",
     "app/gen-popover.js",
     "app/ai-config-modal.js",
     "app/browser-ai.js",
@@ -992,4 +1086,219 @@ test("GraphCanvas: pure layout port coords, 1:1 SVG translate bounds, and layout
   const backPath = fakeCanvas._bezier({ x: 400, y: 120 }, { x: 100, y: 124 });
   assert.match(backPath, /^M 400 120 C /);
   assert.notEqual(backPath, "M 400 120 C 544 120, -44 124, 100 124");
+});
+
+test("WebMCP bridge, SidebarController quick-menu cap & ProjectFS server mode: paginated templates (cap 50) and lazy single-template fetch", async () => {
+  const { initStudioWebMcp } = await import("./app/webmcp-bridge.js");
+  const { SidebarController } = await import("./app/file-tree.js");
+
+  const bfs = makeMemoryBrowserFs();
+  await bfs.init();
+  const allTemplates = await bfs.fetchTemplates();
+  assert.ok(allTemplates.length >= 2600);
+
+  // 1. Studio WebMCP studio_list_files defaults to limit=50 and never dumps all 2,600 templates
+  const studioMcp = initStudioWebMcp({
+    env: {},
+    exposeGlobal: false,
+    fsClient: bfs,
+    tabs: { activePath: null, activeTab: null },
+    sidebar: { entries: await bfs.fetchTree(), templates: allTemplates.slice(0, 26) }
+  });
+  const studioListDefault = await studioMcp.executeTool("studio_list_files", {});
+  assert.notEqual(studioListDefault.isError, true);
+  assert.equal(studioListDefault.structuredContent.templateCount, 50);
+  assert.ok(studioListDefault.structuredContent.templateTotal >= 2600);
+  assert.equal(studioListDefault.structuredContent.templateHasMore, true);
+
+  const studioListMc3d = await studioMcp.executeTool("studio_list_files", {
+    pipeline: "mc3d",
+    offset: 10,
+    limit: 15
+  });
+  assert.notEqual(studioListMc3d.isError, true);
+  assert.equal(studioListMc3d.structuredContent.templateCount, 15);
+  assert.equal(studioListMc3d.structuredContent.templateOffset, 10);
+  assert.ok(studioListMc3d.structuredContent.templates.every(t => t.pipeline === "mc3d"));
+
+  const studioListFeatured = await studioMcp.executeTool("studio_list_files", { featuredOnly: true });
+  assert.notEqual(studioListFeatured.isError, true);
+  assert.equal(studioListFeatured.structuredContent.templateCount, 26);
+  assert.equal(studioListFeatured.structuredContent.templateHasMore, false);
+  studioMcp.dispose();
+
+  // 2. SidebarController quick-featured helper caps context-menu items at <= 8 even with 2,600+ templates
+  const fakeSidebar = Object.create(SidebarController.prototype);
+  fakeSidebar.templates = allTemplates;
+  fakeSidebar.templateTotal = allTemplates.length;
+  const quick = fakeSidebar._getQuickFeaturedTemplates(8);
+  assert.equal(quick.length, 8);
+  assert.equal(quick[0].id, "attack_crescent");
+
+  // 3. Site WebMCP bridge live pagination test (always tests live source, cross-platform Windows-safe)
+  const siteBridgeSrc = fs.readFileSync(path.resolve(STUDIO_DIR, "..", "site", "webmcp-bridge.js"), "utf8");
+  const webmcpIndexUrl = pathToFileURL(path.join(STUDIO_DIR, "sdk", "webmcp", "index.js")).href;
+  const patchedSiteBridge = siteBridgeSrc.replace("./sdk/webmcp/index.js", webmcpIndexUrl);
+  const { initSiteWebMcp } = await import(
+    `data:text/javascript;base64,${Buffer.from(patchedSiteBridge, "utf8").toString("base64")}`
+  );
+  const siteMcp = initSiteWebMcp(
+    { listTemplates: () => allTemplates },
+    { env: {}, exposeGlobal: false }
+  );
+  const siteListDefault = await siteMcp.executeTool("site_list_templates", {});
+  assert.notEqual(siteListDefault.isError, true);
+  assert.equal(siteListDefault.structuredContent.count, 50);
+  assert.ok(siteListDefault.structuredContent.total >= 2600);
+  assert.equal(siteListDefault.structuredContent.hasMore, true);
+
+  const siteListFeatured = await siteMcp.executeTool("site_list_templates", { featuredOnly: true });
+  assert.notEqual(siteListFeatured.isError, true);
+  assert.equal(siteListFeatured.structuredContent.count, 26);
+  assert.equal(siteListFeatured.structuredContent.hasMore, false);
+
+  const siteListCurated = await siteMcp.executeTool("site_list_templates", { curatedOnly: true });
+  assert.notEqual(siteListCurated.isError, true);
+  assert.equal(siteListCurated.structuredContent.count, 26);
+  assert.equal(siteListCurated.structuredContent.hasMore, false);
+  siteMcp.dispose();
+
+  // 4. ProjectFS server mode routes queryTemplates + fetchTemplateStats (unpoisoned by curatedOnly boot) + fetchTemplate LRU
+  const fetchedUrls = [];
+  const sampleCrescent = loadLocalTemplate("attack_crescent.vfx.json");
+  const fullCategories = Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`cat_${i}`, 130]));
+  await withMockedFetch(async url => {
+    const s = String(url);
+    fetchedUrls.push(s);
+    if (s === "/api/templates/stats") {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => "application/json" },
+        json: async () => ({
+          ok: true,
+          total: 2600,
+          pixel: 2200,
+          mc3d: 400,
+          curated: 26,
+          procedural: 2574,
+          facets: { pipelines: { pixel: 2200, mc3d: 400 }, categories: fullCategories }
+        })
+      };
+    }
+    if (s.startsWith("/api/templates/item")) {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => "application/json" },
+        json: async () => ({
+          ok: true,
+          template: {
+            id: "attack_crescent",
+            dataId: "tpl_attack_crescent",
+            fileName: "attack_crescent.vfx.json",
+            name: sampleCrescent.name,
+            pipeline: "pixel",
+            data: sampleCrescent
+          }
+        })
+      };
+    }
+    if (s.includes("curatedOnly=1")) {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => "application/json" },
+        json: async () => ({
+          ok: true,
+          total: 2600,
+          filtered: 26,
+          offset: 0,
+          limit: 26,
+          hasMore: false,
+          facets: {
+            pipelines: { pixel: 22, mc3d: 4 },
+            categories: { attack: 5, aoe: 4, projectile: 4, impact: 3, status: 3, cast: 2, movement: 1, attack_melee: 3, buff_shield: 1 }
+          },
+          templates: [{ id: "attack_crescent", pipeline: "pixel", name: "月牙挥砍", curated: true }]
+        })
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => "application/json" },
+      json: async () => ({
+        ok: true,
+        total: 2600,
+        filtered: 400,
+        offset: 0,
+        limit: 24,
+        hasMore: true,
+        facets: { pipelines: { pixel: 2200, mc3d: 400 } },
+        templates: [{ id: "mc3d_molten_slash", pipeline: "mc3d", name: "3D 炽焰斩击" }]
+      })
+    };
+  }, async () => {
+    const pfs = new ProjectFS({ mode: "server" });
+    await pfs.init();
+    // Boot query with curatedOnly=1 must NOT poison subsequent fetchTemplateStats()
+    const curatedBoot = await pfs.queryTemplates({ curatedOnly: true, limit: 26 });
+    assert.equal(curatedBoot.filtered, 26);
+    const stats = await pfs.fetchTemplateStats();
+    assert.equal(stats.total, 2600);
+    assert.equal(stats.pixel, 2200);
+    assert.equal(stats.mc3d, 400);
+    assert.equal(Object.keys(stats.facets.categories).length, 20);
+    assert.ok(fetchedUrls.includes("/api/templates/stats"));
+
+    const page = await pfs.queryTemplates({ pipeline: "mc3d", limit: 24 });
+    assert.equal(page.total, 2600);
+    assert.equal(page.filtered, 400);
+    assert.equal(page.hasMore, true);
+    assert.ok(fetchedUrls.some(u => u.includes("/api/templates?pipeline=mc3d&limit=24")));
+
+    const item1 = await pfs.fetchTemplate("tpl_attack_crescent");
+    const item2 = await pfs.fetchTemplate("tpl_attack_crescent");
+    assert.equal(item1?.id, "attack_crescent");
+    assert.equal(item2?.id, "attack_crescent");
+    // Second identical fetchTemplate hits client-side LRU (zero extra HTTP call)
+    assert.equal(fetchedUrls.filter(u => u.startsWith("/api/templates/item")).length, 1);
+  });
+
+  // 5. TemplateBrowserModal resilience & main.js global shortcut guard
+  const { TemplateBrowserModal } = await import("./app/template-browser-modal.js");
+  const fakeModal = Object.create(TemplateBrowserModal.prototype);
+  fakeModal.stats = null;
+  fakeModal._facetsPopulated = false;
+  fakeModal._populateFacetDropdowns();
+  assert.equal(fakeModal._facetsPopulated, false, "Transient null stats must not lock _facetsPopulated");
+
+  let stoppedLoop = 0;
+  let hidEl = false;
+  fakeModal._searchTimer = null;
+  fakeModal._previewSeq = 3;
+  fakeModal._activePreview = { id: "demo" };
+  fakeModal._stopPreviewLoop = () => { stoppedLoop++; };
+  fakeModal.el = { classList: { add: cls => { if (cls === "hidden") hidEl = true; } } };
+  fakeModal.close();
+  assert.equal(fakeModal._previewSeq, 4, "close() must bump _previewSeq to cancel in-flight previews");
+  assert.equal(fakeModal._activePreview, null);
+  assert.equal(stoppedLoop, 1);
+  assert.equal(hidEl, true);
+
+  // Reopening after close() with selectedMeta still visible must re-select & restart preview when _activePreview is null
+  let reselected = null;
+  const sampleMeta = { id: "attack_crescent", name: "月牙挥砍" };
+  fakeModal.selectedMeta = sampleMeta;
+  fakeModal._querySeq = 0;
+  fakeModal.filters = { offset: 0, limit: 24 };
+  fakeModal.fsClient = { queryTemplates: async () => ({ total: 1, filtered: 1, offset: 0, hasMore: false, templates: [sampleMeta] }) };
+  fakeModal._renderGrid = () => {};
+  fakeModal._selectCard = meta => { reselected = meta; };
+  await fakeModal._runQuery();
+  assert.equal(reselected, sampleMeta, "Reopening modal with _activePreview=null must re-trigger _selectCard for stillVisible template");
+
+  const mainSrc = fs.readFileSync(path.join(STUDIO_DIR, "app", "main.js"), "utf8");
+  assert.match(mainSrc, /_remixModal\?\.isOpen\s*\|\|\s*_templateModal\?\.isOpen/, "main.js global keydown guard must include _templateModal?.isOpen");
 });

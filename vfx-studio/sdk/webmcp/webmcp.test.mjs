@@ -1091,3 +1091,41 @@ test("Performance: warm accelerated WebMCP achieves >= 20x CI threshold (typical
 
   mcp.dispose();
 });
+
+test("WebMCP: vfx_catalog(type='template') supports 2,600+ filtered/paginated templates and vfx_create({ template }) resolves directly", async () => {
+  const mcp = createVfxWebMcp({ env: {}, exposeGlobal: false });
+
+  // type='all' (default) also exposes templateCount, templateStats, templatePagination, and filtered/paginated templates
+  const allFiltered = await mcp.executeTool("vfx_catalog", { type: "all", q: "fire", pipeline: "mc3d", limit: 5 });
+  assertW3cEnvelope(allFiltered, "vfx_catalog(all+filter)");
+  assert.notEqual(allFiltered.isError, true);
+  assert.ok(allFiltered.structuredContent.catalog.templateCount >= 2600);
+  assert.ok(allFiltered.structuredContent.catalog.templateStats?.mc3d >= 400);
+  assert.equal(allFiltered.structuredContent.catalog.templatePagination?.limit, 5);
+  assert.ok(Array.isArray(allFiltered.structuredContent.catalog.templates) && allFiltered.structuredContent.catalog.templates.length <= 5 && allFiltered.structuredContent.catalog.templates.length > 0);
+  assert.ok(allFiltered.structuredContent.catalog.templates.every(t => t.pipeline === "mc3d"));
+
+  const page1 = await mcp.executeTool("vfx_catalog", { type: "template", pipeline: "mc3d", limit: 12, offset: 0 });
+  assertW3cEnvelope(page1, "vfx_catalog(template)");
+  assert.notEqual(page1.isError, true);
+  assert.ok(page1.structuredContent.catalog.templateCount >= 2600);
+  assert.ok(page1.structuredContent.catalog.filtered >= 400);
+  assert.equal(page1.structuredContent.catalog.templates.length, 12);
+  assert.equal(page1.structuredContent.catalog.hasMore, true);
+  assert.ok(page1.structuredContent.catalog.templates.every(t => t.pipeline === "mc3d"));
+
+  // Repeated identical template query hits envelope cache
+  const page1Cached = await mcp.executeTool("vfx_catalog", { type: "template", pipeline: "mc3d", limit: 12, offset: 0 });
+  assert.equal(page1Cached.structuredContent.cached, true);
+
+  // vfx_create({ template }) works without host getTemplateByFile callback
+  const targetId = page1.structuredContent.catalog.templates[5].id;
+  const created = await mcp.executeTool("vfx_create", { template: targetId, name: "WebMCP 3D 模板实例" });
+  assertW3cEnvelope(created, "vfx_create(template)");
+  assert.notEqual(created.isError, true);
+  assert.equal(created.structuredContent.ok, true);
+  assert.equal(created.structuredContent.file.name, "WebMCP 3D 模板实例");
+  assert.equal(created.structuredContent.file.pipeline, "mc3d");
+
+  mcp.dispose();
+});

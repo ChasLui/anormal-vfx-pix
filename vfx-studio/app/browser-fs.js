@@ -3,12 +3,22 @@
  * - OPFS high-speed binary WAL persistence (Dedicated Worker SyncAccessHandle -> Async OPFS -> IndexedDB -> Memory/localStorage)
  * - Automatic one-time read-only migration from legacy IndexedDB (`anormal-vfx-studio-v1`) into OPFS
  * - O(1) tree summary cache, registry cache, and single-frame atomic batch writes
- * - Built-in 26 template loader with manifest support & curated starter workspace
+ * - Metadata-first 2,600+ built-in template catalog with 64-entry LRU payload cache & curated starter workspace
  * - Strict .vfx.json schema validation, catalog/shapes persistence, MC 3D ZIP & workspace ZIP export
  * Strictly browser-safe: zero node:*, zero unguarded Buffer, zero Math.random().
  */
 import { createRegistry } from "../sdk/assets/registry.js";
 import { createVfxFile, migrateFromVfxGraph, validateVfxFile } from "../sdk/core/vfx-file.js";
+import {
+  BUILTIN_TEMPLATE_FILES,
+  CURATED_TEMPLATE_FILES,
+  TEMPLATE_COUNT,
+  getTemplateStats,
+  resolveTemplateId,
+  getTemplateMeta,
+  getTemplateById,
+  listTemplateMeta
+} from "../sdk/templates/index.js";
 import {
   OpfsWorkspaceStore,
   OP_PUT_FILE,
@@ -16,6 +26,8 @@ import {
   OP_CLEAR_FILES,
   OP_PUT_META
 } from "../sdk/storage/index.js";
+
+export { BUILTIN_TEMPLATE_FILES, CURATED_TEMPLATE_FILES, TEMPLATE_COUNT };
 
 const BROWSER_AI_STORAGE_KEY = "anormal_vfx_browser_ai_cfg_v1";
 const VALID_BROWSER_PROVIDERS = new Set(["offline", "openai", "anthropic"]);
@@ -87,35 +99,7 @@ const ASSET_ID_RX = /^[a-z0-9_-]{1,64}$/i;
 const HEX_COLOR_RX = /^#[0-9a-f]{6}$/i;
 const WIN_RESERVED_NAME_RX = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
 const MAX_FALLBACK_LS_CHARS = 1_500_000;
-
-export const BUILTIN_TEMPLATE_FILES = Object.freeze([
-  "aoe_gravity.vfx.json",
-  "aoe_holy_judgment.vfx.json",
-  "aoe_meteor_impact.vfx.json",
-  "aoe_nuclear.vfx.json",
-  "attack_blood_cleave.vfx.json",
-  "attack_crescent.vfx.json",
-  "attack_flame_slash.vfx.json",
-  "attack_water_tide.vfx.json",
-  "attack_wind_gale.vfx.json",
-  "cast_gather.vfx.json",
-  "cast_magic_sigil.vfx.json",
-  "impact_hit_burst.vfx.json",
-  "impact_ice_shatter.vfx.json",
-  "impact_thunder_spark.vfx.json",
-  "mc3d_cyber_rune_slash.vfx.json",
-  "mc3d_hex_aegis_beam.vfx.json",
-  "mc3d_ink_gold_crescent.vfx.json",
-  "mc3d_molten_slash.vfx.json",
-  "movement_dash.vfx.json",
-  "projectile_arcane_bolt.vfx.json",
-  "projectile_fireball.vfx.json",
-  "projectile_frost_arrow.vfx.json",
-  "projectile_laser_beam.vfx.json",
-  "status_burn_aura.vfx.json",
-  "status_frost_orbit.vfx.json",
-  "status_holy_shield.vfx.json"
-]);
+const MAX_TEMPLATE_DATA_CACHE = 64;
 
 export const DEFAULT_STARTER_SAMPLES = Object.freeze([
   "attack_crescent.vfx.json",
@@ -339,99 +323,71 @@ export class BrowserProjectFS {
     return this._initPromise;
   }
 
-  // @section hydrate_template_bundle | 通过单次请求预热静态发布打包的全部内置模板减少冷启动延迟
-  async _tryHydrateTemplateBundle() {
-    if (this._templateLoader || this._templateDataCache.size >= BUILTIN_TEMPLATE_FILES.length) return false;
-    if (this._bundlePromise) return this._bundlePromise;
-    this._bundlePromise = (async () => {
-      try {
-        const bundleUrl = new URL("../sdk/templates/bundle.json", import.meta.url);
-        if (bundleUrl.protocol !== "http:" && bundleUrl.protocol !== "https:") return false;
-        const res = await fetch(bundleUrl);
-        if (!res.ok) return false;
-        const ct = String(res.headers.get("content-type") || "").toLowerCase();
-        if (!ct.includes("application/json")) return false;
-        const parsed = await res.json();
-        const map = parsed?.templates;
-        if (!map || typeof map !== "object" || Array.isArray(map)) return false;
-        const names = [];
-        for (const [fileName, obj] of Object.entries(map)) {
-          if (typeof fileName === "string" && fileName.endsWith(".vfx.json") && obj && typeof obj === "object") {
-            this._templateDataCache.set(fileName, structuredClone(obj));
-            names.push(fileName);
-          }
-        }
-        if (names.length > 0) {
-          this._templateListCache = names.sort();
-          return true;
-        }
-      } catch {}
-      return false;
-    })();
-    return this._bundlePromise;
+  // @section template_data_lru | 按固定 64 项上限读写内置模板 JSON 载荷 LRU 缓存
+  _getCachedTemplateData(cacheKey) {
+    if (!this._templateDataCache.has(cacheKey)) return null;
+    const val = this._templateDataCache.get(cacheKey);
+    this._templateDataCache.delete(cacheKey);
+    this._templateDataCache.set(cacheKey, val);
+    return structuredClone(val);
   }
 
-  // @section load_template_manifest | 加载模板索引清单并回退至内置 26 套模板列表
-  async _loadTemplateFileList() {
-    if (this._templateListCache) return this._templateListCache;
-    if (await this._tryHydrateTemplateBundle() && this._templateListCache) {
-      return this._templateListCache;
+  _setCachedTemplateData(cacheKey, data) {
+    if (!cacheKey || !data || typeof data !== "object") return;
+    if (this._templateDataCache.has(cacheKey)) {
+      this._templateDataCache.delete(cacheKey);
+    } else if (this._templateDataCache.size >= MAX_TEMPLATE_DATA_CACHE) {
+      const oldest = this._templateDataCache.keys().next().value;
+      if (oldest !== undefined) this._templateDataCache.delete(oldest);
     }
-    try {
-      const manifestUrl = new URL("../sdk/templates/index.json", import.meta.url);
-      if (manifestUrl.protocol === "http:" || manifestUrl.protocol === "https:") {
-        const res = await fetch(manifestUrl);
-        if (res.ok) {
-          const ct = String(res.headers.get("content-type") || "").toLowerCase();
-          if (ct.includes("application/json")) {
-            const parsed = await res.json();
-            const rawList = Array.isArray(parsed)
-              ? parsed
-              : (Array.isArray(parsed?.templates) ? parsed.templates : (Array.isArray(parsed?.files) ? parsed.files : []));
-            const names = rawList
-              .map(item => (typeof item === "string" ? item : (item?.fileName || item?.file || (item?.id ? `${item.id}.vfx.json` : ""))))
-              .filter(name => typeof name === "string" && name.endsWith(".vfx.json"));
-            if (names.length > 0) {
-              this._templateListCache = [...new Set(names)];
-              return this._templateListCache;
-            }
-          }
-        }
-      }
-    } catch {}
-    this._templateListCache = [...BUILTIN_TEMPLATE_FILES];
-    return this._templateListCache;
+    this._templateDataCache.set(cacheKey, structuredClone(data));
   }
 
-  // @section load_single_template | 读取并缓存单个内置模板的 vfx.json 工程数据
-  async _loadSingleTemplate(fileName) {
-    if (this._templateDataCache.has(fileName)) {
-      return structuredClone(this._templateDataCache.get(fileName));
-    }
+  // @section load_single_template | 按需解析并 LRU 缓存单个内置模板的 vfx.json 工程数据
+  async _loadSingleTemplate(idOrFile) {
+    const raw = String(idOrFile || "").trim();
+    if (!raw) return null;
+    const canonicalId = resolveTemplateId(raw);
+    const meta = canonicalId ? getTemplateMeta(canonicalId) : null;
+    const fileName = meta?.fileName || (raw.endsWith(".vfx.json") ? raw : `${raw}.vfx.json`);
+    const cacheKey = canonicalId || fileName;
+
+    const cached = this._getCachedTemplateData(cacheKey);
+    if (cached) return cached;
+
     let data = null;
     if (this._templateLoader) {
       data = await this._templateLoader(fileName);
-    } else {
+      // Allow custom templateLoader (e.g. disk loader in tests) to load curated files while still
+      // resolving procedural catalog templates on demand without requiring 2,600 files on disk.
+      if (!data && canonicalId && meta && !meta.curated) {
+        data = getTemplateById(canonicalId);
+      }
+    } else if (canonicalId) {
+      data = getTemplateById(canonicalId);
+    }
+
+    if (!data && !this._templateLoader) {
       try {
-        const tplUrl = new URL(`../sdk/templates/${fileName}`, import.meta.url);
+        const tplUrl = new URL(`../sdk/templates/${encodeURIComponent(fileName)}`, import.meta.url);
         if (tplUrl.protocol === "http:" || tplUrl.protocol === "https:") {
           const res = await fetch(tplUrl);
           if (res.ok) data = await res.json();
         }
       } catch {}
     }
+
     if (data && typeof data === "object") {
-      this._templateDataCache.set(fileName, structuredClone(data));
+      this._setCachedTemplateData(cacheKey, data);
       return structuredClone(data);
     }
     return null;
   }
 
-  // @section seed_starter_workspace | 首次启动时以单次原子批量写入预置精选可编辑示例工程
+  // @section seed_starter_workspace | 首次启动时仅按需加载 6 套精选示例并以单次批写初始化工作区
   async _seedStarterWorkspace(prefixOps = []) {
     const now = new Date().toISOString();
     const batchOps = [...prefixOps, { op: OP_PUT_FILE, record: { kind: "folder", path: "samples", updatedAt: now } }];
-    await this._tryHydrateTemplateBundle();
     const loadedStarters = await Promise.all(
       DEFAULT_STARTER_SAMPLES.map(async fileName => ({
         fileName,
@@ -608,29 +564,54 @@ export class BrowserProjectFS {
     return readonly ? built : cloneTreeNodes(built);
   }
 
-  // @section fetch_templates | 加载全部 26 套内置模板并返回与服务端兼容的对象数组
-  async fetchTemplates() {
+  // @section fetch_template_stats | 返回全部内置模板的总量管线分布与多维分面计数
+  async fetchTemplateStats() {
     await this.init();
-    const fileList = await this._loadTemplateFileList();
-    const loaded = await Promise.all(fileList.map(async fileName => {
-      const data = await this._loadSingleTemplate(fileName);
-      if (!data) return null;
-      const id = fileName.replace(/\.vfx\.json$/, "");
-      return {
-        id,
-        fileName,
-        file: fileName,
-        name: data.name || id,
-        category: data.category || "",
-        subtype: data.subtype || "",
-        pipeline: data.pipeline || "pixel",
-        elements: Array.isArray(data.elements) ? data.elements : [],
-        data
-      };
+    return getTemplateStats();
+  }
+
+  // @section query_templates | 按检索词与多维分面条件查询轻量级内置模板元数据列表
+  async queryTemplates(opts = {}) {
+    await this.init();
+    const options = opts && typeof opts === "object" ? opts : {};
+    const page = listTemplateMeta(options);
+    if (!options.includeData) return page;
+    const hydrated = await Promise.all(page.templates.map(async meta => {
+      const data = await this._loadSingleTemplate(meta.id);
+      return data ? { ...meta, data } : null;
     }));
-    const valid = loaded.filter(Boolean);
-    valid.sort((a, b) => a.name.localeCompare(b.name, "zh-CN"));
-    return valid;
+    return { ...page, templates: hydrated.filter(Boolean) };
+  }
+
+  // @section fetch_templates | 返回轻量级内置模板元数据数组并支持可选过滤分页或按需附带载荷
+  async fetchTemplates(opts = {}) {
+    const res = await this.queryTemplates(opts);
+    return res.templates || [];
+  }
+
+  // @section fetch_template | 按模板 ID、历史 dataId 或文件名懒加载单个完整内置模板对象
+  async fetchTemplate(idOrFile) {
+    await this.init();
+    const raw = String(idOrFile || "").trim();
+    if (!raw) return null;
+    const canonicalId = resolveTemplateId(raw);
+    const meta = canonicalId ? getTemplateMeta(canonicalId) : null;
+    const data = await this._loadSingleTemplate(canonicalId || raw);
+    if (!data) return null;
+    if (meta) return { ...meta, data };
+    const id = raw.replace(/\.vfx\.json$/i, "");
+    return {
+      id,
+      dataId: data.id || id,
+      file: `${id}.vfx.json`,
+      fileName: `${id}.vfx.json`,
+      name: data.name || id,
+      category: data.category || "",
+      subtype: data.subtype || "",
+      pipeline: data.pipeline || "pixel",
+      elements: Array.isArray(data.elements) ? data.elements : [],
+      data
+    };
   }
 
   // @section read_file | 从虚拟文件系统高速读取指定 .vfx.json 工程文件

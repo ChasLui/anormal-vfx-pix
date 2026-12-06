@@ -2129,3 +2129,223 @@ test("derive-only customPalettes honor basePaletteId without double-derive and W
     assert.equal(outR[10], 0, `expected NaN input to yield 0, got ${outR[10]}`);
   }
 });
+
+test("2,600-template catalog engine preserves curated-26 disk parity, 100% schema/compile/dedup, and MC3D compile", async () => {
+  const {
+    BUILTIN_TEMPLATE_FILES,
+    CURATED_TEMPLATE_FILES,
+    TEMPLATE_COUNT,
+    getTemplateById,
+    getTemplateMeta,
+    getTemplateStats,
+    hasTemplate,
+    iterateAllTemplates,
+    listTemplateMeta,
+    resolveTemplateId
+  } = await import("../templates/index.js");
+
+  const registry = createRegistry();
+  const templatesDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "templates");
+  const diskFiles = fs.readdirSync(templatesDir).filter(f => f.endsWith(".vfx.json")).sort();
+  assert.equal(diskFiles.length, 26);
+  assert.deepEqual([...CURATED_TEMPLATE_FILES].sort(), diskFiles);
+  assert.deepEqual([...BUILTIN_TEMPLATE_FILES].sort(), diskFiles);
+
+  // 1. Curated 26 byte-for-byte structural parity with disk .vfx.json files
+  for (const fname of diskFiles) {
+    const diskObj = JSON.parse(fs.readFileSync(path.join(templatesDir, fname), "utf8"));
+    const catObj = getTemplateById(fname);
+    assert.ok(catObj, `Missing curated template in catalog: ${fname}`);
+    assert.deepEqual(catObj, diskObj, `Catalog curated template drifted from disk: ${fname}`);
+    const stem = fname.replace(/\.vfx\.json$/, "");
+    assert.equal(resolveTemplateId(stem), stem);
+    assert.equal(resolveTemplateId(fname), stem);
+    if (diskObj.id) assert.equal(resolveTemplateId(diskObj.id), stem);
+    assert.equal(hasTemplate(stem), true);
+  }
+
+  // 2. Exact 2,600 = 2,200 pixel + 400 mc3d counts & curated-first ordering
+  const stats = getTemplateStats();
+  assert.equal(TEMPLATE_COUNT, 2600);
+  assert.equal(stats.total, 2600);
+  assert.equal(stats.pixel, 2200);
+  assert.equal(stats.mc3d, 400);
+  assert.equal(stats.curated, 26);
+  assert.equal(stats.procedural, 2574);
+
+  const firstPage = listTemplateMeta({ offset: 0, limit: 26 });
+  assert.equal(firstPage.total, 2600);
+  assert.equal(firstPage.templates.length, 26);
+  assert.equal(firstPage.hasMore, true);
+  assert.ok(firstPage.templates.every(t => t.curated === true && t.featured === true), "Curated 26 must be ordered first");
+
+  // 3. 100% schema validation, 2D compile, 400/400 MC3D compile, and uniqueness across all 2,600 templates
+  const seenIds = new Set();
+  const seenDataIds = new Set();
+  const seenFiles = new Set();
+  const seenNames = new Set();
+  const seenFingerprints = new Set();
+  let count = 0;
+  let pixelCount = 0;
+  let mc3dCount = 0;
+
+  for (const { meta, data } of iterateAllTemplates()) {
+    count++;
+    if (meta.pipeline === "mc3d") mc3dCount++;
+    else pixelCount++;
+
+    assert.equal(seenIds.has(meta.id), false, `Duplicate id: ${meta.id}`);
+    seenIds.add(meta.id);
+    assert.equal(seenDataIds.has(meta.dataId), false, `Duplicate dataId: ${meta.dataId}`);
+    seenDataIds.add(meta.dataId);
+    assert.equal(seenFiles.has(meta.fileName), false, `Duplicate fileName: ${meta.fileName}`);
+    seenFiles.add(meta.fileName);
+    assert.equal(seenNames.has(meta.name), false, `Duplicate name: ${meta.name}`);
+    seenNames.add(meta.name);
+
+    const fp = JSON.stringify({
+      pipeline: data.pipeline || "pixel",
+      playback: data.playback,
+      anchor: data.anchor,
+      graph: data.graph,
+      customPalettes: data.customPalettes || null
+    });
+    assert.equal(seenFingerprints.has(fp), false, `Duplicate structural fingerprint on ${meta.id}`);
+    seenFingerprints.add(fp);
+
+    const v = validateVfxFile(data, registry);
+    assert.equal(v.ok, true, `${meta.id} failed validateVfxFile: ${v.errors.join("; ")}`);
+    assert.deepEqual(meta.elements, Array.isArray(data.elements) ? data.elements : [], `meta.elements mismatch on ${meta.id}`);
+
+    const compiled = compileVfxFile(data, registry);
+    assert.ok(compiled.layers.length >= 1, `${meta.id} compiled 0 layers`);
+
+    if (meta.pipeline === "mc3d") {
+      const scene3d = compileMc3dScene(data, registry);
+      assert.equal(scene3d.pipeline, "mc3d");
+      assert.equal(scene3d.layers.length, compiled.layers.length);
+      assert.ok(scene3d.durationSec > 0);
+    }
+  }
+
+  assert.equal(count, 2600);
+  assert.equal(pixelCount, 2200);
+  assert.equal(mc3dCount, 400);
+
+  // 4. Deterministic clone isolation & filter query checks
+  const sampleMeta = listTemplateMeta({ pipeline: "pixel", curatedOnly: false, offset: 30, limit: 1 }).templates[0];
+  assert.ok(sampleMeta && !sampleMeta.curated);
+  const a = getTemplateById(sampleMeta.id);
+  const b = getTemplateById(sampleMeta.id);
+  assert.deepEqual(a, b);
+  a.name = "MUTATED_IN_PLACE";
+  assert.notEqual(getTemplateById(sampleMeta.id).name, "MUTATED_IN_PLACE", "getTemplateById must return isolated clone");
+  assert.equal(getTemplateMeta(sampleMeta.id)?.id, sampleMeta.id);
+
+  // Null-safe listTemplateMeta & case-insensitive resolveTemplateId
+  const nullPage = listTemplateMeta(null);
+  assert.equal(nullPage.total, 2600);
+  assert.equal(nullPage.templates.length, 2600);
+  assert.equal(resolveTemplateId("TPL_ATTACK_FLAME"), "attack_flame_slash");
+  assert.equal(resolveTemplateId("ATTACK_CRESCENT.VFX.JSON"), "attack_crescent");
+});
+
+test("stratified 2,600-template quality gate: >=80 render+audio+inspect and >=12 MC3D pack export cover all dimensions", async () => {
+  const { getTemplateById, listTemplateMeta } = await import("../templates/index.js");
+  const registry = createRegistry();
+  const allMetas = listTemplateMeta().templates;
+
+  // Build deterministic stratified sample (>= 80 templates) covering every category, pipeline, element, palette, trait, and shapeKind
+  const pickedIds = new Set();
+  const pickFirst = pred => {
+    const hit = allMetas.find(m => !pickedIds.has(m.id) && pred(m));
+    if (hit) pickedIds.add(hit.id);
+    return hit;
+  };
+
+  const categories = [...new Set(allMetas.map(m => m.category))].sort();
+  for (const cat of categories) {
+    pickFirst(m => m.category === cat && !m.curated);
+    pickFirst(m => m.category === cat);
+  }
+  const elements = [...new Set(allMetas.flatMap(m => m.elements || []))].sort();
+  for (const el of elements) pickFirst(m => (m.elements || []).includes(el) && !m.curated);
+  const palettes = [...new Set(allMetas.map(m => m.paletteId).filter(Boolean))].sort();
+  for (const pal of palettes) pickFirst(m => m.paletteId === pal && !m.curated);
+  const traits = [...new Set(allMetas.flatMap(m => m.traits || []))].sort();
+  for (const tr of traits) pickFirst(m => (m.traits || []).includes(tr) && !m.curated);
+  const shapes = [...new Set(allMetas.map(m => m.shapeKind).filter(Boolean))].sort();
+  for (const sh of shapes) pickFirst(m => m.shapeKind === sh && !m.curated);
+
+  // Fill deterministically to at least 84 stratified procedural + curated templates
+  for (let i = 0; pickedIds.size < 84 && i < allMetas.length; i += 31) {
+    pickedIds.add(allMetas[i].id);
+  }
+  assert.ok(pickedIds.size >= 80, `Expected >= 80 stratified templates, got ${pickedIds.size}`);
+
+  const bannedWarnings = new Set([
+    "EMPTY_CLIP",
+    "AUDIO_CLIPPING",
+    "AUDIO_SILENT",
+    "HOT_CORE_OVERBLOWN",
+    "LOW_RIM_CONTRAST",
+    "LOOP_SEAM_POP"
+  ]);
+  for (const id of pickedIds) {
+    const raw = getTemplateById(id);
+    const proj = compileVfxFile(raw, registry);
+    const rendered = renderClip(proj, registry);
+    const audio = bakeClipAudio(rendered, proj, registry);
+    const report = inspectVfxRender(rendered, { audio, project: proj, registry });
+    assert.equal(report.ok, true, `Stratified template ${id} failed inspectVfxRender`);
+    assert.ok(report.grade === "S" || report.grade === "A", `Stratified template ${id} scored grade ${report.grade} (${report.score})`);
+    for (const w of report.warnings) {
+      assert.equal(bannedWarnings.has(w.code), false, `Stratified template ${id} triggered banned warning ${w.code}`);
+    }
+  }
+
+  // Stratified >= 12 MC 3D templates covering all 6 shaders, 6 postfx, and 9 meshModes exported & validated end-to-end
+  const mc3dMetas = allMetas.filter(m => m.pipeline === "mc3d");
+  const mc3dFiles = [];
+  const mc3dSeen = new Set();
+  const seenShaders = new Set();
+  const seenMeshModes = new Set();
+  const seenPostFx = new Set();
+  for (const m of mc3dMetas) {
+    const raw = getTemplateById(m.id);
+    const nodes = raw.graph?.nodes || [];
+    const shaders = nodes.filter(n => n.type === "mc_shader").map(n => n.data?.assetId).filter(Boolean);
+    const modes = nodes.filter(n => n.type === "mc_shader").map(n => n.data?.params?.meshMode).filter(Boolean);
+    const postfx = nodes.filter(n => n.type === "mc_postfx").map(n => n.data?.assetId).filter(Boolean);
+    const addsCoverage = shaders.some(s => !seenShaders.has(s))
+      || modes.some(md => !seenMeshModes.has(md))
+      || postfx.some(p => !seenPostFx.has(p));
+    if (addsCoverage && !mc3dSeen.has(m.id)) {
+      mc3dSeen.add(m.id);
+      mc3dFiles.push(raw);
+      shaders.forEach(s => seenShaders.add(s));
+      modes.forEach(md => seenMeshModes.add(md));
+      postfx.forEach(p => seenPostFx.add(p));
+    }
+  }
+  for (let i = 0; mc3dFiles.length < 12 && i < mc3dMetas.length; i += 29) {
+    const m = mc3dMetas[i];
+    if (!mc3dSeen.has(m.id)) {
+      mc3dSeen.add(m.id);
+      mc3dFiles.push(getTemplateById(m.id));
+    }
+  }
+  assert.ok(mc3dFiles.length >= 12, `Expected >= 12 stratified MC3D templates, got ${mc3dFiles.length}`);
+  assert.equal(seenShaders.size, 6, `Expected all 6 MC3D shaders covered, got ${[...seenShaders].join(",")}`);
+  assert.equal(seenPostFx.size, 6, `Expected all 6 MC3D postfx covered, got ${[...seenPostFx].join(",")}`);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "vfx-mc3d-strat-"));
+  try {
+    const outDir = path.join(tmpRoot, "pack_strat");
+    const res = exportVfxToMc3d(mc3dFiles, registry, { outDir, namespace: "stratpack", allowedRoot: tmpRoot });
+    assert.equal(res.ok, true, `Stratified MC3D pack validation failed: ${res.validation?.errors?.join("; ")}`);
+    assert.equal(res.effects.length, mc3dFiles.length);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

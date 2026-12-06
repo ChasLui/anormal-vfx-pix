@@ -8,6 +8,13 @@ import { compileVfxFile } from "./sdk/core/vfx-file.js";
 import { renderClip, renderClipFrame } from "./sdk/core/pipeline.js";
 import { derivePaletteColors } from "./sdk/core/palette-derive.js";
 import { isWasmPixelReady } from "./sdk/core/wasm-pixel.js";
+import {
+  getTemplateStats,
+  resolveTemplateId,
+  getTemplateMeta,
+  getTemplateById,
+  listTemplateMeta
+} from "./sdk/templates/index.js";
 
 const registry = createRegistry([]);
 
@@ -23,6 +30,12 @@ const tplTitle = document.getElementById("tpl-title");
 const tplMeta = document.getElementById("tpl-meta");
 const tplCount = document.getElementById("tpl-count");
 const tplList = document.getElementById("tpl-list");
+const tplSearch = document.getElementById("tpl-search");
+const tplCatSel = document.getElementById("tpl-cat-sel");
+const tplPager = document.getElementById("tpl-pager");
+const tplPageInfo = document.getElementById("tpl-page-info");
+const tplPagePrev = document.getElementById("tpl-page-prev");
+const tplPageNext = document.getElementById("tpl-page-next");
 const paletteGrid = document.getElementById("palette-grid");
 const elementGrid = document.getElementById("element-grid");
 const mixerCard = document.getElementById("mixer-card");
@@ -48,10 +61,43 @@ const btnOpenInStudio = document.getElementById("btn-open-in-studio");
 const btnExpMc3d = document.getElementById("btn-exp-mc3d");
 
 const MAX_CLIP_CACHE = 24;
+const MAX_TEMPLATE_CACHE = 64;
+const TPL_PAGE_SIZE = 24;
+const DEFAULT_BENCHMARK_CAP = 22;
+
+const SITE_CAT_LABELS = Object.freeze({
+  attack: "斩击攻击",
+  projectile: "弹道投射",
+  beam: "激光射线",
+  aoe: "范围爆发",
+  impact: "受击冲击",
+  cast: "施法蓄力",
+  combo: "连段组合",
+  status: "状态光环",
+  movement: "位移残影",
+  ambient: "环境氛围",
+  environmental: "场地灾害",
+  ultimate: "终极奥义",
+  attack_melee: "3D 近战斩击",
+  buff_shield: "3D 护盾法阵",
+  mc3d_beam: "3D 光柱射线",
+  mc3d_aoe: "3D 范围爆发",
+  mc3d_projectile: "3D 投射弹道",
+  mc3d_sigil: "3D 仪式法阵",
+  mc3d_relief: "3D 浮雕体素",
+  mc3d_ultimate: "3D 终极奥义"
+});
 
 const state = {
   templates: [],
+  templateStats: null,
   templateCache: new Map(),
+  tplScope: "curated",
+  tplCategory: "",
+  tplQuery: "",
+  tplOffset: 0,
+  tplHasMore: false,
+  activeTplBtn: null,
   activeTemplateFile: "",
   baseFileObj: null,
   activeFileObj: null,
@@ -1021,73 +1067,63 @@ function bakeCurrent(autoPlay = false) {
   return donePromise;
 }
 
-// @section derive_manifest_from_bundle | 从单文件模板合集包派生清单并填充全量模板缓存
-function deriveManifestFromBundle(bundle) {
-  if (!bundle || typeof bundle !== "object") return null;
-  const rawTemplates = bundle.templates;
-  if (!rawTemplates || typeof rawTemplates !== "object" || Array.isArray(rawTemplates)) return null;
-  const files = Object.keys(rawTemplates).sort();
-  if (!files.length) return null;
+// @section template_cache_lru | 维护 64 项上限的内置模板对象 LRU 缓存防止浏览长列表时堆膨胀
+function getCachedTemplateJson(file) {
+  if (!state.templateCache.has(file)) return null;
+  const val = state.templateCache.get(file);
+  state.templateCache.delete(file);
+  state.templateCache.set(file, val);
+  return val;
+}
 
-  const list = [];
-  for (const file of files) {
-    const obj = rawTemplates[file];
-    if (!obj || typeof obj !== "object") continue;
-    state.templateCache.set(file, obj);
-    list.push({
-      file,
-      id: obj.id,
-      name: obj.name,
-      pipeline: obj.pipeline || "pixel",
-      category: obj.category || "",
-      subtype: obj.subtype || "",
-      elements: Array.isArray(obj.elements) ? obj.elements : [],
-      playback: obj.playback || null,
-      nodes: Array.isArray(obj.graph?.nodes) ? obj.graph.nodes.length : 0
-    });
+function setCachedTemplateJson(file, obj) {
+  if (!file || !obj || typeof obj !== "object") return;
+  if (state.templateCache.has(file)) {
+    state.templateCache.delete(file);
+  } else if (state.templateCache.size >= MAX_TEMPLATE_CACHE) {
+    const oldest = state.templateCache.keys().next().value;
+    if (oldest !== undefined) state.templateCache.delete(oldest);
   }
-  if (!list.length) return null;
+  state.templateCache.set(file, obj);
+}
+
+// @section load_template_manifest | 直接从浏览器安全目录模块零网络延迟加载 2600+ 内置模板元数据索引
+async function loadTemplateManifest() {
+  const stats = getTemplateStats();
+  const page = listTemplateMeta({});
   return {
-    version: bundle.version || "",
-    templates: Array.isArray(bundle.manifest?.templates) && bundle.manifest.templates.length > 0
-      ? bundle.manifest.templates
-      : list
+    version: "",
+    stats,
+    templates: page.templates
   };
 }
 
-// @section load_template_manifest | 优先单请求水合 bundle.json 并在缺失时优雅回退 index.json
-async function loadTemplateManifest() {
-  try {
-    const bundleRes = await fetch("./sdk/templates/bundle.json");
-    if (bundleRes.ok) {
-      const bundle = await bundleRes.json();
-      const derived = deriveManifestFromBundle(bundle);
-      if (derived) return derived;
-    }
-  } catch {
-    // bundle.json 不可用时自动回退至 index.json + 单模板拉取
+// @section fetch_template_json | 优先命中 64 项 LRU 缓存并按需从目录模块或静态文件懒加载单模板 JSON
+async function fetchTemplateJson(fileOrId) {
+  const clean = String(fileOrId || "").trim();
+  const canonicalId = resolveTemplateId(clean);
+  const meta = canonicalId ? getTemplateMeta(canonicalId) : null;
+  const cacheKey = meta?.file || clean;
+
+  let obj = getCachedTemplateJson(cacheKey);
+  if (obj) return obj;
+
+  if (canonicalId) {
+    obj = getTemplateById(canonicalId);
   }
-
-  const res = await fetch("./sdk/templates/index.json");
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
-}
-
-// @section fetch_template_json | 优先命中合集内存缓存并在缺失时按需拉取单模板 JSON
-async function fetchTemplateJson(file) {
-  let obj = state.templateCache.get(file);
   if (!obj) {
-    const res = await fetch(`./sdk/templates/${encodeURIComponent(file)}`);
+    const targetFile = cacheKey.endsWith(".vfx.json") ? cacheKey : `${cacheKey}.vfx.json`;
+    const res = await fetch(`./sdk/templates/${encodeURIComponent(targetFile)}`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     obj = await res.json();
-    state.templateCache.set(file, obj);
   }
+  setCachedTemplateJson(cacheKey, obj);
   return obj;
 }
 
 // @section update_studio_link | 同步在线 Studio 深链参数与 MC3D 导出按钮状态
 function updateStudioLink(meta, fileObj) {
-  const tplId = meta?.id || fileObj?.id || "";
+  const tplId = meta?.dataId || meta?.id || fileObj?.id || "";
   const isMc3d = (fileObj?.pipeline || meta?.pipeline || "pixel") === "mc3d";
   if (btnOpenInStudio) {
     btnOpenInStudio.href = tplId
@@ -1113,23 +1149,32 @@ async function selectTemplate(file, autoPlay = false) {
   const prevStatusKind = statusPill.classList.contains("ok")
     ? "ok"
     : (statusPill.classList.contains("err") ? "err" : "");
-  const cachedObj = state.templateCache.get(file);
+  const meta = resolveTemplateMeta(file);
+  const targetFile = meta?.file || file;
+  const cachedObj = getCachedTemplateJson(targetFile);
   if (!cachedObj) setStatus("正在加载模板…");
 
   try {
-    const obj = cachedObj || await fetchTemplateJson(file);
+    const obj = cachedObj || await fetchTemplateJson(targetFile);
     if (token !== loadSeq || state.benchmarkRunning) {
       if (state.benchmarkRunning && statusPill.textContent === "正在加载模板…") {
         setStatus(prevStatusText, prevStatusKind);
       }
       return;
     }
-    state.activeTemplateFile = file;
-    for (const btn of tplList.querySelectorAll(".tpl-btn")) {
-      btn.classList.toggle("active", btn.dataset.file === file);
+    state.activeTemplateFile = targetFile;
+    if (state.activeTplBtn) {
+      state.activeTplBtn.classList.remove("active");
+      state.activeTplBtn = null;
     }
-    const meta = state.templates.find(t => t.file === file);
-    tplTitle.textContent = meta?.name || file;
+    for (const btn of tplList.children) {
+      if (btn.dataset?.file === targetFile) {
+        btn.classList.add("active");
+        state.activeTplBtn = btn;
+        break;
+      }
+    }
+    tplTitle.textContent = meta?.name || obj?.name || targetFile;
     state.baseFileObj = obj;
     state.activeFileObj = obj;
     state.remixActive = false;
@@ -1187,36 +1232,45 @@ function setBenchmarkUiBusy(running, targetCount = 22) {
   ensureRafLoop();
 }
 
+// @section get_benchmark_targets | 筛选默认 22 套标准参考 2D 模板集合防止主线程长耗时阻塞
+function getDefaultBenchmarkTargets() {
+  const curated2d = state.templates.filter(t => t.curated && (t.pipeline || "pixel") !== "mc3d");
+  if (curated2d.length > 0) return curated2d;
+  return state.templates.filter(t => (t.pipeline || "pixel") !== "mc3d").slice(0, DEFAULT_BENCHMARK_CAP);
+}
+
 // @section cancel_browser_benchmark | 安全中止正在进行的浏览器基准测试
 function cancelBrowserBenchmark() {
   if (!state.benchmarkRunning) return;
   benchRunId += 1;
-  const targets = state.templates.filter(t => (t.pipeline || "pixel") !== "mc3d");
-  setBenchmarkUiBusy(false, targets.length || 22);
+  const targets = getDefaultBenchmarkTargets();
+  setBenchmarkUiBusy(false, targets.length || DEFAULT_BENCHMARK_CAP);
   if (benchProgressFill) benchProgressFill.style.width = "0%";
   resetBenchStats();
   setBenchStatus("已中止实测", "");
 }
 
-// @section run_browser_benchmark | 顺序实测浏览器端 2D 模板耗时与吞吐并返回结构化摘要
+// @section run_browser_benchmark | 顺序实测浏览器端标准参考 2D 模板耗时与吞吐并返回结构化摘要
 async function runBrowserBenchmark(options = {}) {
   const opts = options && typeof options === "object" ? options : {};
   const allTargets = state.templates.filter(t => (t.pipeline || "pixel") !== "mc3d");
-  const limit = Number.isInteger(opts.limit) && opts.limit > 0
-    ? Math.min(opts.limit, allTargets.length)
-    : allTargets.length;
+  const defaultTargets = getDefaultBenchmarkTargets();
+  const hasExplicitLimit = Number.isInteger(opts.limit) && opts.limit > 0;
+  const targets = hasExplicitLimit
+    ? allTargets.slice(0, Math.min(opts.limit, allTargets.length))
+    : defaultTargets;
+  const limit = targets.length;
 
-  if (opts.cached && state.lastBenchmark && (!opts.limit || state.lastBenchmark.count === limit)) {
+  if (opts.cached && state.lastBenchmark && (!hasExplicitLimit || state.lastBenchmark.count === limit)) {
     return { ...state.lastBenchmark, cached: true };
   }
   if (state.benchmarkRunning) {
     return { ok: false, error: "Benchmark is already running" };
   }
-  if (!allTargets.length) {
+  if (!targets.length) {
     setBenchStatus("模板列表尚未就绪", "err");
     return { ok: false, error: "Templates have not finished loading" };
   }
-  const targets = allTargets.slice(0, limit);
   const signal = opts.signal || null;
   if (signal?.aborted) {
     return { ok: false, aborted: true, error: "Benchmark aborted" };
@@ -1224,9 +1278,9 @@ async function runBrowserBenchmark(options = {}) {
 
   const runId = ++benchRunId;
   stopSfx();
-  setBenchmarkUiBusy(true, allTargets.length);
+  setBenchmarkUiBusy(true, targets.length);
   if (benchProgressFill) benchProgressFill.style.width = "0%";
-  setBenchStatus(`正在准备引擎与 ${targets.length} 套模板…`);
+  setBenchStatus(`正在准备引擎与 ${targets.length} 套参考模板…`);
 
   try {
     const [audioMod] = await Promise.all([
@@ -1329,9 +1383,9 @@ async function runBrowserBenchmark(options = {}) {
     return { ok: false, error: err?.message || String(err) };
   } finally {
     if (runId === benchRunId) {
-      setBenchmarkUiBusy(false, allTargets.length);
+      setBenchmarkUiBusy(false, defaultTargets.length || DEFAULT_BENCHMARK_CAP);
       if (btnRunBench && benchStatus?.classList.contains("ok")) {
-        btnRunBench.textContent = `重新实测 ${allTargets.length} 套模板`;
+        btnRunBench.textContent = `重新实测 ${defaultTargets.length || DEFAULT_BENCHMARK_CAP} 套参考模板`;
       }
     }
   }
@@ -1824,6 +1878,52 @@ function bindUi() {
   if (btnRunBench) btnRunBench.addEventListener("click", () => runBrowserBenchmark());
   if (btnCancelBench) btnCancelBench.addEventListener("click", cancelBrowserBenchmark);
 
+  let tplSearchTimer = null;
+  tplSearch?.addEventListener("input", () => {
+    clearTimeout(tplSearchTimer);
+    tplSearchTimer = setTimeout(() => {
+      state.tplQuery = tplSearch.value.trim();
+      state.tplOffset = 0;
+      if (state.tplQuery && state.tplScope === "curated") {
+        state.tplScope = "all";
+        syncTemplateScopeUi();
+      }
+      renderTemplatePage();
+    }, 90);
+  });
+
+  document.querySelectorAll("#tpl-scope-seg .seg-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      state.tplScope = btn.dataset.scope || "curated";
+      state.tplCategory = "";
+      state.tplOffset = 0;
+      syncTemplateScopeUi();
+      populateSiteCategorySelect();
+      renderTemplatePage();
+    });
+  });
+
+  tplCatSel?.addEventListener("change", () => {
+    state.tplCategory = tplCatSel.value || "";
+    state.tplOffset = 0;
+    if (state.tplCategory && state.tplScope === "curated") {
+      state.tplScope = "all";
+      syncTemplateScopeUi();
+    }
+    renderTemplatePage();
+  });
+
+  tplPagePrev?.addEventListener("click", () => {
+    if (state.tplOffset <= 0) return;
+    state.tplOffset = Math.max(0, state.tplOffset - TPL_PAGE_SIZE);
+    renderTemplatePage();
+  });
+  tplPageNext?.addEventListener("click", () => {
+    if (!state.tplHasMore) return;
+    state.tplOffset += TPL_PAGE_SIZE;
+    renderTemplatePage();
+  });
+
   window.addEventListener("keydown", e => {
     const t = e.target;
     if (t?.tagName === "INPUT" || t?.tagName === "SELECT" || t?.tagName === "TEXTAREA" || t?.isContentEditable) return;
@@ -1870,13 +1970,101 @@ function getSiteOverridesSnapshot() {
   };
 }
 
-// @section resolve_template_meta | 按文件名或模板 ID 匹配内置模板元数据
+// @section resolve_template_meta | 按文件名模板 ID 或历史 dataId O(1) 匹配内置模板元数据
 function resolveTemplateMeta(fileOrId) {
   if (typeof fileOrId !== "string" || !fileOrId.trim()) return null;
   const clean = fileOrId.trim();
+  const canonicalId = resolveTemplateId(clean);
+  if (canonicalId) return getTemplateMeta(canonicalId);
   return state.templates.find(
-    t => t.file === clean || t.id === clean || t.file === `${clean}.vfx.json`
+    t => t.file === clean || t.id === clean || t.dataId === clean || t.file === `${clean}.vfx.json`
   ) || null;
+}
+
+// @section sync_template_scope_ui | 同步演练台模板范围分段按钮激活态
+function syncTemplateScopeUi() {
+  document.querySelectorAll("#tpl-scope-seg .seg-btn").forEach(b => {
+    b.classList.toggle("active", (b.dataset.scope || "") === state.tplScope);
+  });
+}
+
+// @section populate_site_category_select | 按当前模板范围填充分类下拉筛选选项
+function populateSiteCategorySelect() {
+  if (!tplCatSel) return;
+  const catCounts = state.templateStats?.facets?.categories || {};
+  const cats = Object.keys(catCounts).filter(k => {
+    if (state.tplScope === "mc3d") return k.startsWith("mc3d_") || k === "attack_melee" || k === "buff_shield";
+    if (state.tplScope === "pixel") return !(k.startsWith("mc3d_") || k === "attack_melee" || k === "buff_shield");
+    return true;
+  }).sort((a, b) => (catCounts[b] || 0) - (catCounts[a] || 0));
+  tplCatSel.innerHTML = `<option value="">全部分类</option>` + cats.map(c =>
+    `<option value="${esc(c)}" ${state.tplCategory === c ? "selected" : ""}>${esc(SITE_CAT_LABELS[c] || c)} (${catCounts[c]})</option>`
+  ).join("");
+}
+
+// @section render_template_page | 以每页 24 张卡片分页渲染模板按钮列表保持 O(1) DOM 规模
+function renderTemplatePage() {
+  const queryOpts = {
+    q: state.tplQuery,
+    category: state.tplCategory,
+    offset: state.tplOffset,
+    limit: TPL_PAGE_SIZE
+  };
+  if (state.tplScope === "curated") queryOpts.curatedOnly = true;
+  else if (state.tplScope === "pixel") queryOpts.pipeline = "pixel";
+  else if (state.tplScope === "mc3d") queryOpts.pipeline = "mc3d";
+
+  const page = listTemplateMeta(queryOpts);
+  state.tplHasMore = Boolean(page.hasMore);
+
+  tplList.innerHTML = "";
+  state.activeTplBtn = null;
+  const frag = document.createDocumentFragment();
+
+  if (!page.templates.length) {
+    const empty = document.createElement("div");
+    empty.className = "tpl-empty";
+    empty.textContent = "无匹配模板，请清空搜索词或切换分类";
+    frag.appendChild(empty);
+  } else {
+    for (const tpl of page.templates) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const isActive = tpl.file === state.activeTemplateFile;
+      btn.className = `tpl-btn ${isActive ? "active" : ""}`;
+      btn.dataset.file = tpl.file;
+      const isMc3d = (tpl.pipeline || "pixel") === "mc3d";
+      const tplFrames = tpl.frames ?? tpl.playback?.frames ?? tpl.playback?.frameCount;
+      const frameTag = tplFrames ? `${tplFrames} 帧` : "";
+      const catLabel = SITE_CAT_LABELS[tpl.category] || tpl.category || "";
+      const tags = [frameTag, catLabel, ...(tpl.elements || [])].filter(Boolean).join(" · ");
+      const badgeHtml = isMc3d
+        ? `<span class="tpl-badge mc3d">MC 3D</span>`
+        : (tpl.curated ? `<span class="tpl-badge curated">精选</span>` : "");
+      const palDef = registry.get("palette", tpl.paletteId || tpl.palette || "azure");
+      const palColors = palDef?.colors || palDef?.palette || [];
+      const rampHtml = palColors.length === 7
+        ? `<span class="tpl-ramp">${palColors.map(c => `<span style="background:${esc(c)}"></span>`).join("")}</span>`
+        : "";
+      btn.innerHTML = `${rampHtml}<span class="tpl-row"><span class="tpl-name">${esc(tpl.name || tpl.file)}</span>${badgeHtml}</span><span class="tpl-sub">${esc(tags || tpl.file)}</span>`;
+      btn.addEventListener("click", () => selectTemplate(tpl.file, true));
+      if (isActive) state.activeTplBtn = btn;
+      frag.appendChild(btn);
+    }
+  }
+  tplList.appendChild(frag);
+
+  if (tplPager) {
+    const showPager = page.filtered > TPL_PAGE_SIZE;
+    tplPager.classList.toggle("hidden", !showPager);
+    if (showPager && tplPageInfo) {
+      const curPage = Math.floor(page.offset / TPL_PAGE_SIZE) + 1;
+      const totalPages = Math.max(1, Math.ceil(page.filtered / TPL_PAGE_SIZE));
+      tplPageInfo.textContent = `第 ${curPage}/${totalPages} 页 · ${page.filtered} 套`;
+    }
+    if (tplPagePrev) tplPagePrev.disabled = page.offset <= 0;
+    if (tplPageNext) tplPageNext.disabled = !page.hasMore;
+  }
 }
 
 // @section build_site_webmcp_api | 组装面向 WebMCP 桥接层的演练台受控状态与缓存接口
@@ -2211,42 +2399,37 @@ async function boot() {
       document.getElementById("version-badge").textContent = `v${manifest.version}`;
     }
     state.templates = Array.isArray(manifest.templates) ? manifest.templates : [];
-    const mc3dCount = state.templates.filter(t => (t.pipeline || "pixel") === "mc3d").length;
-    const pixelCount = state.templates.length - mc3dCount;
+    state.templateStats = manifest.stats || getTemplateStats();
+    const mc3dCount = state.templateStats?.mc3d ?? state.templates.filter(t => (t.pipeline || "pixel") === "mc3d").length;
+    const pixelCount = state.templateStats?.pixel ?? (state.templates.length - mc3dCount);
+    const totalCount = state.templateStats?.total ?? state.templates.length;
+    const benchRefCount = getDefaultBenchmarkTargets().length || DEFAULT_BENCHMARK_CAP;
+    const fmtNum = n => Number(n || 0).toLocaleString("en-US");
+
     tplCount.textContent = mc3dCount > 0
-      ? `${state.templates.length} 套 (${pixelCount} 2D · ${mc3dCount} MC3D)`
-      : `${state.templates.length} 套`;
+      ? `${fmtNum(totalCount)} 套 (${fmtNum(pixelCount)} 2D · ${fmtNum(mc3dCount)} MC3D)`
+      : `${fmtNum(totalCount)} 套`;
     const heroTplSummary = document.getElementById("hero-tpl-summary");
-    if (heroTplSummary && state.templates.length > 0) {
+    if (heroTplSummary && totalCount > 0) {
       heroTplSummary.textContent = mc3dCount > 0
-        ? `${state.templates.length} 套内置模板（${pixelCount} 套 2D 像素 + ${mc3dCount} 套 MC 3D 模板）`
-        : `${state.templates.length} 套内置模板`;
+        ? `${fmtNum(totalCount)} 套内置模板（${fmtNum(pixelCount)} 套 2D 像素 + ${fmtNum(mc3dCount)} 套 MC 3D 模板）`
+        : `${fmtNum(totalCount)} 套内置模板`;
+    }
+    const qsTplCount = document.getElementById("qs-tpl-count");
+    if (qsTplCount && totalCount > 0) {
+      qsTplCount.textContent = `全部 ${fmtNum(totalCount)} 套内置模板`;
     }
     const benchTplDesc = document.getElementById("bench-tpl-desc");
-    if (benchTplDesc && pixelCount > 0) {
-      benchTplDesc.textContent = `在当前浏览器内顺序执行全部 ${pixelCount} 套内置 2D 像素模板的编译、全帧渲染与 44.1 kHz DSP 音效烘焙（不含网络耗时）。`;
+    if (benchTplDesc && benchRefCount > 0) {
+      benchTplDesc.textContent = `在当前浏览器内顺序执行 ${benchRefCount} 套标准参考 2D 像素模板（共内置 ${fmtNum(pixelCount)} 套 2D）的编译、全帧渲染与 44.1 kHz DSP 音效烘焙（不含网络耗时）。`;
     }
-    if (btnRunBench && pixelCount > 0) {
-      btnRunBench.textContent = `在当前浏览器实测 ${pixelCount} 套模板`;
+    if (btnRunBench && benchRefCount > 0) {
+      btnRunBench.textContent = `在当前浏览器实测 ${benchRefCount} 套参考模板`;
     }
 
-    tplList.innerHTML = "";
-    const frag = document.createDocumentFragment();
-    for (const tpl of state.templates) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "tpl-btn";
-      btn.dataset.file = tpl.file;
-      const isMc3d = (tpl.pipeline || "pixel") === "mc3d";
-      const tplFrames = tpl.playback?.frames ?? tpl.playback?.frameCount;
-      const frameTag = tplFrames ? `${tplFrames} 帧` : "";
-      const tags = [frameTag, tpl.category, ...(tpl.elements || [])].filter(Boolean).join(" · ");
-      const badgeHtml = isMc3d ? `<span class="tpl-badge mc3d">MC 3D</span>` : "";
-      btn.innerHTML = `<span class="tpl-row"><span class="tpl-name">${esc(tpl.name || tpl.file)}</span>${badgeHtml}</span><span class="tpl-sub">${esc(tags || tpl.file)}</span>`;
-      btn.addEventListener("click", () => selectTemplate(tpl.file, true));
-      frag.appendChild(btn);
-    }
-    tplList.appendChild(frag);
+    syncTemplateScopeUi();
+    populateSiteCategorySelect();
+    renderTemplatePage();
 
     const preferred = state.templates.find(t => t.file === "attack_crescent.vfx.json") || state.templates[0];
     if (preferred) {
@@ -2255,7 +2438,7 @@ async function boot() {
       setStatus("未找到内置模板", "err");
     }
     if (btnRunBench) {
-      btnRunBench.disabled = pixelCount === 0;
+      btnRunBench.disabled = benchRefCount === 0;
     }
   } catch (err) {
     console.error("[site] bootstrap failed:", err);

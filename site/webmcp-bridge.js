@@ -104,7 +104,7 @@ export function createSiteWebMcpTools(siteApi) {
     {
       name: "site_list_templates",
       title: "List Playground Templates",
-      description: "List built-in showcase templates with compact metadata (file, name, category, pipeline, elements, frames). Use before site_select_template or to filter by pipeline, category, or keyword.",
+      description: "List built-in showcase templates (2,600+ catalog) with compact metadata and pagination (default limit 50, max 200). Filter by pipeline, category, element, palette, curatedOnly, or keyword.",
       inputSchema: {
         type: "object",
         properties: {
@@ -115,11 +115,38 @@ export function createSiteWebMcpTools(siteApi) {
           },
           category: {
             type: "string",
-            description: "Optional category filter (e.g. attack, aoe, status, defense)."
+            description: "Optional category filter (e.g. attack, aoe, status, attack_melee)."
+          },
+          element: {
+            type: "string",
+            description: "Optional element filter (e.g. fire, ice, lightning, dark)."
+          },
+          palette: {
+            type: "string",
+            description: "Optional palette id filter."
+          },
+          featuredOnly: {
+            type: "boolean",
+            description: "If true, restrict results to the 26 curated featured templates."
+          },
+          curatedOnly: {
+            type: "boolean",
+            description: "Alias of featuredOnly: restrict results to the 26 curated featured templates."
           },
           query: {
             type: "string",
             description: "Optional case-insensitive substring filter over file, name, id, category, and elements."
+          },
+          offset: {
+            type: "integer",
+            minimum: 0,
+            description: "Pagination offset (default 0)."
+          },
+          limit: {
+            type: "integer",
+            minimum: 1,
+            maximum: 200,
+            description: "Maximum templates to return per call (default 50, max 200)."
           }
         },
         additionalProperties: false
@@ -129,7 +156,11 @@ export function createSiteWebMcpTools(siteApi) {
         properties: {
           ok: { type: "boolean" },
           total: { type: "integer" },
+          filtered: { type: "integer" },
           count: { type: "integer" },
+          offset: { type: "integer" },
+          limit: { type: "integer" },
+          hasMore: { type: "boolean" },
           templates: {
             type: "array",
             items: {
@@ -137,11 +168,13 @@ export function createSiteWebMcpTools(siteApi) {
               properties: {
                 file: { type: "string" },
                 id: { type: "string" },
+                dataId: { type: "string" },
                 name: { type: "string" },
                 category: { type: "string" },
                 pipeline: { type: "string" },
                 elements: { type: "array", items: { type: "string" } },
-                frames: { type: ["integer", "null"] }
+                frames: { type: ["integer", "null"] },
+                curated: { type: "boolean" }
               }
             }
           }
@@ -159,46 +192,66 @@ export function createSiteWebMcpTools(siteApi) {
         const all = Array.isArray(rawList) ? rawList : [];
         const pipelineFilter = typeof input.pipeline === "string" ? input.pipeline.trim().toLowerCase() : "";
         const categoryFilter = typeof input.category === "string" ? input.category.trim().toLowerCase() : "";
+        const elementFilter = typeof input.element === "string" ? input.element.trim().toLowerCase() : "";
+        const paletteFilter = typeof input.palette === "string" ? input.palette.trim().toLowerCase() : "";
         const queryFilter = typeof input.query === "string" ? input.query.trim().toLowerCase() : "";
+        const featuredOnly = Boolean(input.featuredOnly || input.curatedOnly);
+        const offset = Number.isInteger(input.offset) && input.offset >= 0 ? input.offset : 0;
+        const limit = Number.isInteger(input.limit) && input.limit >= 1 ? Math.min(200, input.limit) : 50;
 
-        const filtered = [];
+        const matched = [];
         for (const tpl of all) {
           const pipeline = String(tpl.pipeline || "pixel").toLowerCase();
           const category = String(tpl.category || "").toLowerCase();
+          const palette = String(tpl.paletteId || tpl.palette || "").toLowerCase();
           if (pipelineFilter && pipeline !== pipelineFilter) continue;
           if (categoryFilter && category !== categoryFilter) continue;
+          if (paletteFilter && palette !== paletteFilter) continue;
+          if (featuredOnly && !tpl.curated && !tpl.featured) continue;
           const elements = Array.isArray(tpl.elements) ? tpl.elements : [];
+          if (elementFilter && !elements.some(e => String(e).toLowerCase() === elementFilter)) continue;
           if (queryFilter) {
             const haystack = [
               tpl.file || "",
               tpl.id || "",
+              tpl.dataId || "",
               tpl.name || "",
               category,
               pipeline,
-              ...elements
+              palette,
+              ...elements,
+              ...(Array.isArray(tpl.tags) ? tpl.tags : [])
             ].join(" ").toLowerCase();
             if (!haystack.includes(queryFilter)) continue;
           }
           const rawFrames = tpl.frames ?? tpl.playback?.frames ?? tpl.playback?.frameCount ?? null;
-          filtered.push({
+          matched.push({
             file: String(tpl.file || ""),
             id: String(tpl.id || ""),
+            dataId: String(tpl.dataId || tpl.id || ""),
             name: String(tpl.name || tpl.file || ""),
             category: String(tpl.category || ""),
             pipeline: String(tpl.pipeline || "pixel"),
             elements,
-            frames: Number.isInteger(rawFrames) ? rawFrames : null
+            frames: Number.isInteger(rawFrames) ? rawFrames : null,
+            curated: Boolean(tpl.curated)
           });
         }
 
+        const paged = matched.slice(offset, offset + limit);
+        const hasMore = offset + paged.length < matched.length;
         const data = {
           ok: true,
           total: all.length,
-          count: filtered.length,
-          templates: filtered
+          filtered: matched.length,
+          count: paged.length,
+          offset,
+          limit,
+          hasMore,
+          templates: paged
         };
         return formatToolResult(data, {
-          text: `Returned ${filtered.length} of ${all.length} playground templates.`
+          text: `Returned ${paged.length} of ${matched.length} matching (${all.length} total) playground templates.`
         });
       }
     },

@@ -24,6 +24,13 @@ import { fileURLToPath } from "node:url";
 import { createRegistry } from "../vfx-studio/sdk/assets/registry.js";
 import { validateVfxFile } from "../vfx-studio/sdk/core/vfx-file.js";
 import {
+  CURATED_TEMPLATE_FILES,
+  getTemplateById,
+  getTemplateStats,
+  iterateAllTemplates,
+  listTemplateMeta
+} from "../vfx-studio/sdk/templates/index.js";
+import {
   NODE_IMPORT_RX,
   stripCommentsOnly,
   stripCommentsAndStrings,
@@ -1009,6 +1016,28 @@ function checkSyntaxFile(absOut, jsPath, issues) {
   }
 }
 
+// @section deep_equal_json | 递归校验磁盘核心模板与目录内嵌数据是否结构一致
+function deepEqualJson(a, b) {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a)) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!deepEqualJson(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i++) {
+    const k = keysA[i];
+    if (!Object.prototype.hasOwnProperty.call(b, k) || !deepEqualJson(a[k], b[k])) return false;
+  }
+  return true;
+}
+
 // @section build_pages | 生成 GitHub Pages 静态发布目录、预加载图、压缩产物与版本化 SW
 export function buildPages({ repoRoot = REPO_ROOT, outDir = path.join(REPO_ROOT, "dist-pages"), check = false } = {}) {
   const absOut = path.resolve(outDir);
@@ -1050,7 +1079,7 @@ export function buildPages({ repoRoot = REPO_ROOT, outDir = path.join(REPO_ROOT,
     issues.push(`Failed to stamp studio/index.html mode meta: ${err.message}`);
   }
 
-  // Generate sorted template manifest and single-fetch bundle for browser playground & online studio
+  // Generate compact 2,600+ template manifest (index.json) and lightweight 26-curated bundle.json (~36 KB)
   const templatesDir = path.join(absOut, "sdk", "templates");
   let templateFiles = [];
   try {
@@ -1059,7 +1088,6 @@ export function buildPages({ repoRoot = REPO_ROOT, outDir = path.join(REPO_ROOT,
     templateFiles = [];
   }
   const registry = createRegistry([]);
-  const templates = [];
   const templateBundleMap = {};
 
   for (const file of templateFiles) {
@@ -1068,22 +1096,38 @@ export function buildPages({ repoRoot = REPO_ROOT, outDir = path.join(REPO_ROOT,
       const obj = JSON.parse(fs.readFileSync(fp, "utf8"));
       if (check) {
         const res = validateVfxFile(obj, registry);
-        if (!res.ok) issues.push(`Invalid template ${file}: ${res.errors.join("; ")}`);
+        if (!res.ok) issues.push(`Invalid curated template ${file}: ${res.errors.join("; ")}`);
+        const catalogObj = getTemplateById(file);
+        if (!catalogObj || !deepEqualJson(obj, catalogObj)) {
+          issues.push(`Curated template parity mismatch between disk and catalog: ${file}`);
+        }
       }
       templateBundleMap[file] = obj;
-      templates.push({
-        file,
-        id: obj.id,
-        name: obj.name,
-        pipeline: obj.pipeline || "pixel",
-        category: obj.category || "",
-        subtype: obj.subtype || "",
-        elements: Array.isArray(obj.elements) ? obj.elements : [],
-        playback: obj.playback || null,
-        nodes: Array.isArray(obj.graph?.nodes) ? obj.graph.nodes.length : 0
-      });
     } catch (err) {
       issues.push(`Failed to parse template ${file}: ${err.message}`);
+    }
+  }
+
+  const tplStats = getTemplateStats();
+  const allTemplates = listTemplateMeta().templates;
+  if (check) {
+    const seenIds = new Set();
+    const seenDataIds = new Set();
+    const seenNames = new Set();
+    let validatedCount = 0;
+    for (const { meta, data } of iterateAllTemplates()) {
+      validatedCount++;
+      if (seenIds.has(meta.id)) issues.push(`Duplicate template id in catalog: ${meta.id}`);
+      seenIds.add(meta.id);
+      if (seenDataIds.has(meta.dataId)) issues.push(`Duplicate template dataId in catalog: ${meta.dataId}`);
+      seenDataIds.add(meta.dataId);
+      if (seenNames.has(meta.name)) issues.push(`Duplicate template name in catalog: ${meta.name}`);
+      seenNames.add(meta.name);
+      const res = validateVfxFile(data, registry);
+      if (!res.ok) issues.push(`Invalid catalog template ${meta.id}: ${res.errors.join("; ")}`);
+    }
+    if (validatedCount !== allTemplates.length) {
+      issues.push(`Catalog metadata count (${allTemplates.length}) != iterated count (${validatedCount})`);
     }
   }
 
@@ -1096,7 +1140,10 @@ export function buildPages({ repoRoot = REPO_ROOT, outDir = path.join(REPO_ROOT,
     version: pkgVersion,
     generatedAt: new Date().toISOString(),
     counts: {
-      templates: templates.length,
+      templates: tplStats.total,
+      pixelTemplates: tplStats.pixel,
+      mc3dTemplates: tplStats.mc3d,
+      curatedTemplates: tplStats.curated,
       bodies: registry.list("body").length,
       textures: registry.list("texture").length,
       traits: registry.list("trait").length,
@@ -1105,9 +1152,23 @@ export function buildPages({ repoRoot = REPO_ROOT, outDir = path.join(REPO_ROOT,
       mcShaders: registry.list("mc_shader").length,
       mcPostFx: registry.list("mc_postfx").length
     },
-    templates
+    facets: tplStats.facets,
+    templates: allTemplates.map(t => ({
+      file: t.file,
+      id: t.id,
+      ...(t.dataId && t.dataId !== t.id ? { dataId: t.dataId } : {}),
+      name: t.name,
+      pipeline: t.pipeline,
+      category: t.category,
+      subtype: t.subtype,
+      elements: t.elements,
+      paletteId: t.paletteId,
+      playback: t.playback,
+      nodes: t.nodes,
+      ...(t.curated ? { curated: true } : {})
+    }))
   };
-  fs.writeFileSync(path.join(templatesDir, "index.json"), JSON.stringify(manifest, null, 2) + "\n", "utf8");
+  fs.writeFileSync(path.join(templatesDir, "index.json"), JSON.stringify(manifest) + "\n", "utf8");
   fs.writeFileSync(
     path.join(templatesDir, "bundle.json"),
     JSON.stringify({ version: pkgVersion, templates: templateBundleMap }),
@@ -1116,16 +1177,15 @@ export function buildPages({ repoRoot = REPO_ROOT, outDir = path.join(REPO_ROOT,
   fs.writeFileSync(path.join(absOut, ".nojekyll"), "", "utf8");
   copiedFiles += 3;
 
-  // Trace static ESM import graphs and inject modulepreload + bundle.json fetch preload
+  // Trace static ESM import graphs and inject modulepreload (templates load via sdk/templates/index.js ESM)
   const siteGraph = traceStaticEsmGraph(path.join(absOut, "site.js"), absOut, absOut);
   const studioGraph = traceStaticEsmGraph(path.join(studioOutDir, "main.js"), absOut, studioOutDir);
-  const bundleExists = fs.existsSync(path.join(templatesDir, "bundle.json"));
 
   injectPreloadLinks(
     path.join(absOut, "index.html"),
     {
       modulePreloads: siteGraph.hrefs,
-      fetchPreloads: bundleExists ? ["./sdk/templates/bundle.json"] : []
+      fetchPreloads: []
     },
     issues
   );
@@ -1133,7 +1193,7 @@ export function buildPages({ repoRoot = REPO_ROOT, outDir = path.join(REPO_ROOT,
     studioIndexPath,
     {
       modulePreloads: studioGraph.hrefs,
-      fetchPreloads: bundleExists ? ["../sdk/templates/bundle.json"] : []
+      fetchPreloads: []
     },
     issues
   );
@@ -1154,7 +1214,6 @@ export function buildPages({ repoRoot = REPO_ROOT, outDir = path.join(REPO_ROOT,
     "./studio/bake-worker.js",
     "./sdk/storage/opfs-worker.js"
   ]);
-  if (bundleExists) precacheSet.add("./sdk/templates/bundle.json");
   for (const href of siteGraph.hrefs) precacheSet.add(href);
   for (const href of studioGraph.hrefs) {
     const absTarget = path.resolve(studioOutDir, href);
@@ -1187,8 +1246,17 @@ export function buildPages({ repoRoot = REPO_ROOT, outDir = path.join(REPO_ROOT,
   }
 
   if (check) {
-    if (templates.length < 26) {
-      issues.push(`Expected at least 26 built-in templates, found ${templates.length}`);
+    if (templateFiles.length < CURATED_TEMPLATE_FILES.length) {
+      issues.push(`Expected at least ${CURATED_TEMPLATE_FILES.length} curated template files on disk, found ${templateFiles.length}`);
+    }
+    if (tplStats.total < 2600) {
+      issues.push(`Expected at least 2600 built-in templates, found ${tplStats.total}`);
+    }
+    if (tplStats.pixel < 2200) {
+      issues.push(`Expected at least 2200 built-in 2D pixel templates, found ${tplStats.pixel}`);
+    }
+    if (tplStats.mc3d < 400) {
+      issues.push(`Expected at least 400 built-in MC3D templates, found ${tplStats.mc3d}`);
     }
     if (studioFiles === 0) {
       issues.push("Missing studio bundle files under dist-pages/studio/");
@@ -1244,7 +1312,8 @@ export function buildPages({ repoRoot = REPO_ROOT, outDir = path.join(REPO_ROOT,
     files: copiedFiles,
     studioFiles,
     mc3dFiles,
-    templates: templates.length,
+    templates: tplStats.total,
+    curatedTemplates: templateFiles.length,
     cacheVersion,
     preloads: {
       site: siteGraph.hrefs.length,
