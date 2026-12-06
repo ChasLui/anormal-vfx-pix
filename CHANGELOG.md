@@ -4,6 +4,25 @@
 
 ---
 
+## 2026-12-06
+
+### 合入 PR #7（便携 WebAssembly SIMD128 加速核与 Node.js 多核并行后端 · `4d28339` / `0534f49`）
+- **新增（WASM SIMD128 便携加速核）**：在 `scripts/wasm-src/{noise_png,pixel,audio}.c` 实现像素渲染、无缝噪声/流场烘焙与 DSP 音频三大 C 核，经 `zig cc -target wasm32-freestanding -O3 -msimd128 -nostdlib` 编译为自包含纯 ESM 模块（`npm run wasm:build` 一键复现）：
+  - `vfx-studio/sdk/core/wasm-pixel.js`（内嵌 ~80 KB WASM，`isWasmPixelReady()`）
+  - `vfx-studio/sdk/core/wasm-noise.js`（内嵌 ~46.5 KB WASM，`getWasmNoisePng()`）
+  - `vfx-studio/sdk/audio/wasm-audio.js`（内嵌 ~107 KB WASM，`HAS_WASM_AUDIO`）
+  - 浏览器与 Node >= 20 同构（浏览器分发目录 `vfx-studio/sdk/{assets,audio,character,core,preview,schema,templates}` 保持零 `node:*` 导入），支持自动纯 JS 回退与 `VFX_NO_WASM=1` 开关。
+- **新增（Node.js `worker_threads` 多核并行后端）**：新增 `vfx-studio/sdk/node/{worker-pool,render-worker,parallel}.mjs` 并在 `sdk/core/pipeline.js` 增加浏览器安全的可选并行钩子。采用持久化 `.unref()` Worker 池 + `SharedArrayBuffer` / `Atomics` 缓存行间隔独立门铃槽（`VFX_WORKERS=0|N`，默认 `min(7, cpus - 1)` worker + 主线程）。`parallel.mjs` 导出 `registerNodeParallelBackend`、`unregisterNodeParallelBackend`、`renderClipsParallel`、`renderPipelineBatchParallel`、`bakeClipsAudioParallel`、`renderPreviewsParallel`、`warmupWorkerPool`、`shutdownWorkerPool` 与 `getWorkerPoolInfo`。
+- **加速（MC 3D 多模板导出）**：`vfx-studio/sdk/mc3d/exporter.js` 在批量导出多套模板时自动启用 Worker 池并行执行 CPU 预处理，同时在主线程保留安全文件落盘与符号链接校验。
+- **加固**：完成三轮对抗审计修复（`2ca352a`、`66dda26`、`0534f49`），封堵像素/音频 WASM 边界越界、`_edY0/_edY1` 边界与 `needDist` 回写、缓冲区别名及 Worker 池异常回退边界，并在 `core.test.mjs` 补充回归测试。
+- **实测基准（Apple M1 Max 8P+2E · Node v24.22.2，对比基线 `71b9955b`）**：热缓存噪声+流场 ~2,537×（65.96 ms → 0.026 ms）、冷烘焙 59.5×（66.84 ms → 1.12 ms）、15 模板 4× 联系表 15.0×（211.61 ms → 14.11 ms）、MC 3D 3 模板导出 11.6×（410.30 ms → 35.28 ms）、15 模板 DSP 音频 10.3×（147.66 ms → 14.38 ms）、端到端 15 模板像素管线 7.63×（338.21 ms → 44.33 ms），15 模板与 30 张预览 PNG 0 像素差异、噪声/流场 SHA-256 位级一致、音频最大 RMS 差异 `0.537%` / 最小包络余弦 `0.99928`。
+
+### 合入 PR #6（UKL 启发式纯 ESM 单线程性能优化 · `5082250` / `cc073ae`）
+- **优化**：面向 `vfx-studio/sdk/{core,assets,audio,mc3d,node}` 34 个核心模块实施 UKL 启发式单线程优化（`e6aeb80`），消除渲染与 DSP 热路径临时对象分配、复用帧级/轨道级 TypedArray 缓冲、内联像素与噪声采样热循环，并优化 PNG/WAV 编码与 MC 3D 网格构建及校验开销。
+- **加固**：完成对抗审计修复（`9d12dac`、`cc073ae`），补齐自定义音频插入子带余量保护与 `masterLimitPass2` 非有限峰值防护，确保优化后像素与音频契约稳定一致。
+
+---
+
 ## 2026-12-05
 
 ### 20:20 — 合入 PR #2（Codex 自定义 Provider HTTP/SSE 兼容）并完成校验与重试边界加固

@@ -60,6 +60,10 @@ a:focus-visible {
   color: var(--muted);
 }
 
+.hidden {
+  display: none !important;
+}
+
 .topbar {
   position: sticky;
   top: 0;
@@ -266,6 +270,7 @@ a:focus-visible {
   border: 1px solid rgba(255, 255, 255, 0.12);
   box-shadow: 0 22px 54px rgba(0, 0, 0, 0.56);
   overflow: hidden;
+  max-width: 100%;
 }
 
 .stage-box.bg-checker {
@@ -289,6 +294,8 @@ a:focus-visible {
 
 #stage-canvas {
   display: block;
+  max-width: 100%;
+  height: auto;
   image-rendering: pixelated;
 }
 
@@ -372,6 +379,12 @@ a:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 16px;
+  transition: opacity 0.16s;
+}
+
+.mixer-card.is-busy {
+  opacity: 0.58;
+  pointer-events: none;
 }
 
 .mixer-sec {
@@ -433,12 +446,40 @@ a:focus-visible {
   border-color: var(--accent-border);
 }
 
+.tpl-btn .tpl-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
 .tpl-btn .tpl-name {
   font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.tpl-badge {
+  flex: 0 0 auto;
+  font-family: var(--mono);
+  font-size: 9.5px;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 4px;
+  letter-spacing: 0.03em;
+  border: 1px solid rgba(94, 158, 255, 0.42);
+  background: rgba(94, 158, 255, 0.14);
+  color: #b7d4ff;
+}
+
+.tpl-badge.mc3d {
+  border-color: rgba(127, 212, 176, 0.44);
+  background: rgba(127, 212, 176, 0.12);
+  color: var(--ok);
 }
 
 .tpl-btn .tpl-sub {
@@ -574,6 +615,12 @@ a:focus-visible {
   border-color: var(--border-hi);
 }
 
+.btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+
 .btn.primary {
   background: #edf0f5;
   color: #090b0f;
@@ -706,7 +753,9 @@ a:focus-visible {
   background: rgba(255, 255, 255, 0.32);
 }
 
-.arch-card p code {
+.arch-card p code,
+.perf-card p code,
+.section-head p code {
   font-size: 12px;
   padding: 1px 5px;
   border-radius: 4px;
@@ -720,10 +769,178 @@ a:focus-visible {
   color: var(--ok);
 }
 
+.perf-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.perf-card {
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.perf-card h3 {
+  font-size: 16px;
+}
+
+.perf-card p {
+  font-size: 13px;
+  color: var(--muted);
+  flex: 1;
+}
+
+.speedup-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.speedup-item {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+}
+
+.speedup-item dt {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.speedup-item dd {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ok);
+  white-space: nowrap;
+}
+
+.bench-card {
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.bench-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.bench-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 620px;
+}
+
+.bench-copy h3 {
+  font-size: 16px;
+}
+
+.bench-copy p {
+  font-size: 13px;
+}
+
+.bench-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.bench-progress {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.bench-progress-fill {
+  width: 0%;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent), var(--ok));
+  transition: width 0.14s ease-out;
+}
+
+.bench-stats {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.stat-tile {
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.stat-label {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.stat-value {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gallery-group {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.gallery-subhead {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+
+.gallery-subhead h3 {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.gallery-subhead span {
+  font-size: 11px;
+  letter-spacing: 0.06em;
+}
+
 .gallery-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 14px;
+}
+
+.gallery-grid.cols-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
 .gallery-item {
@@ -750,6 +967,7 @@ a:focus-visible {
   align-items: baseline;
   justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap;
   border-top: 1px solid var(--border);
   font-size: 12.5px;
 }
@@ -760,11 +978,16 @@ a:focus-visible {
   gap: 14px;
 }
 
+.code-grid.cols-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
 .code-card {
   padding: 16px;
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
 }
 
 .code-card h3 {
@@ -811,9 +1034,16 @@ a:focus-visible {
 @media (max-width: 980px) {
   .playground-grid,
   .arch-grid,
+  .perf-grid,
   .gallery-grid,
-  .code-grid {
-    grid-template-columns: 1fr;
+  .gallery-grid.cols-2,
+  .code-grid,
+  .code-grid.cols-2 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .bench-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .nav a:not(.nav-pill) {
@@ -821,6 +1051,20 @@ a:focus-visible {
   }
 
   .scrubber-row {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 640px) {
+  .tpl-list,
+  .palette-grid,
+  .speedup-list,
+  .bench-stats {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .stage-viewport {
+    min-height: 290px;
+    padding: 12px;
   }
 }

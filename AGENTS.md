@@ -6,6 +6,7 @@
 ## 1. 核心事实
 
 - 无构建步骤、无 `npm install`；所有源码直接以 ESM 运行。
+- 内置三大自包含便携 **WASM SIMD128** 加速核（`sdk/core/wasm-pixel.js` ~80 KB / `isWasmPixelReady()`、`sdk/core/wasm-noise.js` ~46.5 KB / `getWasmNoisePng()`、`sdk/audio/wasm-audio.js` ~107 KB / `HAS_WASM_AUDIO`），支持自动纯 JS 回退，可用 `VFX_NO_WASM=1` 关闭；Node 多核并行由 `sdk/node/parallel.mjs` 提供（`VFX_WORKERS=0|N`，默认 `min(7, cpus - 1)` worker + 主线程）。
 - 四层正交：`palette`（唯一着色权）→ `element` → `trait` → `shape`。颜色绝不写进 shape/trait/element。
 - `.vfx.json` 是唯一工程格式（`vfx-file/1`），schema 在 `vfx-studio/sdk/schema/vfx-file.schema.json`。
 - 白模层级 `lv` 只能取 `0..6`；暗影收边用 `lv=1` / `surf.addDarkRim()`，`lv=6` 只给刃口与命中核心。
@@ -46,8 +47,10 @@ MCP resources：`vfx://skill`、5 个子 Skill、schema、postfx 文档、`vfx:/
 
 ## 4. 硬门禁
 
+- 提交或大改动前运行完整门禁 `npm run check`（依次执行 `skill:sync` → `skill:check` → `lint:syntax` → `validate:all` → `test` [91 项测试] → `pages:build -- --check`）。
 - 改动 SDK / 资产后运行 `npm run validate:all`：必须 `ok: true`、`audioParityChecked: true`、`issues: []`。
-- Agent 层改动后运行 `npm test`（API / MCP / CLI / server / core / render 自检）。
+- Agent 层或核心/并行后端改动后运行 `npm test`（API / MCP / CLI / server / core / render 自检）。
+- 改动 `scripts/wasm-src/{noise_png,pixel,audio}.c` 后必须运行 `npm run wasm:build`（经 `zig cc -target wasm32-freestanding -O3 -msimd128 -nostdlib` 重新生成嵌入式 WASM 模块），再运行 `npm run check`。
 - 生成与安装的插件先过静态安全扫描，再过独立受限 Node 沙箱（权限模型 + 非特权子进程）；两者都通过才算完成。
 - 每个顶层函数与 `draw/sample/apply/decorate/audioFx` 内每个逻辑段上方写一行
   `// @section <id> | <8-20 字中文描述>`。**这是本项目的强制约定，覆盖全局“禁止注释”规则。**
@@ -61,19 +64,22 @@ MCP resources：`vfx://skill`、5 个子 Skill、schema、postfx 文档、`vfx:/
 ## 6. 目录速查
 
 ```text
-vfx-studio/sdk/core/       渲染内核（index-surface / pipeline / bezier / ribbon ...）
+vfx-studio/sdk/core/       渲染内核（index-surface / pipeline / bezier / ribbon / wasm-pixel / wasm-noise ...）
 vfx-studio/sdk/assets/     色板 / 元素 / 修饰 / 笔触 / 主体
-vfx-studio/sdk/audio/      遥测驱动 DSP 音效
-vfx-studio/sdk/node/       Node 渲染与 PNG/WAV 编码
+vfx-studio/sdk/audio/      遥测驱动 DSP 音效（含 wasm-audio SIMD128 核）
+vfx-studio/sdk/node/       Node 渲染、PNG/WAV 编码与多核并行后端（worker-pool / render-worker / parallel.mjs）
 vfx-studio/sdk/cli/        vfx CLI 与 doctor
 vfx-studio/ai/             文生特效、代码索引、沙箱（权限子进程 / Worker 回退）
 vfx-studio/agent/          Agent API、MCP server、code-mode worker
 vfx-studio/app/            浏览器 Studio（节点画布 / 曲线画板 / 舞台）
+scripts/wasm-src/          WASM SIMD128 C 源码（pixel.c / noise_png.c / audio.c，由 npm run wasm:build 构建）
 ```
 
 ## 7. 工程约束
 
+- 浏览器安全边界：`vfx-studio/sdk/{assets,audio,character,core,preview,schema,templates}` 会被直接拷贝到浏览器 / GitHub Pages 运行，**严禁导入任何 `node:*` 模块**；Node 专用能力（`worker_threads`、文件 I/O、编码落盘）只放 `vfx-studio/sdk/node/`、`cli/`、`mc3d/`、`agent/` 或 `server.mjs`。
 - 跨平台：路径一律 `node:path`；Windows 下避免 symlink 与 shell 字符串拼接。
+- 性能与回退开关：`VFX_NO_WASM=1` 可强制走纯 JS 回退路径；`VFX_WORKERS=0|N` 可关闭或限定 Node `worker_threads` 线程数。
 - 不引入 npm 依赖；Node 标准库足够。
 - 修改既有资产时保持 `id` 稳定；新增资产用 `snake_case`。
 - 不重排既有文件格式，不顺手重构无关代码。

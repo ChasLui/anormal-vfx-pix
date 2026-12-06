@@ -366,13 +366,17 @@ async function tryBootSdk() {
     return;
   }
   try {
-    const [{ createRegistry }, { renderClip }, { bakeClipAudio }] = await Promise.all([
+    const [{ createRegistry }, { renderClip }, { bakeClipAudio }, wasmPixelMod, wasmAudioMod] = await Promise.all([
       import("../assets/registry.js"),
       import("../core/pipeline.js"),
-      import("../audio/clip-audio.js")
+      import("../audio/clip-audio.js"),
+      import("../core/wasm-pixel.js").catch(() => ({})),
+      import("../audio/wasm-audio.js").catch(() => ({}))
     ]);
     const registry = createRegistry([]);
-    state.sdk = { registry, renderClip, bakeClipAudio };
+    const wasmPixel = Boolean(wasmPixelMod?.isWasmPixelReady?.());
+    const wasmAudio = Boolean(wasmAudioMod?.HAS_WASM_AUDIO);
+    state.sdk = { registry, renderClip, bakeClipAudio, wasmPixel, wasmAudio };
 
     const fillSel = (id, list, withNone = false) => {
       const el = document.getElementById(id);
@@ -495,8 +499,14 @@ function runSdkBake(autoPlay = false) {
   try {
     const t0 = performance.now();
     state.sdkRender = renderClip(proj, registry);
+    const t1 = performance.now();
     state.sdkBaked = bakeClipAudio(state.sdkRender, proj, registry);
-    const ms = Math.max(1, Math.round(performance.now() - t0));
+    const t2 = performance.now();
+    const pxMs = t1 - t0;
+    const auMs = t2 - t1;
+    const engineLabel = state.sdk.wasmPixel && state.sdk.wasmAudio
+      ? "WASM SIMD128"
+      : (state.sdk.wasmPixel || state.sdk.wasmAudio ? "WASM 混合" : "纯 JS 回退");
 
     state.width = state.sdkRender.width;
     state.height = state.sdkRender.height;
@@ -507,7 +517,7 @@ function runSdkBake(autoPlay = false) {
 
     stageBox.classList.remove("hidden");
     dropEmpty.classList.add("hidden");
-    setStatus(`SDK 实时验收 · 烘焙 ${ms} ms`, "ok");
+    setStatus(`SDK 实时验收 · ${engineLabel} · 像素 ${pxMs.toFixed(1)} ms + 音效 ${auMs.toFixed(1)} ms`, "ok");
     applyCanvasSize();
     rebuildScrubber();
     paintFrame();
