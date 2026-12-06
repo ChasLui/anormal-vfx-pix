@@ -21,11 +21,11 @@
   - Apple M1 Max / Node v24 实测（对比基线 `71b9955b`）：256×256 噪声+流场热缓存 **~2,537×** / 冷烘焙 **59.5×**、15 模板 4× 联系表 **15.0×**、MC 3D 3 模板含落盘与校验导出 **11.6×**、15 模板 DSP 音频 **10.3×**、15 模板端到端像素管线 **7.63×**（15 模板与 30 张预览 PNG 0 像素差异）。
 - **UKL 启发式纯 ESM 单线程全链路性能优化（PR #6）**：
   - 面向 `sdk/{core,assets,audio,mc3d,node}` 34 个核心模块实施零分配热路径重写、帧级缓冲复用、预计算查表与采样器内联，显著降低单线程像素渲染、DSP 音频烘焙与 PNG/WAV 编码开销，并完成音频子带边界与非有限峰值安全加固。
-- **Codex 自定义 Provider HTTP/SSE 流式兼容（PR #2 · Contributed by [@ZYM-GAME](https://github.com/ZYM-GAME)）**：
+- **Codex 自定义 Provider HTTP/SSE 流式兼容（Upstream PR #2 · Contributed by [@ZYM-GAME](https://github.com/ZYM-GAME)）**：
   - 在「AI 配置 → 本机 CLI → Codex」中新增可选的 **Codex HTTP/SSE 自定义 provider** 配置项，调用 `codex exec` 时以单次 `-c model_providers.<id>.supports_websockets=false` 覆写为 HTTP/SSE（不修改本机 `~/.codex/config.toml`），解决自定义 WebSocket provider 断流重连导致连通测试或生成超时的问题，并在日志命中流断开时给出针对性排查指引。
 - **打破 AI 生成黑盒（实时详情抽屉、手动出代码、思考草稿接续）**：
   - 文生特效弹窗与多曲线画板支持随时展开 **「详情 ▾」** 实时查看思考过程、生成代码与阶段日志；思考阶段可随时点击 **「立即出代码」** 跳过剩余思考直出代码；中断或失败后自动保留可微调的思考方案并支持 **「基于已思考继续生成」**；自动识别 `~/.claude/settings.json` 中的第三方 Anthropic 兼容端点走流式直连。
-- **Minecraft 2D/3D 桥接与 5-Pass 深度后处理管线（PR #1 · Contributed by [@Moki-fit](https://github.com/Moki-fit)）**：
+- **Minecraft 2D/3D 桥接与 5-Pass 深度后处理管线（Upstream PR #1 · Contributed by [@Moki-fit](https://github.com/Moki-fit)）**：
   - 新增 `vfx.mjs mc`（2D 翻转书粒子条带图集 + `particle.json` + WAV + `sound_definitions` 增量合并）与 `vfx.mjs mc3d`（参数化 `poly_mesh` + ES100/ES300 GLSL + 5-Pass 深度后处理 + Python 2.7 ModSDK 运行时 + 静态校验器）。
   - VFX Studio 右侧舞台默认保持 **2D 像素** 预览，支持一键切换（打开 `mc3d` 模板自动切换）至 **3D MC** WebGL1 实时体素场景，内置 6 种 MC 3D 着色器节点、6 种深度后处理节点与 3 套 MC 3D 模板（共 18 套内置模板），并在无 WebGL1 环境下自动回退 2D。
 - **Agent 工程化、性能/安全加固与在线演练台**：
@@ -41,13 +41,13 @@
 
 ### 旗舰像素爆发主体（2D 白模四层引擎 + 同步 DSP 音效）
 
-| 太虚万剑归宗 (Celestial Sword Array) | 九天雷龙降世 (Heavenly Thunder Dragon) | 终焉奇点·天蚀崩界 (Singularity Eclipse) |
+| 太虚万剑归宗 (Celestial Sword Array) | 九霄雷龙降世 (Heavenly Thunder Dragon) | 终焉奇点·天蚀崩界 (Singularity Eclipse) |
 | :---: | :---: | :---: |
 | ![Celestial Sword Array](docs/assets/celestial_sword_array.gif) | ![Heavenly Thunder Dragon](docs/assets/heavenly_thunder_dragon.gif) | ![Singularity Eclipse](docs/assets/singularity_eclipse.gif) |
 
 ### Minecraft 3D 网格与 5-Pass 深度后处理（WebGL1 实时渲染 · by [@Moki-fit](https://github.com/Moki-fit)）
 
-| 3D 炽焰斩击 (MC Molten Slash) | 3D 水墨流金月刃 (MC Ink & Gold Crescent) | 3D 六边形晶盾与光束 (MC Hex Aegis & Beam) |
+| 3D 炽焰斩击 (MC 3D Molten Slash) | 3D 水墨流金双遍斩 (MC 3D Ink & Gold Crescent) | 3D 晶盾法阵与奥术光柱 (MC 3D Hex Aegis & Beam) |
 | :---: | :---: | :---: |
 | ![MC 3D Molten Slash](docs/assets/mc3d_molten_slash.gif) | ![MC 3D Ink Gold Crescent](docs/assets/mc3d_ink_gold_crescent.gif) | ![MC 3D Hex Aegis Beam](docs/assets/mc3d_hex_aegis_beam.gif) |
 
@@ -158,7 +158,7 @@ http://127.0.0.1:4180/app/
 # 校验全套资产、音画一致性与模板
 node vfx-studio/sdk/cli/vfx.mjs validate --all
 
-# 一键执行完整工程门禁（skill:sync → skill:check → lint:syntax → validate:all → test [91 tests] → pages:build --check）
+# 一键执行完整工程门禁（skill:sync → skill:check → lint:syntax → validate:all → test [99 tests] → pages:build --check）
 npm run check
 ```
 
@@ -204,7 +204,7 @@ const preview = vfx.renderPreviewFile(file);
 const out = vfx.renderFile(file, { outDir: "out/thunder" });
 ```
 
-MCP 工具：`vfx_catalog` / `vfx_validate` / `vfx_create` / `vfx_render` / `vfx_preview` / `vfx_check_asset` / `vfx_install_asset` / `vfx_install_palette` / `vfx_generate` / `vfx_job` / `vfx_run`。
+MCP 工具（12 项）：`vfx_catalog` / `vfx_validate` / `vfx_create` / `vfx_render` / `vfx_export_mc3d` / `vfx_preview` / `vfx_check_asset` / `vfx_install_asset` / `vfx_install_palette` / `vfx_generate`（支持 `resumeThinking` / `resumeCode` 思考草稿续跑）/ `vfx_job`（支持轮询、取消与 `handoff` 手动接管直出代码）/ `vfx_run`。
 Node 批量离线渲染还可直接导入 `vfx-studio/sdk/node/parallel.mjs` 调用多核并行管线。Agent 契约见 [AGENTS.md](AGENTS.md)，API 参考见 [vfx-studio/agent/README.md](vfx-studio/agent/README.md)。修改 `vfx-studio/sdk` 后运行 `npm run skill:sync` 同步 Skill 副本，或直接执行 `npm run check` 运行全量门禁。
 
 更多版本迭代与 Bug 修复记录见 [CHANGELOG.md](CHANGELOG.md)。
@@ -314,8 +314,8 @@ shutdownWorkerPool();
 | 贡献者 | 主要贡献 |
 | :--- | :--- |
 | **[@AlanUncommon](https://github.com/AlanUncommon)** | 项目发起人与核心作者：四层白模像素特效引擎、程序化 DSP 音效引擎、VFX Studio 节点画布、多曲线/椭圆画板、统一 AI 锻造与 5 帧沙箱管线、跨平台 `doctor`/`setup` CLI |
-| **[@Moki-fit](https://github.com/Moki-fit)** | **PR #1**：集成 Minecraft（NetEase / 基岩版）2D 翻转书粒子导出（`vfx.mjs mc`）、3D 参数化网格 / ES100 GLSL / 5-Pass 深度后处理 / Python 2.7 ModSDK 导出管线（`vfx.mjs mc3d`）及 WebGL1 实时 `3D MC` 舞台预览 |
-| **[@ZYM-GAME](https://github.com/ZYM-GAME)** | **PR #2**：支持 Codex 自定义 provider 通过单次 `-c model_providers.<id>.supports_websockets=false` 切换 HTTP/SSE 流式连接，补充 provider ID 安全白名单校验、Codex 断流超时诊断提示与连通测试模型回显修正 |
+| **[@Moki-fit](https://github.com/Moki-fit)** | **Upstream PR #1**：集成 Minecraft（NetEase / 基岩版）2D 翻转书粒子导出（`vfx.mjs mc`）、3D 参数化网格 / ES100 GLSL / 5-Pass 深度后处理 / Python 2.7 ModSDK 导出管线（`vfx.mjs mc3d`）及 WebGL1 实时 `3D MC` 舞台预览 |
+| **[@ZYM-GAME](https://github.com/ZYM-GAME)** | **Upstream PR #2**：支持 Codex 自定义 provider 通过单次 `-c model_providers.<id>.supports_websockets=false` 切换 HTTP/SSE 流式连接，补充 provider ID 安全白名单校验、Codex 断流超时诊断提示与连通测试模型回显修正 |
 
 ---
 

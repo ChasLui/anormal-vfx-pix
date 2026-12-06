@@ -21,8 +21,8 @@
 | 可执行代码 agent | Code Mode：`import * as vfx from "vfx-studio/agent/api.mjs"` |
 | shell agent | CLI：`node vfx-studio/sdk/cli/vfx.mjs <cmd>`（或 `npm run` 脚本） |
 
-MCP 工具：`vfx_catalog` / `vfx_validate` / `vfx_create` / `vfx_render` / `vfx_preview` / `vfx_check_asset` / `vfx_install_asset` / `vfx_install_palette` / `vfx_generate` / `vfx_job` / `vfx_run`。
-MCP resources：`vfx://skill`、5 个子 Skill、schema、postfx 文档、`vfx://agent-api`、`vfx://agents`。先读 `vfx://skill` 再动手。
+MCP 工具：`vfx_catalog` / `vfx_validate` / `vfx_create` / `vfx_render` / `vfx_export_mc3d` / `vfx_preview` / `vfx_check_asset` / `vfx_install_asset` / `vfx_install_palette` / `vfx_generate` / `vfx_job` / `vfx_run`。
+MCP resources：`vfx://skill`、5 个子 Skill、schema、postfx 文档、`vfx://docs/minecraft-bridge`、`vfx://agent-api`、`vfx://agents`。先读 `vfx://skill` 再动手。
 
 其他 MCP 客户端注册示例（Claude Code 已由仓库根 `.mcp.json` 自动注册）：
 
@@ -37,7 +37,7 @@ MCP resources：`vfx://skill`、5 个子 Skill、schema、postfx 文档、`vfx:/
 新增原子资产:  读对应子 Skill → 写 export default 插件 → vfx_check_asset → vfx_install_asset / 注册 → npm run validate
 文生特效:      vfx_generate（走本机 CLI 或 OpenAI/Anthropic 兼容 API）
 生成色板:      vfx_generate targetKind=palette → vfx_install_palette → 在 palette 节点引用 id
-长生成:        vfx_generate {background:true} → vfx_job 轮询/取消
+长生成:        vfx_generate {background:true} → vfx_job 轮询/取消/手动接管（handoff）
 多曲线分镜:    vfx-sketch-request/1 文件；CLI 用 generate --sketch=<file>，MCP 用 vfx_generate.sketchPath（或 sketchContext 对象）
 ```
 
@@ -47,7 +47,7 @@ MCP resources：`vfx://skill`、5 个子 Skill、schema、postfx 文档、`vfx:/
 
 ## 4. 硬门禁
 
-- 提交或大改动前运行完整门禁 `npm run check`（依次执行 `skill:sync` → `skill:check` → `lint:syntax` → `validate:all` → `test` [91 项测试] → `pages:build -- --check`）。
+- 提交或大改动前运行完整门禁 `npm run check`（依次执行 `skill:sync` → `skill:check` → `lint:syntax` → `validate:all` → `test` [99 项测试] → `pages:build -- --check`）。
 - 改动 SDK / 资产后运行 `npm run validate:all`：必须 `ok: true`、`audioParityChecked: true`、`issues: []`。
 - Agent 层或核心/并行后端改动后运行 `npm test`（API / MCP / CLI / server / core / render 自检）。
 - 改动 `scripts/wasm-src/{noise_png,pixel,audio}.c` 后必须运行 `npm run wasm:build`（经 `zig cc -target wasm32-freestanding -O3 -msimd128 -nostdlib` 重新生成嵌入式 WASM 模块），再运行 `npm run check`。

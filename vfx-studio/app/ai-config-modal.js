@@ -223,6 +223,7 @@ export class AiConfigModal {
       btn.className = "aic-preset-btn";
       btn.textContent = p.label;
       btn.addEventListener("click", () => {
+        if (this.testing || this.saving) return;
         wrap.querySelector("#aic-oai-url").value = p.baseUrl;
         wrap.querySelector("#aic-oai-model").value = p.model;
         this._clearProbe();
@@ -237,6 +238,7 @@ export class AiConfigModal {
       btn.className = "aic-preset-btn";
       btn.textContent = p.label;
       btn.addEventListener("click", () => {
+        if (this.testing || this.saving) return;
         if (p.baseUrl) wrap.querySelector("#aic-ant-url").value = p.baseUrl;
         wrap.querySelector("#aic-ant-model").value = p.model;
         if (!p.baseUrl) wrap.querySelector("#aic-ant-url").focus();
@@ -248,6 +250,7 @@ export class AiConfigModal {
     return wrap;
   }
 
+  // @section bind_events | 绑定配置弹窗按钮与键盘快捷键事件
   _bindEvents() {
     this.el.querySelector("#aic-close").addEventListener("click", () => this.close());
     this.el.querySelector("#aic-btn-cancel").addEventListener("click", () => this.close());
@@ -274,7 +277,10 @@ export class AiConfigModal {
       });
     });
 
-    this.el.querySelector("#aic-btn-rescan").addEventListener("click", () => this.refreshConfig(true));
+    this.el.querySelector("#aic-btn-rescan").addEventListener("click", () => {
+      if (this.testing || this.saving) return;
+      this.refreshConfig(true);
+    });
     this.el.querySelector("#aic-btn-test").addEventListener("click", () => this._runConnectivityTest());
     this.el.querySelector("#aic-btn-save").addEventListener("click", () => this._save());
 
@@ -282,7 +288,7 @@ export class AiConfigModal {
       if (e.key === "Escape" && this.isOpen) {
         e.preventDefault();
         e.stopImmediatePropagation();
-        if (!this.testing && !this.saving) this.close();
+        if (!this.saving) this.close();
       }
     }, true);
   }
@@ -297,6 +303,7 @@ export class AiConfigModal {
     this.el.querySelector("#aic-pane-anthropic").classList.toggle("hidden", this.provider !== "anthropic");
   }
 
+  // @section render_cli_cards | 渲染本机命令行工具卡片与切换守卫
   _renderCliCards(detectedClis = []) {
     this.el.querySelector("#aic-codex-http-field")?.classList.toggle("hidden", this.cliTool !== "codex");
     const map = new Map(detectedClis.map(c => [c.id, c.path]));
@@ -320,6 +327,7 @@ export class AiConfigModal {
         <div class="aic-cli-path">${available ? esc(binPath) : esc(`npm run setup -- --install-cli=${item.cmd}`)}</div>
       `;
       card.addEventListener("click", () => {
+        if (this.testing || this.saving) return;
         this.cliTool = item.id;
         this._renderCliCards(detectedClis);
         this._clearProbe();
@@ -441,16 +449,35 @@ export class AiConfigModal {
     await this.refreshConfig(false);
   }
 
+  // @section reset_testing_state | 重置连通性探测按钮与测试锁定状态
+  _resetTestingState() {
+    this.testing = false;
+    const testBtn = this.el.querySelector("#aic-btn-test");
+    const saveBtn = this.el.querySelector("#aic-btn-save");
+    if (testBtn) {
+      testBtn.disabled = false;
+      testBtn.textContent = "测试连通性";
+    }
+    if (saveBtn) {
+      saveBtn.disabled = this.saving;
+    }
+  }
+
+  // @section close_modal | 关闭配置弹窗并在探测中主动中止请求
   close() {
-    if (this.testing || this.saving) return;
-    if (this._testAbortCtrl) {
-      this._testAbortCtrl.abort();
+    if (this.saving) return;
+    if (this.testing || this._testAbortCtrl) {
+      const ctrl = this._testAbortCtrl;
       this._testAbortCtrl = null;
+      ctrl?.abort();
+      this._resetTestingState();
+      this._clearProbe();
     }
     this._resetPasswordVisibility();
     this.el.classList.add("hidden");
   }
 
+  // @section run_connectivity_test | 执行未保存草稿的实时连通性探针测试
   async _runConnectivityTest() {
     if (this.testing || this.saving) return;
     this.testing = true;
@@ -493,6 +520,7 @@ export class AiConfigModal {
         });
       }
     } catch (err) {
+      if (this._testAbortCtrl !== ctrl) return;
       this._setProbeState({
         loading: false,
         ok: false,
@@ -500,11 +528,10 @@ export class AiConfigModal {
         meta: err?.message || String(err)
       });
     } finally {
-      if (this._testAbortCtrl === ctrl) this._testAbortCtrl = null;
-      this.testing = false;
-      testBtn.disabled = false;
-      saveBtn.disabled = false;
-      testBtn.textContent = "测试连通性";
+      if (this._testAbortCtrl === ctrl) {
+        this._testAbortCtrl = null;
+        this._resetTestingState();
+      }
     }
   }
 

@@ -698,6 +698,9 @@ function executeBatchItem(batchKind, item, opts, ctrl, arenaSab, headerI32, item
     const renderRes = clipProj.layers.length ? renderClip(clipProj, reg) : null;
     const scene = compileMc3dScene(fileObj, reg, renderRes);
 
+    const hasFrames = Boolean(renderRes?.frames?.length);
+    scene.frameCount = hasFrames ? renderRes.frames.length : 1;
+
     const primaryLayer = scene.layers[0];
     const primaryShaderKind = primaryLayer?.mcShader?.shaderKind || "mc_energy_mesh";
     const geometryId = `geometry.${ns}_${slug}`;
@@ -709,7 +712,6 @@ function executeBatchItem(batchKind, item, opts, ctrl, arenaSab, headerI32, item
     const skipFlow = Array.isArray(cachedFlowSeeds) && cachedFlowSeeds.includes(flowSeed | 0);
     const noisePng = skipNoise ? Buffer.alloc(0) : getWorkerNoisePng(noiseSeed);
     const flowPng = skipFlow ? Buffer.alloc(0) : getWorkerFlowPng(flowSeed);
-    const hasFrames = Boolean(renderRes?.frames?.length);
     const framesPng = hasFrames
       ? encodePngRgbaCompositeSheet(renderRes.frames, renderRes.width, renderRes.height)
       : Buffer.alloc(0);

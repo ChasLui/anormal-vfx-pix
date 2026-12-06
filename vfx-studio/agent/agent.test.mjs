@@ -1146,7 +1146,239 @@ test("Agent API and MCP expose mc3d presets and vfx_export_mc3d end-to-end", asy
     assert.equal(payload.validation.ok, true, JSON.stringify(payload.validation));
     assert.ok(fs.existsSync(path.join(outDir, "BP", "scripts", "pixvfx_vfx", "vfx_client_system.py")));
     assert.ok(fs.existsSync(path.join(outDir, "RP", "shaders", "glsl", "pixvfx_vfx_common.h")));
+
+    // Invalid vfx-file must fail validation and NOT create outDir
+    const badOutDir = path.join(dir, "invalid_mc3d_out");
+    const badRes = await handleRequest({
+      jsonrpc: "2.0",
+      id: "mc3d-exp-bad",
+      method: "tools/call",
+      params: {
+        name: "vfx_export_mc3d",
+        arguments: { file: { format: "vfx-file/1", id: "bad_mc3d", name: "" }, outDir: badOutDir }
+      }
+    });
+    assert.equal(badRes.result.structuredContent.ok, false);
+    assert.ok(Array.isArray(badRes.result.structuredContent.errors) && badRes.result.structuredContent.errors.length > 0);
+    assert.equal(fs.existsSync(badOutDir), false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("makeProgressNotifier emits handoff stage immediately without throttling and initialize instructions document new capabilities", async () => {
+  const events = [];
+  const emit = makeProgressNotifier(event => events.push(event), "token-handoff");
+  emit({ stage: "llm_wait", text: "waiting" });
+  emit({ stage: "thinking", text: "throttled thinking" });
+  emit({ stage: "handoff", text: "switching to code" });
+  assert.equal(events.length, 2);
+  assert.equal(events[1].params.progress, 2);
+  assert.equal(events[1].params.message, "switching to code");
+
+  const init = await handleRequest({
+    jsonrpc: "2.0",
+    id: "init-doc-check",
+    method: "initialize",
+    params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } }
+  });
+  const instructions = init.result.instructions;
+  assert.match(instructions, /vfx_export_mc3d/);
+  assert.match(instructions, /vfx:\/\/docs\/minecraft-bridge/);
+  assert.match(instructions, /resumeThinking/);
+  assert.match(instructions, /resumeCode/);
+  assert.match(instructions, /handoff/);
+});
+
+test("vfx_generate validates and forwards resumeThinking/resumeCode, and vfx_job supports handoff:true cleanly", async () => {
+  // 1. Oversized resumeThinking (>64KB) and resumeCode (>128KB) rejected by MCP & API
+  const bigThinking = await handleRequest({
+    jsonrpc: "2.0",
+    id: "res-think-big",
+    method: "tools/call",
+    params: {
+      name: "vfx_generate",
+      arguments: { prompt: "test", resumeThinking: "x".repeat(64 * 1024 + 1) }
+    }
+  });
+  assert.equal(bigThinking.result.isError, true);
+  assert.match(bigThinking.result.content[0].text, /resumeThinking/);
+
+  const bigCode = await handleRequest({
+    jsonrpc: "2.0",
+    id: "res-code-big",
+    method: "tools/call",
+    params: {
+      name: "vfx_generate",
+      arguments: { prompt: "test", resumeCode: "x".repeat(128 * 1024 + 1) }
+    }
+  });
+  assert.equal(bigCode.result.isError, true);
+  assert.match(bigCode.result.content[0].text, /resumeCode/);
+
+  await assert.rejects(
+    () => api.generateAsset({ prompt: "test", resumeThinking: "x".repeat(64 * 1024 + 1) }),
+    /resumeThinking/
+  );
+  await assert.rejects(
+    () => api.generateAsset({ prompt: "test", resumeCode: "x".repeat(128 * 1024 + 1) }),
+    /resumeCode/
+  );
+
+  // 2. Simultaneous cancel:true & handoff:true on vfx_job rejected explicitly
+  const conflictJob = await handleRequest({
+    jsonrpc: "2.0",
+    id: "job-conflict",
+    method: "tools/call",
+    params: {
+      name: "vfx_job",
+      arguments: { jobId: "gen_any_1234", cancel: true, handoff: true }
+    }
+  });
+  assert.equal(conflictJob.result.isError, true);
+  assert.match(conflictJob.result.content[0].text, /cancel.*handoff/i);
+
+  // 3. End-to-end resumeThinking/resumeCode passthrough + background job manual handoff
+  const configPath = path.join(REPO_ROOT, "vfx-studio/projects/.ai-config.json");
+  const originalConfig = fs.existsSync(configPath) ? fs.readFileSync(configPath, "utf8") : null;
+  const paletteJson = JSON.stringify({
+    name: "绯焰",
+    description: "测试色板",
+    colors: ["#100818", "#2a1640", "#4f2c78", "#834db8", "#b980e8", "#e3c4ff", "#ffffff"]
+  });
+  const capturedBodies = [];
+  let modePhase = "resume";
+  const mockUpstream = http.createServer((req, res) => {
+    let raw = "";
+    req.setEncoding("utf8");
+    req.on("data", c => { raw += c; });
+    req.on("end", () => {
+      const parsed = JSON.parse(raw);
+      capturedBodies.push(parsed);
+      if (modePhase === "handoff_first") {
+        modePhase = "handoff_second";
+        res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+        res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", delta: { type: "thinking_delta", thinking: "Step 1: design warm crimson glow ramp." } })}\n\n`);
+        const t = setTimeout(() => { if (!res.writableEnded) res.end(); }, 5000);
+        res.on("close", () => clearTimeout(t));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        content: [{ type: "text", text: `\`\`\`json\n${paletteJson}\n\`\`\`` }],
+        stop_reason: "end_turn",
+        model: parsed.model
+      }));
+    });
+  });
+  await new Promise(resolve => mockUpstream.listen(0, "127.0.0.1", resolve));
+
+  try {
+    fs.mkdirSync(path.dirname(configPath), { recursive: true });
+    fs.writeFileSync(configPath, JSON.stringify({
+      provider: "anthropic",
+      anthropicBaseUrl: `http://127.0.0.1:${mockUpstream.address().port}`,
+      anthropicApiKey: "test-ant-key",
+      anthropicModel: "claude-sonnet-4-20250514"
+    }, null, 2));
+
+    // 3a. Synchronous vfx_generate with resumeThinking + resumeCode skips thinking and forwards notes
+    const resumeProgress = [];
+    const resumeRes = await handleRequest({
+      jsonrpc: "2.0",
+      id: "gen-resume-1",
+      method: "tools/call",
+      params: {
+        name: "vfx_generate",
+        arguments: {
+          targetKind: "palette",
+          prompt: "绯焰色板",
+          mode: "deep",
+          resumeThinking: "Use crimson core with cool violet outer rim.",
+          resumeCode: "{\"name\":\"partial\"}"
+        },
+        _meta: { progressToken: "resume-tok" }
+      }
+    }, { notify: ev => resumeProgress.push(ev) });
+    assert.equal(resumeRes.result.structuredContent.ok, true, JSON.stringify(resumeRes.result));
+    assert.equal(resumeRes.result.structuredContent.data.name, "绯焰");
+    assert.deepEqual(capturedBodies[0].thinking, { type: "disabled" });
+    assert.match(capturedBodies[0].messages.at(-1).content, /crimson core with cool violet outer rim/);
+    assert.ok(resumeProgress.some(ev => /已有思考方案|handoff/i.test(ev.params?.message || "")));
+
+    // 3b. Background vfx_generate + vfx_job { handoff: true } while running + after completion
+    modePhase = "handoff_first";
+    const started = await handleRequest({
+      jsonrpc: "2.0",
+      id: "gen-bg-handoff",
+      method: "tools/call",
+      params: {
+        name: "vfx_generate",
+        arguments: { targetKind: "palette", prompt: "绯焰后台接管", mode: "deep", background: true }
+      }
+    });
+    assert.equal(started.result.structuredContent.ok, true);
+    const jobId = started.result.structuredContent.jobId;
+
+    // Wait until background job enters thinking stage
+    let polledJob = null;
+    for (let i = 0; i < 120; i++) {
+      const p = await handleRequest({
+        jsonrpc: "2.0",
+        id: `poll-think-${i}`,
+        method: "tools/call",
+        params: { name: "vfx_job", arguments: { jobId } }
+      });
+      polledJob = p.result.structuredContent;
+      if (polledJob.progress?.stage === "thinking" || polledJob.status !== "running") break;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.equal(polledJob.status, "running", JSON.stringify(polledJob));
+    assert.equal(polledJob.progress.stage, "thinking");
+
+    // Trigger manual handoff while running
+    const handoffRes = await handleRequest({
+      jsonrpc: "2.0",
+      id: "job-handoff-run",
+      method: "tools/call",
+      params: { name: "vfx_job", arguments: { jobId, handoff: true } }
+    });
+    assert.equal(handoffRes.result.structuredContent.ok, true);
+    assert.equal(handoffRes.result.structuredContent.handoffRequested, true);
+
+    // Poll to completion
+    let finalJob = handoffRes.result.structuredContent;
+    for (let i = 0; i < 160 && finalJob.status === "running"; i++) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+      const p = await handleRequest({
+        jsonrpc: "2.0",
+        id: `poll-done-${i}`,
+        method: "tools/call",
+        params: { name: "vfx_job", arguments: { jobId } }
+      });
+      finalJob = p.result.structuredContent;
+    }
+    assert.equal(finalJob.status, "done", JSON.stringify(finalJob));
+    assert.equal(finalJob.handoffRequested, true);
+    assert.equal(finalJob.result?.ok, true);
+    assert.equal(finalJob.result?.data?.name, "绯焰");
+    assert.deepEqual(capturedBodies.at(-1).thinking, { type: "disabled" });
+    assert.match(capturedBodies.at(-1).messages.at(-1).content, /warm crimson glow ramp/);
+
+    // Calling handoff:true after completion reports handoffRequested:false & handoffIgnored:true
+    const lateHandoff = await handleRequest({
+      jsonrpc: "2.0",
+      id: "job-handoff-late",
+      method: "tools/call",
+      params: { name: "vfx_job", arguments: { jobId, handoff: true } }
+    });
+    assert.equal(lateHandoff.result.structuredContent.ok, true);
+    assert.equal(lateHandoff.result.structuredContent.status, "done");
+    assert.equal(lateHandoff.result.structuredContent.handoffRequested, false);
+    assert.equal(lateHandoff.result.structuredContent.handoffIgnored, true);
+  } finally {
+    await new Promise(resolve => { mockUpstream.close(resolve); mockUpstream.closeAllConnections?.(); });
+    if (originalConfig === null) fs.rmSync(configPath, { force: true });
+    else fs.writeFileSync(configPath, originalConfig, "utf8");
   }
 });

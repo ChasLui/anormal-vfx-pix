@@ -24,12 +24,24 @@ const RE_PY_FSTRING = /(^|[^A-Za-z0-9_])f["']/;
 const RE_PY_ASYNC = /\basync\s+def\b/;
 const RE_PY_BARE_EXCEPT = /^\s*except\s*:/m;
 const RE_PY_EXTRA_VEC4 = /SetParameter\s*\([^)]*["']EXTRA_VECTOR4["']/;
+const RE_VFX_FRAME_COUNT = /const\s+float\s+VFX_FRAME_COUNT\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*;/;
+const RE_PY_IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const RE_PY_MOD_BINDING = /@Mod\.Binding\s*\(\s*name\s*=\s*["']([^"']+)["']/;
+const RE_PY_REGISTER_SYS = /["']([A-Za-z0-9_]+)\.vfx_client_system\.VfxClientSystem["']/;
+const RE_PY_SUBMODULE_IMPORT = /^\s*from\s+([A-Za-z0-9_]+)\.(camera_view|post_lease|effect_profiles)\s+import\b/gm;
 
 // @section has_unsafe_path_tokens | 检测路径中的空字节与父目录穿越片段
 function hasUnsafePathTokens(rawPath) {
   if (typeof rawPath !== "string" || !rawPath.trim()) return true;
   if (rawPath.includes("\0")) return true;
   return rawPath.split(RE_PATH_SPLIT).includes("..");
+}
+
+// @section is_inside_root | 判断目标路径是否严格位于根目录内
+function isInsideRoot(root, candidate) {
+  if (!root) return true;
+  const rel = path.relative(root, candidate);
+  return !rel.startsWith("..") && !path.isAbsolute(rel);
 }
 
 // @section validate_export_path | 校验导出文件路径安全性与目录边界约束
@@ -44,12 +56,6 @@ function validateExportPath(filePath, baseRoot, realBaseRoot, label) {
     return { ok: false, error: `Path traversal segment '..' rejected (${label}): ${filePath}` };
   }
   const resolved = path.resolve(filePath);
-  if (baseRoot) {
-    const lexicalRel = path.relative(baseRoot, resolved);
-    if (lexicalRel.startsWith("..") || path.isAbsolute(lexicalRel)) {
-      return { ok: false, error: `Path escapes export root (${label}): ${filePath}` };
-    }
-  }
   let realPath;
   let stat;
   try {
@@ -57,15 +63,35 @@ function validateExportPath(filePath, baseRoot, realBaseRoot, label) {
     stat = fs.statSync(realPath);
   } catch (err) {
     if (err && err.code === "ENOENT") {
+      let isDanglingSymlink = false;
+      try {
+        isDanglingSymlink = fs.lstatSync(resolved).isSymbolicLink();
+      } catch {
+        isDanglingSymlink = false;
+      }
+      if (isDanglingSymlink) {
+        return { ok: false, error: `Symlink escapes export root (${label}): ${filePath}` };
+      }
+      if (baseRoot || realBaseRoot) {
+        const lexOk = (baseRoot && isInsideRoot(baseRoot, resolved))
+          || (realBaseRoot && isInsideRoot(realBaseRoot, resolved));
+        if (!lexOk) {
+          return { ok: false, error: `Path escapes export root (${label}): ${filePath}` };
+        }
+      }
       return { ok: false, missing: true, resolved, error: `Missing ${label} file: ${filePath}` };
     }
     return { ok: false, error: `Unreadable ${label} file: ${err.message}` };
   }
-  if (realBaseRoot) {
-    const realRel = path.relative(realBaseRoot, realPath);
-    if (realRel.startsWith("..") || path.isAbsolute(realRel)) {
-      return { ok: false, error: `Symlink escapes export root (${label}): ${filePath}` };
-    }
+  if (realBaseRoot && !isInsideRoot(realBaseRoot, realPath)) {
+    const lexInBase = (baseRoot && isInsideRoot(baseRoot, resolved))
+      || isInsideRoot(realBaseRoot, resolved);
+    return {
+      ok: false,
+      error: lexInBase
+        ? `Symlink escapes export root (${label}): ${filePath}`
+        : `Path escapes export root (${label}): ${filePath}`
+    };
   }
   if (!stat.isFile()) {
     return { ok: false, error: `Expected regular file (${label}): ${filePath}` };
@@ -83,7 +109,7 @@ function stripCommentsAndVersion300(src) {
 }
 
 // @section check_png_file_and_alpha | 校验导出 PNG 格式及无缝贴图全不透明 Alpha 约束
-function checkPngFileAndAlpha(filePath, expectedOpaqueAlpha, baseRoot, realBaseRoot, label) {
+function checkPngFileAndAlpha(filePath, expectedOpaqueAlpha, baseRoot, realBaseRoot, label, outMeta = null) {
   const pathCheck = validateExportPath(filePath, baseRoot, realBaseRoot, label);
   if (!pathCheck.ok) return [pathCheck.error];
 
@@ -98,6 +124,10 @@ function checkPngFileAndAlpha(filePath, expectedOpaqueAlpha, baseRoot, realBaseR
   const colorType = buf[25];
   if (width <= 0 || height <= 0 || bitDepth !== 8 || colorType !== 6) {
     return [`Unexpected PNG format (${width}x${height}, depth=${bitDepth}, colorType=${colorType}) in ${filePath}`];
+  }
+  if (outMeta) {
+    outMeta.width = width;
+    outMeta.height = height;
   }
 
   // Collect IDAT chunks using integer tag comparison (zero string alloc)
@@ -238,13 +268,38 @@ function checkPngFileAndAlpha(filePath, expectedOpaqueAlpha, baseRoot, realBaseR
   return issues;
 }
 
+// @section check_wav_file | 校验导出 WAV 音频头与数据块长度
+function checkWavFile(filePath, baseRoot, realBaseRoot, label) {
+  const pathCheck = validateExportPath(filePath, baseRoot, realBaseRoot, label);
+  if (!pathCheck.ok) return [pathCheck.error];
+  const buf = fs.readFileSync(pathCheck.resolved);
+  if (buf.length < 44) {
+    return [`Invalid WAV file (too short: ${buf.length} bytes): ${filePath}`];
+  }
+  if (buf.toString("ascii", 0, 4) !== "RIFF" || buf.toString("ascii", 8, 12) !== "WAVE") {
+    return [`Invalid WAV RIFF/WAVE header: ${filePath}`];
+  }
+  const riffSize = buf.readUInt32LE(4);
+  if (riffSize < 36 || riffSize + 8 > buf.length) {
+    return [`Invalid WAV RIFF chunk size (${riffSize}) in ${filePath}`];
+  }
+  return [];
+}
+
 // @section check_glsl_file | 静态校验导出 GLSL 着色器的 ES100 兼容与协议约束
-function checkGlslFile(filePath, role, baseRoot, realBaseRoot) {
+function checkGlslFile(filePath, role, baseRoot, realBaseRoot, outMeta = null) {
   const pathCheck = validateExportPath(filePath, baseRoot, realBaseRoot, `GLSL (${role})`);
   if (!pathCheck.ok) return [pathCheck.error];
 
   const errs = [];
   const src = fs.readFileSync(pathCheck.resolved, "utf8");
+  if (outMeta) {
+    outMeta.readOk = true;
+    if (role === "entity_fragment") {
+      const m = src.match(RE_VFX_FRAME_COUNT);
+      if (m) outMeta.frameCount = Number(m[1]);
+    }
+  }
   const nl = src.indexOf("\n");
   const firstLine = nl >= 0 ? src.slice(0, nl) : src;
   if (!firstLine.includes("// __multiversion__")) {
@@ -300,7 +355,7 @@ function checkGlslFile(filePath, role, baseRoot, realBaseRoot) {
 }
 
 // @section check_python_files | 校验 Python 2.7 运行时语法与 ModSDK 契约
-function checkPythonFiles(pyFiles, baseRoot, realBaseRoot) {
+function checkPythonFiles(pyFiles, baseRoot, realBaseRoot, expectedPkg = null) {
   const errs = [];
   if (!Array.isArray(pyFiles) || pyFiles.length === 0) {
     return ["Missing exported Python runtime scripts"];
@@ -314,6 +369,39 @@ function checkPythonFiles(pyFiles, baseRoot, realBaseRoot) {
     }
     const src = fs.readFileSync(pathCheck.resolved, "utf8");
     combined += "\n" + src;
+    const baseName = path.basename(pathCheck.resolved);
+    const diskPkg = path.basename(path.dirname(pathCheck.resolved));
+    if (!RE_PY_IDENT.test(diskPkg)) {
+      errs.push(`Python package directory "${diskPkg}" is not a valid Python identifier (${fp})`);
+    }
+    if (typeof expectedPkg === "string" && expectedPkg && diskPkg !== expectedPkg) {
+      errs.push(`Python script directory "${diskPkg}" does not match expected package "${expectedPkg}" (${fp})`);
+    }
+    if (baseName === "modMain.py") {
+      const bindMatch = src.match(RE_PY_MOD_BINDING);
+      if (!bindMatch || bindMatch[1] !== diskPkg) {
+        errs.push(`modMain.py @Mod.Binding name "${bindMatch ? bindMatch[1] : "<missing>"}" does not match disk package "${diskPkg}"`);
+      }
+      const regMatch = src.match(RE_PY_REGISTER_SYS);
+      if (!regMatch || regMatch[1] !== diskPkg) {
+        errs.push(`modMain.py RegisterSystem package "${regMatch ? regMatch[1] : "<missing>"}" does not match disk package "${diskPkg}"`);
+      }
+    } else if (baseName === "vfx_client_system.py") {
+      const foundMods = new Set();
+      RE_PY_SUBMODULE_IMPORT.lastIndex = 0;
+      let m;
+      while ((m = RE_PY_SUBMODULE_IMPORT.exec(src)) !== null) {
+        foundMods.add(m[2]);
+        if (m[1] !== diskPkg) {
+          errs.push(`vfx_client_system.py imports "${m[1]}.${m[2]}" which does not match disk package "${diskPkg}"`);
+        }
+      }
+      for (const reqMod of ["camera_view", "post_lease", "effect_profiles"]) {
+        if (!foundMods.has(reqMod)) {
+          errs.push(`vfx_client_system.py missing valid package import for "${diskPkg}.${reqMod}"`);
+        }
+      }
+    }
     // Reject Python 3 f-strings, async def, bare except:
     if (RE_PY_FSTRING.test(src)) {
       errs.push(`Python 3 f-string detected in ${fp}`);
@@ -428,9 +516,10 @@ export function validateMc3dExport(exportResult) {
     }
   }
 
-  const entMatsObj = entityMat?.materials || {};
-  const postMatsObj = postMat?.materials || {};
-  const soundsObj = soundDefs?.sound_definitions || {};
+  const entMatsObj = (entityMat?.materials && typeof entityMat.materials === "object" && !Array.isArray(entityMat.materials)) ? entityMat.materials : {};
+  const postMatsObj = (postMat?.materials && typeof postMat.materials === "object" && !Array.isArray(postMat.materials)) ? postMat.materials : {};
+  const soundsObj = (soundDefs?.sound_definitions && typeof soundDefs.sound_definitions === "object" && !Array.isArray(soundDefs.sound_definitions)) ? soundDefs.sound_definitions : {};
+  const entMatKeys = Object.keys(entMatsObj);
 
   for (const eff of exportResult.effects) {
     if (!eff || typeof eff !== "object") {
@@ -442,6 +531,9 @@ export function validateMc3dExport(exportResult) {
     const f = (eff.files && typeof eff.files === "object") ? eff.files : {};
 
     // Check JSON files exist and parse cleanly
+    let parsedGeo = null;
+    let parsedEntity = null;
+    let parsedRc = null;
     for (const key of ["geo", "entity", "renderController"]) {
       const check = validateExportPath(f[key], baseRoot, realBaseRoot, `[${slug}] ${key}`);
       if (!check.ok) {
@@ -450,18 +542,85 @@ export function validateMc3dExport(exportResult) {
         try {
           const parsed = JSON.parse(fs.readFileSync(check.resolved, "utf8"));
           if (key === "geo") {
+            parsedGeo = parsed;
             const gId = parsed?.["minecraft:geometry"]?.[0]?.description?.identifier;
             if (gId !== eff.geometryId) {
               errors.push(`[${slug}] Geometry identifier mismatch: expected ${eff.geometryId}, got ${gId}`);
             }
           } else if (key === "entity") {
+            parsedEntity = parsed;
             const eId = parsed?.["minecraft:client_entity"]?.description?.identifier;
             if (eId !== eff.entityId) {
               errors.push(`[${slug}] Entity identifier mismatch: expected ${eff.entityId}, got ${eId}`);
             }
+          } else if (key === "renderController") {
+            parsedRc = parsed;
           }
         } catch (err) {
           errors.push(`[${slug}] Invalid JSON in ${key}: ${err.message}`);
+        }
+      }
+    }
+
+    // Reference closure: entity.json -> entity.material / render_controllers / geo.json
+    const entityDesc = parsedEntity?.["minecraft:client_entity"]?.description;
+    if (entityDesc && typeof entityDesc === "object" && !Array.isArray(entityDesc)) {
+      const entityMats = entityDesc.materials;
+      if (!entityMats || typeof entityMats !== "object" || Array.isArray(entityMats) || Object.keys(entityMats).length === 0) {
+        errors.push(`[${slug}] entity.json missing materials map`);
+      } else {
+        for (const [slot, matName] of Object.entries(entityMats)) {
+          const hasMat = typeof matName === "string" && matName.length > 0
+            && (Object.prototype.hasOwnProperty.call(entMatsObj, matName) || entMatKeys.some(k => k.startsWith(`${matName}:`)));
+          if (!hasMat) {
+            errors.push(`[${slug}] entity.json material "${slot}" ("${matName}") not found in entity.material`);
+          }
+        }
+      }
+
+      const entityRcs = entityDesc.render_controllers;
+      const rcDefs = (parsedRc?.render_controllers && typeof parsedRc.render_controllers === "object" && !Array.isArray(parsedRc.render_controllers))
+        ? parsedRc.render_controllers
+        : null;
+      if (!Array.isArray(entityRcs) || entityRcs.length === 0) {
+        errors.push(`[${slug}] entity.json missing render_controllers list`);
+      } else if (rcDefs) {
+        for (const rcRef of entityRcs) {
+          const rcId = typeof rcRef === "string"
+            ? rcRef
+            : (rcRef && typeof rcRef === "object" && !Array.isArray(rcRef) ? Object.keys(rcRef)[0] : null);
+          if (!rcId || !Object.prototype.hasOwnProperty.call(rcDefs, rcId)) {
+            errors.push(`[${slug}] entity.json render_controller "${rcId || String(rcRef)}" not defined in render_controllers JSON`);
+            continue;
+          }
+          const rcDef = rcDefs[rcId];
+          const rcMatList = Array.isArray(rcDef?.materials) ? rcDef.materials : [];
+          for (const entry of rcMatList) {
+            if (!entry || typeof entry !== "object") continue;
+            for (const val of Object.values(entry)) {
+              if (typeof val === "string" && val.startsWith("Material.")) {
+                const mSlot = val.slice("Material.".length);
+                if (!entityMats || typeof entityMats !== "object" || !Object.prototype.hasOwnProperty.call(entityMats, mSlot)) {
+                  errors.push(`[${slug}] render_controller "${rcId}" references missing entity material slot "${val}"`);
+                }
+              }
+            }
+          }
+          if (typeof rcDef?.geometry === "string" && rcDef.geometry.startsWith("Geometry.")) {
+            const gSlot = rcDef.geometry.slice("Geometry.".length);
+            const entityGeos = entityDesc.geometry;
+            if (!entityGeos || typeof entityGeos !== "object" || !Object.prototype.hasOwnProperty.call(entityGeos, gSlot)) {
+              errors.push(`[${slug}] render_controller "${rcId}" references missing entity geometry slot "${rcDef.geometry}"`);
+            }
+          }
+        }
+      }
+
+      if (parsedGeo && entityDesc.geometry && typeof entityDesc.geometry === "object" && !Array.isArray(entityDesc.geometry)) {
+        const geoId = parsedGeo?.["minecraft:geometry"]?.[0]?.description?.identifier;
+        const entityGeoDefault = entityDesc.geometry.default;
+        if (geoId && entityGeoDefault && entityGeoDefault !== geoId) {
+          errors.push(`[${slug}] entity.json geometry.default ("${entityGeoDefault}") does not match geo.json identifier ("${geoId}")`);
         }
       }
     }
@@ -472,29 +631,39 @@ export function validateMc3dExport(exportResult) {
     errors.push(...checkPngFileAndAlpha(f.flowPng, true, baseRoot, realBaseRoot, `[${slug}] flowPng`));
     checks.noisePngsChecked++;
 
+    const framesMeta = {};
     if (f.framesPng) {
-      errors.push(...checkPngFileAndAlpha(f.framesPng, false, baseRoot, realBaseRoot, `[${slug}] framesPng`));
+      errors.push(...checkPngFileAndAlpha(f.framesPng, false, baseRoot, realBaseRoot, `[${slug}] framesPng`, framesMeta));
     } else {
       errors.push(`[${slug}] Missing pixel-art flipbook frames PNG`);
     }
 
-    // Check WAV audio
-    const wavCheck = validateExportPath(f.wav, baseRoot, realBaseRoot, `[${slug}] wav`);
-    if (!wavCheck.ok) {
-      errors.push(wavCheck.error);
-    } else if (!soundsObj[eff.soundName]) {
+    // Check WAV audio RIFF/WAVE header and sound_definitions registration
+    errors.push(...checkWavFile(f.wav, baseRoot, realBaseRoot, `[${slug}] wav`));
+    if (!soundsObj[eff.soundName]) {
       errors.push(`[${slug}] sound_definitions.json missing key: ${eff.soundName}`);
     }
 
     // Check GLSL files
+    const fragMeta = {};
     errors.push(...checkGlslFile(f.vertex, "entity_vertex", baseRoot, realBaseRoot));
-    errors.push(...checkGlslFile(f.fragment, "entity_fragment", baseRoot, realBaseRoot));
+    errors.push(...checkGlslFile(f.fragment, "entity_fragment", baseRoot, realBaseRoot, fragMeta));
     errors.push(...checkGlslFile(f.ppMain, "pp_main", baseRoot, realBaseRoot));
     errors.push(...checkGlslFile(f.ppExtract, "pp_extract", baseRoot, realBaseRoot));
     errors.push(...checkGlslFile(f.ppBlurH, "pp_blur_h", baseRoot, realBaseRoot));
     errors.push(...checkGlslFile(f.ppBlurV, "pp_blur_v", baseRoot, realBaseRoot));
     errors.push(...checkGlslFile(f.ppCompose, "pp_compose", baseRoot, realBaseRoot));
     checks.glslFilesChecked += 7;
+
+    // Cross-check framesPng width/height against fragment VFX_FRAME_COUNT
+    if (framesMeta.width > 0 && framesMeta.height > 0 && fragMeta.readOk) {
+      const pngFrames = framesMeta.width / framesMeta.height;
+      if (!Number.isFinite(fragMeta.frameCount)) {
+        errors.push(`[${slug}] Entity fragment shader missing VFX_FRAME_COUNT declaration`);
+      } else if (Math.abs(pngFrames - fragMeta.frameCount) > 1e-6) {
+        errors.push(`[${slug}] framesPng frame count mismatch: PNG ${framesMeta.width}/${framesMeta.height} (${pngFrames}) != VFX_FRAME_COUNT (${fragMeta.frameCount})`);
+      }
+    }
 
     // Check entity.material contract
     const matDef = entMatsObj[eff.materialKey];
@@ -552,7 +721,7 @@ export function validateMc3dExport(exportResult) {
   // Check Python 2.7 scripts
   const pyFiles = Array.isArray(shared.pyFiles) ? shared.pyFiles : [];
   checks.pyFilesChecked = pyFiles.length;
-  errors.push(...checkPythonFiles(pyFiles, baseRoot, realBaseRoot));
+  errors.push(...checkPythonFiles(pyFiles, baseRoot, realBaseRoot, exportResult.pkgName || null));
 
   return {
     ok: errors.length === 0,

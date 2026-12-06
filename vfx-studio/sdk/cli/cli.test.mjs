@@ -76,6 +76,14 @@ test("CLI help exits before command validation and prints subcommand details", (
   assert.equal(help.status, 0);
   assert.match(help.stdout, /VFX Studio SDK CLI — create/);
   assert.match(help.stdout, /--name/);
+  assert.match(help.stdout, /mc3d_slash/);
+  assert.match(help.stdout, /mc3d_ink/);
+  assert.match(help.stdout, /mc3d_beam/);
+
+  const listHelp = run(["list", "--help"]);
+  assert.equal(listHelp.status, 0);
+  assert.match(listHelp.stdout, /mcShaders/);
+  assert.match(listHelp.stdout, /mcPostFx/);
 
   const shortHelp = run(["render", "-h"]);
   assert.equal(shortHelp.status, 0);
@@ -441,6 +449,30 @@ test("CLI mc and mc3d subcommands support help, strict flag validation, and path
   const badGenOut = run(["generate", "body", "fire", "--out="]);
   assert.equal(badGenOut.status, 1);
   assert.equal(JSON.parse(badGenOut.stderr).ok, false);
+});
+
+test("CLI create supports mc3d presets and generated files pass vfx validate", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vfx-cli-mc3d-preset-"));
+  try {
+    for (const preset of ["mc3d_slash", "mc3d_ink", "mc3d_beam"]) {
+      const out = path.join(dir, `${preset}.vfx.json`);
+      const created = run(["create", preset, out, `--name=Test ${preset}`]);
+      assert.equal(created.status, 0, created.stderr);
+      const createPayload = JSON.parse(created.stdout);
+      assert.equal(createPayload.ok, true);
+      assert.equal(createPayload.preset, preset);
+      const doc = JSON.parse(fs.readFileSync(out, "utf8"));
+      assert.equal(doc.pipeline, "mc3d");
+
+      const validated = run(["validate", out]);
+      assert.equal(validated.status, 0, validated.stdout || validated.stderr);
+      const valPayload = JSON.parse(validated.stdout);
+      assert.equal(valPayload.ok, true);
+      assert.deepEqual(valPayload.issues, []);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("CLI mc exports 2D flipbook RP package and mc3d lazily loads exporter", () => {

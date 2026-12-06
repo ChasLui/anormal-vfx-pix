@@ -146,12 +146,60 @@ export class ProjectFS {
     });
   }
 
+  // @section export_mc3d | 请求导出三维资源包并保留校验告警
   async exportMc3d(fileObj, { namespace = "pixvfx", outSubdir = null, signal = null } = {}) {
-    return this._json("/api/export/mc3d", {
-      method: "POST",
-      body: JSON.stringify({ file: fileObj, namespace, outSubdir }),
-      signal
-    });
+    let res;
+    try {
+      res = await fetch("/api/export/mc3d", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ file: fileObj, namespace, outSubdir }),
+        signal
+      });
+    } catch (err) {
+      if (err?.name === "AbortError" || signal?.aborted) {
+        const ce = new Error("请求已取消");
+        ce.cancelled = true;
+        throw ce;
+      }
+      throw new Error(`连接本地 VFX Studio 服务中断（${err?.message || "Failed to fetch"}），请确认服务仍在运行后重试`);
+    }
+
+    let data = null;
+    try {
+      data = await res.json();
+    } catch {
+      throw new Error(`导出响应解析失败（HTTP ${res.status}）`);
+    }
+
+    const isObj = Boolean(data && typeof data === "object" && !Array.isArray(data));
+    const hasRelOutDir = isObj && typeof data.relOutDir === "string" && data.relOutDir.trim().length > 0;
+    const hasValidation = isObj && Boolean(data.validation && typeof data.validation === "object" && !Array.isArray(data.validation));
+    if (res.ok && (hasRelOutDir || hasValidation)) {
+      return data;
+    }
+
+    const errList = isObj && Array.isArray(data.errors)
+      ? data.errors.map(item => String(item ?? "").trim()).filter(Boolean)
+      : (hasValidation && Array.isArray(data.validation.errors)
+          ? data.validation.errors.map(item => String(item ?? "").trim()).filter(Boolean)
+          : []);
+    const baseErr = isObj && typeof data.error === "string" && data.error.trim() ? data.error.trim() : "";
+    let detail = "";
+    if (baseErr && errList.length) {
+      const summary = errList.slice(0, 3).join("；") + (errList.length > 3 ? ` 等 ${errList.length} 项` : "");
+      detail = `${baseErr}：${summary}`;
+    } else if (errList.length) {
+      detail = errList.slice(0, 3).join("；") + (errList.length > 3 ? ` 等 ${errList.length} 项` : "");
+    } else if (baseErr) {
+      detail = baseErr;
+    } else {
+      detail = !res.ok ? `HTTP ${res.status}` : "导出响应缺少输出目录";
+    }
+    const err = new Error(detail);
+    err.status = res.status;
+    if (errList.length) err.errors = errList;
+    throw err;
   }
 
   async generateAsset(

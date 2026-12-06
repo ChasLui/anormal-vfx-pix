@@ -1357,7 +1357,7 @@ async function readOpenAiStreamOrJson(
 
     if (
       allowThinkingHandoff &&
-      (manualHandoff || shouldTriggerThinkingHandoff({
+      ((manualHandoff && !content.trim()) || shouldTriggerThinkingHandoff({
         mode,
         contentLen: content.length,
         reasoningLen,
@@ -1529,20 +1529,21 @@ async function singleOpenAiChatTurn(
   const forceDisableThinking = thinkingOverride === "disabled";
 
   // Vendor-specific fast-mode / handoff thinking controls (~2-4x faster; auto-dropped cleanly if gateway returns HTTP 400)
-  const disableThinkingObj = (mode === "fast" || forceDisableThinking) && (
+  const supportsThinkingObj = (
     ((isHostInDomain(urlHost, "deepseek.com") || /deepseek-flash|deepseek-v3/i.test(model)) && !/reasoner/i.test(model))
     || (isHostInDomain(urlHost, "bigmodel.cn") && /glm-4\.[5-9]/i.test(model))
-    || /glm-4\.[5-9]|minimax-m\d/i.test(model)
-    || forceDisableThinking
+    || /glm-4\.[5-9]|minimax-m\d|doubao-seed|kimi-k2|claude-(?:3[-.]7|sonnet-4|opus-4)/i.test(model)
   );
+  const disableThinkingObj = (mode === "fast" || forceDisableThinking) && supportsThinkingObj;
   const disableQwenThinking = (mode === "fast" || forceDisableThinking) && /\bqwen3/i.test(model);
   const useLowReasoningEffort = (mode === "fast" || forceDisableThinking) && !disableThinkingObj && !disableQwenThinking
     && /\b(?:o[34](?:[-_.]|$)|gpt-5(?:[-_.]|$)|gemini-2\.5|gemini-3)/i.test(model);
 
   let useStream = true;
-  let tokenField = /\b(?:o[134](?:[-_.]|$)|gpt-5(?:[-_.]|$))/i.test(model) ? "max_completion_tokens" : "max_tokens";
+  const isOpenAiReasoningFamily = /\b(?:o[134](?:[-_.]|$)|gpt-5(?:[-_.]|$))/i.test(model);
+  let tokenField = isOpenAiReasoningFamily ? "max_completion_tokens" : "max_tokens";
   let tokenLimit = pickInitialMaxTokens(model, mode, maxTokensOverride);
-  let includeTemp = !isReasoner || disableThinkingObj || disableQwenThinking;
+  let includeTemp = !isReasoner || ((disableThinkingObj || disableQwenThinking) && !isOpenAiReasoningFamily);
   let thinkingOpt = disableThinkingObj ? { type: "disabled" } : null;
   let enableThinkingOpt = disableQwenThinking ? false : null;
   let reasoningEffortOpt = useLowReasoningEffort ? "low" : null;
@@ -1985,7 +1986,7 @@ async function readAnthropicStreamOrJson(
 
     if (
       allowThinkingHandoff &&
-      (manualHandoff || shouldTriggerThinkingHandoff({
+      ((manualHandoff && !content.trim()) || shouldTriggerThinkingHandoff({
         mode,
         contentLen: content.length,
         reasoningLen,
@@ -2589,8 +2590,49 @@ export function formatCliTimeoutError(cli, timeoutMs, stderr = "", codexHttpProv
   return timeoutErr;
 }
 
-// @section spawn_single_cli_turn | 启动单轮本地 CLI 子进程并支持流式追踪与接力
-function spawnSingleCliTurn(
+// @section build_cli_turn_args | 构造本地CLI单轮调用参数列表
+export function buildCliTurnArgs({
+  cli = "claude",
+  validatedModel = "",
+  mode = "fast",
+  forceLowEffort = false,
+  useStreamJson = false,
+  codexHttpProvider = "",
+  needsWinShell = false,
+  useStdin = true,
+  combined = ""
+} = {}) {
+  const safeModel = validatedModel && validatedModel !== "default" ? validatedModel : "";
+  const effort = (forceLowEffort || mode === "fast") ? "low" : "high";
+  if (cli === "claude") {
+    return [
+      "-p",
+      ...(useStreamJson
+        ? ["--output-format", "stream-json", "--verbose", "--include-partial-messages"]
+        : ["--output-format", "text"]),
+      "--tools", needsWinShell ? '""' : "",
+      "--strict-mcp-config",
+      "--no-session-persistence",
+      "--disable-slash-commands",
+      "--effort", effort,
+      ...(safeModel ? ["--model", safeModel] : [])
+    ];
+  }
+  if (cli === "codex") {
+    const safeProvider = parseCodexHttpProvider(codexHttpProvider);
+    return [
+      "exec",
+      ...(safeProvider
+        ? ["-c", `model_providers.${safeProvider}.supports_websockets=false`]
+        : []),
+      "-"
+    ];
+  }
+  return useStdin ? ["-p", needsWinShell ? '""' : ""] : ["-p", combined];
+}
+
+// @section spawn_single_cli_turn | 启动单轮本地CLI子进程并支持流式追踪
+export function spawnSingleCliTurn(
   cfg,
   system,
   messages,
@@ -2620,34 +2662,31 @@ function spawnSingleCliTurn(
 
   return new Promise((resolve, reject) => {
     if (signal?.aborted) { reject(makeCancelledError()); return; }
+    if (allowThinkingHandoff && handoffSignal?.aborted) {
+      resolve({
+        content: "",
+        thinkingText: "",
+        reasoningLen: 0,
+        finishReason: "thinking_handoff",
+        handoffReason: "manual"
+      });
+      return;
+    }
     const resolvedBin = findLocalCliPath(cli) || cli;
     const needsWinShell = IS_WIN && !/\.(exe|com)$/i.test(resolvedBin);
     const spawnCmd = needsWinShell ? cli : resolvedBin;
     const useStdin = cli === "claude" || cli === "codex" || (cli === "gemini" && IS_WIN);
-    const safeModel = validatedModel && validatedModel !== "default" ? validatedModel : "";
-    const effort = (forceLowEffort || mode === "fast") ? "low" : "high";
-    const args = cli === "claude"
-      ? [
-          "-p",
-          ...(useStreamJson
-            ? ["--output-format", "stream-json", "--verbose", "--include-partial-messages"]
-            : ["--output-format", "text"]),
-          "--tools", needsWinShell ? '""' : "",
-          "--strict-mcp-config",
-          "--no-session-persistence",
-          "--disable-slash-commands",
-          "--effort", effort,
-          ...(safeModel ? ["--model", safeModel] : [])
-        ]
-      : (cli === "codex"
-          ? [
-              "exec",
-              ...(codexHttpProvider
-                ? ["-c", `model_providers.${codexHttpProvider}.supports_websockets=false`]
-                : []),
-              "-"
-            ]
-          : (useStdin ? ["-p", needsWinShell ? '""' : ""] : ["-p", combined]));
+    const args = buildCliTurnArgs({
+      cli,
+      validatedModel,
+      mode,
+      forceLowEffort,
+      useStreamJson,
+      codexHttpProvider,
+      needsWinShell,
+      useStdin,
+      combined
+    });
 
     const child = spawn(spawnCmd, args, {
       stdio: ["pipe", "pipe", "pipe"],
@@ -2672,6 +2711,7 @@ function spawnSingleCliTurn(
     let totalStdoutBytes = 0;
     let settled = false;
     let lastEmitMs = 0;
+    let timer = null;
 
     const killChild = () => {
       if (IS_WIN && child.pid) {
@@ -2715,7 +2755,10 @@ function spawnSingleCliTurn(
     };
 
     const cleanup = () => {
-      clearTimeout(timer);
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
       signal?.removeEventListener?.("abort", onAbort);
       handoffSignal?.removeEventListener?.("abort", onManualHandoff);
     };
@@ -2758,7 +2801,7 @@ function spawnSingleCliTurn(
       handoffSignal.addEventListener("abort", onManualHandoff, { once: true });
     }
 
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       if (settled) return;
       flushCliProgress(true);
       if (content.trim().length >= 160) {

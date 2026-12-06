@@ -336,6 +336,7 @@ const tabs = new TabManager({
     syncSaveBadge(tabs.activeTab);
     const emptyEl = document.getElementById("graph-empty");
     if (!tab) {
+      // @section tab_empty_cleanup | 全部标签页关闭后清空画布与三维预览
       stopActiveAudio();
       runtimes.clear();
       latestJobByKey.clear();
@@ -343,6 +344,7 @@ const tabs = new TabManager({
       canvas.setStore(null);
       modal.setStore(null);
       sidebar.setActiveFile(null);
+      stagePanel.clearPreview();
       stagePanel.syncMeta();
       return;
     }
@@ -1115,6 +1117,7 @@ function exportCurrentPng() {
 }
 
 let mc3dExportAbortCtrl = null;
+// @section export_current_mc3d | 导出当前特效为三维资源包并提示结果
 async function exportCurrentMc3d() {
   const tab = tabs.activeTab;
   if (!tab || mc3dExportAbortCtrl) return;
@@ -1125,8 +1128,18 @@ async function exportCurrentMc3d() {
   try {
     const res = await fsClient.exportMc3d(tab.store.file, { namespace: "pixvfx", signal: ctrl.signal });
     const chk = res.validation?.checks || {};
-    const status = res.ok ? "校验通过" : `校验警告(${res.validation?.errors?.length || 0})`;
-    showToast(`已导出 MC 3D RP+BP → ${res.relOutDir}（${status} · ${chk.glslFilesChecked || 0} 着色器）`);
+    const valErrors = Array.isArray(res.validation?.errors)
+      ? res.validation.errors.map(e => String(e ?? "").trim()).filter(Boolean)
+      : [];
+    const passed = Boolean(res.ok && res.validation?.ok !== false && valErrors.length === 0);
+    const outLabel = res.relOutDir || res.outDir || "导出目录";
+    if (passed) {
+      showToast(`已导出 MC 3D RP+BP → ${outLabel}（校验通过 · ${chk.glslFilesChecked || 0} 着色器）`);
+    } else {
+      const warnCount = valErrors.length;
+      const preview = warnCount ? `：${valErrors[0].slice(0, 80)}` : "";
+      showToast(`已导出 MC 3D RP+BP → ${outLabel}（校验警告 ${warnCount} 项${preview} · ${chk.glslFilesChecked || 0} 着色器）`);
+    }
   } catch (err) {
     if (!err?.cancelled) showToast(`导出 MC 3D 失败：${err.message}`);
   } finally {

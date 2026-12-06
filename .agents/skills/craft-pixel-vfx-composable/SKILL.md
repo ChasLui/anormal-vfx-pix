@@ -115,7 +115,8 @@ Step 6 离线渲染 / 内置预览器交付（严禁自写 HTML）
   node sdk/cli/vfx.mjs mc <file.vfx.json|目录> <outDir> [--pack <RP>] [--ns pixvfx] [--frame 64]
 
   # 6. 导出为我的世界（NetEase/基岩）3D 网格 + ES100/ES300 GLSL + 5-Pass 深度后处理 + Python 2.7 ModSDK 完整 RP + BP
-  node sdk/cli/vfx.mjs mc3d <file.vfx.json|目录> <outDir> [--ns pixvfx]
+  #    参数：--ns 命名空间 / --no-manifest 跳过生成 pack manifest.json
+  node sdk/cli/vfx.mjs mc3d <file.vfx.json|目录> <outDir> [--ns pixvfx] [--no-manifest]
   ```
 
 > 路径约定：Skill 内的 `sdk/` 是「部署到项目后」的生成副本；**在本仓库里引擎实际位于 `vfx-studio/sdk/`**，从仓库根执行时把命令里的 `sdk/` 换成 `vfx-studio/sdk/`（改完 `vfx-studio/sdk` 后运行 `npm run skill:sync` 同步副本；改完 `scripts/wasm-src/*.c` 后运行 `npm run wasm:build`；完整工程门禁运行 `npm run check`）。浏览器分发目录 `vfx-studio/sdk/{assets,audio,character,core,preview,schema,templates}` 严禁导入 `node:*`。
@@ -129,8 +130,8 @@ Step 6 离线渲染 / 内置预览器交付（严禁自写 HTML）
 优先使用下列入口，不要手搓 `compile → renderClip → bakeClipAudio` 管道。
 
 1. **MCP（tool-call agent）**：`node vfx-studio/agent/mcp.mjs`（stdio；仓库根 `.mcp.json` 已注册 `vfx-studio`）。
-   - 工具：`vfx_catalog` / `vfx_validate` / `vfx_create` / `vfx_render` / `vfx_preview` / `vfx_check_asset` / `vfx_install_asset` / `vfx_install_palette` / `vfx_generate` / `vfx_job` / `vfx_run`
-   - 资源：`vfx://skill`、5 个子 Skill、`vfx://schema/vfx-file`、`vfx://docs/postfx`、`vfx://agent-api`、`vfx://agents`
+   - 工具：`vfx_catalog` / `vfx_validate` / `vfx_create` / `vfx_render` / `vfx_export_mc3d` / `vfx_preview` / `vfx_check_asset` / `vfx_install_asset` / `vfx_install_palette` / `vfx_generate` / `vfx_job` / `vfx_run`
+   - 资源：`vfx://skill`、5 个子 Skill、`vfx://schema/vfx-file`、`vfx://docs/postfx`、`vfx://docs/minecraft-bridge`、`vfx://agent-api`、`vfx://agents`
    - 标准闭环：`vfx_catalog → vfx_create → vfx_validate → vfx_preview（看图验收）→ vfx_render`
 2. **Code Mode（可执行代码的 agent）**：
    ```js

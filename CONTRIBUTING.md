@@ -41,7 +41,7 @@ npm run check
 1. `npm run skill:sync` 与 `npm run skill:check`（确保 Skill 内置 SDK 副本零漂移）
 2. `npm run lint:syntax`（全仓语法检查 + 确定性随机规范扫描）
 3. `npm run validate:all`（音画一致性 + 全模板与工程校验）
-4. `npm test`（Core / CLI / Server / Agent & MCP 全量 91 项测试）
+4. `npm test`（Core / CLI / Server / Agent & MCP 全量 99 项测试）
 5. `npm run pages:build -- --check`（GitHub Pages 静态站点构建、完整性与浏览器目录零 `node:*` 导入自检）
 
 如修改了 `scripts/wasm-src/*.c`，请先运行 `npm run wasm:build` 再执行 `npm run check`；调试纯 JS 或单线程对比时可使用 `VFX_NO_WASM=1` 与 `VFX_WORKERS=0`。

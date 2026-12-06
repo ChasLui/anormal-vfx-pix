@@ -6,6 +6,12 @@
 
 ## 2026-12-06
 
+### 合入 PR #9（GitHub Pages Safari 响应式布局修复 · `525c24a` / `0e258a2`）
+- **修复**：调整 `site/site.css` 基准测试统计卡片（`.bench-stats`）列宽比例与窄屏断点（`<= 1140px` 切换三列布局），避免 Safari 下统计文本截断；为 `.hero` 与 `.section` 补充 `scroll-margin-top: 76px`，修复吸顶导航跳转锚点时遮挡章节标题的问题。
+
+### 合入 PR #8（WASM SIMD128 文档与 GitHub Pages 演练台升级 · `89a8252` / `5e1ff84`）
+- **新增 / 更新**：升级 GitHub Pages 演示站（`site/index.html`、`site/site.css`、`site/site.js`、`scripts/build-pages.mjs`），新增浏览器端 15 套 2D 模板实时性能基准测试、WASM SIMD128 运行时状态徽章、旗舰 2D 与 MC 3D 展示画廊；同步更新 `README.md`、`AGENTS.md`、`CONTRIBUTING.md`、`SKILL.md`、`vfx-studio/agent/README.md` 与 `vfx-studio/docs/minecraft-bridge.md`。
+
 ### 合入 PR #7（便携 WebAssembly SIMD128 加速核与 Node.js 多核并行后端 · `4d28339` / `0534f49`）
 - **新增（WASM SIMD128 便携加速核）**：在 `scripts/wasm-src/{noise_png,pixel,audio}.c` 实现像素渲染、无缝噪声/流场烘焙与 DSP 音频三大 C 核，经 `zig cc -target wasm32-freestanding -O3 -msimd128 -nostdlib` 编译为自包含纯 ESM 模块（`npm run wasm:build` 一键复现）：
   - `vfx-studio/sdk/core/wasm-pixel.js`（内嵌 ~80 KB WASM，`isWasmPixelReady()`）
@@ -25,8 +31,12 @@
 
 ## 2026-12-05
 
-### 20:20 — 合入 PR #2（Codex 自定义 Provider HTTP/SSE 兼容）并完成校验与重试边界加固
-- **新增（PR #2 by [@ZYM-GAME](https://github.com/ZYM-GAME)）**：在「AI 配置 → 本机 CLI → Codex」中新增可选的 **Codex HTTP/SSE 自定义 provider**（`codexHttpProvider`）；当自定义 WebSocket provider 断流重连超时时，工作室仅在单次 `codex exec` 调用中注入 `-c model_providers.<id>.supports_websockets=false` 改走 HTTP/SSE，不改动用户本机 `~/.codex/config.toml`。同步在 Codex 超时检测到 `stream disconnected` / `sampling_error=request timed out` 时展示明确中文排查指引，并修正 `testAiConnection()` 中 Codex 回显模型为 `"default"`。
+### 合入 PR #5 补丁（MC3D MCP 导出、handoff 进度直通与浏览器 SDK 编码器隔离 · `71b9955` / `98f8e35` / `5b123d5`）
+- **新增**：在 Agent API 与 MCP server 补齐 `exportMc3dFile` 与第 12 个 MCP 工具 `vfx_export_mc3d`，并在 MCP `notifications/progress` 通道直通 `handoff` 阶段进度通知。
+- **修复 / 隔离**：将 Node 侧媒体编码器迁入 `vfx-studio/sdk/node/media-encode.mjs`，严格隔离浏览器分发目录零 `node:*` 导入边界，并同步修复流式生成、前端 UI 细节与 CodeQL 静态分析告警。
+
+### 20:20 — 合入 Upstream PR #2（Codex 自定义 Provider HTTP/SSE 兼容）并完成校验与重试边界加固
+- **新增（Upstream PR #2 by [@ZYM-GAME](https://github.com/ZYM-GAME)）**：在「AI 配置 → 本机 CLI → Codex」中新增可选的 **Codex HTTP/SSE 自定义 provider**（`codexHttpProvider`）；当自定义 WebSocket provider 断流重连超时时，工作室仅在单次 `codex exec` 调用中注入 `-c model_providers.<id>.supports_websockets=false` 改走 HTTP/SSE，不改动用户本机 `~/.codex/config.toml`。同步在 Codex 超时检测到 `stream disconnected` / `sampling_error=request timed out` 时展示明确中文排查指引，并修正 `testAiConnection()` 中 Codex 回显模型为 `"default"`。
 - **加固**：`vfx-studio/ai/generator.mjs` 为 `parseCodexHttpProvider()` 的非法 ID 校验错误补充 `status = 400` 与 `nonRetryable = true`；在 `saveAiConfig()` 中确保切换保存 `claude` / `OpenAI` / `Anthropic` 等非 Codex 通道时不被隐藏输入框的残留非法值拦截；对未配置 `codexHttpProvider` 且命中 Codex 流断连超时的请求标记 `nonRetryable = true`，避免外层重复 3 轮 150s 等待。
 - **文档**：更新 `README.md` 最新更新说明、Codex 提示块与贡献者表（新增 **[@ZYM-GAME](https://github.com/ZYM-GAME)**）。
 
@@ -69,10 +79,10 @@
 - **修复**：`vfx-studio/sdk/mc3d/mesh-builder.js` 补齐 `BEAM_DEFAULTS` 与 `EMITTER_DEFAULTS` 导入，修复打开含 `beam` / `emitter` 层的 3D 模板（如 `mc3d_hex_aegis_beam.vfx.json`）时报错的问题。
 - **修复**：`vfx-studio/app/styles.css` 补齐 `.gnode-mc_shader`（`252px`）与 `.gnode-mc_postfx`（`238px`）节点卡片宽度定义，修复 MC 3D 节点标题中文竖排折行问题。
 - **新增**：生成并收录 6 套全新展示动图与 1 张 3D 工作室全界面截图至 `docs/assets/`（旗舰 2D：`celestial_sword_array.gif` / `heavenly_thunder_dragon.gif` / `singularity_eclipse.gif`；MC 3D WebGL1 实时录制：`mc3d_molten_slash.gif` / `mc3d_ink_gold_crescent.gif` / `mc3d_hex_aegis_beam.gif` + `studio_mc3d_preview.png`）。
-- **文档**：在 `README.md` 新增「最新更新说明 (What's New)」与「贡献者 (Contributors)」专栏，标明核心作者 **[@AlanUncommon](https://github.com/AlanUncommon)** 与 PR #1 贡献者 **[@Moki-fit](https://github.com/Moki-fit)**。
+- **文档**：在 `README.md` 新增「最新更新说明 (What's New)」与「贡献者 (Contributors)」专栏，标明核心作者 **[@AlanUncommon](https://github.com/AlanUncommon)** 与 Upstream PR #1 贡献者 **[@Moki-fit](https://github.com/Moki-fit)**。
 
-### 15:05 — 合入 PR #1（Minecraft 2D/3D 桥接管线）并完成体验与安全加固
-- **新增（PR #1 by [@Moki-fit](https://github.com/Moki-fit)）**：集成我的世界（NetEase / 基岩版）2D 翻转书粒子导出（`vfx.mjs mc`）与 3D 参数化网格 + ES100/ES300 GLSL + 5-Pass 深度后处理 + Python 2.7 ModSDK 导出管线（`vfx.mjs mc3d` 与 Studio `3D MC` WebGL1 实时预览）。
+### 15:05 — 合入 Upstream PR #1（Minecraft 2D/3D 桥接管线）并完成体验与安全加固
+- **新增（Upstream PR #1 by [@Moki-fit](https://github.com/Moki-fit)）**：集成我的世界（NetEase / 基岩版）2D 翻转书粒子导出（`vfx.mjs mc`）与 3D 参数化网格 + ES100/ES300 GLSL + 5-Pass 深度后处理 + Python 2.7 ModSDK 导出管线（`vfx.mjs mc3d` 与 Studio `3D MC` WebGL1 实时预览）。
 - **修复**：将 VFX Studio 默认预览舞台恢复为 **2D 像素** 视图，仅在打开 `pipeline: "mc3d"` 模板或手动切换 `3D MC` 时惰性初始化 WebGL 渲染器并展示「导出 MC 3D (RP+BP)」按钮；若浏览器不支持 WebGL 则自动回退至 2D 像素预览并给出提示。
 - **修复**：加固 `POST /api/export/mc3d`，统一使用跨平台 `isSubPath()` 校验导出路径边界，并动态加载用户自定义色板与 AI 生成资产，避免导出 AI 新主体时缺失资产。
 - **清理**：脱敏 `vfx-studio/docs/minecraft-bridge.md`、`SKILL.md` 及相关注释中的私有本机磁盘路径与外部工程名称。

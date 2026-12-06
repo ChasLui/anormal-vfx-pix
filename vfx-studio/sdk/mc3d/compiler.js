@@ -6,7 +6,7 @@
 import { clamp, hexToRgb } from "../core/math.js";
 import { LAYER_NODE_TYPES } from "../core/categories.js";
 import { PROJECTILE_DEFAULTS } from "../core/projectile.js";
-import { BEAM_DEFAULTS, beamTotalFrames } from "../core/beam.js";
+import { BEAM_DEFAULTS } from "../core/beam.js";
 import { EMITTER_DEFAULTS } from "../core/emitter.js";
 
 const ELEMENT_PALETTE_MAP = {
@@ -151,6 +151,15 @@ function inferConcreteMeshMode(layerKind, layerData, requestedMode, anchorType) 
   return "ribbon3d";
 }
 
+const POSTFX_STAGE_MAP = {
+  mc_bloom: "bloom",
+  mc_depth_light: "depthLight",
+  mc_depth_outline: "depthOutline",
+  mc_env_darken: "envDarken",
+  mc_space_warp: "spaceWarp",
+  mc_impact_frame: "impactFrame"
+};
+
 // @section extract_postfx_config | 从节点图提取 5-Pass MC 后处理管线配置
 function extractPostFxConfig(nodes, registry, hasInk) {
   const postNodes = nodes.filter(n => n && !n.bypass && n.type === "mc_postfx");
@@ -175,20 +184,28 @@ function extractPostFxConfig(nodes, registry, hasInk) {
 
   for (const pn of postNodes) {
     const id = pn.data?.assetId;
+    const stage = POSTFX_STAGE_MAP[id];
+    if (!stage) continue;
+    const rawParams = pn.data?.params && typeof pn.data.params === "object" ? pn.data.params : {};
     const def = registry?.get?.("mc_postfx", id);
-    const p = resolveShaderParams(def, pn.data?.params || {});
-    if (id === "mc_bloom") {
-      cfg.bloom = { enabled: true, ...p };
-    } else if (id === "mc_depth_light") {
-      cfg.depthLight = { enabled: true, ...p };
-    } else if (id === "mc_depth_outline") {
-      cfg.depthOutline = { enabled: true, ...p };
-    } else if (id === "mc_env_darken") {
-      cfg.envDarken = { enabled: true, ...p };
-    } else if (id === "mc_space_warp") {
-      cfg.spaceWarp = { enabled: true, ...p };
-    } else if (id === "mc_impact_frame") {
-      cfg.impactFrame = { enabled: true, ...p };
+    if (def) {
+      const p = resolveShaderParams(def, rawParams);
+      cfg[stage] = { ...cfg[stage], ...p, enabled: true };
+    } else {
+      const merged = { ...cfg[stage], enabled: true };
+      for (const [k, defaultVal] of Object.entries(cfg[stage])) {
+        if (k === "enabled") continue;
+        const val = rawParams[k];
+        if (val === undefined) continue;
+        if (typeof defaultVal === "number") {
+          if (Number.isFinite(val)) merged[k] = val;
+        } else if (typeof defaultVal === "string") {
+          if (typeof val === "string") merged[k] = val;
+        } else if (typeof defaultVal === "boolean") {
+          if (typeof val === "boolean") merged[k] = val;
+        }
+      }
+      cfg[stage] = merged;
     }
   }
   return cfg;
@@ -212,7 +229,8 @@ export function compileMc3dScene(fileObj, registry, renderRes = null) {
     else wiresByTo.set(w.to, [w]);
   }
   const fps = Math.round(clamp(safeNum(fileObj?.playback?.fps, 24), 1, 60));
-  let frameCount = Math.round(clamp(safeNum(fileObj?.playback?.frames, 20), 1, 240));
+  const rawFrames = fileObj?.playback?.frames;
+  let frameCount = Number.isFinite(rawFrames) && rawFrames > 0 ? Math.round(clamp(rawFrames, 1, 240)) : 20;
   const anchorType = fileObj?.anchor?.type || "weapon";
   const anchorScale = clamp(safeNum(fileObj?.anchor?.scale, 1), 0.25, 4);
 
@@ -287,9 +305,12 @@ export function compileMc3dScene(fileObj, registry, renderRes = null) {
       frameCount = Math.max(frameCount, Math.round(frameEnd) + 4);
     } else if (n.type === "beam") {
       frameStart = safeNum(d.frameStart, BEAM_DEFAULTS.frameStart);
-      const tot = beamTotalFrames(d);
-      frameEnd = frameStart + (Number.isFinite(tot) && tot > 0 ? tot : 17);
-      peakFrame = frameStart + safeNum(d.chargeFrames, BEAM_DEFAULTS.chargeFrames);
+      const chargeFrames = Math.max(0, safeNum(d.chargeFrames, BEAM_DEFAULTS.chargeFrames));
+      const holdFrames = Math.max(1, safeNum(d.holdFrames, BEAM_DEFAULTS.holdFrames));
+      const fadeFrames = Math.max(1, safeNum(d.fadeFrames, BEAM_DEFAULTS.fadeFrames));
+      const tot = chargeFrames + holdFrames + fadeFrames;
+      frameEnd = frameStart + tot;
+      peakFrame = frameStart + chargeFrames;
       frameCount = Math.max(frameCount, Math.round(frameEnd) + 2);
     } else if (n.type === "emitter") {
       frameStart = 0;
@@ -302,13 +323,18 @@ export function compileMc3dScene(fileObj, registry, renderRes = null) {
       frameStart = safeNum(d.frameStart, 0);
       frameEnd = frameStart + bFrames;
       peakFrame = frameStart + Math.round(bFrames * 0.35);
-      frameCount = Math.max(frameCount, Math.round(frameEnd));
+      frameCount = Math.max(frameCount, Math.round(frameStart) + bFrames);
     } else if (n.type === "custom_shape") {
       const curves = Array.isArray(d.curves) ? d.curves.filter(c => c && typeof c === "object") : [];
+      if (Number.isFinite(d.frameCount) && d.frameCount > 0) {
+        frameCount = Math.max(frameCount, Math.round(d.frameCount));
+      }
       frameStart = curves.length ? Math.min(...curves.map(c => safeNum(c.frameStart, 0))) : 0;
-      frameEnd = curves.length ? Math.max(...curves.map(c => safeNum(c.frameEnd, 12))) : 12;
-      peakFrame = curves.length ? safeNum(curves[0].peakFrame, Math.round((frameStart + frameEnd) * 0.5)) : 6;
-      frameCount = Math.max(frameCount, Math.round(frameEnd) + 3);
+      frameEnd = curves.length ? Math.max(...curves.map(c => safeNum(c.frameEnd, 12))) : Math.max(0, frameCount - 1);
+      peakFrame = curves.length ? safeNum(curves[0].peakFrame, Math.round((frameStart + frameEnd) * 0.5)) : Math.round(frameEnd * 0.5);
+      for (const c of curves) {
+        frameCount = Math.max(frameCount, Math.round(safeNum(c.frameEnd, 12)) + 3);
+      }
     }
 
     const meshMode = inferConcreteMeshMode(n.type, d, shaderParams.meshMode, anchorType);
@@ -347,7 +373,11 @@ export function compileMc3dScene(fileObj, registry, renderRes = null) {
     });
   }
 
-  frameCount = Math.round(clamp(frameCount, 1, 96));
+  if (Array.isArray(renderRes?.frames) && renderRes.frames.length > 0) {
+    frameCount = Math.max(1, Math.round(renderRes.frames.length));
+  } else {
+    frameCount = Math.round(clamp(frameCount, 1, 96));
+  }
   const durationSec = +(frameCount / fps).toFixed(4);
   const postfx = extractPostFxConfig(nodes, registry, hasInk);
 
