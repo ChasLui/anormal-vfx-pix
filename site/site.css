@@ -839,6 +839,8 @@ input:focus-visible {
   flex-direction: column;
   gap: 18px;
   scroll-margin-top: 76px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 420px;
 }
 
 .section-head {
@@ -1077,6 +1079,8 @@ input:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 380px;
 }
 
 .gallery-subhead {
@@ -1113,6 +1117,8 @@ input:focus-visible {
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 300px;
   transition: border-color 0.16s ease, transform 0.16s ease;
 }
 

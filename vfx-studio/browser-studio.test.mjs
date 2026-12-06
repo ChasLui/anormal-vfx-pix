@@ -19,9 +19,20 @@ import {
   analyzePromptIntent
 } from "./app/browser-ai.js";
 import { ProjectFS } from "./app/project-fs.js";
+import {
+  BakePool,
+  splitFrameChunks,
+  mergeChunkRenders,
+  computeBakeCacheKey,
+  resolveDefaultWorkerCount
+} from "./app/bake-pool.js";
+import { formatAiButtonBadge } from "./app/ai-config-modal.js";
 import { decodeZipEntries } from "./sdk/export/zip.js";
 import { createRegistry } from "./sdk/assets/registry.js";
+import { renderClip, renderClipFrames } from "./sdk/core/pipeline.js";
+import { bakeClipAudio } from "./sdk/audio/clip-audio.js";
 import { createVfxFile, validateVfxFile } from "./sdk/core/vfx-file.js";
+import { compileFile } from "./app/graph-state.js";
 
 const STUDIO_DIR = path.dirname(fileURLToPath(import.meta.url));
 const TEMPLATES_DIR = path.join(STUDIO_DIR, "sdk", "templates");
@@ -609,4 +620,294 @@ test("Browser AI Engine: config defaults/persistence, offline test, deterministi
   } finally {
     saveBrowserAiConfig({ provider: "offline", apiKey: "", anthropicApiKey: "" });
   }
+});
+
+// @section collect_static_imports | 递归扫描给定入口文件的静态 ESM 依赖图
+function collectStaticModuleGraph(entryFile) {
+  const visited = new Set();
+  const queue = [path.resolve(entryFile)];
+  const importRe = /(?:^|[\n;])\s*(?:import|export)\s+(?:[^"';]*?\s+from\s+)?["']([^"']+)["']/g;
+  while (queue.length) {
+    const file = queue.shift();
+    if (visited.has(file) || !fs.existsSync(file)) continue;
+    visited.add(file);
+    const content = fs.readFileSync(file, "utf8");
+    let m;
+    importRe.lastIndex = 0;
+    while ((m = importRe.exec(content)) !== null) {
+      const spec = m[1];
+      if (!spec.startsWith(".")) continue;
+      let resolved = path.resolve(path.dirname(file), spec);
+      if (!fs.existsSync(resolved) && fs.existsSync(`${resolved}.js`)) resolved += ".js";
+      if (fs.existsSync(resolved) && fs.statSync(resolved).isFile() && !visited.has(resolved)) {
+        queue.push(resolved);
+      }
+    }
+  }
+  return [...visited].map(f => path.relative(STUDIO_DIR, f).replace(/\\/g, "/"));
+}
+
+test("Lazy code-splitting: main.js, project-fs.js, and browser-fs.js avoid eager modal/export/AI/audio imports", async () => {
+  const mainGraph = new Set(collectStaticModuleGraph(path.join(STUDIO_DIR, "app", "main.js")));
+  const forbiddenInMain = [
+    "app/curve-editor-modal.js",
+    "app/palette-modal.js",
+    "app/remix-modal.js",
+    "app/sketch-shape-modal.js",
+    "app/gen-popover.js",
+    "app/ai-config-modal.js",
+    "app/browser-ai.js",
+    "sdk/audio/clip-audio.js",
+    "sdk/export/index.js",
+    "sdk/export/zip.js",
+    "sdk/export/gif.js",
+    "sdk/export/apng.js",
+    "sdk/export/atlas.js",
+    "sdk/core/wasm-noise.js",
+    "sdk/mc3d/pack-builder.js"
+  ];
+  for (const mod of forbiddenInMain) {
+    assert.equal(mainGraph.has(mod), false, `main.js must not statically import ${mod}`);
+  }
+
+  // ai-config-modal.js keeps formatAiButtonBadge export for backwards compatibility
+  const offlineBadge = formatAiButtonBadge({ provider: "offline" });
+  assert.equal(offlineBadge.ready, true);
+  assert.equal(offlineBadge.text, "离线合成");
+
+  // BrowserProjectFS lazy AI & ZIP delegates work seamlessly after splitting
+  const bfs = makeMemoryBrowserFs();
+  await bfs.init();
+  const aiCfg = await bfs.fetchAiConfig();
+  assert.equal(aiCfg.browserMode, true);
+  assert.equal(aiCfg.provider, "offline");
+  const probe = await bfs.testAiConnection({ provider: "offline" });
+  assert.equal(probe.ok, true);
+});
+
+test("BakePool: lazy multi-worker fan-out, progressive preview, out-of-order merge, LRU cache, cancellation, and fallback", async () => {
+  const reg = createRegistry();
+  const sampleFile = loadLocalTemplate("attack_crescent.vfx.json") || createVfxFile("curve", { name: "BakePool 测试" });
+  const compiled = compileFile(sampleFile, reg);
+  const expected = renderClip(compiled, reg);
+  const expectedAudio = bakeClipAudio(expected, compiled, reg);
+
+  assert.equal(resolveDefaultWorkerCount(1), 2);
+  assert.equal(resolveDefaultWorkerCount(4), 3);
+  assert.equal(resolveDefaultWorkerCount(12), 4);
+  assert.deepEqual(splitFrameChunks(10, 3), [[0, 1, 2, 3], [4, 5, 6], [7, 8, 9]]);
+
+  // 1. Multi-worker parallel fan-out with out-of-order delivery + progressive frame preview
+  const spawned = [];
+  const postedMsgs = [];
+  const pendingReplies = [];
+  const pool = new BakePool({
+    maxWorkers: 3,
+    maxCacheEntries: 2,
+    maxCacheBytes: 32 * 1024 * 1024,
+    loadClipAudio: async () => ({ bakeClipAudio }),
+    workerFactory(idx) {
+      const w = {
+        idx,
+        terminated: false,
+        onmessage: null,
+        onerror: null,
+        onmessageerror: null,
+        postMessage(msg) {
+          postedMsgs.push({ idx, msg });
+          pendingReplies.push({ w, msg });
+        },
+        terminate() {
+          this.terminated = true;
+        }
+      };
+      spawned.push(w);
+      return w;
+    }
+  });
+
+  // Workers must NOT be spawned eagerly in constructor
+  assert.equal(spawned.length, 0);
+
+  const previews = [];
+  let completed = null;
+  const tStart = performance.now();
+  const handle1 = pool.bake({
+    nodeId: "__file_stage__",
+    project: compiled,
+    renderProject: compiled,
+    registry: reg,
+    bakeAudio: true,
+    previewFrame: 3,
+    onPreview: r => previews.push(r),
+    onComplete: res => { completed = res; }
+  });
+  const firstFrameMs = performance.now() - tStart;
+
+  assert.equal(handle1.fromCache, false);
+  assert.equal(spawned.length, 3);
+  assert.equal(previews.length, 1);
+  assert.equal(previews[0].isPartial, true);
+  assert.equal(previews[0].previewFrame, 3);
+  assert.ok(previews[0].frames[3]?.front instanceof Uint8ClampedArray);
+  assert.equal(previews[0].frames[0], null);
+  assert.ok(firstFrameMs < 250, `Progressive preview should be fast, took ${firstFrameMs}ms`);
+  assert.equal(pendingReplies.length, 3);
+
+  // Deliver frame chunks in REVERSE (out-of-order) to verify exact frame & telemetry merge
+  const frameTasks = pendingReplies.splice(0, 3).reverse();
+  for (const { w, msg } of frameTasks) {
+    assert.equal(msg.kind, "frames");
+    const sub = renderClipFrames(msg.renderProject, reg, msg.frameIndices);
+    w.onmessage({
+      data: {
+        ok: true,
+        kind: "frames",
+        jobId: msg.jobId,
+        nodeId: msg.nodeId,
+        chunkIndex: msg.chunkIndex,
+        render: sub
+      }
+    });
+  }
+
+  // Full frames preview should fire immediately before audio finishes, and worker[0] receives audio job
+  assert.equal(previews.length, 2);
+  assert.ok(!previews[1].isPartial);
+  assert.equal(completed, null);
+  assert.equal(pendingReplies.length, 1);
+  assert.equal(pendingReplies[0].msg.kind, "audio");
+  assert.equal(pendingReplies[0].w.idx, 0);
+
+  const audioTask = pendingReplies.pop();
+  const baked = bakeClipAudio(audioTask.msg.renderMeta, audioTask.msg.project, reg);
+  audioTask.w.onmessage({
+    data: {
+      ok: true,
+      kind: "audio",
+      jobId: audioTask.msg.jobId,
+      nodeId: audioTask.msg.nodeId,
+      baked
+    }
+  });
+
+  assert.ok(completed, "Expected bake to complete after audio response");
+  assert.equal(completed.fromCache, false);
+  assert.equal(completed.render.frameCount, expected.frameCount);
+  assert.equal(completed.render.frames.length, expected.frames.length);
+  for (let f = 0; f < expected.frameCount; f++) {
+    assert.deepEqual(completed.render.frames[f].front, expected.frames[f].front, `Frame ${f} front mismatch`);
+    assert.deepEqual(completed.render.frames[f].back, expected.frames[f].back, `Frame ${f} back mismatch`);
+  }
+  assert.equal(completed.baked.wetL.length, expectedAudio.wetL.length);
+
+  // 2. LRU Cache hit: <1ms, zero new worker messages, same render identity, buffers never detached
+  const prevMsgCount = postedMsgs.length;
+  let cachedRes = null;
+  const hitStart = performance.now();
+  const handle2 = pool.bake({
+    nodeId: "__file_stage__",
+    project: compiled,
+    renderProject: compiled,
+    registry: reg,
+    bakeAudio: true,
+    onComplete: res => { cachedRes = res; }
+  });
+  const hitMs = performance.now() - hitStart;
+
+  assert.equal(handle2.fromCache, true);
+  assert.equal(postedMsgs.length, prevMsgCount);
+  assert.ok(cachedRes && cachedRes.fromCache === true);
+  assert.equal(cachedRes.render, completed.render);
+  assert.ok(cachedRes.render.frames[0].front.buffer.byteLength > 0);
+  assert.ok(cachedRes.baked.wetL.buffer.byteLength > 0);
+  assert.ok(hitMs < 20, `Cache hit should be instantaneous, took ${hitMs}ms`);
+  assert.equal(pool.getCacheStats().hits, 1);
+
+  // 3. Stale job cancellation: newer job supersedes older job on same nodeId
+  const alt1 = structuredClone(compiled);
+  alt1.layers[0].seed = (alt1.layers[0].seed || 101) + 7;
+  const alt2 = structuredClone(compiled);
+  alt2.layers[0].seed = (alt2.layers[0].seed || 101) + 19;
+
+  let staleDone = false;
+  let freshDone = null;
+  pool.bake({
+    nodeId: "node_cancel_test",
+    project: alt1,
+    renderProject: alt1,
+    registry: reg,
+    bakeAudio: false,
+    maxShards: 1,
+    onComplete: () => { staleDone = true; }
+  });
+  const staleTask = pendingReplies.pop();
+
+  pool.bake({
+    nodeId: "node_cancel_test",
+    project: alt2,
+    renderProject: alt2,
+    registry: reg,
+    bakeAudio: false,
+    maxShards: 1,
+    onComplete: res => { freshDone = res; }
+  });
+  const freshTask = pendingReplies.pop();
+
+  // Deliver stale reply first — must be ignored!
+  staleTask.w.onmessage({
+    data: {
+      ok: true,
+      kind: "frames",
+      jobId: staleTask.msg.jobId,
+      nodeId: staleTask.msg.nodeId,
+      chunkIndex: 0,
+      render: renderClipFrames(alt1, reg, staleTask.msg.frameIndices)
+    }
+  });
+  assert.equal(staleDone, false);
+
+  // Deliver fresh reply — completes and respects LRU maxCacheEntries (evicts oldest once 3rd entry added)
+  freshTask.w.onmessage({
+    data: {
+      ok: true,
+      kind: "frames",
+      jobId: freshTask.msg.jobId,
+      nodeId: freshTask.msg.nodeId,
+      chunkIndex: 0,
+      render: renderClipFrames(alt2, reg, freshTask.msg.frameIndices)
+    }
+  });
+  assert.ok(freshDone && freshDone.render.frameCount === alt2.clip.frameCount);
+
+  // 4. Worker failure falls back cleanly to main-thread rendering + lazy audio
+  const alt3 = structuredClone(compiled);
+  alt3.layers[0].seed = (alt3.layers[0].seed || 101) + 31;
+  const fallbackRes = await new Promise(resolve => {
+    pool.bake({
+      nodeId: "node_fallback_test",
+      project: alt3,
+      renderProject: alt3,
+      registry: reg,
+      bakeAudio: true,
+      onComplete: resolve
+    });
+    const crashingTask = pendingReplies.pop();
+    crashingTask.w.onerror(new Error("Simulated worker crash"));
+  });
+  assert.ok(fallbackRes.render.frameCount === alt3.clip.frameCount);
+  assert.ok(fallbackRes.baked?.wetL?.length > 0);
+  assert.equal(pool.getCacheStats().entries, 2, "LRU cache must enforce maxCacheEntries=2");
+
+  // Verify deterministic key sensitivity to bakeAudio flag
+  const kNoAudio = computeBakeCacheKey({ renderProject: compiled, bakeAudio: false }).key;
+  const kWithAudio = computeBakeCacheKey({ renderProject: compiled, bakeAudio: true }).key;
+  assert.notEqual(kNoAudio, kWithAudio);
+
+  // Verify mergeChunkRenders handles empty safely
+  const merged = mergeChunkRenders([], compiled);
+  assert.equal(merged.frameCount, compiled.clip.frameCount);
+
+  pool.destroy();
+  assert.ok(spawned.every(w => w.terminated), "destroy() must terminate all workers");
 });

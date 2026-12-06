@@ -8,13 +8,15 @@
  * Output layout (100% relative paths, subpath-safe for /<repo>/):
  *   <out>/
  *     .nojekyll
- *     index.html / site.css / site.js
+ *     index.html / site.css / site.js / sw.js
  *     assets/*                     (from docs/assets/)
  *     studio/*                     (from vfx-studio/app/, full browser VFX Studio)
  *     sdk/{assets,audio,character,core,export,preview,schema,stage,templates}/
  *     sdk/mc3d/{compiler,glsl-templates,mesh-builder,pack-builder,python-templates}.js
  *     sdk/templates/index.json     (generated manifest of built-in templates)
+ *     sdk/templates/bundle.json    (single-fetch bundle of all built-in templates)
  */
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -42,6 +44,608 @@ const BROWSER_MC3D_FILES = [
 const EXCLUDED_MC3D_FILES = ["exporter.js", "validator.js"];
 const IGNORED_NAMES = new Set([".DS_Store", "Thumbs.db"]);
 const TEST_FILE_RX = /\.test\.m?js$/;
+
+const REGEX_AFTER_KEYWORDS = new Set([
+  "return", "case", "throw", "delete", "void", "typeof", "yield", "await",
+  "in", "instanceof", "new", "of", "else", "do", "export", "default"
+]);
+const STMT_COND_KEYWORDS = new Set(["if", "while", "for", "with"]);
+const PUNCT_4 = new Set([">>>="]);
+const PUNCT_3 = new Set(["===", "!==", ">>>", "<<=", ">>=", "**=", "&&=", "||=", "??=", "..."]);
+const PUNCT_2 = new Set([
+  "<=", ">=", "==", "!=", "++", "--", "<<", ">>", "**", "&&", "||", "??",
+  "?.", "=>", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="
+]);
+const MERGEABLE_PUNCT_PAIRS = new Set([
+  "++", "--", "//", "/*", "<=", ">=", "==", "!=", "<<", ">>", "**", "&&",
+  "||", "??", "?.", "=>", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", ".."
+]);
+
+// @section is_js_ident_start | 判断字符是否可作为 JS 标识符首字符
+function isJsIdentStart(ch) {
+  if (!ch) return false;
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 65 && code <= 90)
+    || (code >= 97 && code <= 122)
+    || code === 95
+    || code === 36
+    || code === 35
+    || code > 127
+  );
+}
+
+// @section is_js_ident_part | 判断字符是否可作为 JS 标识符或数字续接字符
+function isJsIdentPart(ch) {
+  if (!ch) return false;
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 48 && code <= 57)
+    || (code >= 65 && code <= 90)
+    || (code >= 97 && code <= 122)
+    || code === 95
+    || code === 36
+    || code > 127
+  );
+}
+
+// @section can_start_regex | 依据前一有效词元上下文判定斜杠是否为正则字面量
+function canStartRegex(prevNonNl, prevPrevNonNl, lastClosedParenWasStmtCond) {
+  if (!prevNonNl) return true;
+  if (prevNonNl.type === "tpl_chunk") {
+    return prevNonNl.value.endsWith("${");
+  }
+  if (prevNonNl.type === "ident") {
+    const precededByDot = Boolean(prevPrevNonNl && prevPrevNonNl.type === "punct" && prevPrevNonNl.value === ".");
+    return !precededByDot && REGEX_AFTER_KEYWORDS.has(prevNonNl.value);
+  }
+  if (prevNonNl.type === "num" || prevNonNl.type === "str" || prevNonNl.type === "regex") {
+    return false;
+  }
+  if (prevNonNl.type === "punct") {
+    if (prevNonNl.value === ")") return lastClosedParenWasStmtCond;
+    if (prevNonNl.value === "]" || prevNonNl.value === "++" || prevNonNl.value === "--" || prevNonNl.value === ".") {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+// @section scan_template_chunk | 扫描模板字符串字面量片段并保留原样空白与插值边界
+function scanTemplateChunk(src, startIdx, openPrefix) {
+  const n = src.length;
+  let i = startIdx;
+  while (i < n) {
+    const ch = src[i];
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "`") {
+      i += 1;
+      return { value: openPrefix + src.slice(startIdx, i), nextIdx: i, entersExpr: false };
+    }
+    if (ch === "$" && src[i + 1] === "{") {
+      i += 2;
+      return { value: openPrefix + src.slice(startIdx, i), nextIdx: i, entersExpr: true };
+    }
+    i += 1;
+  }
+  return { value: openPrefix + src.slice(startIdx, n), nextIdx: n, entersExpr: false };
+}
+
+// @section tokenize_js | 零依赖词法分析 JS 源码并准确区分注释字符串模板与正则
+function tokenizeJs(src) {
+  const tokens = [];
+  const n = src.length;
+  let i = 0;
+  let prevNonNl = null;
+  let prevPrevNonNl = null;
+  let lastClosedParenWasStmtCond = false;
+  const parenStack = [];
+  const braceStack = [];
+
+  const pushTok = tok => {
+    tokens.push(tok);
+    if (tok.type !== "nl") {
+      prevPrevNonNl = prevNonNl;
+      prevNonNl = tok;
+    }
+  };
+
+  while (i < n) {
+    const ch = src[i];
+    const next = src[i + 1];
+
+    // Newlines (preserved for ASI safety)
+    if (ch === "\n" || ch === "\r") {
+      if (ch === "\r" && next === "\n") i += 2;
+      else i += 1;
+      pushTok({ type: "nl", value: "\n" });
+      continue;
+    }
+
+    // Horizontal whitespace
+    if (ch === " " || ch === "\t" || ch === "\f" || ch === "\v" || ch === "\u00a0" || ch === "\ufeff") {
+      i += 1;
+      continue;
+    }
+
+    // Line comment
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < n && src[i] !== "\n" && src[i] !== "\r") i += 1;
+      continue;
+    }
+
+    // Block comment (preserve newline if comment spans multiple lines for ASI)
+    if (ch === "/" && next === "*") {
+      i += 2;
+      let hasNewline = false;
+      while (i < n && !(src[i] === "*" && src[i + 1] === "/")) {
+        if (src[i] === "\n" || src[i] === "\r") hasNewline = true;
+        i += 1;
+      }
+      i = Math.min(n, i + 2);
+      if (hasNewline) pushTok({ type: "nl", value: "\n" });
+      continue;
+    }
+
+    // Single or double quoted string literal
+    if (ch === "'" || ch === "\"") {
+      const start = i;
+      const quote = ch;
+      i += 1;
+      while (i < n) {
+        if (src[i] === "\\") {
+          if (src[i + 1] === "\r" && src[i + 2] === "\n") i += 3;
+          else i += 2;
+          continue;
+        }
+        if (src[i] === quote) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      pushTok({ type: "str", value: src.slice(start, i) });
+      continue;
+    }
+
+    // Template literal start
+    if (ch === "`") {
+      const chunk = scanTemplateChunk(src, i + 1, "`");
+      i = chunk.nextIdx;
+      pushTok({ type: "tpl_chunk", value: chunk.value });
+      if (chunk.entersExpr) braceStack.push("tpl");
+      continue;
+    }
+
+    // Closing brace: either ends template ${...} expression or normal block/object
+    if (ch === "}") {
+      const top = braceStack.pop();
+      if (top === "tpl") {
+        const chunk = scanTemplateChunk(src, i + 1, "}");
+        i = chunk.nextIdx;
+        pushTok({ type: "tpl_chunk", value: chunk.value });
+        if (chunk.entersExpr) braceStack.push("tpl");
+        continue;
+      }
+      i += 1;
+      pushTok({ type: "punct", value: "}" });
+      continue;
+    }
+
+    // Regex literal vs division operator
+    if (ch === "/" && canStartRegex(prevNonNl, prevPrevNonNl, lastClosedParenWasStmtCond)) {
+      let j = i + 1;
+      let inClass = false;
+      let validRegex = false;
+      while (j < n) {
+        const rc = src[j];
+        if (rc === "\n" || rc === "\r") break;
+        if (rc === "\\") {
+          if (j + 1 < n && src[j + 1] !== "\n" && src[j + 1] !== "\r") {
+            j += 2;
+            continue;
+          }
+          break;
+        }
+        if (rc === "[") {
+          inClass = true;
+          j += 1;
+          continue;
+        }
+        if (rc === "]" && inClass) {
+          inClass = false;
+          j += 1;
+          continue;
+        }
+        if (rc === "/" && !inClass) {
+          j += 1;
+          while (j < n && /[a-zA-Z]/.test(src[j])) j += 1;
+          validRegex = true;
+          break;
+        }
+        j += 1;
+      }
+      if (validRegex) {
+        pushTok({ type: "regex", value: src.slice(i, j) });
+        i = j;
+        continue;
+      }
+    }
+
+    // Number literal (including .5, 0xff, 1.2e-3, 1_000n)
+    if ((ch >= "0" && ch <= "9") || (ch === "." && next >= "0" && next <= "9")) {
+      const start = i;
+      if (ch === "0" && (next === "x" || next === "X" || next === "b" || next === "B" || next === "o" || next === "O")) {
+        i += 2;
+        while (i < n && /[0-9a-fA-F_]/.test(src[i])) i += 1;
+      } else {
+        while (i < n && /[0-9_]/.test(src[i])) i += 1;
+        if (src[i] === ".") {
+          i += 1;
+          while (i < n && /[0-9_]/.test(src[i])) i += 1;
+        }
+        if (src[i] === "e" || src[i] === "E") {
+          i += 1;
+          if (src[i] === "+" || src[i] === "-") i += 1;
+          while (i < n && /[0-9_]/.test(src[i])) i += 1;
+        }
+      }
+      if (src[i] === "n") i += 1;
+      pushTok({ type: "num", value: src.slice(start, i) });
+      continue;
+    }
+
+    // Identifier or keyword
+    if (isJsIdentStart(ch)) {
+      const start = i;
+      i += 1;
+      while (i < n && isJsIdentPart(src[i])) i += 1;
+      pushTok({ type: "ident", value: src.slice(start, i) });
+      continue;
+    }
+
+    // Punctuators (longest match first)
+    const s4 = src.slice(i, i + 4);
+    if (PUNCT_4.has(s4)) {
+      i += 4;
+      pushTok({ type: "punct", value: s4 });
+      continue;
+    }
+    const s3 = src.slice(i, i + 3);
+    if (PUNCT_3.has(s3)) {
+      i += 3;
+      pushTok({ type: "punct", value: s3 });
+      continue;
+    }
+    const s2 = src.slice(i, i + 2);
+    if (PUNCT_2.has(s2)) {
+      i += 2;
+      pushTok({ type: "punct", value: s2 });
+      continue;
+    }
+
+    if (ch === "{") {
+      braceStack.push("brace");
+    } else if (ch === "(") {
+      const precededByDot = Boolean(prevPrevNonNl && prevPrevNonNl.type === "punct" && prevPrevNonNl.value === ".");
+      const isStmtCond = Boolean(!precededByDot && prevNonNl && prevNonNl.type === "ident" && STMT_COND_KEYWORDS.has(prevNonNl.value));
+      parenStack.push(isStmtCond);
+    } else if (ch === ")") {
+      lastClosedParenWasStmtCond = Boolean(parenStack.pop());
+    }
+    i += 1;
+    pushTok({ type: "punct", value: ch });
+  }
+
+  return tokens;
+}
+
+// @section needs_js_space | 判断相邻两个 JS 词元拼接时是否必须保留分隔空格
+function needsJsSpace(prev, curr) {
+  if (!prev || !curr) return false;
+  if (prev.type === "tpl_chunk" && prev.value.endsWith("${")) return false;
+  if (curr.type === "tpl_chunk" && curr.value.startsWith("}")) return false;
+
+  const lastCh = prev.value[prev.value.length - 1];
+  const firstCh = curr.value[0];
+
+  if (isJsIdentPart(lastCh) && isJsIdentPart(firstCh)) return true;
+  if (prev.type === "num" && firstCh === ".") return true;
+  if (prev.type === "ident" && curr.type === "regex") return true;
+  if (lastCh === "+" && firstCh === "+") return true;
+  if (lastCh === "-" && firstCh === "-") return true;
+  if (lastCh === "/" && (firstCh === "/" || firstCh === "*")) return true;
+  if (lastCh === "<" && firstCh === "!") return true;
+  if (prev.value === "--" && firstCh === ">") return true;
+  if (prev.type === "punct" && curr.type === "punct" && MERGEABLE_PUNCT_PAIRS.has(lastCh + firstCh)) {
+    return true;
+  }
+  return false;
+}
+
+// @section minify_js_source | 安全压缩 JS 源码去除注释缩进与空行并保留 ASI 换行
+export function minifyJsSource(src) {
+  const tokens = tokenizeJs(src);
+  const parts = [];
+  let prevOnLine = null;
+  let pendingNewline = false;
+
+  for (const tok of tokens) {
+    if (tok.type === "nl") {
+      if (prevOnLine !== null) {
+        pendingNewline = true;
+        prevOnLine = null;
+      }
+      continue;
+    }
+    if (pendingNewline) {
+      parts.push("\n");
+      pendingNewline = false;
+    } else if (prevOnLine !== null && needsJsSpace(prevOnLine, tok)) {
+      parts.push(" ");
+    }
+    parts.push(tok.value);
+    prevOnLine = tok;
+  }
+  if (parts.length > 0) parts.push("\n");
+  return parts.join("");
+}
+
+// @section minify_css_source | 安全压缩 CSS 源码去除注释与冗余空白并保留字符串和算式
+export function minifyCssSource(src) {
+  const n = src.length;
+  let out = "";
+  let i = 0;
+  let pendingSpace = false;
+
+  const isTrimAround = ch => ch === "{" || ch === "}" || ch === ";" || ch === ",";
+
+  while (i < n) {
+    const ch = src[i];
+    const next = src[i + 1];
+
+    // CSS comment
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < n && !(src[i] === "*" && src[i + 1] === "/")) i += 1;
+      i = Math.min(n, i + 2);
+      if (out.length > 0) pendingSpace = true;
+      continue;
+    }
+
+    // Quoted string literal
+    if (ch === "\"" || ch === "'") {
+      const quote = ch;
+      const start = i;
+      i += 1;
+      while (i < n) {
+        if (src[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (src[i] === quote) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      if (pendingSpace) {
+        const last = out[out.length - 1];
+        if (last && !isTrimAround(last) && last !== ":" && last !== "(") out += " ";
+        pendingSpace = false;
+      }
+      out += src.slice(start, i);
+      continue;
+    }
+
+    // Unquoted url(...) preserved verbatim so data: URIs are never altered
+    if ((ch === "u" || ch === "U") && /^url\(/i.test(src.slice(i, i + 4))) {
+      let j = i + 4;
+      while (j < n && /\s/.test(src[j])) j += 1;
+      if (src[j] !== "\"" && src[j] !== "'") {
+        const urlStart = j;
+        while (j < n && src[j] !== ")") {
+          if (src[j] === "\\") j += 2;
+          else j += 1;
+        }
+        const rawUrl = src.slice(urlStart, j).trim();
+        if (pendingSpace) {
+          const last = out[out.length - 1];
+          if (last && !isTrimAround(last) && last !== ":" && last !== "(") out += " ";
+          pendingSpace = false;
+        }
+        out += `url(${rawUrl})`;
+        i = Math.min(n, j + 1);
+        continue;
+      }
+    }
+
+    // Collapse whitespace
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f") {
+      while (i < n && (src[i] === " " || src[i] === "\t" || src[i] === "\n" || src[i] === "\r" || src[i] === "\f")) {
+        i += 1;
+      }
+      if (out.length > 0) pendingSpace = true;
+      continue;
+    }
+
+    // Drop redundant semicolon right before closing brace
+    if (ch === "}" && out.endsWith(";")) {
+      out = out.slice(0, -1);
+      pendingSpace = false;
+      out += "}";
+      i += 1;
+      continue;
+    }
+
+    if (pendingSpace) {
+      const last = out[out.length - 1];
+      const keepEmptyPropSpace = last === ":" && (ch === ";" || ch === "}");
+      const dropBefore = (!keepEmptyPropSpace && isTrimAround(ch)) || ch === ")";
+      const dropAfter = isTrimAround(last) || last === "(" || (last === ":" && !keepEmptyPropSpace);
+      if (!dropBefore && !dropAfter) out += " ";
+      pendingSpace = false;
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  return out.trim() + (out.trim().length > 0 ? "\n" : "");
+}
+
+// @section unquote_js_string | 解包静态 ESM 模块路径字符串字面量
+function unquoteJsString(raw) {
+  if (!raw || raw.length < 2) return "";
+  const quote = raw[0];
+  if ((quote !== "\"" && quote !== "'") || raw[raw.length - 1] !== quote) return "";
+  return raw.slice(1, -1);
+}
+
+// @section extract_static_esm_specifiers | 基于词法流提取静态 ESM import 与 export from 相对路径
+function extractStaticEsmSpecifiers(jsSrc) {
+  const tokens = tokenizeJs(jsSrc).filter(t => t.type !== "nl");
+  const specs = [];
+  const seen = new Set();
+
+  const record = rawStr => {
+    const spec = unquoteJsString(rawStr).trim();
+    if (!spec || (!spec.startsWith("./") && !spec.startsWith("../"))) return;
+    if (!seen.has(spec)) {
+      seen.add(spec);
+      specs.push(spec);
+    }
+  };
+
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    const prev = i > 0 ? tokens[i - 1] : null;
+    if (prev && prev.type === "punct" && prev.value === ".") continue;
+
+    if (tok.type === "ident" && tok.value === "import") {
+      const next = tokens[i + 1];
+      if (!next) break;
+      if (next.type === "punct" && (next.value === "(" || next.value === ".")) continue;
+      if (next.type === "str") {
+        record(next.value);
+        i += 1;
+        continue;
+      }
+      let j = i + 1;
+      while (j < tokens.length) {
+        if (tokens[j].type === "punct" && tokens[j].value === ";") break;
+        if (tokens[j].type === "ident" && tokens[j].value === "from" && tokens[j + 1]?.type === "str") {
+          record(tokens[j + 1].value);
+          i = j + 1;
+          break;
+        }
+        j += 1;
+      }
+      continue;
+    }
+
+    if (tok.type === "ident" && tok.value === "export") {
+      const next = tokens[i + 1];
+      if (!next || next.type !== "punct" || (next.value !== "*" && next.value !== "{")) continue;
+      let j = i + 1;
+      if (next.value === "{") {
+        while (j < tokens.length && !(tokens[j].type === "punct" && tokens[j].value === "}")) j += 1;
+        j += 1;
+      } else {
+        j += 1;
+        if (tokens[j]?.type === "ident" && tokens[j].value === "as") j += 2;
+      }
+      if (tokens[j]?.type === "ident" && tokens[j].value === "from" && tokens[j + 1]?.type === "str") {
+        record(tokens[j + 1].value);
+        i = j + 1;
+      }
+    }
+  }
+  return specs;
+}
+
+// @section trace_static_esm_graph | 广度优先追踪入口脚本的静态 ESM 依赖图并生成相对路径
+function traceStaticEsmGraph(entryAbsPath, outDir, htmlDir) {
+  const visited = new Set();
+  const ordered = [];
+  const queue = [{ abs: path.resolve(entryAbsPath), depth: 0 }];
+  let maxDepth = 0;
+
+  while (queue.length > 0) {
+    const { abs, depth } = queue.shift();
+    if (visited.has(abs)) continue;
+    const relOut = path.relative(outDir, abs);
+    if (relOut.startsWith("..") || path.isAbsolute(relOut)) continue;
+    let src;
+    let fd = -1;
+    try {
+      const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+      fd = fs.openSync(abs, openFlags);
+      if (!fs.fstatSync(fd).isFile()) continue;
+      src = fs.readFileSync(fd, "utf8");
+    } catch {
+      continue;
+    } finally {
+      if (fd !== -1) {
+        try { fs.closeSync(fd); } catch {}
+      }
+    }
+
+    visited.add(abs);
+    if (depth > maxDepth) maxDepth = depth;
+    let relFromHtml = path.relative(htmlDir, abs).split(path.sep).join("/");
+    if (!relFromHtml.startsWith(".")) relFromHtml = `./${relFromHtml}`;
+    ordered.push(relFromHtml);
+
+    const specs = extractStaticEsmSpecifiers(src);
+    for (const spec of specs) {
+      const cleanSpec = spec.split(/[?#]/)[0];
+      if (!cleanSpec) continue;
+      const depAbs = path.resolve(path.dirname(abs), cleanSpec);
+      if (!visited.has(depAbs)) {
+        queue.push({ abs: depAbs, depth: depth + 1 });
+      }
+    }
+  }
+
+  return { hrefs: ordered, maxDepth };
+}
+
+// @section inject_preload_links | 向发布 HTML 头部自动注入 modulepreload 与数据预加载标签
+function injectPreloadLinks(htmlPath, { modulePreloads = [], fetchPreloads = [] }, issues) {
+  let html;
+  try {
+    html = fs.readFileSync(htmlPath, "utf8");
+  } catch (err) {
+    issues.push(`Failed to read HTML for preload injection (${path.basename(htmlPath)}): ${err.message}`);
+    return 0;
+  }
+
+  const tags = [];
+  for (const href of fetchPreloads) {
+    const tag = `  <link rel="preload" href="${href}" as="fetch" crossorigin="anonymous" />`;
+    if (!html.includes(`href="${href}"`)) tags.push(tag);
+  }
+  for (const href of modulePreloads) {
+    const tag = `  <link rel="modulepreload" href="${href}" />`;
+    if (!html.includes(`rel="modulepreload" href="${href}"`)) tags.push(tag);
+  }
+  if (tags.length === 0) return 0;
+
+  const closeHeadRx = /<\/head>/i;
+  if (!closeHeadRx.test(html)) {
+    issues.push(`Missing </head> tag in ${path.basename(htmlPath)} for preload injection`);
+    return 0;
+  }
+  const updated = html.replace(closeHeadRx, `${tags.join("\n")}\n</head>`);
+  fs.writeFileSync(htmlPath, updated, "utf8");
+  return tags.length;
+}
 
 // @section copy_tree | 递归复制目录并过滤测试文件与系统垃圾文件
 function copyTree(srcDir, dstDir) {
@@ -85,8 +689,8 @@ function copySelectedFiles(srcDir, dstDir, fileNames, issues) {
   return count;
 }
 
-// @section collect_bundle_js_files | 递归收集发布目录内的 JS 与 MJS 脚本路径
-function collectBundleJsFiles(rootDir, out = []) {
+// @section collect_files_by_ext | 递归收集发布目录中指定扩展名集合的文件路径
+function collectFilesByExt(rootDir, extRx, out = []) {
   let entries;
   try {
     entries = fs.readdirSync(rootDir, { withFileTypes: true });
@@ -96,12 +700,109 @@ function collectBundleJsFiles(rootDir, out = []) {
   for (const ent of entries) {
     const full = path.join(rootDir, ent.name);
     if (ent.isDirectory()) {
-      collectBundleJsFiles(full, out);
-    } else if (ent.isFile() && /\.m?js$/.test(ent.name)) {
+      collectFilesByExt(full, extRx, out);
+    } else if (ent.isFile() && extRx.test(ent.name)) {
       out.push(full);
     }
   }
   return out;
+}
+
+// @section collect_all_dist_files | 递归收集发布目录全部文件的规范相对路径列表
+function collectAllDistFiles(rootDir, baseDir = rootDir, out = []) {
+  let entries;
+  try {
+    entries = fs.readdirSync(rootDir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const ent of entries) {
+    const full = path.join(rootDir, ent.name);
+    if (ent.isDirectory()) {
+      collectAllDistFiles(full, baseDir, out);
+    } else if (ent.isFile()) {
+      const rel = path.relative(baseDir, full).split(path.sep).join("/");
+      out.push({ rel, full });
+    }
+  }
+  return out;
+}
+
+// @section compute_dist_content_hash | 基于排序后的发布目录文件内容计算确定性版本哈希
+function computeDistContentHash(absOut) {
+  const files = collectAllDistFiles(absOut).sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
+  const hash = crypto.createHash("sha256");
+  for (const { rel, full } of files) {
+    if (rel === "sw.js") continue;
+    hash.update(rel);
+    hash.update("\0");
+    if (rel === "sdk/templates/index.json") {
+      const text = fs.readFileSync(full, "utf8").replace(/"generatedAt"\s*:\s*"[^"]*"/, '"generatedAt":""');
+      hash.update(text);
+    } else {
+      hash.update(fs.readFileSync(full));
+    }
+    hash.update("\0");
+  }
+  return hash.digest("hex").slice(0, 12);
+}
+
+// @section stamp_service_worker | 将确定性缓存版本号与预热清单写入发布版 sw.js
+function stampServiceWorker(absOut, cacheVersion, precachePaths, issues) {
+  const swPath = path.join(absOut, "sw.js");
+  let src;
+  try {
+    src = fs.readFileSync(swPath, "utf8");
+  } catch (err) {
+    issues.push(`Missing Service Worker dist-pages/sw.js: ${err.message}`);
+    return false;
+  }
+  const versionRx = /const\s+CACHE_VERSION\s*=\s*"[^"]*"\s*;/;
+  if (!versionRx.test(src)) {
+    issues.push("Failed to locate CACHE_VERSION constant in sw.js");
+    return false;
+  }
+  let stamped = src.replace(versionRx, `const CACHE_VERSION = "${cacheVersion}";`);
+  const precacheRx = /const\s+PRECACHE_PATHS\s*=\s*\[[\s\S]*?\]\s*;/;
+  if (precacheRx.test(stamped)) {
+    stamped = stamped.replace(precacheRx, `const PRECACHE_PATHS = ${JSON.stringify(precachePaths)};`);
+  }
+  fs.writeFileSync(swPath, stamped, "utf8");
+  return true;
+}
+
+// @section minify_dist_assets | 对发布目录内的 JS 与 CSS 副本执行无损压缩并统计字节数
+function minifyDistAssets(absOut, { skipSw = false } = {}) {
+  const stats = {
+    jsFiles: 0,
+    jsBytesBefore: 0,
+    jsBytesAfter: 0,
+    cssFiles: 0,
+    cssBytesBefore: 0,
+    cssBytesAfter: 0
+  };
+  const swAbs = path.join(absOut, "sw.js");
+  const jsFiles = collectFilesByExt(absOut, /\.m?js$/).sort();
+  for (const fp of jsFiles) {
+    if (skipSw && fp === swAbs) continue;
+    const raw = fs.readFileSync(fp, "utf8");
+    const min = minifyJsSource(raw);
+    stats.jsFiles += 1;
+    stats.jsBytesBefore += Buffer.byteLength(raw, "utf8");
+    stats.jsBytesAfter += Buffer.byteLength(min, "utf8");
+    fs.writeFileSync(fp, min, "utf8");
+  }
+
+  const cssFiles = collectFilesByExt(absOut, /\.css$/).sort();
+  for (const fp of cssFiles) {
+    const raw = fs.readFileSync(fp, "utf8");
+    const min = minifyCssSource(raw);
+    stats.cssFiles += 1;
+    stats.cssBytesBefore += Buffer.byteLength(raw, "utf8");
+    stats.cssBytesAfter += Buffer.byteLength(min, "utf8");
+    fs.writeFileSync(fp, min, "utf8");
+  }
+  return stats;
 }
 
 // @section scan_browser_sdk_node_imports | 递归检查浏览器发布目录零 node 导入与受保护 Buffer
@@ -158,7 +859,15 @@ function stripQuotedAttrValues(attrText) {
   return out;
 }
 
-// @section collect_html_local_refs | 线性扫描 HTML 校验严格 CSP 与本地相对资源引用
+// @section read_html_attr | 从单个 HTML 标签属性串中提取指定属性值
+function readHtmlAttr(attrText, attrName) {
+  const rx = new RegExp(`(?:^|[\\s/])${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, "i");
+  const m = attrText.match(rx);
+  if (!m) return null;
+  return (m[1] !== undefined ? m[1] : m[2] || "").trim();
+}
+
+// @section collect_html_local_refs | 线性扫描 HTML 校验严格 CSP 与本地及预加载资源引用
 function inspectHtmlFile(htmlPath, outDir) {
   const issues = [];
   const relHtml = path.relative(outDir, htmlPath).split(path.sep).join("/");
@@ -215,13 +924,40 @@ function inspectHtmlFile(htmlPath, outDir) {
       hasInlineHandler = true;
       issues.push(`Inline event handler attribute found in ${relHtml} (violates strict CSP)`);
     }
+    if (tagName === "link") {
+      const relAttr = (readHtmlAttr(attrText, "rel") || "").toLowerCase();
+      const relTokens = relAttr.split(/\s+/).filter(Boolean);
+      if (relTokens.includes("modulepreload") || relTokens.includes("preload")) {
+        const href = readHtmlAttr(attrText, "href") || "";
+        const cleanHref = href.split(/[?#]/)[0];
+        if (!cleanHref) {
+          issues.push(`Empty href in <link rel="${relAttr}"> inside ${relHtml}`);
+        } else if (cleanHref.startsWith("/") || /^(?:https?:|data:|blob:)/i.test(cleanHref)) {
+          issues.push(`Non-relative preload href "${href}" in ${relHtml} breaks subpath hosting`);
+        } else {
+          const resolved = path.resolve(path.dirname(htmlPath), cleanHref);
+          const relTarget = path.relative(outDir, resolved);
+          let okFile = false;
+          if (!relTarget.startsWith("..") && !path.isAbsolute(relTarget)) {
+            try {
+              okFile = fs.statSync(resolved).isFile();
+            } catch {
+              okFile = false;
+            }
+          }
+          if (!okFile) {
+            issues.push(`Broken preload reference "${href}" in ${relHtml}`);
+          }
+        }
+      }
+    }
     i = j + 1;
   }
 
-  const refRx = /\b(?:src|href)="([^"]+)"/gi;
+  const refRx = /\b(?:src|href)=(?:"([^"]+)"|'([^']+)')/gi;
   let match;
   while ((match = refRx.exec(html)) !== null) {
-    const raw = match[1].trim();
+    const raw = (match[1] !== undefined ? match[1] : match[2] || "").trim();
     if (!raw || raw.startsWith("#") || /^(?:https?:|mailto:|data:|blob:)/i.test(raw)) continue;
     const clean = raw.split(/[?#]/)[0];
     if (!clean) continue;
@@ -273,7 +1009,7 @@ function checkSyntaxFile(absOut, jsPath, issues) {
   }
 }
 
-// @section build_pages | 生成 GitHub Pages 静态发布目录、在线 Studio 与模板清单
+// @section build_pages | 生成 GitHub Pages 静态发布目录、预加载图、压缩产物与版本化 SW
 export function buildPages({ repoRoot = REPO_ROOT, outDir = path.join(REPO_ROOT, "dist-pages"), check = false } = {}) {
   const absOut = path.resolve(outDir);
   const siteDir = path.join(repoRoot, "site");
@@ -314,7 +1050,7 @@ export function buildPages({ repoRoot = REPO_ROOT, outDir = path.join(REPO_ROOT,
     issues.push(`Failed to stamp studio/index.html mode meta: ${err.message}`);
   }
 
-  // Generate sorted template manifest for browser playground & online studio
+  // Generate sorted template manifest and single-fetch bundle for browser playground & online studio
   const templatesDir = path.join(absOut, "sdk", "templates");
   let templateFiles = [];
   try {
@@ -380,6 +1116,61 @@ export function buildPages({ repoRoot = REPO_ROOT, outDir = path.join(REPO_ROOT,
   fs.writeFileSync(path.join(absOut, ".nojekyll"), "", "utf8");
   copiedFiles += 3;
 
+  // Trace static ESM import graphs and inject modulepreload + bundle.json fetch preload
+  const siteGraph = traceStaticEsmGraph(path.join(absOut, "site.js"), absOut, absOut);
+  const studioGraph = traceStaticEsmGraph(path.join(studioOutDir, "main.js"), absOut, studioOutDir);
+  const bundleExists = fs.existsSync(path.join(templatesDir, "bundle.json"));
+
+  injectPreloadLinks(
+    path.join(absOut, "index.html"),
+    {
+      modulePreloads: siteGraph.hrefs,
+      fetchPreloads: bundleExists ? ["./sdk/templates/bundle.json"] : []
+    },
+    issues
+  );
+  injectPreloadLinks(
+    studioIndexPath,
+    {
+      modulePreloads: studioGraph.hrefs,
+      fetchPreloads: bundleExists ? ["../sdk/templates/bundle.json"] : []
+    },
+    issues
+  );
+
+  // Minify emitted JS and CSS files (excluding sw.js until version hash is stamped)
+  const minifyStats = minifyDistAssets(absOut, { skipSw: true });
+
+  // Compute deterministic content hash across dist-pages and stamp versioned sw.js
+  const contentHash = computeDistContentHash(absOut);
+  const cacheVersion = `vfx-pages-${contentHash}`;
+  const precacheSet = new Set([
+    "./",
+    "./index.html",
+    "./site.css",
+    "./studio/",
+    "./studio/index.html",
+    "./studio/styles.css",
+    "./studio/bake-worker.js"
+  ]);
+  if (bundleExists) precacheSet.add("./sdk/templates/bundle.json");
+  for (const href of siteGraph.hrefs) precacheSet.add(href);
+  for (const href of studioGraph.hrefs) {
+    const absTarget = path.resolve(studioOutDir, href);
+    const relFromOut = path.relative(absOut, absTarget).split(path.sep).join("/");
+    if (relFromOut && !relFromOut.startsWith("..")) precacheSet.add(`./${relFromOut}`);
+  }
+  const swStamped = stampServiceWorker(absOut, cacheVersion, [...precacheSet], issues);
+  if (swStamped) {
+    const swPath = path.join(absOut, "sw.js");
+    const rawSw = fs.readFileSync(swPath, "utf8");
+    const minSw = minifyJsSource(rawSw);
+    minifyStats.jsFiles += 1;
+    minifyStats.jsBytesBefore += Buffer.byteLength(rawSw, "utf8");
+    minifyStats.jsBytesAfter += Buffer.byteLength(minSw, "utf8");
+    fs.writeFileSync(swPath, minSw, "utf8");
+  }
+
   if (check) {
     if (templates.length < 26) {
       issues.push(`Expected at least 26 built-in templates, found ${templates.length}`);
@@ -396,30 +1187,31 @@ export function buildPages({ repoRoot = REPO_ROOT, outDir = path.join(REPO_ROOT,
 
     issues.push(...inspectHtmlFile(path.join(absOut, "index.html"), absOut));
     issues.push(...inspectHtmlFile(path.join(absOut, "sdk", "preview", "viewer.html"), absOut));
-    issues.push(...inspectHtmlFile(path.join(studioOutDir, "index.html"), absOut));
+    issues.push(...inspectHtmlFile(studioIndexPath, absOut));
 
-    const syntaxTargets = [
-      path.join(absOut, "site.js"),
-      path.join(absOut, "sdk", "preview", "viewer.js"),
-      ...collectBundleJsFiles(studioOutDir).sort(),
-      ...collectBundleJsFiles(mc3dOutDir).sort()
-    ];
-    for (const jsPath of syntaxTargets) {
+    // Verify EVERY minified JS/MJS file in dist-pages passes `node --check`
+    const allDistJsFiles = collectFilesByExt(absOut, /\.m?js$/).sort();
+    for (const jsPath of allDistJsFiles) {
       checkSyntaxFile(absOut, jsPath, issues);
     }
 
     issues.push(...scanBrowserSdkNodeImports(path.join(absOut, "sdk"), [...BROWSER_SDK_SUBDIRS, "mc3d"], "sdk/"));
     issues.push(...scanBrowserSdkNodeImports(studioOutDir, [""], "studio/"));
-    const siteJsPath = path.join(absOut, "site.js");
-    try {
-      const siteSrc = fs.readFileSync(siteJsPath, "utf8");
-      if (NODE_IMPORT_RX.test(stripCommentsOnly(siteSrc))) {
-        issues.push("Browser-copied site.js must not import node:* built-in modules");
-      }
-      if (hasUnguardedBufferRef(stripCommentsAndStrings(siteSrc))) {
-        issues.push("Browser-copied site.js has unguarded Buffer reference (guard with typeof Buffer !== \"undefined\")");
-      }
-    } catch { /* already reported by checkSyntaxFile */ }
+    for (const rootScript of ["site.js", "sw.js"]) {
+      const rootJsPath = path.join(absOut, rootScript);
+      try {
+        const rootSrc = fs.readFileSync(rootJsPath, "utf8");
+        if (NODE_IMPORT_RX.test(stripCommentsOnly(rootSrc))) {
+          issues.push(`Browser-copied ${rootScript} must not import node:* built-in modules`);
+        }
+        if (hasUnguardedBufferRef(stripCommentsAndStrings(rootSrc))) {
+          issues.push(`Browser-copied ${rootScript} has unguarded Buffer reference (guard with typeof Buffer !== "undefined")`);
+        }
+        if (rootScript === "sw.js" && !/vfx-pages-[0-9a-f]{12}/.test(rootSrc)) {
+          issues.push("Browser-copied sw.js is missing deterministic stamped CACHE_VERSION");
+        }
+      } catch { /* already reported by checkSyntaxFile / stampServiceWorker */ }
+    }
   }
 
   return {
@@ -429,6 +1221,14 @@ export function buildPages({ repoRoot = REPO_ROOT, outDir = path.join(REPO_ROOT,
     studioFiles,
     mc3dFiles,
     templates: templates.length,
+    cacheVersion,
+    preloads: {
+      site: siteGraph.hrefs.length,
+      siteMaxDepth: siteGraph.maxDepth,
+      studio: studioGraph.hrefs.length,
+      studioMaxDepth: studioGraph.maxDepth
+    },
+    minify: minifyStats,
     checked: Boolean(check),
     issues
   };

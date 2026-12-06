@@ -40,6 +40,7 @@ import {
 } from "./wasm-audio.js";
 
 const TWO_PI = Math.PI * 2;
+const INV_2_32 = 1 / 4294967296;
 const kitCache = new Map();
 const _bqC = new Float64Array(5);
 
@@ -82,29 +83,38 @@ const KIT_BUILDERS = {
     const rawL = raw.L, rawR = raw.R;
     let brL = 0, brR = 0, billow = 0.52;
     const invSr = 1 / SR;
+    let ra = 1001 >>> 0;
     for (let i = 0; i < raw.len; i++) {
       if ((i & 15) === 0) billow = 0.52 + 0.48 * fbm1((i * invSr) * 6.2);
-      const wnL = rng() * 2 - 1, wnR = rng() * 2 - 1;
+      ra = (ra + 0x6d2b79f5) | 0;
+      let t = Math.imul(ra ^ (ra >>> 15), 1 | ra);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      const wnL = ((t ^ (t >>> 14)) >>> 0) * INV_2_32 * 2 - 1;
+      ra = (ra + 0x6d2b79f5) | 0;
+      t = Math.imul(ra ^ (ra >>> 15), 1 | ra);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      const wnR = ((t ^ (t >>> 14)) >>> 0) * INV_2_32 * 2 - 1;
       brL = brL * 0.945 + wnL * 0.14;
       brR = brR * 0.945 + wnR * 0.14;
       rawL[i] = brL * 2.4 * billow;
       rawR[i] = brR * 2.4 * billow;
     }
+    const rngAfter = mulberry32(ra);
     biquadStereo(rawL, rawR, "highpass", 320, 0.7, 0, SR, rawL, rawR);
     biquadStereo(rawL, rawR, "lowpass", 2600, 0.75, 0, SR, rawL, rawR);
     for (let p = 0; p < 54; p++) {
-      const pos = Math.floor(rng() * (raw.len - 320));
-      const amp = lerp(0.28, 0.78, rng());
-      const pan = rng() * 2 - 1;
-      const dur = 35 + Math.floor(rng() * 85);
-      const popHz = lerp(1600, 3800, rng());
+      const pos = Math.floor(rngAfter() * (raw.len - 320));
+      const amp = lerp(0.28, 0.78, rngAfter());
+      const pan = rngAfter() * 2 - 1;
+      const dur = 35 + Math.floor(rngAfter() * 85);
+      const popHz = lerp(1600, 3800, rngAfter());
       const dStep = Math.exp(-1 / (dur * 0.18));
       const w = (TWO_PI * popHz) / SR;
       const dr = Math.cos(w), di = Math.sin(w);
       let re = 1, im = 0, env = amp;
       const gL = pan < 0 ? 1 : 0.4, gR = pan > 0 ? 1 : 0.4;
       for (let k = 0; k < dur; k++) {
-        const cr = (im * 0.55 + (rng() * 2 - 1) * 0.45) * env;
+        const cr = (im * 0.55 + (rngAfter() * 2 - 1) * 0.45) * env;
         rawL[pos + k] += cr * gL;
         rawR[pos + k] += cr * gR;
         env *= dStep;
@@ -195,21 +205,30 @@ const KIT_BUILDERS = {
   // =========================================================================
   // @section kit_ice | 合成冰元素晶风底噪、碎冰瞬态与单遍双梳高架染色器
   ice() {
-    const rng = mulberry32(2002);
     const raw = createStereo(2.0);
     const rawL = raw.L, rawR = raw.R;
     let brL = 0, brR = 0, shimmer = 0.52;
     const invSr = 1 / SR;
+    let ra = 2002 >>> 0;
     for (let i = 0; i < raw.len; i++) {
       if ((i & 15) === 0) {
         const t = i * invSr;
         shimmer = 0.52 + 0.48 * Math.sin(TWO_PI * 2.1 * t + fbm1(t * 3.5) * 2.5);
       }
-      brL = brL * 0.88 + (rng() * 2 - 1) * 0.24;
-      brR = brR * 0.88 + (rng() * 2 - 1) * 0.24;
+      ra = (ra + 0x6d2b79f5) | 0;
+      let t = Math.imul(ra ^ (ra >>> 15), 1 | ra);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      const nL = ((t ^ (t >>> 14)) >>> 0) * INV_2_32 * 2 - 1;
+      ra = (ra + 0x6d2b79f5) | 0;
+      t = Math.imul(ra ^ (ra >>> 15), 1 | ra);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      const nR = ((t ^ (t >>> 14)) >>> 0) * INV_2_32 * 2 - 1;
+      brL = brL * 0.88 + nL * 0.24;
+      brR = brR * 0.88 + nR * 0.24;
       rawL[i] = brL * shimmer * 0.42;
       rawR[i] = brR * shimmer * 0.42;
     }
+    const rng = mulberry32(ra);
     biquadStereo(rawL, rawR, "bandpass", 3100, 1.8, 0, SR, rawL, rawR);
     const crystalHz = [2637, 3136, 3951, 4698, 5274, 6271];
     const twoPiOverSr = TWO_PI / SR;
@@ -386,7 +405,6 @@ const KIT_BUILDERS = {
   // =========================================================================
   // @section kit_thunder | 合成雷元素高压电弧底噪、雷鞭瞬态与单遍斩波染色器
   thunder() {
-    const rng = mulberry32(3003);
     const raw = createStereo(2.0);
     const rawL = raw.L, rawR = raw.R;
     const w120 = (TWO_PI * 120) / SR, c1D = Math.cos(w120), s1D = Math.sin(w120);
@@ -395,17 +413,25 @@ const KIT_BUILDERS = {
     let c1 = 1, s1 = 0, c2 = 1, s2 = 0, c3 = 1, s3 = 0;
     const invSr = 1 / SR;
     let gate = 1;
+    let ra = 3003 >>> 0;
     for (let i = 0; i < raw.len; i++) {
       if ((i & 15) === 0) gate = fbm1((i * invSr) * 28) > 0.36 ? 1 : 0.18;
       const buzz = fastTanh((s1 + 0.6 * s2 + 0.5 * s3) * 3.2);
-      const staticL = (rng() * 2 - 1) * 0.65;
-      const staticR = (rng() * 2 - 1) * 0.65;
+      ra = (ra + 0x6d2b79f5) | 0;
+      let t = Math.imul(ra ^ (ra >>> 15), 1 | ra);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      const staticL = (((t ^ (t >>> 14)) >>> 0) * INV_2_32 * 2 - 1) * 0.65;
+      ra = (ra + 0x6d2b79f5) | 0;
+      t = Math.imul(ra ^ (ra >>> 15), 1 | ra);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      const staticR = (((t ^ (t >>> 14)) >>> 0) * INV_2_32 * 2 - 1) * 0.65;
       rawL[i] = (buzz * 0.35 + staticL) * gate;
       rawR[i] = (buzz * 0.35 + staticR) * gate;
       let n = c1 * c1D - s1 * s1D; s1 = s1 * c1D + c1 * s1D; c1 = n;
       n = c2 * c2D - s2 * s2D; s2 = s2 * c2D + c2 * s2D; c2 = n;
       n = c3 * c3D - s3 * s3D; s3 = s3 * c3D + c3 * s3D; c3 = n;
     }
+    const rng = mulberry32(ra);
     biquadStereo(rawL, rawR, "bandpass", 2600, 1.15, 0, SR, rawL, rawR);
     const snapMul = Math.exp(-1 / 42);
     for (let z = 0; z < 32; z++) {
@@ -513,13 +539,20 @@ const KIT_BUILDERS = {
   // =========================================================================
   // @section kit_venom | 合成毒元素冒泡酸蚀底噪、飞溅瞬态与分块扫频染色器
   venom() {
-    const rng = mulberry32(4004);
     const raw = createStereo(2.0);
     const rawL = raw.L, rawR = raw.R;
+    let ra = 4004 >>> 0;
     for (let i = 0; i < raw.len; i++) {
-      rawL[i] = (rng() * 2 - 1) * 0.32;
-      rawR[i] = (rng() * 2 - 1) * 0.32;
+      ra = (ra + 0x6d2b79f5) | 0;
+      let t = Math.imul(ra ^ (ra >>> 15), 1 | ra);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      rawL[i] = (((t ^ (t >>> 14)) >>> 0) * INV_2_32 * 2 - 1) * 0.32;
+      ra = (ra + 0x6d2b79f5) | 0;
+      t = Math.imul(ra ^ (ra >>> 15), 1 | ra);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      rawR[i] = (((t ^ (t >>> 14)) >>> 0) * INV_2_32 * 2 - 1) * 0.32;
     }
+    const rng = mulberry32(ra);
     biquadStereo(rawL, rawR, "bandpass", 4200, 1.4, 0, SR, rawL, rawR);
     const twoPiOverSr = TWO_PI / SR;
     for (let b = 0; b < 58; b++) {
@@ -534,11 +567,16 @@ const KIT_BUILDERS = {
       const invDur = 1 / dur;
       const eStep = Math.PI * invDur;
       const cE = Math.cos(eStep), sE = Math.sin(eStep);
+      const aExp = logRatio * invDur * invDur;
+      const rStep = Math.exp(2 * aExp);
+      let rMul = Math.exp(aExp);
+      let hz = f0;
+      const kScale = twoPiOverSr * SIN_LUT_SCALE;
       let ce = 1, se = 0, ph = 0;
       for (let k = 0; k < dur; k++) {
-        const u = k * invDur;
-        const hz = f0 * Math.exp(logRatio * u * u);
-        ph += twoPiOverSr * hz * SIN_LUT_SCALE;
+        ph += kScale * hz;
+        hz *= rMul;
+        rMul *= rStep;
         const s = SIN_LUT[(ph | 0) & SIN_LUT_MASK] * se;
         rawL[pos + k] += s * gL;
         rawR[pos + k] += s * gR;
@@ -644,7 +682,6 @@ const KIT_BUILDERS = {
   // =========================================================================
   // @section kit_void | 合成虚空深渊底噪、坍缩瞬态与单遍环调降调染色器
   void() {
-    const rng = mulberry32(5005);
     const raw = createStereo(2.0);
     const rawL = raw.L, rawR = raw.R;
     const invSr = 1 / SR;
@@ -656,9 +693,13 @@ const KIT_BUILDERS = {
     let c212 = 1, s212 = 0, c77 = 1, s77 = 0, c12 = 1, s12 = 0, c18 = 1, s18 = 0, c31 = 1, s31 = 0;
     const w64Lut = (TWO_PI * 64 * invSr) * SIN_LUT_SCALE;
     const m25Lut = 2.5 * SIN_LUT_SCALE;
+    let ra = 5005 >>> 0;
     for (let i = 0; i < raw.len; i++) {
+      ra = (ra + 0x6d2b79f5) | 0;
+      let t = Math.imul(ra ^ (ra >>> 15), 1 | ra);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
       const mod = SIN_LUT[((i * w64Lut + m25Lut * s18) | 0) & SIN_LUT_MASK];
-      const airy = (rng() * 2 - 1) * 0.25 * (0.6 + 0.4 * s31);
+      const airy = (((t ^ (t >>> 14)) >>> 0) * INV_2_32 * 2 - 1) * 0.25 * (0.6 + 0.4 * s31);
       const hollow = s212 * s77 * 0.55;
       rawL[i] = hollow + mod * 0.22 + airy;
       rawR[i] = hollow * c12 - mod * 0.22 + airy;
@@ -819,41 +860,48 @@ const KIT_BUILDERS = {
   // =========================================================================
   // @section kit_holy | 合成圣光和弦底噪、金钟瞬态与单遍五度八度梳状染色器
   holy() {
-    const rng = mulberry32(6006);
     const raw = createStereo(2.0);
     const rawL = raw.L, rawR = raw.R;
     const freqs = [587.33, 880.0, 1318.51, 1479.98, 2349.32];
     const twoPiOverSr = TWO_PI / SR;
-    const nF = freqs.length;
-    const rc = new Float64Array(nF), rs = new Float64Array(nF), drc = new Float64Array(nF), drs = new Float64Array(nF);
-    const pc = new Float64Array(nF), ps = new Float64Array(nF), dpc = new Float64Array(nF), dps = new Float64Array(nF);
-    for (let k = 0; k < nF; k++) {
-      const amp = 0.28 / (k * 0.35 + 1);
-      rc[k] = Math.cos(k * 0.9) * amp;
-      rs[k] = Math.sin(k * 0.9) * amp;
-      const wf = twoPiOverSr * freqs[k];
-      drc[k] = Math.cos(wf); drs[k] = Math.sin(wf);
-      pc[k] = 1; ps[k] = 0;
-      const wp = twoPiOverSr * (0.8 + k * 0.3);
-      dpc[k] = Math.cos(wp); dps[k] = Math.sin(wp);
-    }
+    const amp0 = 0.28, amp1 = 0.28 / 1.35, amp2 = 0.28 / 1.7, amp3 = 0.28 / 2.05, amp4 = 0.28 / 2.4;
+    let rc0 = Math.cos(0) * amp0, rs0 = Math.sin(0) * amp0;
+    let rc1 = Math.cos(0.9) * amp1, rs1 = Math.sin(0.9) * amp1;
+    let rc2 = Math.cos(1.8) * amp2, rs2 = Math.sin(1.8) * amp2;
+    let rc3 = Math.cos(2.7) * amp3, rs3 = Math.sin(2.7) * amp3;
+    let rc4 = Math.cos(3.6) * amp4, rs4 = Math.sin(3.6) * amp4;
+    const drc0 = Math.cos(twoPiOverSr * freqs[0]), drs0 = Math.sin(twoPiOverSr * freqs[0]);
+    const drc1 = Math.cos(twoPiOverSr * freqs[1]), drs1 = Math.sin(twoPiOverSr * freqs[1]);
+    const drc2 = Math.cos(twoPiOverSr * freqs[2]), drs2 = Math.sin(twoPiOverSr * freqs[2]);
+    const drc3 = Math.cos(twoPiOverSr * freqs[3]), drs3 = Math.sin(twoPiOverSr * freqs[3]);
+    const drc4 = Math.cos(twoPiOverSr * freqs[4]), drs4 = Math.sin(twoPiOverSr * freqs[4]);
+    let pc0 = 1, ps0 = 0, pc1 = 1, ps1 = 0, pc2 = 1, ps2 = 0, pc3 = 1, ps3 = 0, pc4 = 1, ps4 = 0;
+    const dpc0 = Math.cos(twoPiOverSr * 0.8), dps0 = Math.sin(twoPiOverSr * 0.8);
+    const dpc1 = Math.cos(twoPiOverSr * 1.1), dps1 = Math.sin(twoPiOverSr * 1.1);
+    const dpc2 = Math.cos(twoPiOverSr * 1.4), dps2 = Math.sin(twoPiOverSr * 1.4);
+    const dpc3 = Math.cos(twoPiOverSr * 1.7), dps3 = Math.sin(twoPiOverSr * 1.7);
+    const dpc4 = Math.cos(twoPiOverSr * 2.0), dps4 = Math.sin(twoPiOverSr * 2.0);
+    let ra = 6006 >>> 0;
     for (let i = 0; i < raw.len; i++) {
-      let sL = 0, sR = 0;
-      for (let k = 0; k < nF; k++) {
-        const w = rs[k];
-        const pan35 = ps[k] * 0.35;
-        sL += w * (0.65 - pan35);
-        sR += w * (0.65 + pan35);
-        let nr = rc[k] * drc[k] - rs[k] * drs[k];
-        rs[k] = rs[k] * drc[k] + rc[k] * drs[k];
-        rc[k] = nr;
-        nr = pc[k] * dpc[k] - ps[k] * dps[k];
-        ps[k] = ps[k] * dpc[k] + pc[k] * dps[k];
-        pc[k] = nr;
-      }
-      const air = (rng() * 2 - 1) * 0.08;
+      const p0 = ps0 * 0.35, p1 = ps1 * 0.35, p2 = ps2 * 0.35, p3 = ps3 * 0.35, p4 = ps4 * 0.35;
+      const sL = rs0 * (0.65 - p0) + rs1 * (0.65 - p1) + rs2 * (0.65 - p2) + rs3 * (0.65 - p3) + rs4 * (0.65 - p4);
+      const sR = rs0 * (0.65 + p0) + rs1 * (0.65 + p1) + rs2 * (0.65 + p2) + rs3 * (0.65 + p3) + rs4 * (0.65 + p4);
+      ra = (ra + 0x6d2b79f5) | 0;
+      let t = Math.imul(ra ^ (ra >>> 15), 1 | ra);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      const air = (((t ^ (t >>> 14)) >>> 0) * INV_2_32 * 2 - 1) * 0.08;
       rawL[i] = sL + air;
       rawR[i] = sR + air;
+      let nr = rc0 * drc0 - rs0 * drs0; rs0 = rs0 * drc0 + rc0 * drs0; rc0 = nr;
+      nr = rc1 * drc1 - rs1 * drs1; rs1 = rs1 * drc1 + rc1 * drs1; rc1 = nr;
+      nr = rc2 * drc2 - rs2 * drs2; rs2 = rs2 * drc2 + rc2 * drs2; rc2 = nr;
+      nr = rc3 * drc3 - rs3 * drs3; rs3 = rs3 * drc3 + rc3 * drs3; rc3 = nr;
+      nr = rc4 * drc4 - rs4 * drs4; rs4 = rs4 * drc4 + rc4 * drs4; rc4 = nr;
+      nr = pc0 * dpc0 - ps0 * dps0; ps0 = ps0 * dpc0 + pc0 * dps0; pc0 = nr;
+      nr = pc1 * dpc1 - ps1 * dps1; ps1 = ps1 * dpc1 + pc1 * dps1; pc1 = nr;
+      nr = pc2 * dpc2 - ps2 * dps2; ps2 = ps2 * dpc2 + pc2 * dps2; pc2 = nr;
+      nr = pc3 * dpc3 - ps3 * dps3; ps3 = ps3 * dpc3 + pc3 * dps3; pc3 = nr;
+      nr = pc4 * dpc4 - ps4 * dps4; ps4 = ps4 * dpc4 + pc4 * dps4; pc4 = nr;
     }
     biquadStereo(rawL, rawR, "highpass", 450, 0.7, 0, SR, rawL, rawR);
     const loop = makeSeamlessLoop(rawL, rawR);
@@ -989,17 +1037,25 @@ const KIT_BUILDERS = {
   // =========================================================================
   // @section kit_wind | 合成风元素疾风气旋底噪、破风鞭瞬态与双峰扫频染色器
   wind() {
-    const rng = mulberry32(7007);
     const raw = createStereo(2.0);
     const rawL = raw.L, rawR = raw.R;
     const invSr = 1 / SR;
     const twoPiOverSr = TWO_PI / SR;
     let brL = 0, brR = 0, gust = 0.55;
     let phW = 0;
+    let ra = 7007 >>> 0;
     for (let i = 0; i < raw.len; i++) {
       if ((i & 15) === 0) gust = 0.48 + 0.52 * fbm1((i * invSr) * 4.6);
-      brL = brL * 0.90 + (rng() * 2 - 1) * 0.22;
-      brR = brR * 0.90 + (rng() * 2 - 1) * 0.22;
+      ra = (ra + 0x6d2b79f5) | 0;
+      let t = Math.imul(ra ^ (ra >>> 15), 1 | ra);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      const nL = ((t ^ (t >>> 14)) >>> 0) * INV_2_32 * 2 - 1;
+      ra = (ra + 0x6d2b79f5) | 0;
+      t = Math.imul(ra ^ (ra >>> 15), 1 | ra);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      const nR = ((t ^ (t >>> 14)) >>> 0) * INV_2_32 * 2 - 1;
+      brL = brL * 0.90 + nL * 0.22;
+      brR = brR * 0.90 + nR * 0.22;
       const whHz = 820 + 480 * gust;
       phW += twoPiOverSr * whHz * SIN_LUT_SCALE;
       const whistle = SIN_LUT[(phW | 0) & SIN_LUT_MASK] * 0.12 * gust;
@@ -1100,19 +1156,28 @@ const KIT_BUILDERS = {
   // =========================================================================
   // @section kit_water | 合成水元素奔涌浪底、飞溅水花瞬态与流体立体声合唱染色器
   water() {
-    const rng = mulberry32(8008);
     const raw = createStereo(2.0);
     const rawL = raw.L, rawR = raw.R;
     const invSr = 1 / SR;
     const twoPiOverSr = TWO_PI / SR;
     let brL = 0, brR = 0, swell = 0.55;
+    let ra = 8008 >>> 0;
     for (let i = 0; i < raw.len; i++) {
       if ((i & 15) === 0) swell = 0.50 + 0.50 * fbm1((i * invSr) * 3.8);
-      brL = brL * 0.91 + (rng() * 2 - 1) * 0.20;
-      brR = brR * 0.91 + (rng() * 2 - 1) * 0.20;
+      ra = (ra + 0x6d2b79f5) | 0;
+      let t = Math.imul(ra ^ (ra >>> 15), 1 | ra);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      const nL = ((t ^ (t >>> 14)) >>> 0) * INV_2_32 * 2 - 1;
+      ra = (ra + 0x6d2b79f5) | 0;
+      t = Math.imul(ra ^ (ra >>> 15), 1 | ra);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      const nR = ((t ^ (t >>> 14)) >>> 0) * INV_2_32 * 2 - 1;
+      brL = brL * 0.91 + nL * 0.20;
+      brR = brR * 0.91 + nR * 0.20;
       rawL[i] = brL * 1.75 * swell;
       rawR[i] = brR * 1.75 * swell;
     }
+    const rng = mulberry32(ra);
     biquadStereo(rawL, rawR, "highpass", 350, 0.7, 0, SR, rawL, rawR);
     biquadStereo(rawL, rawR, "lowpass", 3400, 0.75, 0, SR, rawL, rawR);
     for (let b = 0; b < 48; b++) {
@@ -1127,11 +1192,16 @@ const KIT_BUILDERS = {
       const invDur = 1 / dur;
       const eStep = Math.PI * invDur;
       const cE = Math.cos(eStep), sE = Math.sin(eStep);
+      const aExp = logR * invDur * invDur;
+      const rStep = Math.exp(2 * aExp);
+      let rMul = Math.exp(aExp);
+      let hz = f0;
+      const kScale = twoPiOverSr * SIN_LUT_SCALE;
       let ce = 1, se = 0, ph = 0;
       for (let k = 0; k < dur; k++) {
-        const u = k * invDur;
-        const hz = f0 * Math.exp(logR * u * u);
-        ph += twoPiOverSr * hz * SIN_LUT_SCALE;
+        ph += kScale * hz;
+        hz *= rMul;
+        rMul *= rStep;
         const s = SIN_LUT[(ph | 0) & SIN_LUT_MASK] * se;
         rawL[pos + k] += s * gL;
         rawR[pos + k] += s * gR;
@@ -1252,19 +1322,28 @@ const KIT_BUILDERS = {
   // =========================================================================
   // @section kit_earth | 合成土元素碎石滚动底噪、岩裂瞬态与厚重岩质饱和染色器
   earth() {
-    const rng = mulberry32(9009);
     const raw = createStereo(2.0);
     const rawL = raw.L, rawR = raw.R;
     const invSr = 1 / SR;
     const twoPiOverSr = TWO_PI / SR;
     let brL = 0, brR = 0, rumble = 0.5;
+    let ra = 9009 >>> 0;
     for (let i = 0; i < raw.len; i++) {
       if ((i & 15) === 0) rumble = 0.45 + 0.55 * fbm1((i * invSr) * 8.5);
-      brL = brL * 0.94 + (rng() * 2 - 1) * 0.18;
-      brR = brR * 0.94 + (rng() * 2 - 1) * 0.18;
+      ra = (ra + 0x6d2b79f5) | 0;
+      let t = Math.imul(ra ^ (ra >>> 15), 1 | ra);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      const nL = ((t ^ (t >>> 14)) >>> 0) * INV_2_32 * 2 - 1;
+      ra = (ra + 0x6d2b79f5) | 0;
+      t = Math.imul(ra ^ (ra >>> 15), 1 | ra);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      const nR = ((t ^ (t >>> 14)) >>> 0) * INV_2_32 * 2 - 1;
+      brL = brL * 0.94 + nL * 0.18;
+      brR = brR * 0.94 + nR * 0.18;
       rawL[i] = brL * 2.1 * rumble;
       rawR[i] = brR * 2.1 * rumble;
     }
+    const rng = mulberry32(ra);
     biquadStereo(rawL, rawR, "highpass", 340, 0.75, 0, SR, rawL, rawR);
     biquadStereo(rawL, rawR, "lowpass", 2400, 0.85, 0, SR, rawL, rawR);
     for (let g = 0; g < 64; g++) {
@@ -1377,22 +1456,31 @@ const KIT_BUILDERS = {
   // =========================================================================
   // @section kit_blood | 合成血元素粘稠脉动底噪、血鞭甩溅瞬态与暗铁共振染色器
   blood() {
-    const rng = mulberry32(10101);
     const raw = createStereo(2.0);
     const rawL = raw.L, rawR = raw.R;
     const invSr = 1 / SR;
     const twoPiOverSr = TWO_PI / SR;
     let brL = 0, brR = 0, pulse = 0.5;
+    let ra = 10101 >>> 0;
     for (let i = 0; i < raw.len; i++) {
       if ((i & 15) === 0) {
         const t = i * invSr;
         pulse = 0.45 + 0.55 * (0.5 + 0.5 * Math.sin(TWO_PI * 2.4 * t + fbm1(t * 5.0) * 1.8));
       }
-      brL = brL * 0.92 + (rng() * 2 - 1) * 0.22;
-      brR = brR * 0.92 + (rng() * 2 - 1) * 0.22;
+      ra = (ra + 0x6d2b79f5) | 0;
+      let t = Math.imul(ra ^ (ra >>> 15), 1 | ra);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      const nL = ((t ^ (t >>> 14)) >>> 0) * INV_2_32 * 2 - 1;
+      ra = (ra + 0x6d2b79f5) | 0;
+      t = Math.imul(ra ^ (ra >>> 15), 1 | ra);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      const nR = ((t ^ (t >>> 14)) >>> 0) * INV_2_32 * 2 - 1;
+      brL = brL * 0.92 + nL * 0.22;
+      brR = brR * 0.92 + nR * 0.22;
       rawL[i] = brL * 1.8 * pulse;
       rawR[i] = brR * 1.8 * pulse;
     }
+    const rng = mulberry32(ra);
     biquadStereo(rawL, rawR, "highpass", 350, 0.75, 0, SR, rawL, rawR);
     biquadStereo(rawL, rawR, "lowpass", 3200, 0.8, 0, SR, rawL, rawR);
     for (let q = 0; q < 42; q++) {
@@ -1472,6 +1560,9 @@ const KIT_BUILDERS = {
         const mix = clamp(intensity * 0.82) * outBlend;
         const dryKeep = 1 - mix;
         const wetScale = 0.84 * mix;
+        if (HAS_WASM_AUDIO && (s1 - s0) >= 64 && wasmColorFire(L, R, dstL, dstR, s0, s1, b0, b1, b2, a1, a2, drive, bias, biasTanh, dryKeep, wetScale)) {
+          return { L: dstL, R: dstR };
+        }
         let zL1 = 0, zL2 = 0, zR1 = 0, zR2 = 0;
         for (let i = s0; i < s1; i++) {
           const xL = L[i];
@@ -1500,41 +1591,48 @@ const KIT_BUILDERS = {
   // =========================================================================
   // @section kit_arcane | 合成奥术星辉和弦底噪、符文钟瞬态与双梳星辉染色器
   arcane() {
-    const rng = mulberry32(11111);
     const raw = createStereo(2.0);
     const rawL = raw.L, rawR = raw.R;
     const freqs = [523.25, 739.99, 987.77, 1479.98, 2093.0];
     const twoPiOverSr = TWO_PI / SR;
-    const nF = freqs.length;
-    const rc = new Float64Array(nF), rs = new Float64Array(nF), drc = new Float64Array(nF), drs = new Float64Array(nF);
-    const pc = new Float64Array(nF), ps = new Float64Array(nF), dpc = new Float64Array(nF), dps = new Float64Array(nF);
-    for (let k = 0; k < nF; k++) {
-      const amp = 0.25 / (k * 0.35 + 1);
-      rc[k] = Math.cos(k * 1.1) * amp;
-      rs[k] = Math.sin(k * 1.1) * amp;
-      const wf = twoPiOverSr * freqs[k];
-      drc[k] = Math.cos(wf); drs[k] = Math.sin(wf);
-      pc[k] = 1; ps[k] = 0;
-      const wp = twoPiOverSr * (1.1 + k * 0.38);
-      dpc[k] = Math.cos(wp); dps[k] = Math.sin(wp);
-    }
+    const amp0 = 0.25, amp1 = 0.25 / 1.35, amp2 = 0.25 / 1.7, amp3 = 0.25 / 2.05, amp4 = 0.25 / 2.4;
+    let rc0 = Math.cos(0) * amp0, rs0 = Math.sin(0) * amp0;
+    let rc1 = Math.cos(1.1) * amp1, rs1 = Math.sin(1.1) * amp1;
+    let rc2 = Math.cos(2.2) * amp2, rs2 = Math.sin(2.2) * amp2;
+    let rc3 = Math.cos(3.3) * amp3, rs3 = Math.sin(3.3) * amp3;
+    let rc4 = Math.cos(4.4) * amp4, rs4 = Math.sin(4.4) * amp4;
+    const drc0 = Math.cos(twoPiOverSr * freqs[0]), drs0 = Math.sin(twoPiOverSr * freqs[0]);
+    const drc1 = Math.cos(twoPiOverSr * freqs[1]), drs1 = Math.sin(twoPiOverSr * freqs[1]);
+    const drc2 = Math.cos(twoPiOverSr * freqs[2]), drs2 = Math.sin(twoPiOverSr * freqs[2]);
+    const drc3 = Math.cos(twoPiOverSr * freqs[3]), drs3 = Math.sin(twoPiOverSr * freqs[3]);
+    const drc4 = Math.cos(twoPiOverSr * freqs[4]), drs4 = Math.sin(twoPiOverSr * freqs[4]);
+    let pc0 = 1, ps0 = 0, pc1 = 1, ps1 = 0, pc2 = 1, ps2 = 0, pc3 = 1, ps3 = 0, pc4 = 1, ps4 = 0;
+    const dpc0 = Math.cos(twoPiOverSr * 1.1), dps0 = Math.sin(twoPiOverSr * 1.1);
+    const dpc1 = Math.cos(twoPiOverSr * 1.48), dps1 = Math.sin(twoPiOverSr * 1.48);
+    const dpc2 = Math.cos(twoPiOverSr * 1.86), dps2 = Math.sin(twoPiOverSr * 1.86);
+    const dpc3 = Math.cos(twoPiOverSr * 2.24), dps3 = Math.sin(twoPiOverSr * 2.24);
+    const dpc4 = Math.cos(twoPiOverSr * 2.62), dps4 = Math.sin(twoPiOverSr * 2.62);
+    let ra = 11111 >>> 0;
     for (let i = 0; i < raw.len; i++) {
-      let sL = 0, sR = 0;
-      for (let k = 0; k < nF; k++) {
-        const w = rs[k];
-        const pan38 = ps[k] * 0.38;
-        sL += w * (0.62 - pan38);
-        sR += w * (0.62 + pan38);
-        let nr = rc[k] * drc[k] - rs[k] * drs[k];
-        rs[k] = rs[k] * drc[k] + rc[k] * drs[k];
-        rc[k] = nr;
-        nr = pc[k] * dpc[k] - ps[k] * dps[k];
-        ps[k] = ps[k] * dpc[k] + pc[k] * dps[k];
-        pc[k] = nr;
-      }
-      const air = (rng() * 2 - 1) * 0.10;
+      const p0 = ps0 * 0.38, p1 = ps1 * 0.38, p2 = ps2 * 0.38, p3 = ps3 * 0.38, p4 = ps4 * 0.38;
+      const sL = rs0 * (0.62 - p0) + rs1 * (0.62 - p1) + rs2 * (0.62 - p2) + rs3 * (0.62 - p3) + rs4 * (0.62 - p4);
+      const sR = rs0 * (0.62 + p0) + rs1 * (0.62 + p1) + rs2 * (0.62 + p2) + rs3 * (0.62 + p3) + rs4 * (0.62 + p4);
+      ra = (ra + 0x6d2b79f5) | 0;
+      let t = Math.imul(ra ^ (ra >>> 15), 1 | ra);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      const air = (((t ^ (t >>> 14)) >>> 0) * INV_2_32 * 2 - 1) * 0.10;
       rawL[i] = sL + air;
       rawR[i] = sR + air;
+      let nr = rc0 * drc0 - rs0 * drs0; rs0 = rs0 * drc0 + rc0 * drs0; rc0 = nr;
+      nr = rc1 * drc1 - rs1 * drs1; rs1 = rs1 * drc1 + rc1 * drs1; rc1 = nr;
+      nr = rc2 * drc2 - rs2 * drs2; rs2 = rs2 * drc2 + rc2 * drs2; rc2 = nr;
+      nr = rc3 * drc3 - rs3 * drs3; rs3 = rs3 * drc3 + rc3 * drs3; rc3 = nr;
+      nr = rc4 * drc4 - rs4 * drs4; rs4 = rs4 * drc4 + rc4 * drs4; rc4 = nr;
+      nr = pc0 * dpc0 - ps0 * dps0; ps0 = ps0 * dpc0 + pc0 * dps0; pc0 = nr;
+      nr = pc1 * dpc1 - ps1 * dps1; ps1 = ps1 * dpc1 + pc1 * dps1; pc1 = nr;
+      nr = pc2 * dpc2 - ps2 * dps2; ps2 = ps2 * dpc2 + pc2 * dps2; pc2 = nr;
+      nr = pc3 * dpc3 - ps3 * dps3; ps3 = ps3 * dpc3 + pc3 * dps3; pc3 = nr;
+      nr = pc4 * dpc4 - ps4 * dps4; ps4 = ps4 * dpc4 + pc4 * dps4; pc4 = nr;
     }
     biquadStereo(rawL, rawR, "highpass", 420, 0.7, 0, SR, rawL, rawR);
     const loop = makeSeamlessLoop(rawL, rawR);
@@ -1593,26 +1691,50 @@ const KIT_BUILDERS = {
         const b0 = _bqC[0], b1 = _bqC[1], b2 = _bqC[2], a1 = _bqC[3], a2 = _bqC[4];
         let zL1 = 0, zL2 = 0, zR1 = 0, zR2 = 0;
         const obDry = 1 - outBlend;
-        for (let i = s0; i < s1; i++) {
-          const xL = L[i];
-          const tapL = _comb1L[pL];
-          _comb1L[pL] = xL + tapL * fb;
-          if (++pL === dL) pL = 0;
-          const mL = xL * dry + tapL * wMix;
-          const yL = b0 * mL + zL1;
-          zL1 = b1 * mL - a1 * yL + zL2;
-          zL2 = b2 * mL - a2 * yL;
-          dstL[i] = outBlend === 1 ? yL : (xL * obDry + yL * outBlend);
+        if (outBlend === 1) {
+          for (let i = s0; i < s1; i++) {
+            const xL = L[i];
+            const tapL = _comb1L[pL];
+            _comb1L[pL] = xL + tapL * fb;
+            if (++pL === dL) pL = 0;
+            const mL = xL * dry + tapL * wMix;
+            const yL = b0 * mL + zL1;
+            zL1 = b1 * mL - a1 * yL + zL2;
+            zL2 = b2 * mL - a2 * yL;
+            dstL[i] = yL;
 
-          const xR = R[i];
-          const tapR = _comb1R[pR];
-          _comb1R[pR] = xR + tapR * fb;
-          if (++pR === dR) pR = 0;
-          const mR = xR * dry + tapR * wMix;
-          const yR = b0 * mR + zR1;
-          zR1 = b1 * mR - a1 * yR + zR2;
-          zR2 = b2 * mR - a2 * yR;
-          dstR[i] = outBlend === 1 ? yR : (xR * obDry + yR * outBlend);
+            const xR = R[i];
+            const tapR = _comb1R[pR];
+            _comb1R[pR] = xR + tapR * fb;
+            if (++pR === dR) pR = 0;
+            const mR = xR * dry + tapR * wMix;
+            const yR = b0 * mR + zR1;
+            zR1 = b1 * mR - a1 * yR + zR2;
+            zR2 = b2 * mR - a2 * yR;
+            dstR[i] = yR;
+          }
+        } else {
+          for (let i = s0; i < s1; i++) {
+            const xL = L[i];
+            const tapL = _comb1L[pL];
+            _comb1L[pL] = xL + tapL * fb;
+            if (++pL === dL) pL = 0;
+            const mL = xL * dry + tapL * wMix;
+            const yL = b0 * mL + zL1;
+            zL1 = b1 * mL - a1 * yL + zL2;
+            zL2 = b2 * mL - a2 * yL;
+            dstL[i] = xL * obDry + yL * outBlend;
+
+            const xR = R[i];
+            const tapR = _comb1R[pR];
+            _comb1R[pR] = xR + tapR * fb;
+            if (++pR === dR) pR = 0;
+            const mR = xR * dry + tapR * wMix;
+            const yR = b0 * mR + zR1;
+            zR1 = b1 * mR - a1 * yR + zR2;
+            zR2 = b2 * mR - a2 * yR;
+            dstR[i] = xR * obDry + yR * outBlend;
+          }
         }
         return { L: dstL, R: dstR };
       }

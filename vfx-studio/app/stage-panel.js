@@ -19,6 +19,15 @@ import { esc } from "./html.js";
 
 const LEVEL_BAR_COLORS = ["#3a4152", "#4d5870", "#5f7090", "#6f89b5", "#86a9de", "#b7d1f7", "#ffffff"];
 
+// @section has_visible_alpha | 快速扫描像素缓冲区判断是否包含任意非零不透明像素
+function hasVisibleAlpha(rgba) {
+  if (!rgba || !rgba.length) return false;
+  for (let i = 3; i < rgba.length; i += 4) {
+    if (rgba[i] !== 0) return true;
+  }
+  return false;
+}
+
 let _mc3dRuntimePromise = null;
 // @section load_mc3d_runtime | 惰性按需加载三维舞台编译器与渲染器依赖
 async function loadMc3dRuntime() {
@@ -96,6 +105,8 @@ export class StagePanel {
     this._vfxScratch.width = 128;
     this._vfxScratch.height = 128;
     this._vfxScratchCtx = this._vfxScratch.getContext("2d");
+    this._frameCanvasCache = new WeakMap();
+    this._lastReadout = "";
 
     this.viewMode = "2d";
     this.onionSkin = false;
@@ -490,25 +501,57 @@ export class StagePanel {
     this.stage3d?.setScene(null);
     this.pixelCtx.clearRect(0, 0, this.pixelCanvas.width, this.pixelCanvas.height);
     this.waveCtx.clearRect(0, 0, this.waveCanvas.width, this.waveCanvas.height);
-    if (this.frameReadoutEl) this.frameReadoutEl.textContent = "帧 -- / --";
+    this._lastReadout = "帧 -- / --";
+    if (this.frameReadoutEl) this.frameReadoutEl.textContent = this._lastReadout;
     this._lastInspectKey = "";
     this._lastInspection = null;
     this._renderTelemetryHud(null);
   }
 
+  // @section get_frame_layer_canvas | 按渲染对象弱引用缓存单帧离屏画布避免播放时重复上传像素
+  _getFrameLayerCanvas(render, frameIndex, layerKey) {
+    if (!render || !render.frames) return null;
+    const frameObj = render.frames[frameIndex];
+    if (!frameObj) return null;
+    let entry = this._frameCanvasCache.get(render);
+    if (!entry) {
+      entry = {
+        front: new Array(render.frameCount),
+        back: new Array(render.frameCount)
+      };
+      this._frameCanvasCache.set(render, entry);
+    }
+    const bucket = entry[layerKey];
+    const cached = bucket[frameIndex];
+    if (cached === false) return null;
+    if (cached) return cached;
+
+    const pixels = frameObj[layerKey];
+    if (!pixels || !hasVisibleAlpha(pixels)) {
+      bucket[frameIndex] = false;
+      return null;
+    }
+    const W = render.width;
+    const H = render.height;
+    const off = document.createElement("canvas");
+    off.width = W;
+    off.height = H;
+    const octx = off.getContext("2d");
+    octx.putImageData(new ImageData(pixels, W, H), 0, 0);
+    bucket[frameIndex] = off;
+    return off;
+  }
+
   // @section draw_onion_layer | 按指定透明度在当前帧下方叠加前后帧洋葱皮预览
-  _drawOnionFrame(ctx, frameObj, W, H, drawX, drawY, drawW, drawH, alpha) {
-    if (!frameObj || alpha <= 0) return;
+  _drawOnionFrame(ctx, render, frameIndex, drawX, drawY, drawW, drawH, alpha) {
+    if (!render || alpha <= 0) return;
+    const backCanvas = this._getFrameLayerCanvas(render, frameIndex, "back");
+    const frontCanvas = this._getFrameLayerCanvas(render, frameIndex, "front");
+    if (!backCanvas && !frontCanvas) return;
     ctx.save();
     ctx.globalAlpha = alpha;
-    if (frameObj.back) {
-      this._vfxScratchCtx.putImageData(new ImageData(frameObj.back, W, H), 0, 0);
-      ctx.drawImage(this._vfxScratch, drawX, drawY, drawW, drawH);
-    }
-    if (frameObj.front) {
-      this._vfxScratchCtx.putImageData(new ImageData(frameObj.front, W, H), 0, 0);
-      ctx.drawImage(this._vfxScratch, drawX, drawY, drawW, drawH);
-    }
+    if (backCanvas) ctx.drawImage(backCanvas, drawX, drawY, drawW, drawH);
+    if (frontCanvas) ctx.drawImage(frontCanvas, drawX, drawY, drawW, drawH);
     ctx.restore();
   }
 
@@ -522,6 +565,7 @@ export class StagePanel {
       }
       return;
     }
+    if (rt.render.isPartial) return;
     const audioObj = rt.audio || rt.baked || null;
     const key = `${rt.version}|${rt.render.frameCount}|${audioObj ? audioObj.durationSec || 1 : 0}`;
     if (key === this._lastInspectKey) return;
@@ -598,9 +642,11 @@ export class StagePanel {
     const f = store.file;
     const { width: W, height: H, frameCount: N } = rt.render;
     const curF = clamp(frameIndex, 0, N - 1);
-    const frameData = rt.render.frames?.[curF];
+    const effectiveIdx = rt.render.frames?.[curF]
+      ? curF
+      : (rt.render.isPartial ? clamp(rt.render.previewFrame ?? 0, 0, N - 1) : curF);
+    const frameData = rt.render.frames?.[effectiveIdx];
     if (!frameData) return false;
-    this._ensureScratchSize(W, H);
     const anchor = f.anchor?.type || "weapon";
     const sceneId = f.stage?.scene || "cathedral";
     const triggerFrame = f.stage?.triggerFrame ?? 6;
@@ -646,22 +692,21 @@ export class StagePanel {
     const drawW = Math.round(W * effZoom);
     const drawH = Math.round(H * effZoom);
 
-    if (this.onionSkin && !opts.skipOnion && N > 1) {
+    if (this.onionSkin && !opts.skipOnion && !rt.render.isPartial && N > 1) {
       const isLoop = f.playback?.mode === "loop";
       const prevIdx = curF > 0 ? curF - 1 : (isLoop ? N - 1 : -1);
       const nextIdx = curF < N - 1 ? curF + 1 : (isLoop ? 0 : -1);
       if (prevIdx >= 0 && prevIdx !== curF) {
-        this._drawOnionFrame(ctx, rt.render.frames[prevIdx], W, H, drawX, drawY, drawW, drawH, 0.24);
+        this._drawOnionFrame(ctx, rt.render, prevIdx, drawX, drawY, drawW, drawH, 0.24);
       }
       if (nextIdx >= 0 && nextIdx !== curF && nextIdx !== prevIdx) {
-        this._drawOnionFrame(ctx, rt.render.frames[nextIdx], W, H, drawX, drawY, drawW, drawH, 0.14);
+        this._drawOnionFrame(ctx, rt.render, nextIdx, drawX, drawY, drawW, drawH, 0.14);
       }
     }
 
-    const backPixels = frameData.back;
-    if (backPixels) {
-      this._vfxScratchCtx.putImageData(new ImageData(backPixels, W, H), 0, 0);
-      ctx.drawImage(this._vfxScratch, drawX, drawY, drawW, drawH);
+    const backCanvas = this._getFrameLayerCanvas(rt.render, effectiveIdx, "back");
+    if (backCanvas) {
+      ctx.drawImage(backCanvas, drawX, drawY, drawW, drawH);
     }
 
     if (isProjectile) {
@@ -707,10 +752,9 @@ export class StagePanel {
       ctx.restore();
     }
 
-    const frontPixels = frameData.front;
-    if (frontPixels) {
-      this._vfxScratchCtx.putImageData(new ImageData(frontPixels, W, H), 0, 0);
-      ctx.drawImage(this._vfxScratch, drawX, drawY, drawW, drawH);
+    const frontCanvas = this._getFrameLayerCanvas(rt.render, effectiveIdx, "front");
+    if (frontCanvas) {
+      ctx.drawImage(frontCanvas, drawX, drawY, drawW, drawH);
     }
     ctx.restore();
     return true;
@@ -759,7 +803,11 @@ export class StagePanel {
     } else {
       this._paintWave(null, 0, false);
     }
-    this.frameReadoutEl.textContent = `帧 ${String(curF + 1).padStart(2, "0")} / ${N} · ${fps} fps`;
+    const readout = `帧 ${String(curF + 1).padStart(2, "0")} / ${N} · ${fps} fps`;
+    if (readout !== this._lastReadout) {
+      this._lastReadout = readout;
+      this.frameReadoutEl.textContent = readout;
+    }
   }
 
   // @section destroy_stage_panel | 释放三维舞台资源并清理全局菜单监听

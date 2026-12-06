@@ -9,6 +9,34 @@ const GIF89A_HEADER = new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61]);
 const NETSCAPE_APP_ID = new Uint8Array([
   0x4e, 0x45, 0x54, 0x53, 0x43, 0x41, 0x50, 0x45, 0x32, 0x2e, 0x30
 ]);
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04;
+
+// Pooled module-level scratch buffers for zero-allocation palette building & LZW encoding
+const PAL_HT_SIZE = 1024;
+const PAL_HT_MASK = PAL_HT_SIZE - 1;
+const _palKeys = new Int32Array(PAL_HT_SIZE);
+const _palVals = new Uint8Array(PAL_HT_SIZE);
+const _palStamp = new Uint32Array(PAL_HT_SIZE);
+const _palList = new Int32Array(256);
+let _palCurStamp = 0;
+
+const LZW_HT_SIZE = 16384;
+const LZW_HT_MASK = LZW_HT_SIZE - 1;
+const _lzwKeys = new Int32Array(LZW_HT_SIZE);
+const _lzwVals = new Uint16Array(LZW_HT_SIZE);
+const _lzwStamp = new Uint32Array(LZW_HT_SIZE);
+const _lzwZeroChain = new Uint16Array(4096);
+let _lzwCurStamp = 0;
+let _gifOutBuf = new Uint8Array(131072);
+let _idxScratch = new Uint8Array(65536);
+let _idxScratchU32 = new Uint32Array(_idxScratch.buffer);
+
+const QUANT_BINS = 32768;
+const _qCounts = new Uint32Array(QUANT_BINS);
+const _qSumR = new Float64Array(QUANT_BINS);
+const _qSumG = new Float64Array(QUANT_BINS);
+const _qSumB = new Float64Array(QUANT_BINS);
+const _qUsed = new Int32Array(QUANT_BINS);
 
 // @section clamp_byte | 将数值安全钳制并舍入到字节范围
 function clampByte(v) {
@@ -48,12 +76,55 @@ function validateRgbaView(frame, expectedBytes, label) {
   return frame;
 }
 
+// @section as_u32_view | 在小端与四字节对齐时创建零拷贝 32 位像素视图
+function asU32View(u8, pixelCount) {
+  if (!IS_LITTLE_ENDIAN || (u8.byteOffset & 3) !== 0) return null;
+  return new Uint32Array(u8.buffer, u8.byteOffset, pixelCount);
+}
+
+// @section next_pal_stamp | 递增调色板哈希表代际戳以实现 O1 清空
+function nextPalStamp() {
+  _palCurStamp = (_palCurStamp + 1) >>> 0;
+  if (_palCurStamp === 0) {
+    _palStamp.fill(0);
+    _palCurStamp = 1;
+  }
+  return _palCurStamp;
+}
+
+// @section next_lzw_stamp | 递增 LZW 哈希表代际戳以实现 O1 清空
+function nextLzwStamp() {
+  _lzwCurStamp = (_lzwCurStamp + 1) >>> 0;
+  if (_lzwCurStamp === 0) {
+    _lzwStamp.fill(0);
+    _lzwCurStamp = 1;
+  }
+  return _lzwCurStamp;
+}
+
+// @section acquire_idx_scratch | 复用四字节对齐的单帧索引缓冲区避免逐帧分配
+function acquireIdxScratch(len) {
+  const padded = (len + 3) & ~3;
+  if (_idxScratch.length < padded) {
+    let cap = _idxScratch.length;
+    while (cap < padded) cap <<= 1;
+    _idxScratch = new Uint8Array(cap);
+    _idxScratchU32 = new Uint32Array(_idxScratch.buffer);
+  }
+  _idxScratch.fill(0, 0, padded);
+  return _idxScratch.subarray(0, len);
+}
+
 // @section compose_render_frames_rgba | 将渲染结果前后景合成为标准 RGBA 帧序列
 export function composeRenderFramesRgba(render, { bgRgb = null } = {}) {
   if (!render || !Array.isArray(render.frames)) {
     throw new TypeError("render must be an object with a frames array");
   }
   const bg = normalizeBgRgb(bgRgb);
+  const bgR = bg ? bg[0] : 0;
+  const bgG = bg ? bg[1] : 0;
+  const bgB = bg ? bg[2] : 0;
+  const bg32 = bg ? ((bgR | (bgG << 8) | (bgB << 16) | 0xff000000) >>> 0) : 0;
   const hasDims = Number.isInteger(render.width) && render.width > 0 && Number.isInteger(render.height) && render.height > 0;
   const fixedBytes = hasDims ? render.width * render.height * 4 : 0;
   const outFrames = new Array(render.frames.length);
@@ -79,6 +150,151 @@ export function composeRenderFramesRgba(render, { bgRgb = null } = {}) {
     if (back) validateRgbaView(back, frameBytes, `frames[${f}].back`);
 
     const dst = new Uint8Array(frameBytes);
+    const pxCount = frameBytes >>> 2;
+    const d32 = asU32View(dst, pxCount);
+    const f32Arr = front ? asU32View(front, pxCount) : null;
+    const b32Arr = back ? asU32View(back, pxCount) : null;
+
+    if (d32 && (!front || f32Arr) && (!back || b32Arr)) {
+      if (!bg) {
+        if (f32Arr && b32Arr) {
+          let p = 0;
+          const lim4 = pxCount & ~3;
+          while (p < lim4) {
+            const f0 = f32Arr[p], f1 = f32Arr[p + 1], f2 = f32Arr[p + 2], f3 = f32Arr[p + 3];
+            const b0 = b32Arr[p], b1 = b32Arr[p + 1], b2 = b32Arr[p + 2], b3 = b32Arr[p + 3];
+            if ((f0 | f1 | f2 | f3 | b0 | b1 | b2 | b3) === 0) {
+              p += 4;
+              continue;
+            }
+            for (let k = 0; k < 4; k++, p++) {
+              const fPx = f32Arr[p];
+              const fa = fPx >>> 24;
+              if (fa === 255) {
+                d32[p] = fPx;
+              } else if (fa === 0) {
+                const bPx = b32Arr[p];
+                if ((bPx >>> 24) !== 0) d32[p] = bPx;
+              } else {
+                const bPx = b32Arr[p];
+                const ba = bPx >>> 24;
+                if (ba === 0) {
+                  d32[p] = fPx;
+                } else {
+                  const faF = fa / 255;
+                  const baF = ba / 255;
+                  const oneMinusFa = 1 - faF;
+                  const baTerm = baF * oneMinusFa;
+                  const a = faF + baTerm;
+                  const r = Math.round(((fPx & 255) * faF + (bPx & 255) * baTerm) / a);
+                  const g = Math.round((((fPx >>> 8) & 255) * faF + ((bPx >>> 8) & 255) * baTerm) / a);
+                  const b = Math.round((((fPx >>> 16) & 255) * faF + ((bPx >>> 16) & 255) * baTerm) / a);
+                  const aByte = Math.round(a * 255);
+                  d32[p] = (r | (g << 8) | (b << 16) | (aByte << 24)) >>> 0;
+                }
+              }
+            }
+          }
+          for (; p < pxCount; p++) {
+            const fPx = f32Arr[p];
+            const fa = fPx >>> 24;
+            if (fa === 255) {
+              d32[p] = fPx;
+            } else if (fa === 0) {
+              const bPx = b32Arr[p];
+              if ((bPx >>> 24) !== 0) d32[p] = bPx;
+            } else {
+              const bPx = b32Arr[p];
+              const ba = bPx >>> 24;
+              if (ba === 0) {
+                d32[p] = fPx;
+              } else {
+                const faF = fa / 255;
+                const baF = ba / 255;
+                const oneMinusFa = 1 - faF;
+                const baTerm = baF * oneMinusFa;
+                const a = faF + baTerm;
+                const r = Math.round(((fPx & 255) * faF + (bPx & 255) * baTerm) / a);
+                const g = Math.round((((fPx >>> 8) & 255) * faF + ((bPx >>> 8) & 255) * baTerm) / a);
+                const b = Math.round((((fPx >>> 16) & 255) * faF + ((bPx >>> 16) & 255) * baTerm) / a);
+                const aByte = Math.round(a * 255);
+                d32[p] = (r | (g << 8) | (b << 16) | (aByte << 24)) >>> 0;
+              }
+            }
+          }
+        } else if (f32Arr) {
+          for (let p = 0; p < pxCount; p++) {
+            const fPx = f32Arr[p];
+            if ((fPx >>> 24) !== 0) d32[p] = fPx;
+          }
+        } else if (b32Arr) {
+          for (let p = 0; p < pxCount; p++) {
+            const bPx = b32Arr[p];
+            if ((bPx >>> 24) !== 0) d32[p] = bPx;
+          }
+        }
+      } else {
+        for (let p = 0; p < pxCount; p++) {
+          const fPx = f32Arr ? f32Arr[p] : 0;
+          const fa = fPx >>> 24;
+          if (fa === 255) {
+            d32[p] = fPx;
+            continue;
+          }
+          const bPx = b32Arr ? b32Arr[p] : 0;
+          const ba = bPx >>> 24;
+          let r = 0;
+          let g = 0;
+          let b = 0;
+          let aByte = 0;
+          if (fa === 0) {
+            if (ba === 0) {
+              d32[p] = bg32;
+              continue;
+            }
+            if (ba === 255) {
+              d32[p] = bPx;
+              continue;
+            }
+            r = bPx & 255;
+            g = (bPx >>> 8) & 255;
+            b = (bPx >>> 16) & 255;
+            aByte = ba;
+          } else if (ba === 0) {
+            r = fPx & 255;
+            g = (fPx >>> 8) & 255;
+            b = (fPx >>> 16) & 255;
+            aByte = fa;
+          } else {
+            const faF = fa / 255;
+            const baF = ba / 255;
+            const oneMinusFa = 1 - faF;
+            const baTerm = baF * oneMinusFa;
+            const a = faF + baTerm;
+            r = Math.round(((fPx & 255) * faF + (bPx & 255) * baTerm) / a);
+            g = Math.round((((fPx >>> 8) & 255) * faF + ((bPx >>> 8) & 255) * baTerm) / a);
+            b = Math.round((((fPx >>> 16) & 255) * faF + ((bPx >>> 16) & 255) * baTerm) / a);
+            aByte = Math.round(a * 255);
+          }
+          if (aByte === 255) {
+            d32[p] = (r | (g << 8) | (b << 16) | 0xff000000) >>> 0;
+          } else if (aByte === 0) {
+            d32[p] = bg32;
+          } else {
+            const af = aByte / 255;
+            const inv = 1 - af;
+            const rr = Math.round(r * af + bgR * inv);
+            const gg = Math.round(g * af + bgG * inv);
+            const bb = Math.round(b * af + bgB * inv);
+            d32[p] = (rr | (gg << 8) | (bb << 16) | 0xff000000) >>> 0;
+          }
+        }
+      }
+      outFrames[f] = dst;
+      continue;
+    }
+
+    // Fallback for unaligned views or big-endian hosts
     for (let i = 0; i < frameBytes; i += 4) {
       const faByte = front ? front[i + 3] : 0;
       const baByte = back ? back[i + 3] : 0;
@@ -122,16 +338,16 @@ export function composeRenderFramesRgba(render, { bgRgb = null } = {}) {
           dst[i + 2] = b;
           dst[i + 3] = 255;
         } else if (aByte === 0) {
-          dst[i] = bg[0];
-          dst[i + 1] = bg[1];
-          dst[i + 2] = bg[2];
+          dst[i] = bgR;
+          dst[i + 1] = bgG;
+          dst[i + 2] = bgB;
           dst[i + 3] = 255;
         } else {
           const a = aByte / 255;
           const inv = 1 - a;
-          dst[i] = Math.round(r * a + bg[0] * inv);
-          dst[i + 1] = Math.round(g * a + bg[1] * inv);
-          dst[i + 2] = Math.round(b * a + bg[2] * inv);
+          dst[i] = Math.round(r * a + bgR * inv);
+          dst[i + 1] = Math.round(g * a + bgG * inv);
+          dst[i + 2] = Math.round(b * a + bgB * inv);
           dst[i + 3] = 255;
         }
       } else if (aByte === 0) {
@@ -198,47 +414,95 @@ function makeMedianCutBox(entries, start, end) {
 
 // @section quantize_median_cut | 超出色表上限时执行确定性五位直方图中位切分
 function quantizeMedianCut(framesRgba, frameBytes, maxOpaque, alphaThreshold, useTransparent, bg) {
-  const binCount = 32768;
-  const counts = new Uint32Array(binCount);
-  const sumR = new Float64Array(binCount);
-  const sumG = new Float64Array(binCount);
-  const sumB = new Float64Array(binCount);
+  const counts = _qCounts;
+  const sumR = _qSumR;
+  const sumG = _qSumG;
+  const sumB = _qSumB;
+  const used = _qUsed;
+  let usedLen = 0;
+  const pxCount = frameBytes >>> 2;
+  const lim4 = pxCount & ~3;
 
   // @section quantize_histogram | 统计全帧所有不透明像素的 5-5-5 色彩直方图
   for (let f = 0; f < framesRgba.length; f++) {
     const rgba = framesRgba[f];
-    for (let i = 0; i < frameBytes; i += 4) {
-      const rgb = resolvePixelRgb(rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3], alphaThreshold, useTransparent, bg);
-      if (rgb < 0) continue;
-      const r = (rgb >>> 16) & 255;
-      const g = (rgb >>> 8) & 255;
-      const b = rgb & 255;
-      const bin = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
-      counts[bin]++;
-      sumR[bin] += r;
-      sumG[bin] += g;
-      sumB[bin] += b;
+    const u32 = asU32View(rgba, pxCount);
+    if (u32 && useTransparent && !bg) {
+      let p = 0;
+      if (alphaThreshold > 0) {
+        while (p < lim4) {
+          if ((u32[p] | u32[p + 1] | u32[p + 2] | u32[p + 3]) === 0) {
+            p += 4;
+            continue;
+          }
+          for (let k = 0; k < 4; k++, p++) {
+            const px = u32[p];
+            if ((px >>> 24) < alphaThreshold) continue;
+            const bin = ((px & 0xf8) << 7) | ((px & 0xf800) >>> 6) | ((px & 0xf80000) >>> 19);
+            if (counts[bin] === 0) used[usedLen++] = bin;
+            counts[bin]++;
+            sumR[bin] += px & 255;
+            sumG[bin] += (px >>> 8) & 255;
+            sumB[bin] += (px >>> 16) & 255;
+          }
+        }
+      }
+      for (; p < pxCount; p++) {
+        const px = u32[p];
+        if ((px >>> 24) < alphaThreshold) continue;
+        const bin = ((px & 0xf8) << 7) | ((px & 0xf800) >>> 6) | ((px & 0xf80000) >>> 19);
+        if (counts[bin] === 0) used[usedLen++] = bin;
+        counts[bin]++;
+        sumR[bin] += px & 255;
+        sumG[bin] += (px >>> 8) & 255;
+        sumB[bin] += (px >>> 16) & 255;
+      }
+    } else {
+      for (let i = 0; i < frameBytes; i += 4) {
+        const rgb = resolvePixelRgb(rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3], alphaThreshold, useTransparent, bg);
+        if (rgb < 0) continue;
+        const r = (rgb >>> 16) & 255;
+        const g = (rgb >>> 8) & 255;
+        const b = rgb & 255;
+        const bin = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+        if (counts[bin] === 0) used[usedLen++] = bin;
+        counts[bin]++;
+        sumR[bin] += r;
+        sumG[bin] += g;
+        sumB[bin] += b;
+      }
     }
   }
 
-  const entries = [];
-  for (let bin = 0; bin < binCount; bin++) {
+  // Sort used bin indices ascending so entry order matches full 0..32767 scan deterministically
+  const usedSorted = used.subarray(0, usedLen);
+  usedSorted.sort();
+
+  const entries = new Array(usedLen);
+  for (let i = 0; i < usedLen; i++) {
+    const bin = usedSorted[i];
     const c = counts[bin];
-    if (c === 0) continue;
-    entries.push({
+    const sR = sumR[bin];
+    const sG = sumG[bin];
+    const sB = sumB[bin];
+    entries[i] = {
       bin,
       count: c,
-      r: Math.round(sumR[bin] / c),
-      g: Math.round(sumG[bin] / c),
-      b: Math.round(sumB[bin] / c),
-      sumR: sumR[bin],
-      sumG: sumG[bin],
-      sumB: sumB[bin]
-    });
+      r: Math.round(sR / c),
+      g: Math.round(sG / c),
+      b: Math.round(sB / c),
+      sumR: sR,
+      sumG: sG,
+      sumB: sB
+    };
+    counts[bin] = 0;
+    sumR[bin] = 0;
+    sumG[bin] = 0;
+    sumB[bin] = 0;
   }
 
   const slotOffset = useTransparent ? 1 : 0;
-  const binToIndex = new Uint8Array(binCount);
+  const binToIndex = new Uint8Array(QUANT_BINS);
   const paletteRgb = [];
 
   // @section quantize_split_boxes | 迭代切分最大跨度色盒直至达到目标色数
@@ -315,38 +579,135 @@ function quantizeMedianCut(framesRgba, frameBytes, maxOpaque, alphaThreshold, us
 // @section build_global_palette | 优先构建无损精确调色板并在超限时自动量化
 function buildGlobalPalette(framesRgba, frameBytes, alphaThreshold, useTransparent, bg) {
   const maxOpaque = useTransparent ? 255 : 256;
-  const exactMap = new Map();
+  const pxCount = frameBytes >>> 2;
+  const lim4 = pxCount & ~3;
+  const stamp = nextPalStamp();
+  let uniqueCount = 0;
   let overflow = false;
+
+  const fastLeMode = IS_LITTLE_ENDIAN && useTransparent && !bg;
 
   // @section exact_color_scan | 扫描全帧唯一不透明颜色判断是否可无损入表
   for (let f = 0; f < framesRgba.length && !overflow; f++) {
     const rgba = framesRgba[f];
-    for (let i = 0; i < frameBytes; i += 4) {
-      const rgb = resolvePixelRgb(rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3], alphaThreshold, useTransparent, bg);
-      if (rgb < 0) continue;
-      if (!exactMap.has(rgb)) {
-        if (exactMap.size >= maxOpaque) {
-          overflow = true;
-          break;
+    const u32 = fastLeMode ? asU32View(rgba, pxCount) : null;
+    if (u32) {
+      let lastKey = -1;
+      let p = 0;
+      if (alphaThreshold > 0) {
+        while (p < lim4) {
+          if ((u32[p] | u32[p + 1] | u32[p + 2] | u32[p + 3]) === 0) {
+            p += 4;
+            continue;
+          }
+          for (let k = 0; k < 4; k++, p++) {
+            const px = u32[p];
+            if ((px >>> 24) < alphaThreshold) continue;
+            const key = px & 0x00ffffff;
+            if (key === lastKey) continue;
+            lastKey = key;
+            let slot = (Math.imul(key, 2654435761) >>> 22) & PAL_HT_MASK;
+            while (true) {
+              if (_palStamp[slot] !== stamp) {
+                if (uniqueCount >= maxOpaque) {
+                  overflow = true;
+                  break;
+                }
+                _palStamp[slot] = stamp;
+                _palKeys[slot] = key;
+                _palList[uniqueCount++] = key;
+                break;
+              }
+              if (_palKeys[slot] === key) break;
+              slot = (slot + 1) & PAL_HT_MASK;
+            }
+            if (overflow) break;
+          }
+          if (overflow) break;
         }
-        exactMap.set(rgb, (useTransparent ? 1 : 0) + exactMap.size);
+      }
+      for (; p < pxCount && !overflow; p++) {
+        const px = u32[p];
+        if ((px >>> 24) < alphaThreshold) continue;
+        const key = px & 0x00ffffff;
+        if (key === lastKey) continue;
+        lastKey = key;
+        let slot = (Math.imul(key, 2654435761) >>> 22) & PAL_HT_MASK;
+        while (true) {
+          if (_palStamp[slot] !== stamp) {
+            if (uniqueCount >= maxOpaque) {
+              overflow = true;
+              break;
+            }
+            _palStamp[slot] = stamp;
+            _palKeys[slot] = key;
+            _palList[uniqueCount++] = key;
+            break;
+          }
+          if (_palKeys[slot] === key) break;
+          slot = (slot + 1) & PAL_HT_MASK;
+        }
+      }
+    } else {
+      let lastKey = -1;
+      for (let i = 0; i < frameBytes; i += 4) {
+        const rgb = resolvePixelRgb(rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3], alphaThreshold, useTransparent, bg);
+        if (rgb < 0) continue;
+        if (rgb === lastKey) continue;
+        lastKey = rgb;
+        let slot = (Math.imul(rgb, 2654435761) >>> 22) & PAL_HT_MASK;
+        while (true) {
+          if (_palStamp[slot] !== stamp) {
+            if (uniqueCount >= maxOpaque) {
+              overflow = true;
+              break;
+            }
+            _palStamp[slot] = stamp;
+            _palKeys[slot] = rgb;
+            _palList[uniqueCount++] = rgb;
+            break;
+          }
+          if (_palKeys[slot] === rgb) break;
+          slot = (slot + 1) & PAL_HT_MASK;
+        }
+        if (overflow) break;
       }
     }
   }
 
   let paletteRgb;
   let binToIndex = null;
-  let rgbToIndex = null;
+  let exactStamp = 0;
+  let exactKeyIsLe = false;
 
   if (!overflow) {
-    const sortedKeys = [...exactMap.keys()].sort((a, b) => a - b);
-    rgbToIndex = new Map();
-    paletteRgb = new Array(sortedKeys.length);
+    const sortedBe = new Int32Array(uniqueCount);
+    if (fastLeMode) {
+      for (let i = 0; i < uniqueCount; i++) {
+        const le = _palList[i];
+        sortedBe[i] = ((le & 255) << 16) | (le & 0xff00) | (le >>> 16);
+      }
+    } else {
+      for (let i = 0; i < uniqueCount; i++) sortedBe[i] = _palList[i];
+    }
+    sortedBe.sort();
+
+    exactStamp = nextPalStamp();
+    exactKeyIsLe = fastLeMode;
+    paletteRgb = new Array(uniqueCount);
     const slotOffset = useTransparent ? 1 : 0;
-    for (let i = 0; i < sortedKeys.length; i++) {
-      const rgb = sortedKeys[i];
-      rgbToIndex.set(rgb, slotOffset + i);
-      paletteRgb[i] = [(rgb >>> 16) & 255, (rgb >>> 8) & 255, rgb & 255];
+    for (let i = 0; i < uniqueCount; i++) {
+      const be = sortedBe[i];
+      const r = (be >>> 16) & 255;
+      const g = (be >>> 8) & 255;
+      const b = be & 255;
+      paletteRgb[i] = [r, g, b];
+      const lutKey = fastLeMode ? (r | (g << 8) | (b << 16)) : be;
+      let slot = (Math.imul(lutKey, 2654435761) >>> 22) & PAL_HT_MASK;
+      while (_palStamp[slot] === exactStamp) slot = (slot + 1) & PAL_HT_MASK;
+      _palStamp[slot] = exactStamp;
+      _palKeys[slot] = lutKey;
+      _palVals[slot] = slotOffset + i;
     }
   } else {
     const quant = quantizeMedianCut(framesRgba, frameBytes, maxOpaque, alphaThreshold, useTransparent, bg);
@@ -374,7 +735,8 @@ function buildGlobalPalette(framesRgba, frameBytes, alphaThreshold, useTranspare
     tableBits,
     gctSizeField: tableBits - 1,
     minCodeSize: Math.max(2, tableBits),
-    rgbToIndex,
+    exactStamp,
+    exactKeyIsLe,
     binToIndex,
     quantized: overflow
   };
@@ -384,27 +746,175 @@ function buildGlobalPalette(framesRgba, frameBytes, alphaThreshold, useTranspare
 function mapFrameToIndices(rgba, width, height, scale, palette, alphaThreshold, useTransparent, bg) {
   const outW = width * scale;
   const outH = height * scale;
-  const out = new Uint8Array(outW * outH);
-  const { rgbToIndex, binToIndex } = palette;
+  const out = acquireIdxScratch(outW * outH);
+  const { exactStamp, exactKeyIsLe, binToIndex } = palette;
+  const pxCount = width * height;
+  const lim4 = pxCount & ~3;
+  const u32 = (useTransparent && !bg) ? asU32View(rgba, pxCount) : null;
 
+  // @section map_fast_scale1 | 针对一倍无缩放与透明模式执行 32 位零跳过快路径映射
+  if (u32 && scale === 1) {
+    if (exactStamp && exactKeyIsLe) {
+      let lastKey = -1;
+      let lastIdx = 0;
+      let p = 0;
+      if (alphaThreshold > 0) {
+        while (p < lim4) {
+          if ((u32[p] | u32[p + 1] | u32[p + 2] | u32[p + 3]) === 0) {
+            p += 4;
+            continue;
+          }
+          for (let k = 0; k < 4; k++, p++) {
+            const px = u32[p];
+            if ((px >>> 24) < alphaThreshold) continue;
+            const key = px & 0x00ffffff;
+            if (key === lastKey) {
+              out[p] = lastIdx;
+              continue;
+            }
+            let slot = (Math.imul(key, 2654435761) >>> 22) & PAL_HT_MASK;
+            let idx = 0;
+            while (_palStamp[slot] === exactStamp) {
+              if (_palKeys[slot] === key) {
+                idx = _palVals[slot];
+                break;
+              }
+              slot = (slot + 1) & PAL_HT_MASK;
+            }
+            lastKey = key;
+            lastIdx = idx;
+            out[p] = idx;
+          }
+        }
+      }
+      for (; p < pxCount; p++) {
+        const px = u32[p];
+        if ((px >>> 24) < alphaThreshold) continue;
+        const key = px & 0x00ffffff;
+        if (key === lastKey) {
+          out[p] = lastIdx;
+          continue;
+        }
+        let slot = (Math.imul(key, 2654435761) >>> 22) & PAL_HT_MASK;
+        let idx = 0;
+        while (_palStamp[slot] === exactStamp) {
+          if (_palKeys[slot] === key) {
+            idx = _palVals[slot];
+            break;
+          }
+          slot = (slot + 1) & PAL_HT_MASK;
+        }
+        lastKey = key;
+        lastIdx = idx;
+        out[p] = idx;
+      }
+      return out;
+    }
+    if (binToIndex) {
+      let lastPx = 0;
+      let lastIdx = 0;
+      let p = 0;
+      if (alphaThreshold > 0) {
+        while (p < lim4) {
+          if ((u32[p] | u32[p + 1] | u32[p + 2] | u32[p + 3]) === 0) {
+            p += 4;
+            continue;
+          }
+          for (let k = 0; k < 4; k++, p++) {
+            const px = u32[p];
+            if ((px >>> 24) < alphaThreshold) continue;
+            if (px === lastPx) {
+              out[p] = lastIdx;
+              continue;
+            }
+            const bin = ((px & 0xf8) << 7) | ((px & 0xf800) >>> 6) | ((px & 0xf80000) >>> 19);
+            const idx = binToIndex[bin];
+            lastPx = px;
+            lastIdx = idx;
+            out[p] = idx;
+          }
+        }
+      }
+      for (; p < pxCount; p++) {
+        const px = u32[p];
+        if ((px >>> 24) < alphaThreshold) continue;
+        if (px === lastPx) {
+          out[p] = lastIdx;
+          continue;
+        }
+        const bin = ((px & 0xf8) << 7) | ((px & 0xf800) >>> 6) | ((px & 0xf80000) >>> 19);
+        const idx = binToIndex[bin];
+        lastPx = px;
+        lastIdx = idx;
+        out[p] = idx;
+      }
+      return out;
+    }
+  }
+
+  // @section map_general_path | 通用缩放与背景混合场景的逐像素查表映射
+  let lastKey = -1;
+  let lastIdx = 0;
   for (let y = 0; y < height; y++) {
     const srcRowOff = y * width * 4;
     const dstRowBase = y * scale * outW;
     for (let x = 0; x < width; x++) {
       const si = srcRowOff + (x << 2);
-      const rgb = resolvePixelRgb(rgba[si], rgba[si + 1], rgba[si + 2], rgba[si + 3], alphaThreshold, useTransparent, bg);
       let idx = 0;
-      if (rgb >= 0) {
-        if (rgbToIndex) {
-          idx = rgbToIndex.get(rgb) ?? 0;
-        } else {
-          const bin = (((rgb >>> 16) & 255) >> 3) << 10 | (((rgb >>> 8) & 255) >> 3) << 5 | ((rgb & 255) >> 3);
-          idx = binToIndex[bin];
+      if (u32) {
+        const px = u32[y * width + x];
+        if ((px >>> 24) >= alphaThreshold) {
+          if (exactStamp && exactKeyIsLe) {
+            const key = px & 0x00ffffff;
+            if (key === lastKey) {
+              idx = lastIdx;
+            } else {
+              let slot = (Math.imul(key, 2654435761) >>> 22) & PAL_HT_MASK;
+              while (_palStamp[slot] === exactStamp) {
+                if (_palKeys[slot] === key) {
+                  idx = _palVals[slot];
+                  break;
+                }
+                slot = (slot + 1) & PAL_HT_MASK;
+              }
+              lastKey = key;
+              lastIdx = idx;
+            }
+          } else {
+            const bin = ((px & 0xf8) << 7) | ((px & 0xf800) >>> 6) | ((px & 0xf80000) >>> 19);
+            idx = binToIndex[bin];
+          }
+        }
+      } else {
+        const rgb = resolvePixelRgb(rgba[si], rgba[si + 1], rgba[si + 2], rgba[si + 3], alphaThreshold, useTransparent, bg);
+        if (rgb >= 0) {
+          if (exactStamp) {
+            const key = exactKeyIsLe
+              ? (((rgb >>> 16) & 255) | (rgb & 0xff00) | ((rgb & 255) << 16))
+              : rgb;
+            if (key === lastKey) {
+              idx = lastIdx;
+            } else {
+              let slot = (Math.imul(key, 2654435761) >>> 22) & PAL_HT_MASK;
+              while (_palStamp[slot] === exactStamp) {
+                if (_palKeys[slot] === key) {
+                  idx = _palVals[slot];
+                  break;
+                }
+                slot = (slot + 1) & PAL_HT_MASK;
+              }
+              lastKey = key;
+              lastIdx = idx;
+            }
+          } else {
+            const bin = (((rgb >>> 16) & 255) >> 3) << 10 | (((rgb >>> 8) & 255) >> 3) << 5 | ((rgb & 255) >> 3);
+            idx = binToIndex[bin];
+          }
         }
       }
       if (scale === 1) {
         out[dstRowBase + x] = idx;
-      } else {
+      } else if (idx !== 0) {
         const dx0 = x * scale;
         for (let kx = 0; kx < scale; kx++) out[dstRowBase + dx0 + kx] = idx;
       }
@@ -419,132 +929,246 @@ function mapFrameToIndices(rgba, width, height, scale, palette, alphaThreshold, 
   return out;
 }
 
-// @section encode_lzw_blocks | 执行符合 GIF89a 规范的变长 LZW 压缩与子块封装
-function encodeLzwBlocks(indices, minCodeSize) {
+// @section ensure_gif_out_capacity | 按需倍增复用 GIF 总输出缓冲避免逐帧拷贝
+function ensureGifOutCapacity(minBytes, keepBytes = 0) {
+  if (_gifOutBuf.length >= minBytes) return _gifOutBuf;
+  let cap = _gifOutBuf.length;
+  while (cap < minBytes) cap <<= 1;
+  const next = new Uint8Array(cap);
+  if (keepBytes > 0) next.set(_gifOutBuf.subarray(0, keepBytes), 0);
+  _gifOutBuf = next;
+  return _gifOutBuf;
+}
+
+// @section encode_lzw_into | 将单帧像素索引直接 LZW 压缩写入统一输出缓冲
+function encodeLzwInto(indices, minCodeSize, startPos, idxU32 = null) {
+  const n = indices.length;
   const clearCode = 1 << minCodeSize;
   const eoiCode = clearCode + 1;
-  const HT_SIZE = 8192;
-  const HT_MASK = HT_SIZE - 1;
-  const htKeys = new Int32Array(HT_SIZE);
-  const htVals = new Int16Array(HT_SIZE);
-  htKeys.fill(-1);
+  const maxBytes = ((n * 2) | 0) + 1024;
+  const out = ensureGifOutCapacity(startPos + maxBytes, startPos);
+  const htKeys = _lzwKeys;
+  const htVals = _lzwVals;
+  const htStamp = _lzwStamp;
+  const zeroChain = _lzwZeroChain;
+  let stamp = nextLzwStamp();
 
-  const chunks = [];
-  const subBlock = new Uint8Array(256);
+  let outPos = startPos;
+  out[outPos++] = minCodeSize;
+  let subHeaderPos = outPos++;
   let subLen = 0;
   let bitBuf = 0;
   let bitCount = 0;
 
-  // @section lzw_bit_emit | 将指定位宽的编码按小端位序写入 255 字节子块
-  const pushByte = byte => {
-    subBlock[++subLen] = byte;
-    if (subLen === 255) {
-      subBlock[0] = 255;
-      chunks.push(subBlock.slice(0, 256));
-      subLen = 0;
-    }
-  };
-
-  const emitCode = (code, size) => {
-    bitBuf |= (code << bitCount);
-    bitCount += size;
-    while (bitCount >= 8) {
-      pushByte(bitBuf & 0xff);
-      bitBuf >>>= 8;
-      bitCount -= 8;
-    }
-  };
-
   let codeSize = minCodeSize + 1;
   let limit = 1 << codeSize;
   let nextCode = eoiCode + 1;
+  zeroChain[0] = 0;
+  let zeroChainLen = 1;
 
-  emitCode(clearCode, codeSize);
+  // @section lzw_emit_initial_clear | 写入初始清空码重置解码器字典状态
+  bitBuf |= (clearCode << bitCount);
+  bitCount += codeSize;
+  while (bitCount >= 8) {
+    out[outPos++] = bitBuf & 0xff;
+    bitBuf >>>= 8;
+    bitCount -= 8;
+    if (++subLen === 255) {
+      out[subHeaderPos] = 255;
+      subHeaderPos = outPos++;
+      subLen = 0;
+    }
+  }
 
-  // @section lzw_dict_compress | 遍历像素索引维护哈希字典并处理 12 位溢出重置
-  if (indices.length > 0) {
+  // @section lzw_dict_compress | 遍历像素索引并以确定性零行程链跳过透明区哈希探查
+  if (n > 0) {
     let prefix = indices[0];
-    for (let i = 1; i < indices.length; i++) {
+    const u32Words = idxU32 ? (n >>> 2) : 0;
+    for (let i = 1; i < n; i++) {
       const k = indices[i];
+
+      // Zero-run analytical fast path: mathematically bit-identical to step-by-step LZW
+      if (prefix === 0 && k === 0) {
+        let j = i + 1;
+        if (idxU32) {
+          while (j < n && (j & 3) !== 0 && indices[j] === 0) j++;
+          if ((j & 3) === 0) {
+            let w = j >>> 2;
+            while (w < u32Words && idxU32[w] === 0) w++;
+            j = w << 2;
+            while (j < n && indices[j] === 0) j++;
+          }
+        } else {
+          while (j < n && indices[j] === 0) j++;
+        }
+        let total = (j - i) + 1;
+        while (total > zeroChainLen) {
+          const runLen = zeroChainLen;
+          const emit = zeroChain[runLen - 1];
+          bitBuf |= (emit << bitCount);
+          bitCount += codeSize;
+          while (bitCount >= 8) {
+            out[outPos++] = bitBuf & 0xff;
+            bitBuf >>>= 8;
+            bitCount -= 8;
+            if (++subLen === 255) {
+              out[subHeaderPos] = 255;
+              subHeaderPos = outPos++;
+              subLen = 0;
+            }
+          }
+          if (nextCode === limit && codeSize < 12) {
+            codeSize++;
+            limit <<= 1;
+          }
+          if (nextCode < 4096) {
+            const zKey = emit << 8;
+            let zSlot = (Math.imul(zKey, 2654435761) >>> 18) & LZW_HT_MASK;
+            while (htStamp[zSlot] === stamp) zSlot = (zSlot + 1) & LZW_HT_MASK;
+            const newCode = nextCode++;
+            htStamp[zSlot] = stamp;
+            htKeys[zSlot] = zKey;
+            htVals[zSlot] = newCode;
+            zeroChain[zeroChainLen++] = newCode;
+          } else {
+            bitBuf |= (clearCode << bitCount);
+            bitCount += codeSize;
+            while (bitCount >= 8) {
+              out[outPos++] = bitBuf & 0xff;
+              bitBuf >>>= 8;
+              bitCount -= 8;
+              if (++subLen === 255) {
+                out[subHeaderPos] = 255;
+                subHeaderPos = outPos++;
+                subLen = 0;
+              }
+            }
+            stamp = nextLzwStamp();
+            codeSize = minCodeSize + 1;
+            limit = 1 << codeSize;
+            nextCode = eoiCode + 1;
+            zeroChainLen = 1;
+          }
+          total -= runLen;
+        }
+        prefix = zeroChain[total - 1];
+        i = j - 1;
+        continue;
+      }
+
       const key = (prefix << 8) | k;
-      let slot = ((key * 2654435761) >>> 19) & HT_MASK;
+      let slot = (Math.imul(key, 2654435761) >>> 18) & LZW_HT_MASK;
       let found = -1;
-      while (true) {
-        const hk = htKeys[slot];
-        if (hk === -1) break;
-        if (hk === key) {
+      while (htStamp[slot] === stamp) {
+        if (htKeys[slot] === key) {
           found = htVals[slot];
           break;
         }
-        slot = (slot + 1) & HT_MASK;
+        slot = (slot + 1) & LZW_HT_MASK;
       }
       if (found >= 0) {
         prefix = found;
         continue;
       }
 
-      emitCode(prefix, codeSize);
+      bitBuf |= (prefix << bitCount);
+      bitCount += codeSize;
+      while (bitCount >= 8) {
+        out[outPos++] = bitBuf & 0xff;
+        bitBuf >>>= 8;
+        bitCount -= 8;
+        if (++subLen === 255) {
+          out[subHeaderPos] = 255;
+          subHeaderPos = outPos++;
+          subLen = 0;
+        }
+      }
+
       if (nextCode === limit && codeSize < 12) {
         codeSize++;
         limit <<= 1;
       }
 
       if (nextCode < 4096) {
+        const newCode = nextCode++;
+        htStamp[slot] = stamp;
         htKeys[slot] = key;
-        htVals[slot] = nextCode++;
+        htVals[slot] = newCode;
+        if (k === 0 && prefix === zeroChain[zeroChainLen - 1]) {
+          zeroChain[zeroChainLen++] = newCode;
+        }
       } else {
-        emitCode(clearCode, codeSize);
-        htKeys.fill(-1);
+        bitBuf |= (clearCode << bitCount);
+        bitCount += codeSize;
+        while (bitCount >= 8) {
+          out[outPos++] = bitBuf & 0xff;
+          bitBuf >>>= 8;
+          bitCount -= 8;
+          if (++subLen === 255) {
+            out[subHeaderPos] = 255;
+            subHeaderPos = outPos++;
+            subLen = 0;
+          }
+        }
+        stamp = nextLzwStamp();
         codeSize = minCodeSize + 1;
         limit = 1 << codeSize;
         nextCode = eoiCode + 1;
+        zeroChainLen = 1;
       }
       prefix = k;
     }
 
-    emitCode(prefix, codeSize);
+    bitBuf |= (prefix << bitCount);
+    bitCount += codeSize;
+    while (bitCount >= 8) {
+      out[outPos++] = bitBuf & 0xff;
+      bitBuf >>>= 8;
+      bitCount -= 8;
+      if (++subLen === 255) {
+        out[subHeaderPos] = 255;
+        subHeaderPos = outPos++;
+        subLen = 0;
+      }
+    }
     if (nextCode === limit && codeSize < 12) {
       codeSize++;
       limit <<= 1;
     }
   }
 
-  emitCode(eoiCode, codeSize);
+  // @section lzw_flush_eoi | 输出结束码、剩余比特位与零长度终止子块
+  bitBuf |= (eoiCode << bitCount);
+  bitCount += codeSize;
+  while (bitCount >= 8) {
+    out[outPos++] = bitBuf & 0xff;
+    bitBuf >>>= 8;
+    bitCount -= 8;
+    if (++subLen === 255) {
+      out[subHeaderPos] = 255;
+      subHeaderPos = outPos++;
+      subLen = 0;
+    }
+  }
   if (bitCount > 0) {
-    pushByte(bitBuf & 0xff);
+    out[outPos++] = bitBuf & 0xff;
+    if (++subLen === 255) {
+      out[subHeaderPos] = 255;
+      subHeaderPos = outPos++;
+      subLen = 0;
+    }
   }
   if (subLen > 0) {
-    subBlock[0] = subLen;
-    chunks.push(subBlock.slice(0, subLen + 1));
+    out[subHeaderPos] = subLen;
+    out[outPos++] = 0x00;
+  } else {
+    out[subHeaderPos] = 0x00;
   }
-  chunks.push(new Uint8Array([0x00]));
 
-  let totalLen = 1;
-  for (let i = 0; i < chunks.length; i++) totalLen += chunks[i].length;
-  const out = new Uint8Array(totalLen);
-  out[0] = minCodeSize;
-  let off = 1;
-  for (let i = 0; i < chunks.length; i++) {
-    out.set(chunks[i], off);
-    off += chunks[i].length;
-  }
-  return out;
+  return outPos;
 }
 
-// @section concat_uint8 | 拼接多个字节块生成最终连续二进制数组
-function concatUint8(parts) {
-  let total = 0;
-  for (let i = 0; i < parts.length; i++) total += parts[i].length;
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (let i = 0; i < parts.length; i++) {
-    out.set(parts[i], off);
-    off += parts[i].length;
-  }
-  return out;
-}
-
-// @section encode_gif_rgba_frames | 将多帧 RGBA 像素编码为标准 GIF89a 动图字节流
+// @section encode_gif_rgba_frames | 将多帧 RGBA 像素直接编码至连续 GIF89a 动图字节流
 export function encodeGifRgbaFrames(
   framesRgba,
   width,
@@ -581,60 +1205,64 @@ export function encodeGifRgbaFrames(
 
   // @section gif_header_and_gct | 构建全局调色板、逻辑屏幕描述符与循环扩展块
   const palette = buildGlobalPalette(framesRgba, frameBytes, safeThreshold, useTransparent, bg);
-  const parts = [];
-  parts.push(GIF89A_HEADER);
+  const headerMax = 6 + 7 + palette.gct.length + 19 + 64;
+  let out = ensureGifOutCapacity(headerMax, 0);
+  let pos = 0;
 
-  const lsd = new Uint8Array(7);
-  lsd[0] = outW & 0xff;
-  lsd[1] = (outW >>> 8) & 0xff;
-  lsd[2] = outH & 0xff;
-  lsd[3] = (outH >>> 8) & 0xff;
-  lsd[4] = 0x80 | 0x70 | (palette.gctSizeField & 0x07);
-  lsd[5] = 0;
-  lsd[6] = 0;
-  parts.push(lsd);
-  parts.push(palette.gct);
+  out.set(GIF89A_HEADER, pos);
+  pos += 6;
+
+  out[pos++] = outW & 0xff;
+  out[pos++] = (outW >>> 8) & 0xff;
+  out[pos++] = outH & 0xff;
+  out[pos++] = (outH >>> 8) & 0xff;
+  out[pos++] = 0x80 | 0x70 | (palette.gctSizeField & 0x07);
+  out[pos++] = 0;
+  out[pos++] = 0;
+
+  out.set(palette.gct, pos);
+  pos += palette.gct.length;
 
   const effectiveLoop = loop === true ? 0 : loop;
   if (effectiveLoop !== false && effectiveLoop !== null && Number.isInteger(effectiveLoop) && effectiveLoop >= 0) {
     const loopCount = Math.min(65535, effectiveLoop);
-    const netscape = new Uint8Array(19);
-    netscape[0] = 0x21;
-    netscape[1] = 0xff;
-    netscape[2] = 0x0b;
-    netscape.set(NETSCAPE_APP_ID, 3);
-    netscape[14] = 0x03;
-    netscape[15] = 0x01;
-    netscape[16] = loopCount & 0xff;
-    netscape[17] = (loopCount >>> 8) & 0xff;
-    netscape[18] = 0x00;
-    parts.push(netscape);
+    out[pos++] = 0x21;
+    out[pos++] = 0xff;
+    out[pos++] = 0x0b;
+    out.set(NETSCAPE_APP_ID, pos);
+    pos += 11;
+    out[pos++] = 0x03;
+    out[pos++] = 0x01;
+    out[pos++] = loopCount & 0xff;
+    out[pos++] = (loopCount >>> 8) & 0xff;
+    out[pos++] = 0x00;
   }
 
-  // @section gif_frame_blocks | 逐帧写入图形控制扩展、图像描述符与 LZW 数据
+  // @section gif_frame_blocks | 逐帧原地写入图形控制扩展、图像描述符与 LZW 数据
   const delayCs = Math.max(2, Math.min(65535, Math.round(100 / safeFps)));
   const gcePacked = 0x08 | (useTransparent ? 0x01 : 0x00);
 
   for (let f = 0; f < framesRgba.length; f++) {
-    const gce = new Uint8Array(8);
-    gce[0] = 0x21;
-    gce[1] = 0xf9;
-    gce[2] = 0x04;
-    gce[3] = gcePacked;
-    gce[4] = delayCs & 0xff;
-    gce[5] = (delayCs >>> 8) & 0xff;
-    gce[6] = 0;
-    gce[7] = 0x00;
-    parts.push(gce);
+    out = ensureGifOutCapacity(pos + 24, pos);
+    out[pos++] = 0x21;
+    out[pos++] = 0xf9;
+    out[pos++] = 0x04;
+    out[pos++] = gcePacked;
+    out[pos++] = delayCs & 0xff;
+    out[pos++] = (delayCs >>> 8) & 0xff;
+    out[pos++] = 0;
+    out[pos++] = 0x00;
 
-    const desc = new Uint8Array(10);
-    desc[0] = 0x2c;
-    desc[5] = outW & 0xff;
-    desc[6] = (outW >>> 8) & 0xff;
-    desc[7] = outH & 0xff;
-    desc[8] = (outH >>> 8) & 0xff;
-    desc[9] = 0x00;
-    parts.push(desc);
+    out[pos++] = 0x2c;
+    out[pos++] = 0;
+    out[pos++] = 0;
+    out[pos++] = 0;
+    out[pos++] = 0;
+    out[pos++] = outW & 0xff;
+    out[pos++] = (outW >>> 8) & 0xff;
+    out[pos++] = outH & 0xff;
+    out[pos++] = (outH >>> 8) & 0xff;
+    out[pos++] = 0x00;
 
     const indices = mapFrameToIndices(
       framesRgba[f],
@@ -646,9 +1274,10 @@ export function encodeGifRgbaFrames(
       useTransparent,
       bg
     );
-    parts.push(encodeLzwBlocks(indices, palette.minCodeSize));
+    pos = encodeLzwInto(indices, palette.minCodeSize, pos, IS_LITTLE_ENDIAN ? _idxScratchU32 : null);
   }
 
-  parts.push(new Uint8Array([0x3b]));
-  return concatUint8(parts);
+  out = ensureGifOutCapacity(pos + 1, pos);
+  out[pos++] = 0x3b;
+  return out.slice(0, pos);
 }

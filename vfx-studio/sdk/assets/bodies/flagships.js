@@ -3,8 +3,7 @@
  * Each body writes volumetric pixel silhouettes (surf.poly / surf.quadRibbon / surf.ring / surf.glint),
  * 2D velocity fields, dark-core vs hot-edge contrast, surf.addDarkRim(2) at end, and bespoke DSP audioFx().
  */
-import { clamp, easeOutCubic, fbm2, lerp, mulberry32, smoothstep } from "../../core/math.js";
-import { fastSin, fastTanh } from "../../audio/dsp_core.js";
+import { clamp, easeOutCubic, fastSin, fastTanh, fbm2, lerp, mulberry32, smoothstep } from "../../core/math.js";
 import { sampleCatmullRom } from "../../core/custom-shape.js";
 
 const outExpo = t => (t >= 1 ? 1 : 1 - Math.pow(2, -10 * clamp(t)));

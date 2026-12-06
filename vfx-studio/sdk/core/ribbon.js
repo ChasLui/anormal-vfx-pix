@@ -120,6 +120,8 @@ export function rasterizeRibbon(surf, rb, texture, tl, opts = {}) {
     const wm1 = w - 1, hm1 = h - 1;
     let fMinY = h, fMaxY = -1;
     let uMinY = h, uMaxY = -1;
+    const sampleCtx = { s: 0, v: 0, rel: 0, cross: 0, life, erode, reveal, seed };
+    const sampleFn = texture.sample;
 
     for (let s = tail; s <= headEnd; s += ds) {
       const rel = clamp((s - tail) / span);
@@ -142,10 +144,14 @@ export function rasterizeRibbon(surf, rb, texture, tl, opts = {}) {
       const etx = e.tx, ety = e.ty;
       const hasFlow = Boolean(etx || ety);
       const hasU = s >= 0;
+      sampleCtx.s = s;
+      sampleCtx.rel = rel;
+      sampleCtx.cross = cross;
 
       for (let k = 0; k <= vs; k++) {
         const v = k / vs;
-        let lv = texture.sample({ s, v, rel, cross, life, erode, reveal, seed });
+        sampleCtx.v = v;
+        let lv = sampleFn(sampleCtx);
         if (!(lv > 0)) continue;
         if (back) lv = lv > 1 ? lv - 1 : 1;
         const xi = Math.round(ix0 + dx * v);

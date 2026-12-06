@@ -11,6 +11,7 @@ import { BUILTIN, createRegistry } from "../assets/registry.js";
 import { compileVfxFile } from "../core/vfx-file.js";
 import { renderClip } from "../core/pipeline.js";
 import { bakeClipAudio } from "../audio/clip-audio.js";
+import { encodePcm16Stereo } from "../audio/wasm-audio.js";
 import { bakeSeamlessNoiseRgba, bakeSeamlessCurlFlowmapRgba } from "../core/noise-baker.js";
 import { composeRenderFramesRgba } from "../export/gif.js";
 import { encodePngRgba } from "../export/apng.js";
@@ -53,6 +54,7 @@ const SHA256_K = new Uint32Array([
 
 const _textEncoder = new TextEncoder();
 const _textDecoder = new TextDecoder("utf-8");
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04;
 const PNG_CACHE_LIMIT = 16;
 const _noisePngCache = new Map();
 const _flowPngCache = new Map();
@@ -225,16 +227,32 @@ export function encodeWavPcm16Bytes(L, R, sampleRate = 44100) {
   out[36] = 0x64; out[37] = 0x61; out[38] = 0x74; out[39] = 0x61;
   dv.setUint32(40, dataBytes, true);
 
-  let off = 44;
-  for (let i = 0; i < n; i++, off += 4) {
-    const rawL = L[i];
-    const rawR = R[i];
-    const sl = Number.isFinite(rawL) ? (rawL < -1 ? -1 : rawL > 1 ? 1 : rawL) : 0;
-    const sr0 = Number.isFinite(rawR) ? (rawR < -1 ? -1 : rawR > 1 ? 1 : rawR) : 0;
-    const il = Math.round(sl < 0 ? sl * 32768 : sl * 32767);
-    const ir = Math.round(sr0 < 0 ? sr0 * 32768 : sr0 * 32767);
-    dv.setInt16(off, Math.max(-32768, Math.min(32767, il)), true);
-    dv.setInt16(off + 2, Math.max(-32768, Math.min(32767, ir)), true);
+  if (n > 0) {
+    if (IS_LITTLE_ENDIAN && L instanceof Float32Array && R instanceof Float32Array) {
+      encodePcm16Stereo(L, R, new Int16Array(out.buffer, out.byteOffset + 44, n * 2));
+    } else if (IS_LITTLE_ENDIAN) {
+      const pcm = new Int16Array(out.buffer, out.byteOffset + 44, n * 2);
+      for (let i = 0, o = 0; i < n; i++, o += 2) {
+        let sL = L[i];
+        if (!(sL >= -1)) sL = sL < -1 ? -1 : 0; else if (sL > 1) sL = 1;
+        let sR = R[i];
+        if (!(sR >= -1)) sR = sR < -1 ? -1 : 0; else if (sR > 1) sR = 1;
+        pcm[o] = Math.round(sL < 0 ? sL * 32768 : sL * 32767);
+        pcm[o + 1] = Math.round(sR < 0 ? sR * 32768 : sR * 32767);
+      }
+    } else {
+      let off = 44;
+      for (let i = 0; i < n; i++, off += 4) {
+        const rawL = L[i];
+        const rawR = R[i];
+        const sl = Number.isFinite(rawL) ? (rawL < -1 ? -1 : rawL > 1 ? 1 : rawL) : 0;
+        const sr0 = Number.isFinite(rawR) ? (rawR < -1 ? -1 : rawR > 1 ? 1 : rawR) : 0;
+        const il = Math.round(sl < 0 ? sl * 32768 : sl * 32767);
+        const ir = Math.round(sr0 < 0 ? sr0 * 32768 : sr0 * 32767);
+        dv.setInt16(off, Math.max(-32768, Math.min(32767, il)), true);
+        dv.setInt16(off + 2, Math.max(-32768, Math.min(32767, ir)), true);
+      }
+    }
   }
   return out;
 }
@@ -343,26 +361,37 @@ function buildExportLayersMetadata(scene, ns, slug) {
   });
 }
 
-// @section pack_strip_glsl_es100 | 线性剥离注释与 ES300 条件编译块以便静态校验 ES100
+// @section pack_strip_glsl_es100 | 切片法线性剥离注释与 ES300 条件编译块以便静态校验 ES100
 function stripGlslForEs100(src) {
-  let noComments = "";
+  const parts = [];
+  let segStart = 0;
   let i = 0;
   const n = src.length;
   while (i < n) {
-    const ch = src[i];
-    const next = src[i + 1];
-    if (ch === "/" && next === "/") {
-      i += 2;
-      while (i < n && src[i] !== "\n") i++;
-    } else if (ch === "/" && next === "*") {
-      i += 2;
-      while (i < n && !(src[i] === "*" && src[i + 1] === "/")) i++;
-      i += 2;
-    } else {
-      noComments += ch;
-      i++;
+    const ch = src.charCodeAt(i);
+    if (ch === 47) {
+      const next = src.charCodeAt(i + 1);
+      if (next === 47) {
+        if (i > segStart) parts.push(src.slice(segStart, i));
+        const nl = src.indexOf("\n", i + 2);
+        if (nl < 0) { segStart = n; break; }
+        segStart = nl;
+        i = nl + 1;
+        continue;
+      }
+      if (next === 42) {
+        if (i > segStart) parts.push(src.slice(segStart, i));
+        const end = src.indexOf("*/", i + 2);
+        if (end < 0) { segStart = n; break; }
+        segStart = end + 2;
+        i = segStart;
+        continue;
+      }
     }
+    i++;
   }
+  if (segStart < n) parts.push(src.slice(segStart));
+  const noComments = parts.length === 1 ? parts[0] : parts.join("");
   // Remove `#if __VERSION__ >= 300 ... #else` branches linearly without regex backtracking
   const lines = noComments.split("\n");
   const kept = [];
@@ -385,7 +414,7 @@ function stripGlslForEs100(src) {
 }
 
 // @section pack_validate_in_memory | 内存校验导出的全部 PNG、JSON、GLSL、WAV 与 Python 契约
-function validatePackInMemory(files, effects, opts) {
+function validatePackInMemory(files, effects, opts, textCache = null) {
   const errors = [];
   const warnings = [];
   const stats = {
@@ -439,7 +468,8 @@ function validatePackInMemory(files, effects, opts) {
     } else if (fp.endsWith(".json") || fp.endsWith(".material")) {
       stats.jsonCount++;
       try {
-        const parsed = JSON.parse(_textDecoder.decode(data));
+        const text = (textCache && textCache.get(fp)) ?? _textDecoder.decode(data);
+        const parsed = JSON.parse(text);
         if (fp === "RP/manifest.json" || fp === "BP/manifest.json") {
           const hdrUuid = parsed?.header?.uuid;
           const modUuid = parsed?.modules?.[0]?.uuid;
@@ -455,7 +485,7 @@ function validatePackInMemory(files, effects, opts) {
       }
     } else if (fp.endsWith(".vertex") || fp.endsWith(".fragment") || fp.endsWith(".h")) {
       stats.glslCount++;
-      const src = _textDecoder.decode(data);
+      const src = (textCache && textCache.get(fp)) ?? _textDecoder.decode(data);
       const nl = src.indexOf("\n");
       const firstLine = nl >= 0 ? src.slice(0, nl) : src;
       if (!firstLine.includes("// __multiversion__")) {
@@ -522,7 +552,7 @@ function validatePackInMemory(files, effects, opts) {
       }
     } else if (fp.endsWith(".py")) {
       stats.pyCount++;
-      const src = _textDecoder.decode(data);
+      const src = (textCache && textCache.get(fp)) ?? _textDecoder.decode(data);
       if (/(^|[^A-Za-z0-9_])f["']/.test(src)) {
         errors.push(`Python 3 f-string detected in ${fp}`);
       }
@@ -544,10 +574,12 @@ function validatePackInMemory(files, effects, opts) {
   let entMats = {};
   let postMats = {};
   try {
-    if (entMatRaw) entMats = JSON.parse(_textDecoder.decode(entMatRaw)).materials || {};
+    const t = (textCache && textCache.get("RP/materials/entity.material")) ?? (entMatRaw ? _textDecoder.decode(entMatRaw) : null);
+    if (t) entMats = JSON.parse(t).materials || {};
   } catch { /* already reported */ }
   try {
-    if (postMatRaw) postMats = JSON.parse(_textDecoder.decode(postMatRaw)).materials || {};
+    const t = (textCache && textCache.get("RP/materials/postprocess.material")) ?? (postMatRaw ? _textDecoder.decode(postMatRaw) : null);
+    if (t) postMats = JSON.parse(t).materials || {};
   } catch { /* already reported */ }
 
   for (let i = 0; i < effects.length; i++) {
@@ -689,8 +721,10 @@ export function buildMc3dPackFiles(
   const pkgName = `${ns}_vfx`;
   const reg = registry || getDefaultRegistry();
   const files = [];
+  const textCache = new Map();
 
   const pushText = (relPath, text) => {
+    textCache.set(relPath, text);
     files.push({ path: relPath, data: _textEncoder.encode(text) });
   };
   const pushBytes = (relPath, bytes) => {
@@ -1139,7 +1173,7 @@ export function buildMc3dPackFiles(
   pushText("README.txt", buildReadmeText(packName, ns, pkgName, effects, { includePython, includeAudio }));
 
   // @section pack_validate_and_summarize | 执行内存校验并附加确定性清单摘要文件
-  const validation = validatePackInMemory(files, effects, { includePython, includeAudio, includePreview });
+  const validation = validatePackInMemory(files, effects, { includePython, includeAudio, includePreview }, textCache);
   const summaryPayload = {
     ok: validation.ok,
     packName,

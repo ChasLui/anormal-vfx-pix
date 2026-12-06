@@ -554,7 +554,7 @@ export class IndexSurface {
     if (fMaxY > this._fMaxY) this._fMaxY = fMaxY;
   }
 
-  // @section ring | 椭圆冲击波光环绘制（内联像素直写）
+  // @section ring | 椭圆冲击波光环绘制（复旋转递推与内联像素直写）
   /** Auto-dense elliptical shockwave ring (zero comb gaps). */
   ring(cx, cy, rx, ry, width = 3, lvCore = 6, lvMid = 4, lvEdge = 2, wobbleFn = null, zone = this.activeZone) {
     if (!Number.isFinite(cx) || !Number.isFinite(cy) || !(rx > 0) || !(ry > 0) || !Number.isFinite(rx) || !Number.isFinite(ry) || !(width > 0) || !Number.isFinite(width)) return;
@@ -562,37 +562,49 @@ export class IndexSurface {
     const segs = Math.max(36, Math.ceil(perim * 1.6));
     const steps = Math.max(1, Math.ceil(width * 1.6));
     const twoPiOverSegs = (Math.PI * 2) / segs;
+    const cD = Math.cos(twoPiOverSegs), sD = Math.sin(twoPiOverSegs);
+    const invSteps = 1 / steps;
+    const wStep = width * invSteps;
+    const coreEnd = Math.ceil(0.28 * steps);
+    const midEnd = Math.ceil(0.68 * steps);
     const { w, h, level, tint, zone: zn, flowX, flowY, activeTint } = this;
     const wm1 = w - 1, hm1 = h - 1;
     const cCore = lvCore > MAX_LEVEL ? MAX_LEVEL : (lvCore | 0);
     const cMid = lvMid > MAX_LEVEL ? MAX_LEVEL : (lvMid | 0);
     const cEdge = lvEdge > MAX_LEVEL ? MAX_LEVEL : (lvEdge | 0);
     let fMinY = h, fMaxY = -1;
+    let ca = 1, sa = 0;
     for (let i = 0; i < segs; i++) {
-      const a = i * twoPiOverSegs;
-      const ca = Math.cos(a), sa = Math.sin(a);
-      const wob = wobbleFn ? wobbleFn(a, ca, sa) : 0;
+      const wob = wobbleFn ? wobbleFn(i * twoPiOverSegs, ca, sa) : 0;
       const px = cx + ca * (rx + wob * 0.6);
       const py = cy + sa * (ry + wob);
+      const stepX = ca * wStep;
+      const stepY = sa * wStep;
+      let curX = px, curY = py;
       for (let j = 0; j < steps; j++) {
-        const k = j / steps;
-        const d = k * width;
-        const ilv = k < 0.28 ? cCore : (k < 0.68 ? cMid : cEdge);
-        if (ilv <= 0) continue;
-        const xi = Math.round(px - ca * d);
-        const yi = Math.round(py - sa * d);
-        if (xi < 1 || yi < 1 || xi >= wm1 || yi >= hm1) continue;
-        const idx = yi * w + xi;
-        if (ilv > level[idx]) {
-          level[idx] = ilv;
-          tint[idx] = activeTint;
-          zn[idx] = zone;
-          flowX[idx] = ca;
-          flowY[idx] = sa;
-          if (yi < fMinY) fMinY = yi;
-          if (yi > fMaxY) fMaxY = yi;
+        const ilv = j < coreEnd ? cCore : (j < midEnd ? cMid : cEdge);
+        if (ilv > 0) {
+          const xi = Math.round(curX);
+          const yi = Math.round(curY);
+          if (xi >= 1 && yi >= 1 && xi < wm1 && yi < hm1) {
+            const idx = yi * w + xi;
+            if (ilv > level[idx]) {
+              level[idx] = ilv;
+              tint[idx] = activeTint;
+              zn[idx] = zone;
+              flowX[idx] = ca;
+              flowY[idx] = sa;
+              if (yi < fMinY) fMinY = yi;
+              if (yi > fMaxY) fMaxY = yi;
+            }
+          }
         }
+        curX -= stepX;
+        curY -= stepY;
       }
+      const nca = ca * cD - sa * sD;
+      sa = sa * cD + ca * sD;
+      ca = nca;
     }
     if (fMinY < this._fMinY) this._fMinY = fMinY;
     if (fMaxY > this._fMaxY) this._fMaxY = fMaxY;

@@ -125,7 +125,7 @@ export const meteorStrike = {
         }
       }
 
-      // FBM-sculpted fireball dome rising from crater
+      // FBM-sculpted fireball dome rising from crater (row-hoisted 3-octave Y + upper-bound cull + direct write)
       const domeR = lerp(12, 34, pop) * (1 - fade * 0.25);
       const domeY = GND - lerp(6, 20, easeOutCubic(u));
       const y0 = Math.max(6, Math.floor(domeY - domeR - 3));
@@ -133,19 +133,89 @@ export const meteorStrike = {
       const x0 = Math.max(6, Math.floor(CX - domeR - 3));
       const x1 = Math.min(surf.w - 7, Math.ceil(CX + domeR + 3));
       const invR = 1 / Math.max(1, domeR);
-      for (let y = y0; y <= y1; y++) {
-        const dy = (y - domeY) * invR;
-        for (let x = x0; x <= x1; x++) {
-          const dx = (x - CX) * invR;
-          const dist = Math.hypot(dx, dy * 1.12);
-          if (dist > 1.18) continue;
-          const n = fbm2(x * 0.11, y * 0.11 + age * 3.8, 71, 3);
-          const billow = 1.0 - dist + (n - 0.44) * 0.62 - fade * 1.15;
-          if (billow < 0.08) continue;
-          const heat = billow * (1 - u * 0.42);
-          const lv = heat > 0.72 ? 6 : (heat > 0.52 ? 5 : (heat > 0.36 ? 4 : (heat > 0.22 ? 3 : (heat > 0.13 ? 2 : 1))));
-          surf.put(x, y, lv, dx, dy - 0.6);
+      const maxDist = Math.min(1.18, 1.2672 - fade * 1.15);
+      const maxDistSq = maxDist > 0 ? maxDist * maxDist : -1;
+      if (maxDistSq > 0) {
+        const { w: sw, level: sLv, tint: sTn, zone: sZn, flowX: sFx, flowY: sFy, activeTint: sAt, activeZone: sAz } = surf;
+        const invNorm3 = (1 / 4294967296) / 0.875;
+        const sdStep = Math.imul(17, 982451653);
+        const hs0 = Math.imul(71, 982451653), hs1 = (hs0 + sdStep) | 0, hs2 = (hs1 + sdStep) | 0;
+        const heatScale = 1 - u * 0.42;
+        const fadeCut = fade * 1.15;
+        let fMinY = surf.h, fMaxY = -1;
+        for (let y = y0; y <= y1; y++) {
+          const dy = (y - domeY) * invR;
+          const dyS = dy * 1.12;
+          const dyS2 = dyS * dyS;
+          if (dyS2 > maxDistSq) continue;
+          const ny = y * 0.11 + age * 3.8;
+          const iy0 = Math.floor(ny), fy0 = ny - iy0, uy0 = fy0 * fy0 * (3 - 2 * fy0);
+          const hy00 = (Math.imul(iy0, 668265263) + hs0) | 0, hy01 = (hy00 + 668265263) | 0;
+          const ny1 = ny * 2.03, iy1 = Math.floor(ny1), fy1 = ny1 - iy1, uy1 = fy1 * fy1 * (3 - 2 * fy1);
+          const hy10 = (Math.imul(iy1, 668265263) + hs1) | 0, hy11 = (hy10 + 668265263) | 0;
+          const ny2 = ny * 4.1209, iy2 = Math.floor(ny2), fy2 = ny2 - iy2, uy2 = fy2 * fy2 * (3 - 2 * fy2);
+          const hy20 = (Math.imul(iy2, 668265263) + hs2) | 0, hy21 = (hy20 + 668265263) | 0;
+          const rowOff = y * sw;
+          const flowDy = dy - 0.6;
+          for (let x = x0; x <= x1; x++) {
+            const dx = (x - CX) * invR;
+            const dSq = dx * dx + dyS2;
+            if (dSq > maxDistSq) continue;
+            const dist = Math.sqrt(dSq);
+            const rx = x * 0.11;
+            let ix = Math.floor(rx), fx = rx - ix, ux = fx * fx * (3 - 2 * fx);
+            let hx0 = Math.imul(ix, 374761393), hx1 = (hx0 + 374761393) | 0;
+            let h0 = Math.imul(((hx0 + hy00) | 0) ^ (((hx0 + hy00) | 0) >>> 13), 1274126177);
+            let h1 = Math.imul(((hx1 + hy00) | 0) ^ (((hx1 + hy00) | 0) >>> 13), 1274126177);
+            let h2 = Math.imul(((hx0 + hy01) | 0) ^ (((hx0 + hy01) | 0) >>> 13), 1274126177);
+            let h3 = Math.imul(((hx1 + hy01) | 0) ^ (((hx1 + hy01) | 0) >>> 13), 1274126177);
+            let a = (h0 ^ (h0 >>> 16)) >>> 0, b = (h1 ^ (h1 >>> 16)) >>> 0;
+            let c = (h2 ^ (h2 >>> 16)) >>> 0, d = (h3 ^ (h3 >>> 16)) >>> 0;
+            let ab = a + (b - a) * ux, cd = c + (d - c) * ux;
+            let sum = 0.5 * (ab + (cd - ab) * uy0);
+
+            let rxs = rx * 2.03;
+            ix = Math.floor(rxs); fx = rxs - ix; ux = fx * fx * (3 - 2 * fx);
+            hx0 = Math.imul(ix, 374761393); hx1 = (hx0 + 374761393) | 0;
+            h0 = Math.imul(((hx0 + hy10) | 0) ^ (((hx0 + hy10) | 0) >>> 13), 1274126177);
+            h1 = Math.imul(((hx1 + hy10) | 0) ^ (((hx1 + hy10) | 0) >>> 13), 1274126177);
+            h2 = Math.imul(((hx0 + hy11) | 0) ^ (((hx0 + hy11) | 0) >>> 13), 1274126177);
+            h3 = Math.imul(((hx1 + hy11) | 0) ^ (((hx1 + hy11) | 0) >>> 13), 1274126177);
+            a = (h0 ^ (h0 >>> 16)) >>> 0; b = (h1 ^ (h1 >>> 16)) >>> 0;
+            c = (h2 ^ (h2 >>> 16)) >>> 0; d = (h3 ^ (h3 >>> 16)) >>> 0;
+            ab = a + (b - a) * ux; cd = c + (d - c) * ux;
+            sum += 0.25 * (ab + (cd - ab) * uy1);
+
+            rxs = rx * 4.1209;
+            ix = Math.floor(rxs); fx = rxs - ix; ux = fx * fx * (3 - 2 * fx);
+            hx0 = Math.imul(ix, 374761393); hx1 = (hx0 + 374761393) | 0;
+            h0 = Math.imul(((hx0 + hy20) | 0) ^ (((hx0 + hy20) | 0) >>> 13), 1274126177);
+            h1 = Math.imul(((hx1 + hy20) | 0) ^ (((hx1 + hy20) | 0) >>> 13), 1274126177);
+            h2 = Math.imul(((hx0 + hy21) | 0) ^ (((hx0 + hy21) | 0) >>> 13), 1274126177);
+            h3 = Math.imul(((hx1 + hy21) | 0) ^ (((hx1 + hy21) | 0) >>> 13), 1274126177);
+            a = (h0 ^ (h0 >>> 16)) >>> 0; b = (h1 ^ (h1 >>> 16)) >>> 0;
+            c = (h2 ^ (h2 >>> 16)) >>> 0; d = (h3 ^ (h3 >>> 16)) >>> 0;
+            ab = a + (b - a) * ux; cd = c + (d - c) * ux;
+            const n = (sum + 0.125 * (ab + (cd - ab) * uy2)) * invNorm3;
+
+            const billow = 1.0 - dist + (n - 0.44) * 0.62 - fadeCut;
+            if (billow < 0.08) continue;
+            const heat = billow * heatScale;
+            const lv = heat > 0.72 ? 6 : (heat > 0.52 ? 5 : (heat > 0.36 ? 4 : (heat > 0.22 ? 3 : (heat > 0.13 ? 2 : 1))));
+            const idx = rowOff + x;
+            if (lv > sLv[idx]) {
+              sLv[idx] = lv;
+              sTn[idx] = sAt;
+              sZn[idx] = sAz;
+              sFx[idx] = dx;
+              sFy[idx] = flowDy;
+              if (y < fMinY) fMinY = y;
+              if (y > fMaxY) fMaxY = y;
+            }
+          }
         }
+        if (fMinY < surf._fMinY) surf._fMinY = fMinY;
+        if (fMaxY > surf._fMaxY) surf._fMaxY = fMaxY;
       }
 
       // 10 ballistic lava boulders & ember streaks arcing out of crater
@@ -532,26 +602,76 @@ export const holyPillar = {
       energy = clamp((1 - fade) * 0.88 + impact * 0.35);
 
       const halfW = lerp(4, 17.5, pop) * (1 - fade * 0.72);
-      if (halfW > 0.8) {
+      const maxColDist = Math.min(1.15, 1.1576 - fade * 0.92);
+      if (halfW > 0.8 && maxColDist > 0) {
         const xMin = Math.max(6, Math.floor(CX - halfW - 3));
         const xMax = Math.min(surf.w - 7, Math.ceil(CX + halfW + 3));
         const invHW = 1 / Math.max(1, halfW);
+        const { w: sw, level: sLv, tint: sTn, zone: sZn, flowX: sFx, flowY: sFy, activeTint: sAt, activeZone: sAz } = surf;
+        const invNorm2 = (1 / 4294967296) / 0.75;
+        const sdStep = Math.imul(17, 982451653);
+        const hs0 = Math.imul(193, 982451653), hs1 = (hs0 + sdStep) | 0;
+        const invSpanY = 1 / Math.max(1, GND - TOP_Y);
+        const fadeCut = fade * 0.92;
+        const allowLv6 = fade < 0.55;
+        let fMinY = surf.h, fMaxY = -1;
         for (let y = TOP_Y; y <= GND; y++) {
-          const yNorm = (y - TOP_Y) / Math.max(1, GND - TOP_Y);
+          const yNorm = (y - TOP_Y) * invSpanY;
           const flareBot = 1 + Math.pow(yNorm, 3.5) * 0.35;
           const localHW = halfW * flareBot;
           const invLocal = 1 / Math.max(1, localHW);
+          const ny = y * 0.065 - age * 7.5;
+          const iy0 = Math.floor(ny), fy0 = ny - iy0, uy0 = fy0 * fy0 * (3 - 2 * fy0);
+          const hy00 = (Math.imul(iy0, 668265263) + hs0) | 0, hy01 = (hy00 + 668265263) | 0;
+          const ny1 = ny * 2.03, iy1 = Math.floor(ny1), fy1 = ny1 - iy1, uy1 = fy1 * fy1 * (3 - 2 * fy1);
+          const hy10 = (Math.imul(iy1, 668265263) + hs1) | 0, hy11 = (hy10 + 668265263) | 0;
+          const rowOff = y * sw;
           for (let x = xMin; x <= xMax; x++) {
-            const dist = Math.abs(x - CX) * invLocal;
-            if (dist > 1.15) continue;
-            const flute = fbm2((x - CX) * 0.26, y * 0.065 - age * 7.5, 193, 2);
-            const val = 1.0 - dist + (flute - 0.46) * 0.44 - fade * 0.92;
+            const dxC = x - CX;
+            const dist = (dxC < 0 ? -dxC : dxC) * invLocal;
+            if (dist > maxColDist) continue;
+            const rx = dxC * 0.26;
+            let ix = Math.floor(rx), fx = rx - ix, ux = fx * fx * (3 - 2 * fx);
+            let hx0 = Math.imul(ix, 374761393), hx1 = (hx0 + 374761393) | 0;
+            let h0 = Math.imul(((hx0 + hy00) | 0) ^ (((hx0 + hy00) | 0) >>> 13), 1274126177);
+            let h1 = Math.imul(((hx1 + hy00) | 0) ^ (((hx1 + hy00) | 0) >>> 13), 1274126177);
+            let h2 = Math.imul(((hx0 + hy01) | 0) ^ (((hx0 + hy01) | 0) >>> 13), 1274126177);
+            let h3 = Math.imul(((hx1 + hy01) | 0) ^ (((hx1 + hy01) | 0) >>> 13), 1274126177);
+            let a = (h0 ^ (h0 >>> 16)) >>> 0, b = (h1 ^ (h1 >>> 16)) >>> 0;
+            let c = (h2 ^ (h2 >>> 16)) >>> 0, d = (h3 ^ (h3 >>> 16)) >>> 0;
+            let ab = a + (b - a) * ux, cd = c + (d - c) * ux;
+            let sum = 0.5 * (ab + (cd - ab) * uy0);
+
+            const rx1 = rx * 2.03;
+            ix = Math.floor(rx1); fx = rx1 - ix; ux = fx * fx * (3 - 2 * fx);
+            hx0 = Math.imul(ix, 374761393); hx1 = (hx0 + 374761393) | 0;
+            h0 = Math.imul(((hx0 + hy10) | 0) ^ (((hx0 + hy10) | 0) >>> 13), 1274126177);
+            h1 = Math.imul(((hx1 + hy10) | 0) ^ (((hx1 + hy10) | 0) >>> 13), 1274126177);
+            h2 = Math.imul(((hx0 + hy11) | 0) ^ (((hx0 + hy11) | 0) >>> 13), 1274126177);
+            h3 = Math.imul(((hx1 + hy11) | 0) ^ (((hx1 + hy11) | 0) >>> 13), 1274126177);
+            a = (h0 ^ (h0 >>> 16)) >>> 0; b = (h1 ^ (h1 >>> 16)) >>> 0;
+            c = (h2 ^ (h2 >>> 16)) >>> 0; d = (h3 ^ (h3 >>> 16)) >>> 0;
+            ab = a + (b - a) * ux; cd = c + (d - c) * ux;
+            const flute = (sum + 0.25 * (ab + (cd - ab) * uy1)) * invNorm2;
+
+            const val = 1.0 - dist + (flute - 0.46) * 0.44 - fadeCut;
             if (val < 0.08) continue;
-            const lv = (dist < 0.17 && val > 0.68 && fade < 0.55) ? 6
+            const lv = (dist < 0.17 && val > 0.68 && allowLv6) ? 6
               : (val > 0.58 ? 5 : (val > 0.38 ? 4 : (val > 0.22 ? 3 : (val > 0.13 ? 2 : 1))));
-            surf.put(x, y, lv, (x - CX) * invHW * 0.2, -0.95);
+            const idx = rowOff + x;
+            if (lv > sLv[idx]) {
+              sLv[idx] = lv;
+              sTn[idx] = sAt;
+              sZn[idx] = sAz;
+              sFx[idx] = dxC * invHW * 0.2;
+              sFy[idx] = -0.95;
+              if (y < fMinY) fMinY = y;
+              if (y > fMaxY) fMaxY = y;
+            }
           }
         }
+        if (fMinY < surf._fMinY) surf._fMinY = fMinY;
+        if (fMaxY > surf._fMaxY) surf._fMaxY = fMaxY;
       }
 
       // Ground golden shockwave & sanctuary halo
