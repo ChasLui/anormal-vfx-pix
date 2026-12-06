@@ -62,6 +62,11 @@ export class IndexSurface {
     }
     this._dist = null;
     this._xs = [];
+    this._symLevel = null;
+    this._symTint = null;
+    this._symZone = null;
+    this._symLight = null;
+    this._symLightTint = null;
     this._wroteFlow = true;
     this._fMinY = 0;
     this._fMaxY = h - 1;
@@ -1040,5 +1045,218 @@ export class IndexSurface {
       }
     }
     return { level: this.level.slice(), tint: this.tint.slice(), zone: this.zone.slice(), rowMinX, rowMaxX, minY, maxY };
+  }
+
+  // @section apply_symmetry | 应用水平垂直镜像与多折旋转对称变换
+  applySymmetry(opts) {
+    if (!opts || typeof opts !== "object") return;
+    const mirrorX = Boolean(opts.mirrorX);
+    const mirrorY = Boolean(opts.mirrorY);
+    const rawFolds = Number.isFinite(opts.radialSymmetry) ? Math.round(opts.radialSymmetry) : 1;
+    const folds = rawFolds > 1 ? Math.min(16, rawFolds) : 1;
+    if (!mirrorX && !mirrorY && folds <= 1) return;
+
+    const { w, h, level, tint, zone, light, lightTint } = this;
+
+    // @section apply_symmetry:mirror_x | 绕画布水平中心执行左右对称最大值混合
+    if (mirrorX) {
+      const halfW = w >> 1;
+      const hasLt = this._lMaxY >= this._lMinY;
+      const lMinY = this._lMinY;
+      const lMaxY = this._lMaxY;
+      for (let y = 0; y < h; y++) {
+        const row = y * w;
+        const rowHasLt = hasLt && y >= lMinY && y <= lMaxY;
+        for (let x = 0; x < halfW; x++) {
+          const i = row + x;
+          const j = row + (w - 1 - x);
+          const lvI = level[i];
+          const lvJ = level[j];
+          if (lvI > lvJ) {
+            level[j] = lvI;
+            tint[j] = tint[i];
+            zone[j] = zone[i];
+          } else if (lvJ > lvI) {
+            level[i] = lvJ;
+            tint[i] = tint[j];
+            zone[i] = zone[j];
+          }
+          if (rowHasLt) {
+            const li = light[i];
+            const lj = light[j];
+            if (li > 0 || lj > 0) {
+              const sum = li + lj;
+              const bestTint = li >= lj ? lightTint[i] : lightTint[j];
+              light[i] = sum;
+              light[j] = sum;
+              lightTint[i] = bestTint;
+              lightTint[j] = bestTint;
+            }
+          }
+        }
+      }
+    }
+
+    // @section apply_symmetry:mirror_y | 绕画布垂直中心执行上下对称并同步光晕行域
+    if (mirrorY) {
+      const halfH = h >> 1;
+      const hasLt = this._lMaxY >= this._lMinY;
+      const origLMinY = this._lMinY;
+      const origLMaxY = this._lMaxY;
+      let newLMinY = origLMinY;
+      let newLMaxY = origLMaxY;
+      for (let y = 0; y < halfH; y++) {
+        const my = h - 1 - y;
+        const rowA = y * w;
+        const rowB = my * w;
+        const pairHasLt = hasLt && ((y >= origLMinY && y <= origLMaxY) || (my >= origLMinY && my <= origLMaxY));
+        for (let x = 0; x < w; x++) {
+          const i = rowA + x;
+          const j = rowB + x;
+          const lvI = level[i];
+          const lvJ = level[j];
+          if (lvI > lvJ) {
+            level[j] = lvI;
+            tint[j] = tint[i];
+            zone[j] = zone[i];
+          } else if (lvJ > lvI) {
+            level[i] = lvJ;
+            tint[i] = tint[j];
+            zone[i] = zone[j];
+          }
+          if (pairHasLt) {
+            const li = light[i];
+            const lj = light[j];
+            if (li > 0 || lj > 0) {
+              const sum = li + lj;
+              const bestTint = li >= lj ? lightTint[i] : lightTint[j];
+              light[i] = sum;
+              light[j] = sum;
+              lightTint[i] = bestTint;
+              lightTint[j] = bestTint;
+              if (y < newLMinY) newLMinY = y;
+              if (my > newLMaxY) newLMaxY = my;
+            }
+          }
+        }
+      }
+      this._lMinY = newLMinY;
+      this._lMaxY = newLMaxY;
+    }
+
+    // @section apply_symmetry:radial | 基于复用缓冲执行多折旋转最近邻采样与光晕累加
+    if (folds >= 2) {
+      const b = this.scanBounds();
+      const hasLv = b.minX <= b.maxX;
+      const origLMinY = this._lMinY;
+      const origLMaxY = this._lMaxY;
+      const hasLt = origLMaxY >= origLMinY;
+      if (!hasLv && !hasLt) return;
+
+      const n = w * h;
+      if (!this._symLevel || this._symLevel.length !== n) {
+        this._symLevel = new Uint8Array(n);
+        this._symTint = new Uint8Array(n);
+        this._symZone = new Uint8Array(n);
+        this._symLight = new Float32Array(n);
+        this._symLightTint = new Uint8Array(n);
+      }
+      const sLevel = this._symLevel;
+      const sTint = this._symTint;
+      const sZone = this._symZone;
+      const sLight = this._symLight;
+      const sLightTint = this._symLightTint;
+
+      sLevel.set(level);
+      sTint.set(tint);
+      sZone.set(zone);
+      if (hasLt) {
+        const lStart = origLMinY * w;
+        const lEnd = (origLMaxY + 1) * w;
+        sLight.set(light.subarray(lStart, lEnd), lStart);
+        sLightTint.set(lightTint.subarray(lStart, lEnd), lStart);
+      }
+
+      const cx = (w - 1) * 0.5;
+      const cy = (h - 1) * 0.5;
+      let maxR = 0;
+      if (hasLt) {
+        const dxMax = Math.max(cx, w - 1 - cx);
+        const dyMax = Math.max(Math.abs(origLMinY - cy), Math.abs(origLMaxY - cy));
+        maxR = Math.hypot(dxMax, dyMax) + 1;
+      } else {
+        const dxMax = Math.max(Math.abs(b.minX - cx), Math.abs(b.maxX - cx));
+        const dyMax = Math.max(Math.abs(b.minY - cy), Math.abs(b.maxY - cy));
+        maxR = Math.hypot(dxMax, dyMax) + 1;
+      }
+      const x0 = Math.max(0, Math.floor(cx - maxR));
+      const x1 = Math.min(w - 1, Math.ceil(cx + maxR));
+      const y0 = Math.max(0, Math.floor(cy - maxR));
+      const y1 = Math.min(h - 1, Math.ceil(cy + maxR));
+
+      const cosArr = new Float64Array(folds);
+      const sinArr = new Float64Array(folds);
+      const step = (Math.PI * 2) / folds;
+      for (let k = 1; k < folds; k++) {
+        const ang = step * k;
+        cosArr[k] = Math.cos(ang);
+        sinArr[k] = Math.sin(ang);
+      }
+
+      let newLMinY = origLMinY;
+      let newLMaxY = origLMaxY;
+
+      for (let dy = y0; dy <= y1; dy++) {
+        const ry = dy - cy;
+        const dRow = dy * w;
+        for (let dx = x0; dx <= x1; dx++) {
+          const rx = dx - cx;
+          const di = dRow + dx;
+          let bestLv = level[di];
+          let bestTint = tint[di];
+          let bestZone = zone[di];
+          let curLight = hasLt ? light[di] : 0;
+          let curLightTint = hasLt ? lightTint[di] : 0;
+          let wroteLight = false;
+
+          for (let k = 1; k < folds; k++) {
+            const ca = cosArr[k];
+            const sa = sinArr[k];
+            const sx = Math.round(cx + rx * ca + ry * sa);
+            const sy = Math.round(cy - rx * sa + ry * ca);
+            if (sx < 0 || sx >= w || sy < 0 || sy >= h) continue;
+            const si = sy * w + sx;
+            const slv = sLevel[si];
+            if (slv > bestLv) {
+              bestLv = slv;
+              bestTint = sTint[si];
+              bestZone = sZone[si];
+            }
+            if (hasLt && sy >= origLMinY && sy <= origLMaxY) {
+              const sli = sLight[si];
+              if (sli > 0) {
+                if (sli > curLight * 0.5) curLightTint = sLightTint[si];
+                curLight += sli;
+                wroteLight = true;
+              }
+            }
+          }
+
+          if (bestLv > level[di]) {
+            level[di] = bestLv;
+            tint[di] = bestTint;
+            zone[di] = bestZone;
+          }
+          if (wroteLight) {
+            light[di] = curLight;
+            lightTint[di] = curLightTint;
+            if (dy < newLMinY) newLMinY = dy;
+            if (dy > newLMaxY) newLMaxY = dy;
+          }
+        }
+      }
+      this._lMinY = newLMinY;
+      this._lMaxY = newLMaxY;
+    }
   }
 }

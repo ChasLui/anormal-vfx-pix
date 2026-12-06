@@ -15,7 +15,7 @@
       "type": "array",
       "items": {
         "type": "string",
-        "enum": ["fire", "ice", "lightning", "dark", "holy", "poison", "physical", "arcane"]
+        "enum": ["fire", "ice", "lightning", "dark", "holy", "poison", "physical", "arcane", "wind", "water", "earth", "blood"]
       }
     },
     "pipeline": { "type": "string", "enum": ["pixel", "mc3d"] },

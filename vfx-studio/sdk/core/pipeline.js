@@ -14,24 +14,34 @@ import { evalProjectilePoint, PROJECTILE_DEFAULTS, renderProjectileFrame } from 
 import { BEAM_DEFAULTS, renderBeamFrame } from "./beam.js";
 import { renderEmitterFrame } from "./emitter.js";
 import { isCustomShapeFrameActive, renderCustomShapeFrame } from "./custom-shape.js";
-import { composeSurface, composeSurfaceOver } from "./compositor.js";
+import { blendRgba, composeSurface, composeSurfaceOver } from "./compositor.js";
+import { derivePaletteColors, hexListToRgb } from "./palette-derive.js";
 import { clamp, easeOutCubic, easeInOutCubic, mulberry32 } from "./math.js";
 
 export const TRAIT_STAGES = ["trail", "surface", "deform", "overlay"];
 export const DEFAULT_TEXTURE = "crescent_blade";
 export const WHITE_BOX_PALETTE = "mono";
 
-const NEEDS_FIELDS_TRAITS = new Set(["edge_crackle", "fbm_erosion", "cross_flare"]);
+const NEEDS_FIELDS_TRAITS = new Set([
+  "edge_crackle", "fbm_erosion", "cross_flare",
+  "speed_lines", "gravity_pull", "runic_orbit"
+]);
 const STATEFUL_TRAITS = new Set(["afterimage", "shock_rings"]);
-const NO_DIST_ELEMENTS = new Set(["ice", "thunder", "venom", "void", "holy"]);
+const NO_DIST_ELEMENTS = new Set([
+  "ice", "thunder", "venom", "void", "holy",
+  "wind", "water", "earth", "blood", "arcane"
+]);
 const READS_GEOM_TRAITS = new Set(["edge_crackle", "cross_flare", "shock_rings"]);
-const IS_LE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 const FALLBACK_MONO_RGB = [[13, 15, 20], [42, 47, 58], [74, 82, 98], [115, 125, 144], [163, 172, 189], [212, 217, 227], [255, 255, 255]];
 const isCubicPoints = pts => Array.isArray(pts) && pts.length === 4 && pts.every(p => Array.isArray(p) && p.length === 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]));
 
 // Reusable pooled surfaces keyed by `${W}x${H}` with re-entrancy guard
 const _surfPool = new Map();
 let _poolInUse = false;
+
+// Reusable scratch RGBA buffers for custom blend modes / opacity with re-entrancy guard
+const _blendScratchPool = new Map();
+let _blendScratchInUse = false;
 
 // Browser-safe optional parallel render hooks (registered by Node worker backend)
 let _parallelClipRenderer = null;
@@ -66,13 +76,62 @@ function releaseSurfaces(pair) {
   if (pair.pooled) _poolInUse = false;
 }
 
-// @section resolve_layer_palette | 解析图层生效色板
-export function resolveLayerPalette(layer, registry) {
-  if (layer.paletteId) {
-    const p = registry.get("palette", layer.paletteId);
-    if (p?.rgb) return p.rgb;
+// @section acquire_blend_scratch | 获取可重入保护的自定义融合临时 RGBA 缓冲
+function acquireBlendScratch(byteLen, needBack) {
+  if (_blendScratchInUse) {
+    return {
+      front: new Uint8ClampedArray(byteLen),
+      back: needBack ? new Uint8ClampedArray(byteLen) : null,
+      pooled: false
+    };
   }
-  return registry.get("palette", WHITE_BOX_PALETTE)?.rgb || FALLBACK_MONO_RGB;
+  _blendScratchInUse = true;
+  let entry = _blendScratchPool.get(byteLen);
+  if (!entry) {
+    entry = {
+      front: new Uint8ClampedArray(byteLen),
+      back: new Uint8ClampedArray(byteLen),
+      pooled: true
+    };
+    if (_blendScratchPool.size > 4) _blendScratchPool.clear();
+    _blendScratchPool.set(byteLen, entry);
+  }
+  entry.front.fill(0);
+  if (needBack) entry.back.fill(0);
+  return entry;
+}
+
+// @section release_blend_scratch | 释放自定义融合临时 RGBA 缓冲占用标记
+function releaseBlendScratch(entry) {
+  if (entry.pooled) _blendScratchInUse = false;
+}
+
+// @section apply_palette_derive | 按非默认派生参数一次性转换七阶 RGB 色板
+function applyPaletteDerive(baseRgb, deriveOpts) {
+  if (!deriveOpts || typeof deriveOpts !== "object" || Array.isArray(deriveOpts)) return baseRgb;
+  const hasChange = Boolean(
+    deriveOpts.preset
+    || (Number.isFinite(deriveOpts.hueShift) && deriveOpts.hueShift !== 0)
+    || (Number.isFinite(deriveOpts.saturation) && deriveOpts.saturation !== 1)
+    || (Number.isFinite(deriveOpts.satScale) && deriveOpts.satScale !== 1)
+    || (Number.isFinite(deriveOpts.temperature) && deriveOpts.temperature !== 0)
+    || (Number.isFinite(deriveOpts.contrast) && deriveOpts.contrast !== 1)
+    || (Number.isFinite(deriveOpts.lightShift) && deriveOpts.lightShift !== 0)
+    || deriveOpts.invert === true
+    || deriveOpts.monotonic === false
+  );
+  if (!hasChange) return baseRgb;
+  return hexListToRgb(derivePaletteColors(baseRgb, deriveOpts));
+}
+
+// @section resolve_layer_palette | 解析图层生效色板并按需应用派生变换
+export function resolveLayerPalette(layer, registry) {
+  const p = layer.paletteId ? registry.get("palette", layer.paletteId) : null;
+  const baseRgb = p?.rgb || registry.get("palette", WHITE_BOX_PALETTE)?.rgb || FALLBACK_MONO_RGB;
+  const mergedDerive = (p?.derive && layer.paletteTransform)
+    ? { ...p.derive, ...layer.paletteTransform }
+    : (layer.paletteTransform || p?.derive || null);
+  return applyPaletteDerive(baseRgb, mergedDerive);
 }
 
 // @section layer_life | 计算曲线图层当前帧生命进度
@@ -100,60 +159,45 @@ export function traitParams(def, slot) {
   return out;
 }
 
-// @section blend_over | Alpha 预乘覆盖混合（32 位快速透明跳过）
-function blendOver(dst, src) {
-  if (IS_LE && (dst.byteOffset & 3) === 0 && (src.byteOffset & 3) === 0) {
-    const d32 = new Uint32Array(dst.buffer, dst.byteOffset, dst.byteLength >> 2);
-    const s32 = new Uint32Array(src.buffer, src.byteOffset, src.byteLength >> 2);
-    const n = d32.length;
-    for (let p = 0; p < n; p++) {
-      const sv = s32[p];
-      if (sv === 0) continue;
-      const sa = sv >>> 24;
-      if (sa === 0) continue;
-      if (sa === 255 || (d32[p] >>> 24) === 0) {
-        d32[p] = sv;
-        continue;
-      }
-      const i = p << 2;
-      const a = sa * (1 / 255);
-      const da = dst[i + 3] * (1 / 255);
-      const da1a = da * (1 - a);
-      const oa = a + da1a;
-      const inv = 1 / oa;
-      dst[i] = (src[i] * a + dst[i] * da1a) * inv;
-      dst[i + 1] = (src[i + 1] * a + dst[i + 1] * da1a) * inv;
-      dst[i + 2] = (src[i + 2] * a + dst[i + 2] * da1a) * inv;
-      dst[i + 3] = oa * 255;
-    }
-    return;
+// @section composite_surface_to_output | 按图层融合模式与不透明度将白模合成到输出缓冲
+function compositeSurfaceToOutput(surf, palettes, outFront, outBack, blendOverMode, blend, opacity) {
+  if (blend === "over" && opacity >= 1) {
+    return blendOverMode
+      ? composeSurfaceOver(surf, palettes, outFront, outBack, 0.85)
+      : composeSurface(surf, palettes, outFront, outBack, 0.85);
   }
-  for (let i = 0; i < dst.length; i += 4) {
-    const sa = src[i + 3];
-    if (sa === 0) continue;
-    if (sa === 255 || dst[i + 3] === 0) {
-      dst[i] = src[i];
-      dst[i + 1] = src[i + 1];
-      dst[i + 2] = src[i + 2];
-      dst[i + 3] = sa;
-      continue;
+  const scratch = acquireBlendScratch(outFront.length, Boolean(outBack));
+  try {
+    const wroteBack = composeSurface(surf, palettes, scratch.front, outBack ? scratch.back : null, 0.85);
+    blendRgba(outFront, scratch.front, blend, opacity);
+    if (outBack && (wroteBack || blend === "mask")) {
+      blendRgba(outBack, scratch.back, blend, opacity);
     }
-    const a = sa / 255;
-    const da = dst[i + 3] / 255;
-    const oa = a + da * (1 - a);
-    const inv = 1 / oa;
-    dst[i] = (src[i] * a + dst[i] * da * (1 - a)) * inv;
-    dst[i + 1] = (src[i + 1] * a + dst[i + 1] * da * (1 - a)) * inv;
-    dst[i + 2] = (src[i + 2] * a + dst[i + 2] * da * (1 - a)) * inv;
-    dst[i + 3] = oa * 255;
+    return wroteBack;
+  } finally {
+    releaseBlendScratch(scratch);
   }
+}
+
+// @section normalize_layer_transform | 提取规范化的图层空间对称变换配置
+function normalizeLayerTransform(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const mirrorX = raw.mirrorX === true;
+  const mirrorY = raw.mirrorY === true;
+  const rawFolds = Number.isFinite(raw.radialSymmetry) ? Math.round(raw.radialSymmetry) : 1;
+  const radialSymmetry = rawFolds > 1 ? Math.min(16, rawFolds) : 1;
+  if (!mirrorX && !mirrorY && radialSymmetry <= 1) return null;
+  return { mirrorX, mirrorY, radialSymmetry };
 }
 
 // @section prepare_layer | 预解析图层资产、色板槽、曲线几何与场依赖标记
 export function prepareLayer(layer, registry) {
   const basePal = resolveLayerPalette(layer, registry);
   const baseElement = layer.elementId ? registry.get("element", layer.elementId) : null;
-  const baseElementPal = layer.elementPaletteId ? (registry.get("palette", layer.elementPaletteId)?.rgb || null) : null;
+  const rawBaseElPal = layer.elementPaletteId ? registry.get("palette", layer.elementPaletteId) : null;
+  const baseElementPal = rawBaseElPal?.rgb
+    ? applyPaletteDerive(rawBaseElPal.rgb, layer.elementPaletteDerive || rawBaseElPal.derive)
+    : null;
   const palettes = [basePal];
   let baseElTint = 0;
   if (baseElement && baseElementPal) {
@@ -173,7 +217,10 @@ export function prepareLayer(layer, registry) {
   const traits = sorted.map(({ slot, def }, idx) => {
     const bound = slot.elementId ? registry.get("element", slot.elementId) : null;
     const effElem = bound || baseElement;
-    const boundPal = slot.paletteId ? (registry.get("palette", slot.paletteId)?.rgb || null) : null;
+    const rawBoundPal = slot.paletteId ? registry.get("palette", slot.paletteId) : null;
+    const boundPal = rawBoundPal?.rgb
+      ? applyPaletteDerive(rawBoundPal.rgb, slot.paletteDerive || rawBoundPal.derive)
+      : null;
     let tintSlot = 0;
     if (boundPal) {
       tintSlot = palettes.length;
@@ -266,11 +313,22 @@ export function prepareLayer(layer, registry) {
   const shockRingsOnlyWarmup = !hasAiTrait && !hasAfterimage && hasShockRings;
   const afterimageOnlyWarmup = !hasAiTrait && !hasShockRings && hasAfterimage;
 
+  const transform = normalizeLayerTransform(layer.transform);
+  const blend = (layer.blend === "max" || layer.blend === "add" || layer.blend === "subtract" || layer.blend === "mask")
+    ? layer.blend
+    : "over";
+  const opacity = Number.isFinite(layer.opacity) ? clamp(layer.opacity, 0, 1) : 1;
+  const timeOffset = Number.isFinite(layer.timeOffset) ? clamp(layer.timeOffset, -240, 240) : 0;
+  const timeScale = Number.isFinite(layer.timeScale) && layer.timeScale > 0 ? clamp(layer.timeScale, 0.1, 8) : 1;
+  const seamlessLoop = layer.seamlessLoop === true;
+  const hasTimingRemap = timeOffset !== 0 || timeScale !== 1 || seamlessLoop;
+
   return {
     layer, kind, isBody, isRibbon, body, tex, ribbon, motionObj, motionCurve,
     basePal, palettes, baseElTint, baseElement, baseElementPal, baseNeedsDist, baseFieldsMask,
     traits, hasStateful, warmupFromStart, warmupFrames,
-    shockRingsOnlyWarmup, shockRingsNeedsFields, afterimageOnlyWarmup, afterimageIdx
+    shockRingsOnlyWarmup, shockRingsNeedsFields, afterimageOnlyWarmup, afterimageIdx,
+    transform, blend, opacity, timeOffset, timeScale, seamlessLoop, hasTimingRemap
   };
 }
 
@@ -283,9 +341,10 @@ function applyMotionEasing(u, easing) {
   return t;
 }
 
-// @section compute_layer_start | 计算图层的起始活跃帧号
-export function computeLayerStart(prep) {
-  const { layer, kind } = prep;
+// @section get_raw_layer_start | 获取图层未偏移前的原始起始帧号
+function getRawLayerStart(prep) {
+  const layer = prep?.layer || prep;
+  const kind = prep?.kind || layer?.kind || "ribbon";
   if (kind === "custom_shape") {
     const curves = layer.curves || layer.customShape?.curves || [];
     let minS = Infinity;
@@ -311,17 +370,62 @@ export function computeLayerStart(prep) {
   return Math.max(0, Number.isFinite(layer.frameStart) ? Math.floor(layer.frameStart) : 0);
 }
 
-// @section is_layer_frame_active | 纯算术判断非主体图层在指定帧是否活跃
-function isLayerFrameActive(prep, f, registry) {
+// @section remap_layer_frame | 计算时间偏移、速率缩放与无缝循环双相映射帧
+export function remapLayerFrame(prep, f, frameCount = 20) {
+  const layer = prep?.layer || prep;
+  const hasTiming = prep?.hasTimingRemap !== undefined
+    ? prep.hasTimingRemap
+    : Boolean(
+      (Number.isFinite(layer?.timeOffset) && layer.timeOffset !== 0)
+      || (Number.isFinite(layer?.timeScale) && layer.timeScale !== 1)
+      || layer?.seamlessLoop === true
+    );
+  if (!hasTiming) {
+    return { frame: f, secondaryFrame: null, wrapped: false };
+  }
+  const timeOffset = prep?.timeOffset !== undefined
+    ? prep.timeOffset
+    : (Number.isFinite(layer?.timeOffset) ? clamp(layer.timeOffset, -240, 240) : 0);
+  const timeScale = prep?.timeScale !== undefined
+    ? prep.timeScale
+    : (Number.isFinite(layer?.timeScale) && layer.timeScale > 0 ? clamp(layer.timeScale, 0.1, 8) : 1);
+  const seamlessLoop = prep?.seamlessLoop !== undefined ? prep.seamlessLoop : (layer?.seamlessLoop === true);
+  const baseStart = getRawLayerStart(prep);
+  const mapped = baseStart + (f - (baseStart + timeOffset)) * timeScale;
+  if (!seamlessLoop) {
+    return { frame: mapped, secondaryFrame: null, wrapped: false };
+  }
+  const N = Math.max(1, Number.isFinite(frameCount) ? Math.round(frameCount) : 20);
+  const fA = ((mapped % N) + N) % N;
+  const kind = prep?.kind || layer?.kind || "ribbon";
+  if (kind === "emitter" || N < 4) {
+    return { frame: fA, secondaryFrame: null, wrapped: true };
+  }
+  const fB = (fA + N * 0.5) % N;
+  return { frame: fA, secondaryFrame: fB, wrapped: true };
+}
+
+// @section compute_layer_start | 计算图层的起始活跃帧号（含时间映射修正）
+export function computeLayerStart(prep, frameCount) {
+  if (prep.seamlessLoop) return 0;
+  const rawStart = getRawLayerStart(prep);
+  if (prep.timeOffset) {
+    return Math.max(0, Math.floor(rawStart + prep.timeOffset));
+  }
+  return rawStart;
+}
+
+// @section is_raw_layer_frame_active | 纯算术判断局部帧号下非主体图层是否活跃
+function isRawLayerFrameActive(prep, fLocal, registry) {
   const { layer, kind, tex } = prep;
   if (kind === "custom_shape") {
-    return isCustomShapeFrameActive(layer, registry, f);
+    return isCustomShapeFrameActive(layer, registry, fLocal);
   }
   if (kind === "projectile") {
     const pSrc = layer.projectile || layer;
     const fS = pSrc.frameStart ?? PROJECTILE_DEFAULTS.frameStart;
     const fE = Math.max(fS + 1, pSrc.frameEnd ?? PROJECTILE_DEFAULTS.frameEnd);
-    return f >= fS && f <= fE;
+    return fLocal >= fS && fLocal <= fE;
   }
   if (kind === "beam") {
     const bSrc = layer.beam || layer;
@@ -329,26 +433,34 @@ function isLayerFrameActive(prep, f, registry) {
     const cF = Math.max(0, bSrc.chargeFrames ?? BEAM_DEFAULTS.chargeFrames);
     const hF = Math.max(1, bSrc.holdFrames ?? BEAM_DEFAULTS.holdFrames);
     const fdF = Math.max(1, bSrc.fadeFrames ?? BEAM_DEFAULTS.fadeFrames);
-    const localF = f - fS;
+    const localF = fLocal - fS;
     return localF >= 0 && localF < cF + hF + fdF;
   }
   if (kind === "emitter") return true;
-  if (f < layer.frameStart || f > layer.frameEnd) return false;
-  const ll = layerLife(layer, f);
+  if (fLocal < layer.frameStart || fLocal > layer.frameEnd) return false;
+  const ll = layerLife(layer, fLocal);
   const tl = tex.timeline(ll.life, ll.revealFrac);
   return tl.head - tl.tail >= 0.004;
 }
 
+// @section is_layer_frame_active | 纯算术判断非主体图层在指定剪辑帧是否活跃
+function isLayerFrameActive(prep, f, registry, frameCount) {
+  const map = remapLayerFrame(prep, f, frameCount);
+  if (isRawLayerFrameActive(prep, map.frame, registry)) return true;
+  if (map.secondaryFrame !== null && isRawLayerFrameActive(prep, map.secondaryFrame, registry)) return true;
+  return false;
+}
+
 // @section compute_warmup_start | 计算单帧渲染所需的精确热身起始帧
-export function computeWarmupStart(prep, fTarget, registry) {
-  const layerStart = computeLayerStart(prep);
+export function computeWarmupStart(prep, fTarget, registry, frameCount) {
+  const layerStart = computeLayerStart(prep, frameCount);
   if (prep.warmupFromStart) return layerStart;
   if (prep.afterimageOnlyWarmup) {
     if (prep.isBody) return layerStart;
     if (prep.kind === "emitter") return Math.max(0, fTarget - prep.warmupFrames);
     let activeNeeded = prep.warmupFrames;
     for (let f = fTarget - 1; f >= layerStart; f--) {
-      if (isLayerFrameActive(prep, f, registry)) {
+      if (isLayerFrameActive(prep, f, registry, frameCount)) {
         activeNeeded--;
         if (activeNeeded <= 0) return f;
       }
@@ -358,8 +470,107 @@ export function computeWarmupStart(prep, fTarget, registry) {
   return Math.max(layerStart, fTarget - Math.max(3, prep.warmupFrames));
 }
 
-// @section render_base_shape | 渲染图层基础形体到画布并返回遥测与生命进度
-export function renderBaseShape(prep, f, project, surf, tmpSurf, registry) {
+// @section save_loop_snapshot | 暂存双相无缝循环首相位像素与辅助通道
+function saveLoopSnapshot(surf) {
+  const n = surf.w * surf.h;
+  if (!surf._loopLevel || surf._loopLevel.length !== n) {
+    surf._loopLevel = new Uint8Array(n);
+    surf._loopTint = new Uint8Array(n);
+    surf._loopZone = new Uint8Array(n);
+    surf._loopFlowX = new Float32Array(n);
+    surf._loopFlowY = new Float32Array(n);
+    surf._loopLight = new Float32Array(n);
+    surf._loopLightTint = new Uint8Array(n);
+  }
+  surf._loopLevel.set(surf.level);
+  surf._loopTint.set(surf.tint);
+  surf._loopZone.set(surf.zone);
+  const fMinY = surf._fMinY, fMaxY = surf._fMaxY;
+  if (fMaxY >= fMinY) {
+    const s = fMinY * surf.w, e = (fMaxY + 1) * surf.w;
+    surf._loopFlowX.set(surf.flowX.subarray(s, e), s);
+    surf._loopFlowY.set(surf.flowY.subarray(s, e), s);
+  }
+  const lMinY = surf._lMinY, lMaxY = surf._lMaxY;
+  if (lMaxY >= lMinY) {
+    const s = lMinY * surf.w, e = (lMaxY + 1) * surf.w;
+    surf._loopLight.set(surf.light.subarray(s, e), s);
+    surf._loopLightTint.set(surf.lightTint.subarray(s, e), s);
+  }
+  return { fMinY, fMaxY, lMinY, lMaxY };
+}
+
+// @section restore_or_merge_loop_snapshot | 恢复或叠加双相循环首相位像素与光晕场
+function restoreOrMergeLoopSnapshot(surf, snapMeta, mergeMode) {
+  const { w, h, level, tint, zone, flowX, flowY, light, lightTint } = surf;
+  const sLevel = surf._loopLevel;
+  const sTint = surf._loopTint;
+  const sZone = surf._loopZone;
+  const sFlowX = surf._loopFlowX;
+  const sFlowY = surf._loopFlowY;
+  const sLight = surf._loopLight;
+  const sLightTint = surf._loopLightTint;
+  const hasF = snapMeta.fMaxY >= snapMeta.fMinY;
+  const hasL = snapMeta.lMaxY >= snapMeta.lMinY;
+
+  if (!mergeMode) {
+    level.set(sLevel);
+    tint.set(sTint);
+    zone.set(sZone);
+    if (hasF) {
+      const s = snapMeta.fMinY * w, e = (snapMeta.fMaxY + 1) * w;
+      flowX.set(sFlowX.subarray(s, e), s);
+      flowY.set(sFlowY.subarray(s, e), s);
+      surf._fMinY = snapMeta.fMinY;
+      surf._fMaxY = snapMeta.fMaxY;
+    }
+    if (hasL) {
+      const s = snapMeta.lMinY * w, e = (snapMeta.lMaxY + 1) * w;
+      light.set(sLight.subarray(s, e), s);
+      lightTint.set(sLightTint.subarray(s, e), s);
+      surf._lMinY = snapMeta.lMinY;
+      surf._lMaxY = snapMeta.lMaxY;
+    }
+    return;
+  }
+
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    const rowHasF = hasF && y >= snapMeta.fMinY && y <= snapMeta.fMaxY;
+    const rowHasL = hasL && y >= snapMeta.lMinY && y <= snapMeta.lMaxY;
+    for (let x = 0; x < w; x++) {
+      const i = row + x;
+      const slv = sLevel[i];
+      if (slv > level[i]) {
+        level[i] = slv;
+        tint[i] = sTint[i];
+        zone[i] = sZone[i];
+        if (rowHasF) {
+          const fx = sFlowX[i], fy = sFlowY[i];
+          if (fx || fy) {
+            flowX[i] = fx;
+            flowY[i] = fy;
+            if (y < surf._fMinY) surf._fMinY = y;
+            if (y > surf._fMaxY) surf._fMaxY = y;
+          }
+        }
+      }
+      if (rowHasL) {
+        const sli = sLight[i];
+        if (sli > 0) {
+          const curL = light[i];
+          if (sli > curL * 0.5) lightTint[i] = sLightTint[i];
+          light[i] = curL + sli;
+          if (y < surf._lMinY) surf._lMinY = y;
+          if (y > surf._lMaxY) surf._lMaxY = y;
+        }
+      }
+    }
+  }
+}
+
+// @section render_base_shape_single | 按局部帧号渲染单相位图层基础形体
+function renderBaseShapeSingle(prep, f, project, surf, tmpSurf, registry) {
   const { layer, kind, isBody, body, tex, ribbon, motionObj, motionCurve } = prep;
   const { width: W, height: H } = project.stage;
   const fps = project.clip.fps || 24;
@@ -391,19 +602,21 @@ export function renderBaseShape(prep, f, project, surf, tmpSurf, registry) {
     const cF = Math.max(0, bSrc.chargeFrames ?? 4);
     const hF = Math.max(1, bSrc.holdFrames ?? 8);
     const fdF = Math.max(1, bSrc.fadeFrames ?? 5);
-    const localF = f - fS;
+    const fBeam = Number.isInteger(f) ? f : Math.floor(f);
+    const localF = fBeam - fS;
     if (localF < 0 || localF >= cF + hF + fdF) return null;
     surf.clear();
-    tele = renderBeamFrame(surf, layer, tex, f);
+    tele = renderBeamFrame(surf, layer, tex, fBeam);
     if (!tele) return null;
     const tot = Math.max(4, (layer.chargeFrames ?? 4) + (layer.holdFrames ?? 8) + (layer.fadeFrames ?? 5));
-    life = clamp((f - fS) / tot);
+    life = clamp((fBeam - fS) / tot);
     impact = tele.impact || 0;
   } else if (kind === "emitter") {
     surf.clear();
     tele = renderEmitterFrame(surf, layer, f, project.clip.frameCount, motionCurve);
     if (!tele) return null;
-    life = ((f % Math.max(1, project.clip.frameCount)) / Math.max(1, project.clip.frameCount));
+    const span = Math.max(1, project.clip.frameCount);
+    life = (((f % span) + span) % span) / span;
     impact = tele.impact || 0;
   } else if (isBody) {
     if (!body) return null;
@@ -508,9 +721,38 @@ export function renderBaseShape(prep, f, project, surf, tmpSurf, registry) {
     surf.clear();
     tele = rasterizeRibbon(surf, ribbon, tex, tl, { seed: layer.seed, zSplit: layer.zSplit });
     if (!tele) return null;
-    impact = f === layer.peakFrame ? 1 : (f === layer.peakFrame + 1 ? 0.65 : 0);
+    if (prep.timeScale === 1 && Number.isInteger(f)) {
+      impact = f === layer.peakFrame ? 1 : (f === layer.peakFrame + 1 ? 0.65 : 0);
+    } else {
+      const eps = Math.max(0.5, prep.timeScale * 0.5);
+      impact = Math.abs(f - layer.peakFrame) < eps ? 1 : (Math.abs(f - (layer.peakFrame + 1)) < eps ? 0.65 : 0);
+    }
   }
   return { tele, impact, life };
+}
+
+// @section render_base_shape | 渲染图层基础形体到画布（支持时间映射与无缝循环双相叠加）
+export function renderBaseShape(prep, f, project, surf, tmpSurf, registry) {
+  const map = remapLayerFrame(prep, f, project.clip.frameCount);
+  if (map.secondaryFrame === null) {
+    return renderBaseShapeSingle(prep, map.frame, project, surf, tmpSurf, registry);
+  }
+  const resA = renderBaseShapeSingle(prep, map.frame, project, surf, tmpSurf, registry);
+  if (!resA) {
+    return renderBaseShapeSingle(prep, map.secondaryFrame, project, surf, tmpSurf, registry);
+  }
+  const snapMeta = saveLoopSnapshot(surf);
+  const resB = renderBaseShapeSingle(prep, map.secondaryFrame, project, surf, tmpSurf, registry);
+  if (!resB) {
+    restoreOrMergeLoopSnapshot(surf, snapMeta, false);
+    return resA;
+  }
+  restoreOrMergeLoopSnapshot(surf, snapMeta, true);
+  return {
+    tele: resB.impact > resA.impact ? resB.tele : resA.tele,
+    impact: Math.max(resA.impact, resB.impact),
+    life: resA.life
+  };
 }
 
 // @section advance_shock_rings_state | 推进冲击波纹状态机（热身期免像素光栅化）
@@ -539,92 +781,118 @@ export function advanceShockRingsState(traits, layerStates, impact, headX, headY
   }
 }
 
+// @section eval_shock_rings_phase | 计算单局部帧冲击波纹触发强度与中心坐标
+function evalShockRingsPhase(prep, fLocal, project, surf) {
+  const { layer, kind, isBody, body, tex, ribbon, motionObj, motionCurve } = prep;
+  const { width: W, height: H } = project.stage;
+  const fps = project.clip.fps || 24;
+  let impact = 0;
+  let headX = null, headY = null;
+
+  if (kind === "beam") {
+    const bSrc = layer.beam || layer;
+    const fS = bSrc.frameStart ?? BEAM_DEFAULTS.frameStart;
+    const cF = Math.max(0, bSrc.chargeFrames ?? BEAM_DEFAULTS.chargeFrames);
+    const hF = Math.max(1, bSrc.holdFrames ?? BEAM_DEFAULTS.holdFrames);
+    const fdF = Math.max(1, bSrc.fadeFrames ?? BEAM_DEFAULTS.fadeFrames);
+    const fBeam = Number.isInteger(fLocal) ? fLocal : Math.floor(fLocal);
+    const localF = fBeam - fS;
+    if (localF < 0 || localF >= cF + hF + fdF) return null;
+    if (localF >= cF && localF < cF + hF) {
+      impact = localF === cF ? 1.0 : 0.35;
+    }
+    const endPt = bSrc.end || BEAM_DEFAULTS.end;
+    headX = endPt[0];
+    headY = endPt[1];
+  } else if (kind === "projectile") {
+    const pSrc = layer.projectile || layer;
+    const fS = pSrc.frameStart ?? PROJECTILE_DEFAULTS.frameStart;
+    const fE = Math.max(fS + 1, pSrc.frameEnd ?? PROJECTILE_DEFAULTS.frameEnd);
+    if (fLocal < fS || fLocal > fE) return null;
+    impact = fLocal === fE ? 1 : (fLocal === fE - 1 ? 0.45 : 0);
+    if (impact >= 0.7) {
+      const cfg = { ...PROJECTILE_DEFAULTS, ...pSrc };
+      const useCurve = (cfg.path === "curve" || cfg.motion?.enabled) && isCubicPoints(cfg.motion?.points);
+      const arc = useCurve ? (motionCurve || new ArcCurve(cfg.motion.points)) : null;
+      const rawU = clamp((fLocal - fS) / Math.max(1, fE - fS), 0, 1);
+      const uHead = applyMotionEasing(rawU, useCurve ? (cfg.motion?.easing || cfg.easing) : cfg.easing);
+      const pt = evalProjectilePoint(cfg, uHead, arc);
+      headX = pt[0];
+      headY = pt[1];
+    }
+  } else if (kind === "emitter") {
+    impact = 0;
+  } else if (isBody) {
+    if (!body) return null;
+    const localT = (fLocal - (layer.frameStart || 0)) / fps;
+    if (localT < 0 || localT > body.durationSec) return null;
+    surf.clear();
+    const tele = body.draw(surf, localT) || null;
+    if (!tele) return null;
+    impact = tele.impact || 0;
+    headX = tele.headX;
+    headY = tele.headY;
+    if (impact >= 0.7) {
+      let ox = layer.offsetX || 0;
+      let oy = layer.offsetY || 0;
+      if (motionCurve && motionObj?.enabled) {
+        const life = clamp(localT / Math.max(0.01, body.durationSec));
+        const mp = motionCurve.at(applyMotionEasing(life, motionObj.easing));
+        ox += mp.x - W * 0.5;
+        oy += mp.y - H * 0.5;
+      }
+      const sc = clamp(layer.scale ?? 1, 0.25, 2.5);
+      if (ox !== 0 || oy !== 0 || Math.abs(sc - 1) >= 0.01) {
+        const cx = W * 0.5, cy = H * 0.5;
+        headX = clamp((headX - cx) * sc + cx + ox, 0, W);
+        headY = clamp((headY - cy) * sc + cy + oy, 0, H);
+      } else if ((headX == null || headY == null) && prep.shockRingsNeedsFields) {
+        return { needsFull: true };
+      }
+    }
+  } else {
+    if (fLocal < layer.frameStart || fLocal > layer.frameEnd) return null;
+    const ll = layerLife(layer, fLocal);
+    const tl = tex.timeline(ll.life, ll.revealFrac);
+    if (tl.head - tl.tail < 0.004) return null;
+    if (prep.timeScale === 1 && Number.isInteger(fLocal)) {
+      impact = fLocal === layer.peakFrame ? 1 : (fLocal === layer.peakFrame + 1 ? 0.65 : 0);
+    } else {
+      const eps = Math.max(0.5, prep.timeScale * 0.5);
+      impact = Math.abs(fLocal - layer.peakFrame) < eps ? 1 : (Math.abs(fLocal - (layer.peakFrame + 1)) < eps ? 0.65 : 0);
+    }
+    if (impact >= 0.7) {
+      const h = edgesAt(ribbon, clamp(tl.head), tl.thin);
+      headX = h.ox;
+      headY = h.oy;
+    }
+  }
+  return { impact, headX, headY, needsFull: false };
+}
+
 // @section warmup_layer_frame | 有状态特性精确热身捷径（跳过无关像素与合成）
 export function warmupLayerFrame(prep, f, project, surf, tmpSurf, layerStates, registry) {
-  const { layer, kind, isBody, body, tex, ribbon, motionObj, motionCurve, baseElement, baseNeedsDist, baseFieldsMask, baseElTint, traits } = prep;
+  const { layer, kind, baseElement, baseNeedsDist, baseFieldsMask, baseElTint, traits } = prep;
 
   // @section warmup_layer_frame:shock_rings | 仅推进冲击波状态机与触发点坐标
   if (prep.shockRingsOnlyWarmup && kind !== "custom_shape") {
-    const { width: W, height: H } = project.stage;
-    const fps = project.clip.fps || 24;
-    let impact = 0;
-    let headX = null, headY = null;
-
-    if (kind === "beam") {
-      const bSrc = layer.beam || layer;
-      const fS = bSrc.frameStart ?? BEAM_DEFAULTS.frameStart;
-      const cF = Math.max(0, bSrc.chargeFrames ?? BEAM_DEFAULTS.chargeFrames);
-      const hF = Math.max(1, bSrc.holdFrames ?? BEAM_DEFAULTS.holdFrames);
-      const fdF = Math.max(1, bSrc.fadeFrames ?? BEAM_DEFAULTS.fadeFrames);
-      const localF = f - fS;
-      if (localF < 0 || localF >= cF + hF + fdF) return;
-      if (localF >= cF && localF < cF + hF) {
-        impact = localF === cF ? 1.0 : 0.35;
-      }
-      const endPt = bSrc.end || BEAM_DEFAULTS.end;
-      headX = endPt[0];
-      headY = endPt[1];
-    } else if (kind === "projectile") {
-      const pSrc = layer.projectile || layer;
-      const fS = pSrc.frameStart ?? PROJECTILE_DEFAULTS.frameStart;
-      const fE = Math.max(fS + 1, pSrc.frameEnd ?? PROJECTILE_DEFAULTS.frameEnd);
-      if (f < fS || f > fE) return;
-      impact = f === fE ? 1 : (f === fE - 1 ? 0.45 : 0);
-      if (impact >= 0.7) {
-        const cfg = { ...PROJECTILE_DEFAULTS, ...pSrc };
-        const useCurve = (cfg.path === "curve" || cfg.motion?.enabled) && isCubicPoints(cfg.motion?.points);
-        const arc = useCurve ? (motionCurve || new ArcCurve(cfg.motion.points)) : null;
-        const rawU = clamp((f - fS) / Math.max(1, fE - fS), 0, 1);
-        const uHead = applyMotionEasing(rawU, useCurve ? (cfg.motion?.easing || cfg.easing) : cfg.easing);
-        const pt = evalProjectilePoint(cfg, uHead, arc);
-        headX = pt[0];
-        headY = pt[1];
-      }
-    } else if (kind === "emitter") {
-      impact = 0;
-    } else if (isBody) {
-      if (!body) return;
-      const localT = (f - (layer.frameStart || 0)) / fps;
-      if (localT < 0 || localT > body.durationSec) return;
-      surf.clear();
-      const tele = body.draw(surf, localT) || null;
-      if (!tele) return;
-      impact = tele.impact || 0;
-      headX = tele.headX;
-      headY = tele.headY;
-      if (impact >= 0.7) {
-        let ox = layer.offsetX || 0;
-        let oy = layer.offsetY || 0;
-        if (motionCurve && motionObj?.enabled) {
-          const life = clamp(localT / Math.max(0.01, body.durationSec));
-          const mp = motionCurve.at(applyMotionEasing(life, motionObj.easing));
-          ox += mp.x - W * 0.5;
-          oy += mp.y - H * 0.5;
-        }
-        const sc = clamp(layer.scale ?? 1, 0.25, 2.5);
-        if (ox !== 0 || oy !== 0 || Math.abs(sc - 1) >= 0.01) {
-          const cx = W * 0.5, cy = H * 0.5;
-          headX = clamp((headX - cx) * sc + cx + ox, 0, W);
-          headY = clamp((headY - cy) * sc + cy + oy, 0, H);
-        } else if ((headX == null || headY == null) && prep.shockRingsNeedsFields) {
-          renderPreparedLayerFrame(prep, f, project, surf, tmpSurf, layerStates, null, null, registry, false);
-          return;
-        }
-      }
-    } else {
-      // ribbon
-      if (f < layer.frameStart || f > layer.frameEnd) return;
-      const ll = layerLife(layer, f);
-      const tl = tex.timeline(ll.life, ll.revealFrac);
-      if (tl.head - tl.tail < 0.004) return;
-      impact = f === layer.peakFrame ? 1 : (f === layer.peakFrame + 1 ? 0.65 : 0);
-      if (impact >= 0.7) {
-        const h = edgesAt(ribbon, clamp(tl.head), tl.thin);
-        headX = h.ox;
-        headY = h.oy;
-      }
+    const map = remapLayerFrame(prep, f, project.clip.frameCount);
+    const pA = evalShockRingsPhase(prep, map.frame, project, surf);
+    if (pA?.needsFull) {
+      renderPreparedLayerFrame(prep, f, project, surf, tmpSurf, layerStates, null, null, registry, false);
+      return;
     }
-    advanceShockRingsState(traits, layerStates, impact, headX, headY, surf);
+    let best = pA;
+    if (map.secondaryFrame !== null) {
+      const pB = evalShockRingsPhase(prep, map.secondaryFrame, project, surf);
+      if (pB?.needsFull) {
+        renderPreparedLayerFrame(prep, f, project, surf, tmpSurf, layerStates, null, null, registry, false);
+        return;
+      }
+      if (!best || (pB && pB.impact > best.impact)) best = pB;
+    }
+    if (!best) return;
+    advanceShockRingsState(traits, layerStates, best.impact, best.headX, best.headY, surf);
     return;
   }
 
@@ -762,17 +1030,19 @@ export function renderPreparedLayerSuffix(prep, f, project, surf, prefixRes, lay
     distValid = false;
   }
 
+  if (prep.transform) {
+    surf.applySymmetry(prep.transform);
+  }
+
   let wroteBack = false;
   if (outFront) {
-    wroteBack = blendOverMode
-      ? composeSurfaceOver(surf, palettes, outFront, outBack, 0.85)
-      : composeSurface(surf, palettes, outFront, outBack, 0.85);
+    wroteBack = compositeSurfaceToOutput(surf, palettes, outFront, outBack, blendOverMode, prep.blend, prep.opacity);
   }
   return { tele: { layerId: layer.id, frame: f, impact, ...tele }, wroteBack };
 }
 
 // @section render_prepared_layer_frame | 渲染预解析图层的单帧并按需合成
-export function renderPreparedLayerFrame(prep, f, project, surf, tmpSurf, layerStates, outFront, outBack, registry, blendOverMode = false) {
+export function renderPreparedLayerFrame(prep, f, project, surf, tmpSurf, layerStates, outFront, outBack, registry, blendOverMode = false, rawLayerMode = false) {
   const { layer, palettes, baseElTint, baseElement, baseNeedsDist, baseFieldsMask, traits } = prep;
   const base = renderBaseShape(prep, f, project, surf, tmpSurf, registry);
   if (!base) return null;
@@ -816,11 +1086,15 @@ export function renderPreparedLayerFrame(prep, f, project, surf, tmpSurf, layerS
     distValid = false;
   }
 
+  if (prep.transform) {
+    surf.applySymmetry(prep.transform);
+  }
+
   let wroteBack = false;
   if (outFront) {
-    wroteBack = blendOverMode
-      ? composeSurfaceOver(surf, palettes, outFront, outBack, 0.85)
-      : composeSurface(surf, palettes, outFront, outBack, 0.85);
+    wroteBack = rawLayerMode
+      ? composeSurface(surf, palettes, outFront, outBack, 0.85)
+      : compositeSurfaceToOutput(surf, palettes, outFront, outBack, blendOverMode, prep.blend, prep.opacity);
   }
   return { tele: { layerId: layer.id, frame: f, impact, ...tele }, wroteBack };
 }
@@ -907,7 +1181,7 @@ export function renderClip(project, registry, layerCache = null) {
         for (let f = 0; f < N; f++) {
           const lf = new Uint8ClampedArray(bufBytes);
           const lb = new Uint8ClampedArray(bufBytes);
-          const res = renderPreparedLayerFrame(prep, f, project, surf, tmpSurf, layerStates, lf, lb, registry, false);
+          const res = renderPreparedLayerFrame(prep, f, project, surf, tmpSurf, layerStates, lf, lb, registry, false, true);
           if (res) {
             lFrames[f] = { front: lf, back: res.wroteBack ? lb : null };
             lTele.push(res.tele);
@@ -927,11 +1201,19 @@ export function renderClip(project, registry, layerCache = null) {
         layerCache.set(key, cached);
       }
 
+      const lBlend = (layer.blend === "max" || layer.blend === "add" || layer.blend === "subtract" || layer.blend === "mask")
+        ? layer.blend
+        : "over";
+      const lOpacity = Number.isFinite(layer.opacity) ? clamp(layer.opacity, 0, 1) : 1;
       for (let f = 0; f < N; f++) {
         const cf = cached.frames[f];
         if (!cf) continue;
-        blendOver(frames[f].front, cf.front);
-        if (cf.back) blendOver(frames[f].back, cf.back);
+        blendRgba(frames[f].front, cf.front, lBlend, lOpacity);
+        if (cf.back) {
+          blendRgba(frames[f].back, cf.back, lBlend, lOpacity);
+        } else if (lBlend === "mask") {
+          frames[f].back.fill(0);
+        }
       }
       for (let i = 0; i < cached.telemetry.length; i++) telemetry.push(cached.telemetry[i]);
     }
@@ -962,7 +1244,7 @@ export function renderClipFrame(project, registry, targetFrame) {
       const prep = prepareLayer(layers[li], registry);
       const layerStates = {};
       if (prep.hasStateful) {
-        const startF = computeWarmupStart(prep, fTarget, registry);
+        const startF = computeWarmupStart(prep, fTarget, registry, N);
         for (let f = startF; f < fTarget; f++) {
           warmupLayerFrame(prep, f, project, surf, tmpSurf, layerStates, registry);
         }
@@ -1024,7 +1306,7 @@ export function renderClipFrames(project, registry, frameIndices) {
         let lastFrame = -1;
         for (let i = 0; i < uniqueSorted.length; i++) {
           const fTarget = uniqueSorted[i];
-          const neededStart = computeWarmupStart(prep, fTarget, registry);
+          const neededStart = computeWarmupStart(prep, fTarget, registry, N);
           let fCursor;
           if (lastFrame < 0 || neededStart > lastFrame + 1) {
             layerStates = {};

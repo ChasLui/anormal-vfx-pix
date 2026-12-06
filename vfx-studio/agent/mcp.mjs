@@ -21,20 +21,26 @@ import {
   CATALOG_TYPES,
   GENERATED_ASSET_KINDS,
   PRESETS,
+  batchRender,
   checkAsset,
   createFile,
+  derivePalette,
   exportMc3dFile,
   generateAsset,
   getCatalog,
   getPaths,
+  inspectFile,
   installAsset,
   installPalette,
   loadGeneratedAssets,
+  remixFile,
   renderFile,
   renderPreviewFile,
   runCode,
   validateFile
 } from "./api.mjs";
+import { PALETTE_DERIVE_PRESETS } from "../sdk/core/palette-derive.js";
+import { readFileIfExists } from "../sdk/node/fs-safe.mjs";
 
 const SERVER_NAME = "vfx-studio";
 const SERVER_VERSION = "1.1.0";
@@ -46,7 +52,9 @@ const MAX_RESUME_CODE_CHARS = 128 * 1024;
 const CRLF2 = Buffer.from("\r\n\r\n");
 const LF2 = Buffer.from("\n\n");
 const HEADER_LINE_RE = /^(?:content-length|content-type)\s*:/i;
-const CANCELLABLE_TOOLS = new Set(["vfx_generate", "vfx_check_asset", "vfx_install_asset", "vfx_run"]);
+const CANCELLABLE_TOOLS = new Set(["vfx_generate", "vfx_check_asset", "vfx_install_asset", "vfx_run", "vfx_batch"]);
+const MAX_INLINE_IMAGE_BYTES = 2 * 1024 * 1024;
+const PALETTE_DERIVE_PRESET_NAMES = Object.keys(PALETTE_DERIVE_PRESETS);
 
 const FILE_INPUT_PROPS = {
   file: { type: "object", description: "A vfx-file/1 object." },
@@ -102,13 +110,19 @@ const TOOLS = [
   },
   {
     name: "vfx_render",
-    description: "Headless render: lossless horizontal PNG sheets (front/back), 16-bit WAV, and meta.json written to outDir. Returns file paths and timing.",
+    description: "Headless render: lossless horizontal PNG sheets (front/back), 16-bit WAV, meta.json, plus optional GIF89a, APNG, trimmed atlas PNG, and engine manifests (Aseprite/Godot/Phaser/Unity/CSS).",
     inputSchema: {
       type: "object",
       properties: {
         ...FILE_INPUT_PROPS,
         outDir: { type: "string", description: "Output directory (created if missing)." },
-        prefix: { type: "string", description: "Output filename prefix." }
+        prefix: { type: "string", description: "Output filename prefix." },
+        gif: { type: "boolean", default: false, description: "Also export animated GIF89a (<prefix>_anim.gif)." },
+        apng: { type: "boolean", default: false, description: "Also export full-alpha APNG (<prefix>_anim.png)." },
+        atlas: { type: "string", description: "Engine atlas format(s): aseprite | godot | phaser | unity | css | all (or comma-separated)." },
+        trim: { type: "boolean", default: false, description: "Trim transparent borders when packing atlas PNG." },
+        fps: { type: "number", minimum: 1, maximum: 120, description: "Optional FPS override for animated/atlas outputs." },
+        scale: { type: "number", minimum: 1, maximum: 4, default: 1, description: "Nearest-neighbor pixel scale (1..4) for GIF/APNG/atlas." }
       },
       required: ["outDir"],
       anyOf: [{ required: ["file"] }, { required: ["path"] }],
@@ -263,6 +277,103 @@ const TOOLS = [
       additionalProperties: false
     },
     annotations: { readOnlyHint: false, destructiveHint: true }
+  },
+  {
+    name: "vfx_inspect",
+    description: "Inspect a vfx-file/1 project for visual coverage, clipping, 0..6 white-box histogram, rim-to-core contrast, loop continuity, audio headroom/sync, score (0..100), grade (S..D), and diagnostic warnings.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...FILE_INPUT_PROPS,
+        includeAudio: { type: "boolean", default: true, description: "Include DSP audio synthesis and acoustic telemetry." },
+        perFrame: { type: "boolean", default: false, description: "Include per-frame coverage, centroid, and bounding box stats." }
+      },
+      anyOf: [{ required: ["file"] }, { required: ["path"] }],
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: true }
+  },
+  {
+    name: "vfx_remix",
+    description: "Generate deterministic procedural variants (palette/element/trait/symmetry/timing/hueShift/seed) from a vfx-file/1 project. Optionally writes variant .vfx.json files to outDir.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...FILE_INPUT_PROPS,
+        count: { type: "integer", minimum: 1, maximum: 24, default: 6 },
+        seed: { type: "integer", default: 1337 },
+        palettes: { type: "array", items: { type: "string" } },
+        elements: { type: "array", items: { type: "string" } },
+        traits: { type: "array", items: { type: "string" } },
+        varySeed: { type: "boolean", default: true },
+        varyPalette: { type: "boolean", default: true },
+        varyElement: { type: "boolean", default: false },
+        varyTrait: { type: "boolean", default: false },
+        varySymmetry: { type: "boolean", default: false },
+        varyTiming: { type: "boolean", default: false },
+        hueShift: { type: "number", minimum: -180, maximum: 180, default: 0 },
+        outDir: { type: "string", description: "Optional directory to write generated variant .vfx.json files." },
+        prefix: { type: "string", description: "Optional filename prefix when writing to outDir." }
+      },
+      anyOf: [{ required: ["file"] }, { required: ["path"] }],
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: false }
+  },
+  {
+    name: "vfx_batch",
+    description: "Multi-core matrix batch render across inputs x palettes x elements x seeds (max 64 items). Writes per-variant outputs, batch-manifest.json, and peak-frame batch_contact_sheet.png (returned inline when <= 2MB).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...FILE_INPUT_PROPS,
+        inputs: { type: "array", minItems: 1, description: "Array of .vfx.json paths, directories, or vfx-file/1 objects." },
+        outDir: { type: "string", description: "Output directory (created if missing)." },
+        prefix: { type: "string", description: "Optional variant slug prefix." },
+        palettes: { type: "array", items: { type: "string" } },
+        elements: { type: "array", items: { type: "string" } },
+        seeds: { type: "array", items: { type: "integer" } },
+        contactSheet: { type: "boolean", default: true },
+        scale: { type: "integer", minimum: 1, maximum: 4, default: 1 },
+        gif: { type: "boolean", default: false },
+        apng: { type: "boolean", default: false },
+        atlas: { type: "string", description: "Engine atlas format(s): aseprite | godot | phaser | unity | css | all." },
+        trim: { type: "boolean", default: false },
+        fps: { type: "number", minimum: 1, maximum: 120 },
+        inspect: { type: "boolean", default: false, description: "Include visual/audio quality scores and summary." },
+        maxItems: { type: "integer", minimum: 1, maximum: 64, default: 64 }
+      },
+      required: ["outDir"],
+      anyOf: [{ required: ["inputs"] }, { required: ["file"] }, { required: ["path"] }],
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: false }
+  },
+  {
+    name: "vfx_derive_palette",
+    description: "Deterministically derive a 7-step monotonic palette from a base palette id or 7 hex colors via hueShift, saturation, temperature, contrast, invert, or preset. Optionally installs into projects/.catalog.json.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        baseId: { type: "string", description: "Built-in or custom base palette id." },
+        colors: { type: "array", items: { type: "string" }, minItems: 7, maxItems: 7, description: "Seven base hex colors (alternative to baseId)." },
+        id: { type: "string", description: "Optional target palette id." },
+        name: { type: "string", description: "Optional display name." },
+        description: { type: "string" },
+        preset: { type: "string", enum: PALETTE_DERIVE_PRESET_NAMES },
+        hueShift: { type: "number", minimum: -360, maximum: 360, default: 0 },
+        saturation: { type: "number", minimum: 0, maximum: 4, default: 1 },
+        temperature: { type: "number", minimum: -1, maximum: 1, default: 0 },
+        contrast: { type: "number", minimum: 0.1, maximum: 4, default: 1 },
+        lightShift: { type: "number", minimum: -1, maximum: 1, default: 0 },
+        invert: { type: "boolean", default: false },
+        monotonic: { type: "boolean", default: true },
+        install: { type: "boolean", default: false, description: "Persist derived palette into projects/.catalog.json." }
+      },
+      anyOf: [{ required: ["baseId"] }, { required: ["colors"] }],
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: false }
   }
 ];
 
@@ -346,6 +457,10 @@ function validateToolArgs(toolDef, args) {
       if (typeof val !== "number" || !Number.isFinite(val)) return `Argument "${key}" must be a finite number`;
       if (spec.minimum !== undefined && val < spec.minimum) return `Argument "${key}" must be >= ${spec.minimum}`;
       if (spec.maximum !== undefined && val > spec.maximum) return `Argument "${key}" must be <= ${spec.maximum}`;
+    } else if (spec.type === "integer") {
+      if (typeof val !== "number" || !Number.isInteger(val)) return `Argument "${key}" must be an integer`;
+      if (spec.minimum !== undefined && val < spec.minimum) return `Argument "${key}" must be >= ${spec.minimum}`;
+      if (spec.maximum !== undefined && val > spec.maximum) return `Argument "${key}" must be <= ${spec.maximum}`;
     } else if (spec.type === "boolean") {
       if (typeof val !== "boolean") return `Argument "${key}" must be a boolean`;
     } else if (spec.type === "object") {
@@ -356,6 +471,15 @@ function validateToolArgs(toolDef, args) {
       if (spec.maxItems !== undefined && val.length > spec.maxItems) return `Argument "${key}" must have at most ${spec.maxItems} items`;
       if (spec.items?.type === "string" && !val.every(item => typeof item === "string")) {
         return `Argument "${key}" items must be strings`;
+      }
+      if (spec.items?.type === "number" && !val.every(item => typeof item === "number" && Number.isFinite(item))) {
+        return `Argument "${key}" items must be finite numbers`;
+      }
+      if (spec.items?.type === "integer" && !val.every(item => typeof item === "number" && Number.isInteger(item))) {
+        return `Argument "${key}" items must be integers`;
+      }
+      if (spec.items?.type === "object" && !val.every(item => isPlainObject(item))) {
+        return `Argument "${key}" items must be objects`;
       }
     }
     if (Array.isArray(spec.enum) && !spec.enum.includes(val)) {
@@ -578,6 +702,12 @@ async function callTool(name, args = {}, signal = null, onProgress = null) {
       return jsonResult(renderFile(pickFile(args), {
         outDir: args.outDir,
         prefix: args.prefix || "",
+        gif: Boolean(args.gif),
+        apng: Boolean(args.apng),
+        atlas: args.atlas || "",
+        trim: Boolean(args.trim),
+        fps: args.fps,
+        scale: args.scale ?? 1,
         extraAssets: await loadGeneratedAssets()
       }));
     case "vfx_export_mc3d":
@@ -627,17 +757,79 @@ async function callTool(name, args = {}, signal = null, onProgress = null) {
       return jsonResult(await runCode(args.code, { timeoutMs: args.timeoutMs, signal }));
     case "vfx_job":
       return jsonResult(getJob(args.jobId, { cancel: Boolean(args.cancel), handoff: Boolean(args.handoff) }));
+    case "vfx_inspect":
+      return jsonResult(inspectFile(pickFile(args), {
+        includeAudio: args.includeAudio !== false,
+        perFrame: Boolean(args.perFrame),
+        extraAssets: await loadGeneratedAssets()
+      }));
+    case "vfx_remix":
+      return jsonResult(remixFile(pickFile(args), {
+        count: args.count ?? 6,
+        seed: args.seed ?? 1337,
+        palettes: args.palettes ?? null,
+        elements: args.elements ?? null,
+        traits: args.traits ?? null,
+        varySeed: args.varySeed !== false,
+        varyPalette: args.varyPalette !== false,
+        varyElement: Boolean(args.varyElement),
+        varyTrait: Boolean(args.varyTrait),
+        varySymmetry: Boolean(args.varySymmetry),
+        varyTiming: Boolean(args.varyTiming),
+        hueShift: args.hueShift ?? 0,
+        outDir: args.outDir ?? null,
+        prefix: args.prefix || "",
+        extraAssets: await loadGeneratedAssets()
+      }));
+    case "vfx_batch": {
+      const inputs = Array.isArray(args.inputs) && args.inputs.length > 0 ? args.inputs : [pickFile(args)];
+      const result = batchRender({
+        inputs,
+        outDir: args.outDir,
+        prefix: args.prefix || "",
+        palettes: args.palettes ?? null,
+        elements: args.elements ?? null,
+        seeds: args.seeds ?? null,
+        contactSheet: args.contactSheet !== false,
+        scale: args.scale ?? 1,
+        gif: Boolean(args.gif),
+        apng: Boolean(args.apng),
+        atlas: args.atlas || "",
+        trim: Boolean(args.trim),
+        fps: args.fps,
+        inspect: Boolean(args.inspect),
+        maxItems: args.maxItems ?? 64,
+        extraAssets: await loadGeneratedAssets(),
+        signal
+      });
+      if (result.contactSheetPath) {
+        const pngBuf = readFileIfExists(result.contactSheetPath, null);
+        if (pngBuf && pngBuf.length > 0 && pngBuf.length <= MAX_INLINE_IMAGE_BYTES) {
+          return {
+            content: [
+              { type: "image", data: pngBuf.toString("base64"), mimeType: "image/png" },
+              { type: "text", text: JSON.stringify(result, null, 2) }
+            ],
+            structuredContent: result
+          };
+        }
+      }
+      return jsonResult(result);
+    }
+    case "vfx_derive_palette":
+      return jsonResult(derivePalette(args));
     default:
       throw new Error(`Unknown tool: ${name}`);
   }
 }
 
 const SERVER_INSTRUCTIONS = [
-  "VFX Studio agent surface. Read resource vfx://skill before authoring effects.",
-  "Compose: vfx_create -> vfx_validate -> vfx_preview (visual check) -> vfx_render.",
+  "VFX Studio agent surface (16 tools). Read resource vfx://skill before authoring effects.",
+  "Compose: vfx_create -> vfx_validate -> vfx_inspect (telemetry/score) -> vfx_preview (visual check) -> vfx_render (PNG/WAV/GIF/APNG/Atlas).",
+  "Variants & Batch: vfx_remix (procedural variants) -> vfx_batch (multi-core matrix render + peak contact sheet).",
+  "Palettes: vfx_derive_palette (deterministic 7-step derivation) or vfx_install_palette, then reference palette id in palette nodes.",
   "Minecraft 3D export: read vfx://docs/minecraft-bridge -> vfx_export_mc3d.",
   "Author assets: read the matching subskill -> vfx_check_asset -> vfx_install_asset.",
-  "Generated palettes: vfx_install_palette, then reference the palette id in a palette node.",
   "Long generations: vfx_generate {background:true} (supports resumeThinking/resumeCode drafts), then poll, handoff thinking early ({handoff:true}), or cancel ({cancel:true}) with vfx_job.",
   "Hard rules: white-box levels 1..6 only, color comes from palettes, deterministic PRNG, // @section anchors."
 ].join("\n");

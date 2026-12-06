@@ -1,0 +1,148 @@
+{
+  "format": "vfx-file/1",
+  "id": "mc3d_cyber_rune_slash",
+  "name": "3D 赛博符文斩（MC着色器+5Pass后处理）",
+  "pipeline": "mc3d",
+  "category": "attack_melee",
+  "elements": [
+    "arcane",
+    "lightning"
+  ],
+  "anchor": {
+    "type": "target",
+    "scale": 1.15
+  },
+  "playback": {
+    "mode": "oneshot",
+    "fps": 24,
+    "frames": 22
+  },
+  "stage": {
+    "scene": "dark",
+    "zoom": 2,
+    "triggerFrame": 8,
+    "viewMode": "3d",
+    "cameraMode": "third",
+    "mcEnv": "night_arena",
+    "debugPass": "final"
+  },
+  "graph": {
+    "nodes": [
+      {
+        "id": "n_tex",
+        "type": "texture",
+        "x": 40,
+        "y": 30,
+        "data": { "assetId": "rune_ribbon" }
+      },
+      {
+        "id": "n_pal",
+        "type": "palette",
+        "x": 40,
+        "y": 140,
+        "data": { "assetId": "cyber_neon" }
+      },
+      {
+        "id": "n_elem",
+        "type": "element",
+        "x": 240,
+        "y": 70,
+        "data": { "assetId": "arcane" }
+      },
+      {
+        "id": "n_tr",
+        "type": "trait",
+        "x": 240,
+        "y": 190,
+        "data": {
+          "assetId": "chromatic_split",
+          "params": { "offset": 2, "intensity": 1.1 }
+        }
+      },
+      {
+        "id": "n_shader",
+        "type": "mc_shader",
+        "x": 240,
+        "y": 320,
+        "data": {
+          "assetId": "mc_energy_mesh",
+          "params": {
+            "meshMode": "ribbon3d",
+            "scaleBlocks": 3.8,
+            "tiltPitch": -12,
+            "tiltRoll": 16,
+            "elevation": 1.15,
+            "glowWeight": 0.9,
+            "fresnelPower": 2.3,
+            "dissolveSharp": 0.62,
+            "noiseSpeed": 1.7
+          }
+        }
+      },
+      {
+        "id": "n_ribbon",
+        "type": "ribbon",
+        "x": 520,
+        "y": 140,
+        "data": {
+          "name": "赛博符文裂空斩",
+          "seed": 317,
+          "brushId": "rune_ribbon",
+          "frameStart": 3,
+          "frameEnd": 17,
+          "peakFrame": 9,
+          "geometry": {
+            "mode": "center",
+            "center": [[112, 108], [104, 24], [24, 18], [14, 86]],
+            "width": { "start": 0.08, "peak": 16, "end": 0.1, "peakAt": 0.54 },
+            "bias": 0.25,
+            "flip": true
+          }
+        }
+      },
+      {
+        "id": "n_pp_bloom",
+        "type": "mc_postfx",
+        "x": 820,
+        "y": 50,
+        "data": {
+          "assetId": "mc_bloom",
+          "params": { "gain": 1.6, "threshold": 0.34, "spread": 1.3, "tintMix": 0.88, "softShoulder": 0.72 }
+        }
+      },
+      {
+        "id": "n_pp_light",
+        "type": "mc_postfx",
+        "x": 820,
+        "y": 250,
+        "data": {
+          "assetId": "mc_depth_light",
+          "params": { "radiusBlocks": 7.0, "intensity": 1.15, "scorch": 0.45, "groundRing": 0.4, "nearFade": 1.6 }
+        }
+      },
+      {
+        "id": "n_pp_impact",
+        "type": "mc_postfx",
+        "x": 820,
+        "y": 460,
+        "data": {
+          "assetId": "mc_impact_frame",
+          "params": { "strength": 0.7, "threshold": 0.52, "radialLines": 0.8 }
+        }
+      }
+    ],
+    "wires": [
+      { "id": "w1", "from": "n_tex", "to": "n_ribbon", "port": "texture" },
+      { "id": "w2", "from": "n_pal", "to": "n_ribbon", "port": "palette" },
+      { "id": "w3", "from": "n_elem", "to": "n_ribbon", "port": "element" },
+      { "id": "w4", "from": "n_tr", "to": "n_ribbon", "port": "trait" },
+      { "id": "w5", "from": "n_shader", "to": "n_ribbon", "port": "shader" }
+    ]
+  },
+  "meta": {
+    "source": "template",
+    "prompt": null,
+    "createdAt": "2026-12-06T04:45:00.000Z",
+    "updatedAt": "2026-12-06T04:45:00.000Z"
+  }
+}

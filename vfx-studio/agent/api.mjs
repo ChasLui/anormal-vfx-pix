@@ -28,9 +28,14 @@ import {
   validateVfxFile,
   VFX_FILE_FORMAT
 } from "../sdk/core/vfx-file.js";
-import { TRAIT_STAGES } from "../sdk/core/pipeline.js";
-import { MATERIALS } from "../sdk/audio/clip-audio.js";
-import { renderPreview, renderToDir } from "../sdk/node/render.mjs";
+import { inspectVfxRender } from "../sdk/core/inspector.js";
+import { remixVfxFile } from "../sdk/core/remix.js";
+import { buildDerivedPalette, PALETTE_DERIVE_PRESETS } from "../sdk/core/palette-derive.js";
+import { renderClip, TRAIT_STAGES } from "../sdk/core/pipeline.js";
+import { bakeClipAudio, MATERIALS } from "../sdk/audio/clip-audio.js";
+import { parseAtlasFormats, prepareProject, renderPreview, renderToDir } from "../sdk/node/render.mjs";
+import { batchRenderMatrix } from "../sdk/node/batch.mjs";
+import { assertPathWithinRoot, readFileIfExists, validateSafeDir, writeFileAtomic } from "../sdk/node/fs-safe.mjs";
 import { exportVfxToMc3d } from "../sdk/mc3d/exporter.js";
 import {
   generateVfxAsset,
@@ -107,11 +112,12 @@ function isValidPalette(palette) {
   );
 }
 
-// @section read_catalog | 安全读取项目目录中的自定义目录配置
+// @section read_catalog | 无竞态读取项目目录中的自定义目录配置
 function readCatalog() {
-  if (!fs.existsSync(CATALOG_PATH)) return { hidden: [], customPalettes: [] };
+  const raw = readFileIfExists(CATALOG_PATH, "utf8");
+  if (raw === null) return { hidden: [], customPalettes: [] };
   try {
-    const parsed = JSON.parse(fs.readFileSync(CATALOG_PATH, "utf8"));
+    const parsed = JSON.parse(raw);
     return {
       hidden: Array.isArray(parsed?.hidden) ? parsed.hidden.filter(x => typeof x === "string") : [],
       customPalettes: Array.isArray(parsed?.customPalettes) ? parsed.customPalettes.filter(isValidPalette) : []
@@ -128,24 +134,7 @@ export function getCustomPalettes() {
 
 // @section write_catalog | 原子写入目录文件并清理临时文件
 function writeCatalog(catalog) {
-  fs.mkdirSync(path.dirname(CATALOG_PATH), { recursive: true });
-  const tmp = `${CATALOG_PATH}.tmp.${process.pid}.${crypto.randomUUID()}`;
-  try {
-    fs.writeFileSync(tmp, JSON.stringify(catalog, null, 2) + "\n", "utf8");
-    try {
-      fs.renameSync(tmp, CATALOG_PATH);
-    } catch (err) {
-      if (process.platform === "win32" && (err?.code === "EPERM" || err?.code === "EACCES" || err?.code === "EEXIST")) {
-        fs.copyFileSync(tmp, CATALOG_PATH);
-      } else {
-        throw err;
-      }
-    }
-  } finally {
-    try {
-      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
-    } catch {}
-  }
+  writeFileAtomic(CATALOG_PATH, JSON.stringify(catalog, null, 2) + "\n", "utf8");
 }
 
 // @section install_palette | 加锁校验并持久化自定义七阶色板
@@ -346,22 +335,321 @@ export function createFile(options = {}) {
   return { ok: check.ok, file, errors: check.errors, warnings: check.warnings };
 }
 
-// @section render_file | 校验输出参数并离线渲染精灵图与音频
-export function renderFile(input, { outDir, prefix = "", extraAssets = [] } = {}) {
+// @section render_file | 校验输出与导出参数并离线渲染精灵图、音频、动图与引擎图集
+export function renderFile(
+  input,
+  {
+    outDir,
+    prefix = "",
+    extraAssets = [],
+    gif = false,
+    apng = false,
+    atlas = "",
+    trim = false,
+    fps = undefined,
+    scale = 1,
+    allowedRoot = null
+  } = {}
+) {
   if (typeof outDir !== "string" || !outDir.trim() || outDir.includes("\0")) {
     throw new Error("renderFile requires a valid non-empty outDir path");
   }
   if (typeof prefix !== "string") {
     throw new Error("renderFile prefix must be a string");
   }
-  if (prefix && (/[\\/\0]/.test(prefix) || prefix === "." || prefix === "..")) {
+  if (prefix && (/[\\/\0]/.test(prefix) || prefix === "." || prefix === ".." || prefix.includes(".."))) {
     throw new Error("renderFile prefix must not contain path separators or traversal segments");
   }
+  if (!Number.isInteger(scale) || scale < 1 || scale > 4) {
+    throw new RangeError("renderFile scale must be an integer between 1 and 4");
+  }
+  if (fps !== undefined && fps !== null) {
+    const numFps = Number(fps);
+    if (!Number.isFinite(numFps) || numFps < 1 || numFps > 120) {
+      throw new RangeError("renderFile fps must be a finite number between 1 and 120");
+    }
+  }
+  parseAtlasFormats(atlas);
+  validateSafeDir(outDir, { allowedRoot, label: "outDir" });
   return renderToDir(input, outDir, {
     prefix,
+    gif: Boolean(gif),
+    apng: Boolean(apng),
+    atlas,
+    trim: Boolean(trim),
+    fps,
+    scale,
+    allowedRoot,
     customPalettes: getCustomPalettes(),
     extraAssets: Array.isArray(extraAssets) ? extraAssets : []
   });
+}
+
+// @section inspect_file | 渲染特效工程并输出视觉白模层级与音频质量遥测报告
+export function inspectFile(input, { includeAudio = true, perFrame = false, extraAssets = [] } = {}) {
+  const raw = loadInput(input);
+  const { project, registry } = prepareProject(raw, {
+    customPalettes: getCustomPalettes(),
+    extraAssets: Array.isArray(extraAssets) ? extraAssets : []
+  });
+  const res = renderClip(project, registry);
+  const audio = includeAudio === false ? null : bakeClipAudio(res, project, registry);
+  return inspectVfxRender(res, {
+    audio,
+    project: { ...project, playback: raw.playback || null },
+    registry,
+    perFrame: Boolean(perFrame)
+  });
+}
+
+// @section remix_file | 确定性批量派生特效变体并按需原子写入目录
+export function remixFile(
+  input,
+  {
+    count = 6,
+    seed = 1337,
+    palettes = null,
+    elements = null,
+    traits = null,
+    varySeed = true,
+    varyPalette = true,
+    varyElement = false,
+    varyTrait = false,
+    varySymmetry = false,
+    varyTiming = false,
+    hueShift = 0,
+    outDir = null,
+    prefix = "",
+    allowedRoot = null,
+    extraAssets = []
+  } = {}
+) {
+  if (!Number.isInteger(count) || count < 1 || count > 24) {
+    throw new RangeError("remixFile count must be an integer between 1 and 24");
+  }
+  if (typeof seed !== "number" || !Number.isInteger(seed)) {
+    throw new RangeError("remixFile seed must be an integer");
+  }
+  if (typeof hueShift !== "number" || !Number.isFinite(hueShift) || hueShift < -180 || hueShift > 180) {
+    throw new RangeError("remixFile hueShift must be a finite number between -180 and 180");
+  }
+  if (typeof prefix !== "string") {
+    throw new TypeError("remixFile prefix must be a string");
+  }
+  if (prefix && (/[\\/\0]/.test(prefix) || prefix === "." || prefix === ".." || prefix.includes(".."))) {
+    throw new Error("remixFile prefix must not contain path separators or traversal segments");
+  }
+  if (palettes !== null && (!Array.isArray(palettes) || !palettes.every(x => typeof x === "string"))) {
+    throw new TypeError("remixFile palettes must be null or an array of strings");
+  }
+  if (elements !== null && (!Array.isArray(elements) || !elements.every(x => typeof x === "string"))) {
+    throw new TypeError("remixFile elements must be null or an array of strings");
+  }
+  if (traits !== null && (!Array.isArray(traits) || !traits.every(x => typeof x === "string"))) {
+    throw new TypeError("remixFile traits must be null or an array of strings");
+  }
+
+  let absOut = null;
+  if (outDir !== undefined && outDir !== null && outDir !== "") {
+    absOut = validateSafeDir(outDir, { allowedRoot, label: "outDir" });
+  }
+
+  const fileObj = loadInput(input);
+  const customPalettes = [
+    ...(Array.isArray(fileObj.customPalettes) ? fileObj.customPalettes : []),
+    ...getCustomPalettes()
+  ];
+  const reg = createRegistry(customPalettes, Array.isArray(extraAssets) ? extraAssets : []);
+  const check = validateVfxFile(fileObj, reg);
+  if (!check.ok) {
+    throw new Error(`Invalid VFX file: ${check.errors.join("; ")}`);
+  }
+
+  const remixed = remixVfxFile(fileObj, reg, {
+    count,
+    seed,
+    palettes,
+    elements,
+    traits,
+    varySeed: Boolean(varySeed),
+    varyPalette: Boolean(varyPalette),
+    varyElement: Boolean(varyElement || (Array.isArray(elements) && elements.length > 0)),
+    varyTrait: Boolean(varyTrait || (Array.isArray(traits) && traits.length > 0)),
+    varySymmetry: Boolean(varySymmetry),
+    varyTiming: Boolean(varyTiming),
+    hueShift
+  });
+
+  if (absOut) {
+    fs.mkdirSync(absOut, { recursive: true });
+    const writtenFiles = [];
+    for (let i = 0; i < remixed.variants.length; i++) {
+      const v = remixed.variants[i];
+      const safeId = String(v.file?.id || `variant_${i + 1}`)
+        .replace(/[^a-zA-Z0-9_-]+/g, "_")
+        .replace(/^_+|_+$/g, "") || `variant_${i + 1}`;
+      const fname = `${prefix ? `${prefix}_` : ""}${safeId}.vfx.json`;
+      const fp = assertPathWithinRoot(absOut, path.join(absOut, fname));
+      writeFileAtomic(fp, JSON.stringify(v.file, null, 2) + "\n", "utf8");
+      v.path = fp;
+      writtenFiles.push(fp);
+    }
+    return { ...remixed, outDir: absOut, files: writtenFiles };
+  }
+  return remixed;
+}
+
+// @section batch_render | 校验矩阵批量参数并调度多核批量渲染与总览图生成
+export function batchRender({
+  inputs,
+  palettes = null,
+  elements = null,
+  seeds = null,
+  outDir,
+  prefix = "",
+  contactSheet = true,
+  scale = 1,
+  gif = false,
+  apng = false,
+  atlas = "",
+  trim = false,
+  fps = undefined,
+  inspect = false,
+  maxItems = 64,
+  allowedRoot = null,
+  extraAssets = [],
+  signal = null
+} = {}) {
+  if (typeof outDir !== "string" || !outDir.trim() || outDir.includes("\0")) {
+    throw new Error("batchRender requires a valid non-empty outDir path");
+  }
+  if (!Number.isInteger(maxItems) || maxItems < 1 || maxItems > 64) {
+    throw new RangeError("batchRender maxItems must be an integer between 1 and 64");
+  }
+  validateSafeDir(outDir, { allowedRoot, label: "outDir" });
+  return batchRenderMatrix({
+    inputs,
+    palettes,
+    elements,
+    seeds,
+    outDir,
+    prefix,
+    contactSheet: contactSheet !== false,
+    scale,
+    gif: Boolean(gif),
+    apng: Boolean(apng),
+    atlas,
+    trim: Boolean(trim),
+    fps,
+    inspect: Boolean(inspect),
+    maxItems,
+    allowedRoot,
+    customPalettes: getCustomPalettes(),
+    extraAssets: Array.isArray(extraAssets) ? extraAssets : [],
+    signal
+  });
+}
+
+// @section derive_palette | 基于内置色板或七阶色值确定性派生新色板并可选安装入库
+export function derivePalette({
+  baseId = null,
+  colors = null,
+  id = undefined,
+  name = undefined,
+  description = undefined,
+  preset = undefined,
+  hueShift = 0,
+  saturation = 1,
+  temperature = 0,
+  contrast = 1,
+  lightShift = 0,
+  invert = false,
+  monotonic = true,
+  install = false
+} = {}) {
+  let baseObj = null;
+  if (typeof baseId === "string" && baseId.trim()) {
+    const reg = createRegistry(getCustomPalettes());
+    baseObj = reg.get("palette", baseId.trim());
+    if (!baseObj) {
+      return { ok: false, error: `Unknown base palette "${baseId}"` };
+    }
+  } else if (Array.isArray(colors)) {
+    if (colors.length !== 7 || !colors.every(isHexColor)) {
+      return { ok: false, error: "colors must be an array of 7 hex strings like #aabbcc" };
+    }
+    baseObj = colors;
+  } else {
+    return { ok: false, error: "Provide either baseId or a 7-color hex array in colors" };
+  }
+
+  if (preset !== undefined && preset !== null && preset !== "") {
+    if (typeof preset !== "string" || !Object.prototype.hasOwnProperty.call(PALETTE_DERIVE_PRESETS, preset)) {
+      return { ok: false, error: `Invalid preset "${preset}". Expected one of: ${Object.keys(PALETTE_DERIVE_PRESETS).join(", ")}` };
+    }
+  }
+  if (id !== undefined && id !== null && id !== "" && !isValidId(id)) {
+    return { ok: false, error: "id must be a 1-64 char string matching /^[a-z0-9_-]+$/i" };
+  }
+  if (typeof hueShift !== "number" || !Number.isFinite(hueShift) || hueShift < -360 || hueShift > 360) {
+    return { ok: false, error: "hueShift must be a finite number between -360 and 360" };
+  }
+  if (typeof saturation !== "number" || !Number.isFinite(saturation) || saturation < 0 || saturation > 4) {
+    return { ok: false, error: "saturation must be a finite number between 0 and 4" };
+  }
+  if (typeof temperature !== "number" || !Number.isFinite(temperature) || temperature < -1 || temperature > 1) {
+    return { ok: false, error: "temperature must be a finite number between -1 and 1" };
+  }
+  if (typeof contrast !== "number" || !Number.isFinite(contrast) || contrast < 0.1 || contrast > 4) {
+    return { ok: false, error: "contrast must be a finite number between 0.1 and 4" };
+  }
+  if (typeof lightShift !== "number" || !Number.isFinite(lightShift) || lightShift < -1 || lightShift > 1) {
+    return { ok: false, error: "lightShift must be a finite number between -1 and 1" };
+  }
+
+  const derived = buildDerivedPalette(
+    baseObj,
+    {
+      preset: typeof preset === "string" && preset ? preset : undefined,
+      hueShift,
+      saturation,
+      temperature,
+      contrast,
+      lightShift,
+      invert: Boolean(invert),
+      monotonic: monotonic !== false
+    },
+    {
+      id: typeof id === "string" && id.trim() ? id.trim() : undefined,
+      name: typeof name === "string" && name.trim() ? name.trim() : undefined,
+      description: typeof description === "string" && description.trim() ? description.trim() : undefined
+    }
+  );
+
+  const paletteOut = {
+    id: derived.id,
+    name: derived.name,
+    description: derived.description,
+    colors: derived.colors
+  };
+
+  if (install === true) {
+    const installed = installPalette({ id: paletteOut.id, name: paletteOut.name, colors: paletteOut.colors });
+    if (!installed.ok) return installed;
+    return {
+      ok: true,
+      baseId: typeof baseId === "string" && baseId.trim() ? baseId.trim() : null,
+      palette: paletteOut,
+      installed: true
+    };
+  }
+
+  return {
+    ok: true,
+    baseId: typeof baseId === "string" && baseId.trim() ? baseId.trim() : null,
+    palette: paletteOut,
+    installed: false
+  };
 }
 
 // @section render_preview_file | 校验缩放与图层参数并渲染预览联系表

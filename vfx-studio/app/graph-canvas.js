@@ -5,8 +5,9 @@
  */
 import { renderTexturePreview } from "../sdk/core/preview.js";
 import { clamp } from "../sdk/core/math.js";
-import { PIXEL_NODE_TYPES } from "../sdk/core/categories.js";
+import { LAYER_NODE_TYPES, PIXEL_NODE_TYPES } from "../sdk/core/categories.js";
 import { makeDefaultMotion } from "../sdk/core/vfx-file.js";
+import { derivePaletteColors } from "../sdk/core/palette-derive.js";
 import { esc, safeHex, cssEsc } from "./html.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -23,10 +24,169 @@ const STAGE_LABELS = { trail: "轨迹", surface: "表面", deform: "形变", ove
 // Keyed by texture object reference so hot-reloaded AI textures invalidate automatically without leaks
 const texPreviewCache = new WeakMap();
 
+// @section num_val | 将输入安全解析为有限数值并支持默认值回退
 const numVal = (v, fallback) => {
   const n = Number(v);
   return Number.isFinite(n) ? n : fallback;
 };
+
+// @section count_layer_adv_active | 统计图层高级管线倍增器中非默认配置项数量
+function countLayerAdvActive(d) {
+  let n = 0;
+  if (d?.transform?.mirrorX) n++;
+  if (d?.transform?.mirrorY) n++;
+  if (numVal(d?.transform?.radialSymmetry, 1) > 1) n++;
+  if (typeof d?.blend === "string" && d.blend !== "over") n++;
+  if (Number.isFinite(d?.opacity) && d.opacity < 1) n++;
+  if (Number.isFinite(d?.timeOffset) && d.timeOffset !== 0) n++;
+  if (Number.isFinite(d?.timeScale) && d.timeScale !== 1) n++;
+  if (d?.seamlessLoop === true) n++;
+  return n;
+}
+
+// @section count_palette_derive_active | 统计色板派生参数中非默认配置项数量
+function countPaletteDeriveActive(drv) {
+  if (!drv || typeof drv !== "object") return 0;
+  let n = 0;
+  if (Number.isFinite(drv.hueShift) && drv.hueShift !== 0) n++;
+  if (Number.isFinite(drv.saturation) && drv.saturation !== 1) n++;
+  if (Number.isFinite(drv.temperature) && drv.temperature !== 0) n++;
+  if (Number.isFinite(drv.contrast) && drv.contrast !== 1) n++;
+  if (drv.invert === true) n++;
+  return n;
+}
+
+// @section prune_palette_derive | 自动清理回归默认值的色板派生字段保持工程干净
+function prunePaletteDerive(node) {
+  const drv = node.data?.derive;
+  if (!drv || typeof drv !== "object") {
+    delete node.data.derive;
+    return;
+  }
+  if (!Number.isFinite(drv.hueShift) || drv.hueShift === 0) delete drv.hueShift;
+  if (!Number.isFinite(drv.saturation) || Math.abs(drv.saturation - 1) < 1e-4) delete drv.saturation;
+  if (!Number.isFinite(drv.temperature) || Math.abs(drv.temperature) < 1e-4) delete drv.temperature;
+  if (!Number.isFinite(drv.contrast) || Math.abs(drv.contrast - 1) < 1e-4) delete drv.contrast;
+  if (drv.invert !== true) delete drv.invert;
+  if (Object.keys(drv).length === 0) delete node.data.derive;
+}
+
+// @section prune_layer_adv | 自动清理回归默认值的图层高级管线字段保持工程干净
+function pruneLayerAdv(d) {
+  if (d.transform && typeof d.transform === "object") {
+    if (d.transform.mirrorX !== true) delete d.transform.mirrorX;
+    if (d.transform.mirrorY !== true) delete d.transform.mirrorY;
+    if (!Number.isFinite(d.transform.radialSymmetry) || Math.round(d.transform.radialSymmetry) <= 1) {
+      delete d.transform.radialSymmetry;
+    } else {
+      d.transform.radialSymmetry = clamp(Math.round(d.transform.radialSymmetry), 2, 12);
+    }
+    if (Object.keys(d.transform).length === 0) delete d.transform;
+  }
+  if (!d.blend || d.blend === "over") delete d.blend;
+  if (!Number.isFinite(d.opacity) || d.opacity >= 0.999) delete d.opacity;
+  if (!Number.isFinite(d.timeOffset) || Math.round(d.timeOffset) === 0) delete d.timeOffset;
+  if (!Number.isFinite(d.timeScale) || Math.abs(d.timeScale - 1) < 1e-3) delete d.timeScale;
+  if (d.seamlessLoop !== true) delete d.seamlessLoop;
+}
+
+// @section build_layer_adv_html | 构建图层节点折叠式对称融合与时间重映射面板
+function buildLayerAdvHtml(node) {
+  const d = node.data || {};
+  const tf = d.transform || {};
+  const mx = tf.mirrorX === true;
+  const my = tf.mirrorY === true;
+  const rad = clamp(Math.round(numVal(tf.radialSymmetry, 1)), 1, 12);
+  const blend = typeof d.blend === "string" ? d.blend : "over";
+  const opacity = clamp(numVal(d.opacity, 1), 0, 1);
+  const tOff = clamp(Math.round(numVal(d.timeOffset, 0)), -30, 30);
+  const tScale = clamp(numVal(d.timeScale, 1), 0.25, 4);
+  const loop = d.seamlessLoop === true;
+  const activeCount = countLayerAdvActive(d);
+  const blendOpts = [
+    ["over", "正常 (over)"],
+    ["max", "最亮 (max)"],
+    ["add", "叠加 (add)"],
+    ["subtract", "相减 (subtract)"],
+    ["mask", "遮罩 (mask)"]
+  ].map(([v, l]) => `<option value="${v}" ${blend === v ? "selected" : ""}>${l}</option>`).join("");
+  return `
+    <details class="gn-adv">
+      <summary class="gn-adv-sum">
+        <span>高级管线 · 对称 / 融合 / 时间</span>
+        <span class="gn-adv-badge ${activeCount ? "on" : ""}" data-adv-count>${activeCount ? `${activeCount} 项` : "默认"}</span>
+      </summary>
+      <div class="gn-adv-body">
+        <div class="gn-adv-checks">
+          <label class="gn-adv-chk"><input type="checkbox" data-adv="mirrorX" ${mx ? "checked" : ""} /><span>镜像 X</span></label>
+          <label class="gn-adv-chk"><input type="checkbox" data-adv="mirrorY" ${my ? "checked" : ""} /><span>镜像 Y</span></label>
+          <label class="gn-adv-chk"><input type="checkbox" data-adv="seamlessLoop" ${loop ? "checked" : ""} /><span>无缝循环</span></label>
+        </div>
+        <div class="field-row">
+          <div class="field-top"><span>径向对称</span><span data-adv-val="radialSymmetry">${rad > 1 ? `${rad} 折` : "关闭"}</span></div>
+          <input type="range" data-adv="radialSymmetry" min="1" max="12" step="1" value="${rad}" />
+        </div>
+        <div class="field-row">
+          <div class="field-top"><span>融合模式</span></div>
+          <select class="gn-select" data-adv="blend">${blendOpts}</select>
+        </div>
+        <div class="field-row">
+          <div class="field-top"><span>不透明度</span><span data-adv-val="opacity">${Math.round(opacity * 100)}%</span></div>
+          <input type="range" data-adv="opacity" min="0" max="1" step="0.05" value="${opacity}" />
+        </div>
+        <div class="field-row">
+          <div class="field-top"><span>时间偏移</span><span data-adv-val="timeOffset">${tOff > 0 ? `+${tOff}` : tOff} 帧</span></div>
+          <input type="range" data-adv="timeOffset" min="-30" max="30" step="1" value="${tOff}" />
+        </div>
+        <div class="field-row">
+          <div class="field-top"><span>时间倍速</span><span data-adv-val="timeScale">${tScale.toFixed(2)}×</span></div>
+          <input type="range" data-adv="timeScale" min="0.25" max="4" step="0.05" value="${tScale}" />
+        </div>
+      </div>
+    </details>
+  `;
+}
+
+// @section build_palette_derive_html | 构建色板节点折叠式程序化派生面板
+function buildPaletteDeriveHtml(node) {
+  const drv = node.data?.derive || {};
+  const hue = clamp(Math.round(numVal(drv.hueShift, 0)), -180, 180);
+  const sat = clamp(numVal(drv.saturation, 1), 0, 2.5);
+  const temp = clamp(numVal(drv.temperature, 0), -1, 1);
+  const cont = clamp(numVal(drv.contrast, 1), 0.5, 2);
+  const inv = drv.invert === true;
+  const activeCount = countPaletteDeriveActive(drv);
+  return `
+    <details class="gn-adv">
+      <summary class="gn-adv-sum">
+        <span>程序化派生</span>
+        <span class="gn-adv-badge ${activeCount ? "on" : ""}" data-drv-count>${activeCount ? `${activeCount} 项` : "默认"}</span>
+      </summary>
+      <div class="gn-adv-body">
+        <div class="field-row">
+          <div class="field-top"><span>色相偏移</span><span data-drv-val="hueShift">${hue > 0 ? `+${hue}` : hue}°</span></div>
+          <input type="range" data-drv="hueShift" min="-180" max="180" step="5" value="${hue}" />
+        </div>
+        <div class="field-row">
+          <div class="field-top"><span>饱和度</span><span data-drv-val="saturation">${sat.toFixed(2)}×</span></div>
+          <input type="range" data-drv="saturation" min="0" max="2.5" step="0.05" value="${sat}" />
+        </div>
+        <div class="field-row">
+          <div class="field-top"><span>冷暖色温</span><span data-drv-val="temperature">${temp > 0 ? `+${temp.toFixed(2)}` : temp.toFixed(2)}</span></div>
+          <input type="range" data-drv="temperature" min="-1" max="1" step="0.05" value="${temp}" />
+        </div>
+        <div class="field-row">
+          <div class="field-top"><span>对比度</span><span data-drv-val="contrast">${cont.toFixed(2)}×</span></div>
+          <input type="range" data-drv="contrast" min="0.5" max="2" step="0.05" value="${cont}" />
+        </div>
+        <div class="gn-adv-foot">
+          <label class="gn-adv-chk"><input type="checkbox" data-drv="invert" ${inv ? "checked" : ""} /><span>反相</span></label>
+          <button type="button" class="tbtn xs" data-act="reset-derive">重置</button>
+        </div>
+      </div>
+    </details>
+  `;
+}
 
 function getTexPreview(tex, monoRgb) {
   if (!tex || !monoRgb) return "";
@@ -371,20 +531,25 @@ export class GraphCanvas {
       `;
     } else if (node.type === "palette") {
       const pal = reg.get("palette", assetId) || reg.get("palette", "mono");
-      const palColors = Array.isArray(pal?.colors) ? pal.colors : [];
+      const baseColors = Array.isArray(pal?.colors) ? pal.colors : [];
+      const shownColors = (node.data?.derive && baseColors.length)
+        ? derivePaletteColors(baseColors, node.data.derive)
+        : baseColors;
       el.innerHTML = `
         <div class="gn-head">
           <div class="gn-title"><span>${esc(pal?.name || assetId || "色板")}</span><span class="gn-kind">色板</span></div>
           ${acts}
         </div>
         <div class="gn-body">
-          <div class="ramp-strip">${palColors.map(c => `<span style="background:${safeHex(c)}"></span>`).join("")}</div>
+          <div class="ramp-strip">${shownColors.map(c => `<span style="background:${safeHex(c)}"></span>`).join("")}</div>
           <div class="gn-ports-row">
             <span>7 阶白模映射</span><span>输出色板</span>
             <div class="port-dot right" data-port="palette" data-dir="out" style="color:${PORT_COLORS.palette}"></div>
           </div>
+          ${buildPaletteDeriveHtml(node)}
         </div>
       `;
+      this._bindPaletteDeriveEvents(el, node, baseColors);
     } else if (node.type === "element") {
       const elem = reg.get("element", assetId);
       const pw = incoming.find(w => w.port === "palette");
@@ -994,6 +1159,14 @@ export class GraphCanvas {
       `;
     }
 
+    if (LAYER_NODE_TYPES.has(node.type)) {
+      const bodyEl = el.querySelector(".gn-body");
+      if (bodyEl) {
+        bodyEl.insertAdjacentHTML("beforeend", buildLayerAdvHtml(node));
+        this._bindLayerAdvEvents(el, node);
+      }
+    }
+
     // Header actions
     el.querySelectorAll(".gn-btn").forEach(btn => btn.addEventListener("pointerdown", e => e.stopPropagation()));
     el.querySelector("[data-act='ai-edit']")?.addEventListener("click", e => {
@@ -1064,6 +1237,142 @@ export class GraphCanvas {
 
     this.nodeEls.set(node.id, el);
     this.nodesLayer.appendChild(el);
+  }
+
+  // @section bind_layer_adv_events | 绑定图层节点高级对称融合与时间控件交互事件
+  _bindLayerAdvEvents(el, node) {
+    const det = el.querySelector(".gn-adv");
+    if (!det) return;
+    det.addEventListener("pointerdown", e => e.stopPropagation());
+    det.addEventListener("toggle", () => this.renderWires());
+
+    const badge = det.querySelector("[data-adv-count]");
+    const syncBadge = () => {
+      const c = countLayerAdvActive(node.data);
+      if (badge) {
+        badge.textContent = c ? `${c} 项` : "默认";
+        badge.classList.toggle("on", c > 0);
+      }
+    };
+
+    det.querySelectorAll("input[type='checkbox'][data-adv]").forEach(chk => {
+      chk.addEventListener("change", e => {
+        this.store.pushHistory();
+        const k = e.target.dataset.adv;
+        if (k === "mirrorX" || k === "mirrorY") {
+          node.data.transform = { ...(node.data.transform || {}), [k]: e.target.checked };
+        } else if (k === "seamlessLoop") {
+          node.data.seamlessLoop = e.target.checked;
+        }
+        pruneLayerAdv(node.data);
+        syncBadge();
+        this.store.emit("param", node.id);
+      });
+    });
+
+    det.querySelector("select[data-adv='blend']")?.addEventListener("change", e => {
+      this.store.pushHistory();
+      node.data.blend = e.target.value;
+      pruneLayerAdv(node.data);
+      syncBadge();
+      this.store.emit("param", node.id);
+    });
+
+    det.querySelectorAll("input[type='range'][data-adv]").forEach(inp => {
+      inp.addEventListener("pointerdown", e => { e.stopPropagation(); this.store.pushHistory(); });
+      inp.addEventListener("input", e => {
+        const k = e.target.dataset.adv;
+        const v = parseFloat(e.target.value);
+        if (!Number.isFinite(v)) return;
+        const valEl = det.querySelector(`[data-adv-val="${cssEsc(k)}"]`);
+        if (k === "radialSymmetry") {
+          const rad = clamp(Math.round(v), 1, 12);
+          node.data.transform = { ...(node.data.transform || {}), radialSymmetry: rad };
+          if (valEl) valEl.textContent = rad > 1 ? `${rad} 折` : "关闭";
+        } else if (k === "opacity") {
+          node.data.opacity = clamp(v, 0, 1);
+          if (valEl) valEl.textContent = `${Math.round(node.data.opacity * 100)}%`;
+        } else if (k === "timeOffset") {
+          const off = clamp(Math.round(v), -30, 30);
+          node.data.timeOffset = off;
+          if (valEl) valEl.textContent = `${off > 0 ? `+${off}` : off} 帧`;
+        } else if (k === "timeScale") {
+          node.data.timeScale = clamp(v, 0.25, 4);
+          if (valEl) valEl.textContent = `${node.data.timeScale.toFixed(2)}×`;
+        }
+        pruneLayerAdv(node.data);
+        syncBadge();
+        this.store.emit("param", node.id);
+      });
+    });
+  }
+
+  // @section bind_palette_derive_events | 绑定色板节点程序化派生控件并实时刷新七阶色条
+  _bindPaletteDeriveEvents(el, node, baseColors) {
+    const det = el.querySelector(".gn-adv");
+    if (!det) return;
+    det.addEventListener("pointerdown", e => e.stopPropagation());
+    det.addEventListener("toggle", () => this.renderWires());
+
+    const badge = det.querySelector("[data-drv-count]");
+    const rampEl = el.querySelector(".ramp-strip");
+    const syncRampAndBadge = () => {
+      const c = countPaletteDeriveActive(node.data?.derive);
+      if (badge) {
+        badge.textContent = c ? `${c} 项` : "默认";
+        badge.classList.toggle("on", c > 0);
+      }
+      if (rampEl && baseColors.length) {
+        const shown = node.data?.derive ? derivePaletteColors(baseColors, node.data.derive) : baseColors;
+        rampEl.innerHTML = shown.map(col => `<span style="background:${safeHex(col)}"></span>`).join("");
+      }
+    };
+
+    det.querySelectorAll("input[type='range'][data-drv]").forEach(inp => {
+      inp.addEventListener("pointerdown", e => { e.stopPropagation(); this.store.pushHistory(); });
+      inp.addEventListener("input", e => {
+        const k = e.target.dataset.drv;
+        const v = parseFloat(e.target.value);
+        if (!Number.isFinite(v)) return;
+        node.data.derive = { ...(node.data.derive || {}), [k]: v };
+        const valEl = det.querySelector(`[data-drv-val="${cssEsc(k)}"]`);
+        if (valEl) {
+          if (k === "hueShift") valEl.textContent = `${v > 0 ? `+${Math.round(v)}` : Math.round(v)}°`;
+          else if (k === "temperature") valEl.textContent = `${v > 0 ? `+${v.toFixed(2)}` : v.toFixed(2)}`;
+          else valEl.textContent = `${v.toFixed(2)}×`;
+        }
+        prunePaletteDerive(node);
+        syncRampAndBadge();
+        this.store.emit("param", node.id);
+      });
+    });
+
+    det.querySelector("input[type='checkbox'][data-drv='invert']")?.addEventListener("change", e => {
+      this.store.pushHistory();
+      node.data.derive = { ...(node.data.derive || {}), invert: e.target.checked };
+      prunePaletteDerive(node);
+      syncRampAndBadge();
+      this.store.emit("param", node.id);
+    });
+
+    det.querySelector("[data-act='reset-derive']")?.addEventListener("click", () => {
+      this.store.pushHistory();
+      delete node.data.derive;
+      const setRange = (k, val, label) => {
+        const inp = det.querySelector(`input[data-drv="${cssEsc(k)}"]`);
+        if (inp) inp.value = String(val);
+        const valEl = det.querySelector(`[data-drv-val="${cssEsc(k)}"]`);
+        if (valEl) valEl.textContent = label;
+      };
+      setRange("hueShift", 0, "0°");
+      setRange("saturation", 1, "1.00×");
+      setRange("temperature", 0, "0.00");
+      setRange("contrast", 1, "1.00×");
+      const invChk = det.querySelector("input[data-drv='invert']");
+      if (invChk) invChk.checked = false;
+      syncRampAndBadge();
+      this.store.emit("param", node.id);
+    });
   }
 
   _updateSelectionClasses() {

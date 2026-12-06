@@ -11,7 +11,11 @@ export const ELEMENTS = [
   { id: "holy", name: "圣", color: "#ffd866" },
   { id: "poison", name: "毒", color: "#8ee640" },
   { id: "physical", name: "物理", color: "#cbd2de" },
-  { id: "arcane", name: "奥术", color: "#ff70b8" }
+  { id: "arcane", name: "奥术", color: "#ff70b8" },
+  { id: "wind", name: "风", color: "#69dfb9" },
+  { id: "water", name: "水", color: "#4cb8f0" },
+  { id: "earth", name: "土", color: "#c9924c" },
+  { id: "blood", name: "血", color: "#e03e46" }
 ];
 
 export const ELEMENT_IDS = ELEMENTS.map(e => e.id);

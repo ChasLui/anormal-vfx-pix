@@ -7,6 +7,18 @@ import { bakeClipAudio } from "../sdk/audio/clip-audio.js";
 import { SR } from "../sdk/audio/dsp_core.js";
 import { clamp } from "../sdk/core/math.js";
 import { createVfxFile, migrateFromVfxGraph } from "../sdk/core/vfx-file.js";
+import {
+  composeRenderFramesRgba,
+  encodeGifRgbaFrames,
+  encodeApngRgbaFrames,
+  encodePngRgba,
+  packSpriteSheet,
+  formatAsepriteJson,
+  formatGodotTres,
+  formatPhaserAtlas,
+  formatUnityAtlas,
+  formatCssKeyframes
+} from "../sdk/export/index.js";
 
 import { ProjectFS } from "./project-fs.js";
 import { TabManager } from "./tabs.js";
@@ -15,6 +27,7 @@ import { GraphStore, compileFile, compileStandaloneBodyNode, compileStandaloneCu
 import { GraphCanvas } from "./graph-canvas.js";
 import { CurveEditorModal } from "./curve-editor-modal.js";
 import { PaletteModal } from "./palette-modal.js";
+import { RemixModal } from "./remix-modal.js";
 import { SketchShapeModal } from "./sketch-shape-modal.js";
 import { StagePanel } from "./stage-panel.js";
 import { GenPopover } from "./gen-popover.js";
@@ -55,6 +68,8 @@ async function hotLoadGeneratedEntry(entry) {
 let playing = false;
 let muted = false;
 let whitebox = false;
+let playbackSpeed = 1;
+let pingPong = false;
 
 // Audio playback (Web Audio API)
 let audioCtx = null;
@@ -103,6 +118,7 @@ function playStereoBuffer(L, R) {
         ab.getChannelData(1).set(R);
         const src = audioCtx.createBufferSource();
         src.buffer = ab;
+        src.playbackRate.value = playbackSpeed;
         src.connect(audioCtx.destination);
         src.onended = () => {
           try { src.disconnect(); } catch {}
@@ -535,6 +551,55 @@ const paletteModal = new PaletteModal({
   onToast: showToast
 });
 
+// @section remix_modal_instance | 初始化一键程序化变体矩阵弹窗并接入撤销与另存流程
+const remixModal = new RemixModal({
+  getStore: () => tabs.activeTab?.store || null,
+  getRegistry: () => registry,
+  getPreferredPeakFrame: () => stagePanel.getLastInspection()?.visual?.peakFrame ?? null,
+  onApplyVariant(variantFile, item) {
+    const store = tabs.activeTab?.store;
+    if (!store) return;
+    store.pushHistory();
+    store.file.graph = structuredClone(variantFile.graph);
+    if (Array.isArray(variantFile.elements)) store.file.elements = [...variantFile.elements];
+    store.emit("graph");
+    showToast(`已应用变体（${item?.label || "变体"} · 可 Cmd/Ctrl+Z 撤销）`);
+  },
+  async onSaveAsVariant(variantFile, idx) {
+    const activePath = tabs.activePath || "";
+    const dir = activePath.includes("/") ? activePath.split("/").slice(0, -1).join("/") : "";
+    const baseName = safeFileBase(tabs.activeTab?.store?.file?.name || "vfx");
+    const existing = new Set();
+    const collectPaths = items => {
+      for (const it of items || []) {
+        if (it?.type === "folder") collectPaths(it.children);
+        else if (it?.path) existing.add(it.path);
+      }
+    };
+    collectPaths(await fsClient.fetchTree());
+    let suffix = idx;
+    let relPath = joinRel(dir, `${baseName}_变体${suffix}.vfx.json`);
+    while (existing.has(relPath)) {
+      suffix++;
+      relPath = joinRel(dir, `${baseName}_变体${suffix}.vfx.json`);
+    }
+    const clone = structuredClone(variantFile);
+    clone.id = makeFileId();
+    clone.name = `${tabs.activeTab?.store?.file?.name || "特效"}_变体${suffix}`;
+    clone.meta = {
+      ...(clone.meta || {}),
+      source: "user",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    };
+    await fsClient.writeFile(relPath, clone);
+    await refreshTree();
+    tabs.openTab(relPath, clone);
+    showToast(`已另存变体至 ${relPath}`);
+  },
+  onToast: showToast
+});
+
 const sketchModal = new SketchShapeModal({
   getRegistry: () => registry,
   fsClient,
@@ -648,6 +713,44 @@ const modal = new CurveEditorModal(null, {
   onToast: showToast
 });
 
+// @section stage_playback_helpers | 统一处理舞台播放暂停变速往返与逐帧步进控制
+function toggleStagePlay() {
+  playing = !playing;
+  if (playing) {
+    const rt = getRuntime("__file_stage__");
+    if (rt) {
+      rt.dir = 1;
+      if (rt.frame >= (rt.render?.frameCount || 1) - 1) rt.frame = 0;
+    }
+    auditionCurrentFile();
+  } else {
+    stopActiveAudio();
+  }
+  stagePanel.syncMeta();
+}
+
+// @section step_stage_frame | 暂停播放并将当前舞台精确步进指定帧数
+function stepStageFrame(delta) {
+  const rt = getRuntime("__file_stage__");
+  if (!rt?.render?.frameCount) return;
+  playing = false;
+  stopActiveAudio();
+  const N = rt.render.frameCount;
+  rt.frame = ((rt.frame + delta) % N + N) % N;
+  rt.acc = 0;
+  stagePanel.syncMeta();
+}
+
+// @section set_stage_speed | 更新舞台播放倍速并实时同步当前音频重采样速率
+function setStageSpeed(rate) {
+  const safe = clamp(Number.isFinite(rate) ? rate : 1, 0.25, 2);
+  playbackSpeed = safe;
+  if (activeAudioSrc) {
+    try { activeAudioSrc.playbackRate.value = playbackSpeed; } catch {}
+  }
+  stagePanel.syncMeta();
+}
+
 const stagePanel = new StagePanel({
   el: document.getElementById("stage-panel"),
   cb: {
@@ -655,15 +758,16 @@ const stagePanel = new StagePanel({
     getFileRuntime: () => getRuntime("__file_stage__"),
     isPlaying: () => playing,
     isMuted: () => muted,
-    onTogglePlay: () => {
-      playing = !playing;
-      if (playing) {
-        const rt = getRuntime("__file_stage__");
-        if (rt) rt.frame = 0;
-        auditionCurrentFile();
-      } else {
-        stopActiveAudio();
-      }
+    isPingPong: () => pingPong,
+    getSpeed: () => playbackSpeed,
+    onTogglePlay: () => toggleStagePlay(),
+    onStepFrame: delta => stepStageFrame(delta),
+    onSetSpeed: rate => setStageSpeed(rate),
+    onTogglePingPong: () => {
+      pingPong = !pingPong;
+      const rt = getRuntime("__file_stage__");
+      if (rt) rt.dir = 1;
+      showToast(pingPong ? "已开启 Ping-Pong 往返播放" : "已切换为正序循环播放");
     },
     onToggleMute: () => {
       muted = !muted;
@@ -675,7 +779,8 @@ const stagePanel = new StagePanel({
     onExportMc3d: () => exportCurrentMc3d(),
     onExportPng: () => exportCurrentPng(),
     onExportWav: () => exportCurrentWav(),
-    onExportMp4: () => exportCurrentMp4()
+    onExportMp4: () => exportCurrentMp4(),
+    onExportFormat: fmt => exportCurrentFormat(fmt)
   }
 });
 
@@ -1116,6 +1221,70 @@ function exportCurrentPng() {
   }, "image/png");
 }
 
+// @section export_current_format | 纯浏览器直出 GIF APNG 与五大引擎图集及动画代码
+function exportCurrentFormat(fmt) {
+  const tab = tabs.activeTab;
+  const rt = getRuntime("__file_stage__");
+  if (!tab || !rt?.render?.frames?.length) {
+    showToast("当前没有可导出的特效帧");
+    return;
+  }
+  const base = safeFileBase(tab.store.file.name);
+  const { width: W, height: H, fps } = rt.render;
+  const isLoop = tab.store.file.playback?.mode === "loop";
+  try {
+    const rgbaFrames = composeRenderFramesRgba(rt.render);
+    if (fmt === "gif") {
+      const bytes = encodeGifRgbaFrames(rgbaFrames, W, H, { fps, scale: 2, transparentBg: true });
+      downloadBlob(new Blob([bytes], { type: "image/gif" }), `${base}_anim.gif`);
+      showToast(`已导出 ${base}_anim.gif（${W * 2}×${H * 2} · ${rgbaFrames.length} 帧）`);
+      return;
+    }
+    if (fmt === "apng") {
+      const bytes = encodeApngRgbaFrames(rgbaFrames, W, H, { fps, scale: 2 });
+      downloadBlob(new Blob([bytes], { type: "image/png" }), `${base}_anim.png`);
+      showToast(`已导出 ${base}_anim.png（全 Alpha 通道 · ${rgbaFrames.length} 帧）`);
+      return;
+    }
+    const packed = packSpriteSheet(rgbaFrames, W, H, { trim: true, padding: 1, scale: 1 });
+    const atlasName = `${base}_atlas.png`;
+    if (fmt === "aseprite") {
+      const jsonText = JSON.stringify(formatAsepriteJson(packed, { imageName: atlasName, fps, name: base }), null, 2);
+      const pngBytes = encodePngRgba(packed.rgba, packed.sheetWidth, packed.sheetHeight);
+      downloadBlob(new Blob([jsonText], { type: "application/json" }), `${base}_aseprite.json`);
+      setTimeout(() => downloadBlob(new Blob([pngBytes], { type: "image/png" }), atlasName), 120);
+      showToast(`已导出 ${base}_aseprite.json + ${atlasName}`);
+      return;
+    }
+    if (fmt === "godot") {
+      const tres = formatGodotTres(packed, { imageName: atlasName, fps, name: base, loop: isLoop });
+      downloadBlob(new Blob([tres], { type: "text/plain;charset=utf-8" }), `${base}_godot.tres`);
+      showToast(`已导出 ${base}_godot.tres（搭配 ${atlasName} 使用）`);
+      return;
+    }
+    if (fmt === "unity") {
+      const jsonText = JSON.stringify(formatUnityAtlas(packed, { imageName: atlasName, fps, name: base }), null, 2);
+      downloadBlob(new Blob([jsonText], { type: "application/json" }), `${base}_unity.json`);
+      showToast(`已导出 ${base}_unity.json`);
+      return;
+    }
+    if (fmt === "phaser") {
+      const jsonText = JSON.stringify(formatPhaserAtlas(packed, { imageName: atlasName, fps, name: base }), null, 2);
+      downloadBlob(new Blob([jsonText], { type: "application/json" }), `${base}_phaser.json`);
+      showToast(`已导出 ${base}_phaser.json`);
+      return;
+    }
+    if (fmt === "css") {
+      const cssText = formatCssKeyframes(packed, { imageName: atlasName, fps, name: base, loop: true });
+      downloadBlob(new Blob([cssText], { type: "text/css;charset=utf-8" }), `${base}_anim.css`);
+      navigator.clipboard?.writeText(cssText).catch(() => {});
+      showToast(`已导出 ${base}_anim.css（代码已复制到剪贴板）`);
+    }
+  } catch (err) {
+    showToast(`导出 ${fmt.toUpperCase()} 失败：${err?.message || err}`);
+  }
+}
+
 let mc3dExportAbortCtrl = null;
 // @section export_current_mc3d | 导出当前特效为三维资源包并提示结果
 async function exportCurrentMc3d() {
@@ -1176,6 +1345,7 @@ document.getElementById("btn-whitebox").addEventListener("click", e => {
   e.target.classList.toggle("active", whitebox);
   rebakeActiveFile(false);
 });
+document.getElementById("btn-remix")?.addEventListener("click", () => remixModal.open());
 document.getElementById("btn-toggle-stage").addEventListener("click", e => {
   const ws = document.getElementById("workspace-3col");
   const collapsed = ws.classList.toggle("stage-collapsed");
@@ -1253,7 +1423,7 @@ fileImp.addEventListener("change", async () => {
 
 // Keyboard shortcuts
 window.addEventListener("keydown", e => {
-  if (sketchModal.isOpen || aiConfigModal.isOpen || paletteModal.isOpen || genPopover.isOpen) return;
+  if (sketchModal.isOpen || aiConfigModal.isOpen || paletteModal.isOpen || genPopover.isOpen || remixModal.isOpen) return;
   const activeEl = document.activeElement;
   const tag = activeEl?.tagName;
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || activeEl?.isContentEditable) return;
@@ -1273,6 +1443,19 @@ window.addEventListener("keydown", e => {
     }
   } else if (modal.isOpen) {
     return;
+  } else if (e.code === "Space" && !mod && !e.altKey) {
+    e.preventDefault();
+    toggleStagePlay();
+  } else if (e.key === "ArrowLeft" && !mod && !e.altKey) {
+    e.preventDefault();
+    stepStageFrame(-1);
+  } else if (e.key === "ArrowRight" && !mod && !e.altKey) {
+    e.preventDefault();
+    stepStageFrame(1);
+  } else if (!mod && !e.altKey && e.key.toLowerCase() === "o") {
+    e.preventDefault();
+    const on = stagePanel.toggleOnionSkin();
+    showToast(on ? "已开启洋葱皮预览 (O)" : "已关闭洋葱皮预览");
   } else if (mod && e.key.toLowerCase() === "d") {
     e.preventDefault();
     const s = tabs.activeTab?.store;
@@ -1381,12 +1564,31 @@ function loop(now) {
       for (const [key, rt] of runtimes) {
         if (!rt.render || !rt.render.frameCount) continue;
         rt.acc += dt;
-        const step = 1 / (rt.render.fps || 24);
+        const effRate = key === "__file_stage__" ? playbackSpeed : 1;
+        const step = 1 / ((rt.render.fps || 24) * effRate);
         if (rt.acc >= step) {
           rt.acc %= step;
-          const nextF = (rt.frame + 1) % rt.render.frameCount;
+          const N = rt.render.frameCount;
+          let nextF;
+          let wrappedStart = false;
+          if (key === "__file_stage__" && pingPong && N > 1) {
+            let dir = rt.dir === -1 ? -1 : 1;
+            nextF = rt.frame + dir;
+            if (nextF >= N - 1) {
+              nextF = N - 1;
+              dir = -1;
+            } else if (nextF <= 0) {
+              nextF = 0;
+              dir = 1;
+              wrappedStart = true;
+            }
+            rt.dir = dir;
+          } else {
+            nextF = (rt.frame + 1) % N;
+            wrappedStart = nextF === 0;
+          }
           rt.frame = nextF;
-          if (key === "__file_stage__" && nextF === 0 && rt.baked && (tabs.activeTab?.store.file.pipeline === "pixel" || tabs.activeTab?.store.file.pipeline === "mc3d")) {
+          if (key === "__file_stage__" && wrappedStart && rt.baked && (tabs.activeTab?.store.file.pipeline === "pixel" || tabs.activeTab?.store.file.pipeline === "mc3d")) {
             playStereoBuffer(rt.baked.wetL, rt.baked.wetR);
           }
         }
@@ -1425,5 +1627,5 @@ rafId = requestAnimationFrame(loop);
 window.__vfxStudio = {
   fsClient, tabs, sidebar, canvas, stagePanel,
   get stage3d() { return stagePanel.stage3d; },
-  modal, genPopover, aiConfigModal, registry, runtimes
+  modal, genPopover, aiConfigModal, remixModal, registry, runtimes
 };

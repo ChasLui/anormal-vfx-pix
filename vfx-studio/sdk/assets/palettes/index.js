@@ -67,5 +67,26 @@ export default [
   { id: "elem_void", type: "palette", name: "虚空紫", description: "深渊暗紫色阶 · 黑曜紫至玫红折射",
     colors: ["#05010d", "#1d073b", "#4f127a", "#9924a8", "#e64292", "#ff99cc", "#fff0fa"] },
   { id: "elem_holy", type: "palette", name: "圣辉金", description: "帝王圣金色阶 · 琥珀棕至纯白神辉",
-    colors: ["#1c1205", "#4a300c", "#8f5f16", "#d49a24", "#ffd24d", "#fff0a6", "#ffffff"] }
+    colors: ["#1c1205", "#4a300c", "#8f5f16", "#d49a24", "#ffd24d", "#fff0a6", "#ffffff"] },
+  { id: "elem_wind", type: "palette", name: "青岚风", description: "疾风青岚色阶 · 幽林青至翠白气旋",
+    colors: ["#061412", "#10332d", "#1c5e52", "#2fa189", "#69dfb9", "#c4fae5", "#f5fffb"] },
+  { id: "elem_water", type: "palette", name: "沧澜水", description: "深海浪涌色阶 · 沧渊蓝至浪花白",
+    colors: ["#040c1c", "#0c224a", "#144482", "#1d75bd", "#4cb8f0", "#a8e6ff", "#f2fcff"] },
+  { id: "elem_earth", type: "palette", name: "玄岩土", description: "大地岩土色阶 · 玄武棕至鎏金砂岩",
+    colors: ["#140d07", "#362212", "#613d1e", "#946232", "#c9924c", "#edd08e", "#fff7de"] },
+  { id: "elem_blood", type: "palette", name: "猩红血", description: "猩红血煞色阶 · 暗紫血影至炽红煞芒",
+    colors: ["#120308", "#380714", "#6e0f20", "#a81d2c", "#e03e46", "#ff8c85", "#ffe8e5"] },
+  { id: "elem_arcane", type: "palette", name: "奥术星", description: "奥术星辉色阶 · 午夜星紫至星辉流光",
+    colors: ["#0d051a", "#260f47", "#4f1c85", "#8a36c7", "#cf66f2", "#f2b8ff", "#fdf2ff"] },
+  // Extended stylistic palettes
+  { id: "cyber_neon", type: "palette", name: "赛博霓虹", description: "电光青紫赛博色阶 · 暗夜靛蓝至高饱和电青",
+    colors: ["#090517", "#1e1248", "#3e2285", "#3566cf", "#2ed4f2", "#9cf7ff", "#f5ffff"] },
+  { id: "sakura", type: "palette", name: "落樱粉", description: "绯樱花瓣色阶 · 深梅暗枝至淡粉花芯",
+    colors: ["#170710", "#3d1429", "#73284d", "#b54c7b", "#eb84ad", "#ffc4db", "#fff5f9"] },
+  { id: "solar_flare", type: "palette", name: "日冕耀斑", description: "恒星耀斑色阶 · 焦黑日珥至白热金光",
+    colors: ["#170803", "#471a08", "#87370c", "#cf6311", "#ff9e24", "#ffdb6e", "#fffce8"] },
+  { id: "ghost_teal", type: "palette", name: "幽冥青", description: "幽魂磷火色阶 · 深渊冷青至苍白灵焰",
+    colors: ["#051114", "#0e2c33", "#18545c", "#24878a", "#4cc9bd", "#a6f0e3", "#ebfffb"] },
+  { id: "obsidian_gold", type: "palette", name: "黑曜流金", description: "黑曜熔金色阶 · 黑曜暗石至锻金炽白",
+    colors: ["#0a090d", "#241e18", "#4d3d22", "#876929", "#c99f3c", "#f5da7d", "#fffbe8"] }
 ];

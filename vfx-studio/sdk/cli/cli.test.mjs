@@ -590,3 +590,109 @@ test("doctor classifies free, EADDRINUSE, Windows/POSIX EACCES, and probes occup
     await new Promise(resolve => occupied.close(resolve));
   }
 });
+
+test("CLI render --gif --apng --atlas --trim, inspect, remix, batch, and palette derive|list work end-to-end", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vfx-cli-w2b-"));
+  const srcFile = path.join(dir, "sample.vfx.json");
+  const renderDir = path.join(dir, "render");
+  const remixDir = path.join(dir, "remix");
+  const batchDir = path.join(dir, "batch");
+  const derivedOut = path.join(dir, "derived_pal.json");
+  try {
+    // Prepare compact 12-frame vfx-file for fast CLI tests
+    assert.equal(run(["create", "impact", srcFile, "--name=CLI W2B"]).status, 0);
+    const doc = JSON.parse(fs.readFileSync(srcFile, "utf8"));
+    doc.playback = { ...(doc.playback || {}), frames: 12, fps: 24 };
+    fs.writeFileSync(srcFile, JSON.stringify(doc, null, 2), "utf8");
+
+    // 1. render with --gif --apng --atlas=all --trim --fps=20 --scale=2
+    const rendered = run([
+      "render", srcFile, renderDir,
+      "--prefix=demo", "--gif", "--apng", "--atlas=all", "--trim", "--fps=20", "--scale=2"
+    ]);
+    assert.equal(rendered.status, 0, rendered.stderr);
+    const renderJson = JSON.parse(rendered.stdout);
+    assert.equal(renderJson.ok, true);
+    assert.equal(renderJson.fps, 20);
+    assert.equal(renderJson.atlas.trimmed, true);
+    assert.equal(renderJson.atlas.scale, 2);
+    for (const key of ["front", "back", "sfx", "meta", "gif", "apng", "atlas", "aseprite", "godot", "phaser", "unity", "css"]) {
+      assert.ok(fs.statSync(renderJson.files[key]).isFile(), `Missing output file: ${key}`);
+    }
+
+    // 2. inspect with --per-frame and --no-audio
+    const inspected = run(["inspect", srcFile, "--per-frame"]);
+    assert.equal(inspected.status, 0, inspected.stderr);
+    const inspectJson = JSON.parse(inspected.stdout);
+    assert.equal(inspectJson.ok, true);
+    assert.equal(inspectJson.frames.length, 12);
+    assert.ok(inspectJson.audio);
+
+    const inspectedNoAudio = run(["inspect", srcFile, "--no-audio"]);
+    assert.equal(inspectedNoAudio.status, 0, inspectedNoAudio.stderr);
+    assert.equal(JSON.parse(inspectedNoAudio.stdout).audio, undefined);
+
+    // 3. remix to directory and --stdout (including negative --hue-shift)
+    const remixed = run([
+      "remix", srcFile, remixDir,
+      "--count=3", "--seed=42", "--palettes=azure,crimson", "--elements=fire,ice",
+      "--hue-shift=-30", "--vary-symmetry", "--vary-timing", "--prefix=var"
+    ]);
+    assert.equal(remixed.status, 0, remixed.stderr);
+    const remixJson = JSON.parse(remixed.stdout);
+    assert.equal(remixJson.ok, true);
+    assert.equal(remixJson.count, 3);
+    assert.equal(remixJson.files.length, 3);
+    for (const fp of remixJson.files) {
+      assert.ok(fs.statSync(fp).isFile());
+    }
+
+    const remixedStdout = run(["remix", srcFile, "--stdout", "--count=2", "--hue-shift", "-45"]);
+    assert.equal(remixedStdout.status, 0, remixedStdout.stderr);
+    const stdoutJson = JSON.parse(remixedStdout.stdout);
+    assert.equal(stdoutJson.count, 2);
+    assert.equal(stdoutJson.variants[0].file.format, "vfx-file/1");
+
+    // 4. batch matrix render with --inspect and --atlas
+    const batched = run([
+      "batch", srcFile, batchDir,
+      "--palettes=azure,crimson", "--seeds=11,22", "--inspect", "--atlas=godot", "--scale=1"
+    ]);
+    assert.equal(batched.status, 0, batched.stderr);
+    const batchJson = JSON.parse(batched.stdout);
+    assert.equal(batchJson.ok, true);
+    assert.equal(batchJson.count, 4);
+    assert.ok(fs.statSync(batchJson.contactSheetPath).isFile());
+    assert.ok(fs.statSync(batchJson.manifestPath).isFile());
+    assert.ok(batchJson.inspectSummary);
+
+    // 5. palette list & palette derive
+    const palList = run(["palette", "list"]);
+    assert.equal(palList.status, 0, palList.stderr);
+    const palListJson = JSON.parse(palList.stdout);
+    assert.equal(palListJson.ok, true);
+    assert.ok(palListJson.count >= 23);
+
+    const palDerive = run([
+      "palette", "derive", "azure",
+      "--id=cli_derived_warm", "--name=CLI 派生暖色",
+      "--preset=shift_warm", "--hue=-15", "--sat=1.1", "--temp=-0.2", "--contrast=1.1",
+      `--out=${derivedOut}`
+    ]);
+    assert.equal(palDerive.status, 0, palDerive.stderr);
+    const deriveJson = JSON.parse(palDerive.stdout);
+    assert.equal(deriveJson.ok, true);
+    assert.equal(deriveJson.palette.id, "cli_derived_warm");
+    assert.equal(deriveJson.palette.colors.length, 7);
+    assert.equal(JSON.parse(fs.readFileSync(derivedOut, "utf8")).id, "cli_derived_warm");
+
+    // 6. Unknown flags & boolean flag value rejection on new subcommands
+    assert.equal(run(["inspect", srcFile, "--bogus"]).status, 1);
+    assert.equal(run(["inspect", srcFile, "--no-audio=1"]).status, 1);
+    assert.equal(run(["remix", srcFile, "--stdout", "--count=99"]).status, 1);
+    assert.equal(run(["batch", srcFile, batchDir, "--max=100"]).status, 1);
+    assert.equal(run(["palette", "derive", "nonexistent_pal"]).status, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

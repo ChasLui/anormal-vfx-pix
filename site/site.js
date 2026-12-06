@@ -6,6 +6,18 @@ import { createRegistry } from "./sdk/assets/registry.js";
 import { compileVfxFile } from "./sdk/core/vfx-file.js";
 import { renderClip } from "./sdk/core/pipeline.js";
 import { bakeClipAudio } from "./sdk/audio/clip-audio.js";
+import { derivePaletteColors } from "./sdk/core/palette-derive.js";
+import { inspectVfxRender } from "./sdk/core/inspector.js";
+import { remixVfxFile } from "./sdk/core/remix.js";
+import {
+  composeRenderFramesRgba,
+  encodeGifRgbaFrames,
+  encodeApngRgbaFrames,
+  encodePngRgba,
+  packSpriteSheet,
+  formatAsepriteJson,
+  formatGodotTres
+} from "./sdk/export/index.js";
 import { isWasmPixelReady } from "./sdk/core/wasm-pixel.js";
 import { getWasmNoisePng } from "./sdk/core/wasm-noise.js";
 import { HAS_WASM_AUDIO } from "./sdk/audio/wasm-audio.js";
@@ -38,14 +50,25 @@ const benchPixelMsEl = document.getElementById("bench-pixel-ms");
 const benchAudioMsEl = document.getElementById("bench-audio-ms");
 const benchThroughputEl = document.getElementById("bench-throughput");
 const benchAvgMsEl = document.getElementById("bench-avg-ms");
+const telGradeEl = document.getElementById("tel-grade");
+const telCovEl = document.getElementById("tel-cov");
+const telPeakEl = document.getElementById("tel-peak");
+const telWarnsEl = document.getElementById("tel-warns");
+const hueShiftRange = document.getElementById("hue-shift-range");
+const hueShiftVal = document.getElementById("hue-shift-val");
+const hueSwatchStrip = document.getElementById("hue-swatch-strip");
 
 const state = {
   templates: [],
   templateCache: new Map(),
   activeTemplateFile: "",
+  baseFileObj: null,
   activeFileObj: null,
   paletteOverride: "",
   elementOverride: "__keep__",
+  hueShift: 0,
+  remixSeed: 1337,
+  remixActive: false,
   whitebox: false,
   scale: 3,
   bg: "checker",
@@ -56,6 +79,7 @@ const state = {
   accum: 0,
   render: null,
   baked: null,
+  inspection: null,
   impactFrames: new Set(),
   audioBuffer: null,
   peaks: null,
@@ -296,7 +320,56 @@ function updateScrubberActive() {
   paintWave();
 }
 
-// @section bake_current | 应用色板、元素与白模覆写后即时烘焙像素与音频
+// @section update_telemetry_badge | 按当前渲染结果更新舞台顶部质量遥测徽章
+function updateTelemetryBadge(report) {
+  state.inspection = report || null;
+  if (!telGradeEl) return;
+  if (!report) {
+    telGradeEl.textContent = "质量 --";
+    telGradeEl.className = "tel-pill grade";
+    if (telCovEl) telCovEl.textContent = "覆盖率 --";
+    if (telPeakEl) telPeakEl.textContent = "峰值帧 --";
+    if (telWarnsEl) {
+      telWarnsEl.textContent = "待检";
+      telWarnsEl.className = "tel-pill mono";
+    }
+    return;
+  }
+  const g = report.grade || "D";
+  const gCls = (g === "S" || g === "A") ? "ok" : (g === "B" ? "mid" : "warn");
+  telGradeEl.textContent = `质量 ${g} · ${report.score}`;
+  telGradeEl.className = `tel-pill grade ${gCls}`;
+  const vis = report.visual || {};
+  if (telCovEl) telCovEl.textContent = `覆盖率 ${((vis.peakCoverage || 0) * 100).toFixed(1)}%`;
+  if (telPeakEl) telPeakEl.textContent = `峰值帧 F${(vis.peakFrame ?? 0) + 1}`;
+  if (telWarnsEl) {
+    const wc = Array.isArray(report.warnings) ? report.warnings.length : 0;
+    telWarnsEl.textContent = wc === 0 ? "0 告警 · 通过" : `${wc} 项告警`;
+    telWarnsEl.title = wc ? report.warnings.map(w => `${w.code}: ${w.message}`).join("\n") : "像素与音频质量检查全部通过";
+    telWarnsEl.className = `tel-pill mono ${wc === 0 ? "ok" : "warn"}`;
+  }
+}
+
+// @section update_hue_preview | 依据当前生效色板与色相偏移刷新七阶派生预览条
+function updateHuePreview() {
+  if (hueShiftVal) {
+    hueShiftVal.textContent = `${state.hueShift > 0 ? `+${state.hueShift}` : state.hueShift}°`;
+  }
+  if (!hueSwatchStrip) return;
+  let palId = state.paletteOverride;
+  if (!palId && state.activeFileObj?.graph?.nodes) {
+    const pn = state.activeFileObj.graph.nodes.find(n => n && !n.bypass && n.type === "palette");
+    if (pn?.data?.assetId) palId = pn.data.assetId;
+  }
+  const pal = registry.get("palette", palId || "azure") || registry.list("palette")[0];
+  const baseColors = pal?.colors || pal?.palette || [];
+  const derived = state.hueShift !== 0
+    ? derivePaletteColors(baseColors, { hueShift: state.hueShift })
+    : baseColors;
+  hueSwatchStrip.innerHTML = derived.map(c => `<span style="background:${esc(c)}"></span>`).join("");
+}
+
+// @section bake_current | 应用色板、元素、色相派生与白模覆写后即时烘焙像素与音频
 function bakeCurrent(autoPlay = false) {
   if (!state.activeFileObj || state.benchmarkRunning) return;
   try {
@@ -306,6 +379,7 @@ function bakeCurrent(autoPlay = false) {
         layer.paletteId = "mono";
         layer.elementId = null;
         layer.elementPaletteId = null;
+        delete layer.paletteTransform;
         for (const tr of layer.traits || []) {
           tr.elementId = null;
           tr.paletteId = null;
@@ -317,6 +391,9 @@ function bakeCurrent(autoPlay = false) {
         if (state.elementOverride !== "__keep__") {
           layer.elementId = state.elementOverride || null;
           layer.elementPaletteId = state.paletteOverride || null;
+        }
+        if (state.hueShift !== 0) {
+          layer.paletteTransform = { ...(layer.paletteTransform || {}), hueShift: state.hueShift };
         }
       }
     }
@@ -339,6 +416,8 @@ function bakeCurrent(autoPlay = false) {
     rebuildScrubber();
     paintFrame();
     updateScrubberActive();
+    updateHuePreview();
+    updateTelemetryBadge(inspectVfxRender(rendered, { audio: baked }));
     syncAudioBuffer(autoPlay);
     setStatus(`${caps.shortLabel} · 像素 ${pxMs.toFixed(1)} ms + 音效 ${auMs.toFixed(1)} ms`, "ok");
   } catch (err) {
@@ -383,7 +462,9 @@ async function selectTemplate(file, autoPlay = false) {
     }
     const meta = state.templates.find(t => t.file === file);
     tplTitle.textContent = meta?.name || file;
+    state.baseFileObj = obj;
     state.activeFileObj = obj;
+    state.remixActive = false;
     bakeCurrent(autoPlay);
   } catch (err) {
     if (token !== loadSeq || state.benchmarkRunning) {
@@ -597,6 +678,119 @@ function exportWav() {
   downloadBlob(new Blob([buf], { type: "audio/wav" }), `${base}_sfx.wav`);
 }
 
+// @section export_gif | 纯浏览器直出无损索引 GIF89a 像素动图
+function exportGif() {
+  if (!state.render?.frames?.length) return;
+  try {
+    const { width: W, height: H, fps } = state.render;
+    const rgbaFrames = composeRenderFramesRgba(state.render);
+    const bytes = encodeGifRgbaFrames(rgbaFrames, W, H, { fps, scale: 2, transparentBg: true });
+    const base = (state.activeFileObj?.id || "vfx").replace(/[^a-z0-9_-]+/gi, "_");
+    downloadBlob(new Blob([bytes], { type: "image/gif" }), `${base}_anim.gif`);
+    setStatus(`已直出 ${base}_anim.gif (${W * 2}×${H * 2})`, "ok");
+  } catch (err) {
+    setStatus(`导出 GIF 失败：${err?.message || err}`, "err");
+  }
+}
+
+// @section export_apng | 纯浏览器直出全透明通道 APNG 像素动图
+function exportApng() {
+  if (!state.render?.frames?.length) return;
+  try {
+    const { width: W, height: H, fps } = state.render;
+    const rgbaFrames = composeRenderFramesRgba(state.render);
+    const bytes = encodeApngRgbaFrames(rgbaFrames, W, H, { fps, scale: 2 });
+    const base = (state.activeFileObj?.id || "vfx").replace(/[^a-z0-9_-]+/gi, "_");
+    downloadBlob(new Blob([bytes], { type: "image/png" }), `${base}_anim.png`);
+    setStatus(`已直出 ${base}_anim.png (${W * 2}×${H * 2})`, "ok");
+  } catch (err) {
+    setStatus(`导出 APNG 失败：${err?.message || err}`, "err");
+  }
+}
+
+// @section export_godot_tres | 纯浏览器直出 Godot 4 SpriteFrames 资源清单
+function exportGodotTres() {
+  if (!state.render?.frames?.length) return;
+  try {
+    const { width: W, height: H, fps } = state.render;
+    const rgbaFrames = composeRenderFramesRgba(state.render);
+    const packed = packSpriteSheet(rgbaFrames, W, H, { trim: true, padding: 1 });
+    const base = (state.activeFileObj?.id || "vfx").replace(/[^a-z0-9_-]+/gi, "_");
+    const tres = formatGodotTres(packed, {
+      imageName: `${base}_atlas.png`,
+      fps,
+      name: base,
+      loop: state.activeFileObj?.playback?.mode === "loop"
+    });
+    downloadBlob(new Blob([tres], { type: "text/plain;charset=utf-8" }), `${base}_godot.tres`);
+    setStatus(`已直出 ${base}_godot.tres`, "ok");
+  } catch (err) {
+    setStatus(`导出 Godot .tres 失败：${err?.message || err}`, "err");
+  }
+}
+
+// @section export_aseprite_json | 纯浏览器直出 Aseprite JSON 与紧致图集
+function exportAsepriteJson() {
+  if (!state.render?.frames?.length) return;
+  try {
+    const { width: W, height: H, fps } = state.render;
+    const rgbaFrames = composeRenderFramesRgba(state.render);
+    const packed = packSpriteSheet(rgbaFrames, W, H, { trim: true, padding: 1 });
+    const base = (state.activeFileObj?.id || "vfx").replace(/[^a-z0-9_-]+/gi, "_");
+    const atlasName = `${base}_atlas.png`;
+    const jsonText = JSON.stringify(formatAsepriteJson(packed, { imageName: atlasName, fps, name: base }), null, 2);
+    const pngBytes = encodePngRgba(packed.rgba, packed.sheetWidth, packed.sheetHeight);
+    downloadBlob(new Blob([jsonText], { type: "application/json" }), `${base}_aseprite.json`);
+    setTimeout(() => downloadBlob(new Blob([pngBytes], { type: "image/png" }), atlasName), 120);
+    setStatus(`已直出 ${base}_aseprite.json + ${atlasName}`, "ok");
+  } catch (err) {
+    setStatus(`导出 Aseprite JSON 失败：${err?.message || err}`, "err");
+  }
+}
+
+// @section apply_quick_remix | 确定性递增种子生成单个随机变体并即时上台播放
+function applyQuickRemix() {
+  if (state.benchmarkRunning || !state.baseFileObj) return;
+  state.remixSeed = (state.remixSeed + 1) >>> 0;
+  const res = remixVfxFile(state.baseFileObj, registry, {
+    count: 1,
+    seed: state.remixSeed,
+    varySeed: true,
+    varyPalette: true,
+    varyElement: true,
+    varyTrait: (state.remixSeed % 2) === 0,
+    varySymmetry: (state.remixSeed % 3) === 0,
+    hueShift: state.hueShift
+  });
+  const first = res?.variants?.[0];
+  if (!first?.file) return;
+  state.activeFileObj = first.file;
+  state.remixActive = true;
+  state.paletteOverride = "";
+  state.elementOverride = "__keep__";
+  state.whitebox = false;
+  syncMixerSelection();
+  const baseMeta = state.templates.find(t => t.file === state.activeTemplateFile);
+  tplTitle.textContent = `${baseMeta?.name || "模板"} · Remix #${state.remixSeed}`;
+  bakeCurrent(true);
+}
+
+// @section reset_quick_remix | 清除色相偏移与变体覆写并还原当前内置模板
+function resetQuickRemix() {
+  if (state.benchmarkRunning || !state.baseFileObj) return;
+  state.activeFileObj = state.baseFileObj;
+  state.remixActive = false;
+  state.hueShift = 0;
+  state.paletteOverride = "";
+  state.elementOverride = "__keep__";
+  state.whitebox = false;
+  if (hueShiftRange) hueShiftRange.value = "0";
+  syncMixerSelection();
+  const baseMeta = state.templates.find(t => t.file === state.activeTemplateFile);
+  tplTitle.textContent = baseMeta?.name || state.activeTemplateFile;
+  bakeCurrent(true);
+}
+
 // @section render_mixer_controls | 根据 SDK 注册表构建色板与元素实时控制面板
 function renderMixerControls() {
   const palettes = registry.list("palette");
@@ -608,7 +802,9 @@ function renderMixerControls() {
   document.getElementById("metric-palettes").textContent = `${palettes.length} 套色板`;
   document.getElementById("metric-elements").textContent = `${elements.length} 种元素`;
   document.getElementById("metric-traits").textContent = `${traits.length} 种修饰`;
-  document.getElementById("metric-shapes").textContent = `${bodies.length} 主体 · ${textures.length} 笔触`;
+  document.getElementById("metric-shapes").textContent = `${bodies.length + textures.length} 种形态 · ${bodies.length} 主体 · ${textures.length} 笔触`;
+  const heroPalEl = document.getElementById("hero-pal-count");
+  if (heroPalEl) heroPalEl.textContent = `${palettes.length} 套`;
 
   paletteGrid.innerHTML = "";
   const defaultPalBtn = document.createElement("button");
@@ -753,6 +949,21 @@ function bindUi() {
   waveCanvas.addEventListener("click", replay);
   document.getElementById("btn-exp-png").addEventListener("click", exportPng);
   document.getElementById("btn-exp-wav").addEventListener("click", exportWav);
+  document.getElementById("btn-exp-gif")?.addEventListener("click", exportGif);
+  document.getElementById("btn-exp-apng")?.addEventListener("click", exportApng);
+  document.getElementById("btn-exp-godot")?.addEventListener("click", exportGodotTres);
+  document.getElementById("btn-exp-aseprite")?.addEventListener("click", exportAsepriteJson);
+
+  hueShiftRange?.addEventListener("input", () => {
+    if (state.benchmarkRunning) return;
+    state.hueShift = parseInt(hueShiftRange.value, 10) || 0;
+    state.whitebox = false;
+    syncMixerSelection();
+    updateHuePreview();
+    bakeCurrent(false);
+  });
+  document.getElementById("btn-quick-remix")?.addEventListener("click", applyQuickRemix);
+  document.getElementById("btn-reset-remix")?.addEventListener("click", resetQuickRemix);
 
   if (btnRunBench) btnRunBench.addEventListener("click", runBrowserBenchmark);
   if (btnCancelBench) btnCancelBench.addEventListener("click", cancelBrowserBenchmark);
@@ -798,6 +1009,16 @@ async function boot() {
     tplCount.textContent = mc3dCount > 0
       ? `${state.templates.length} 套 (${pixelCount} 2D · ${mc3dCount} MC3D)`
       : `${state.templates.length} 套`;
+    const heroTplSummary = document.getElementById("hero-tpl-summary");
+    if (heroTplSummary && state.templates.length > 0) {
+      heroTplSummary.textContent = mc3dCount > 0
+        ? `${state.templates.length} 套内置模板（${pixelCount} 套 2D 像素 + ${mc3dCount} 套 MC 3D 模板）`
+        : `${state.templates.length} 套内置模板`;
+    }
+    const benchTplDesc = document.getElementById("bench-tpl-desc");
+    if (benchTplDesc && pixelCount > 0) {
+      benchTplDesc.textContent = `在当前浏览器内顺序执行全部 ${pixelCount} 套内置 2D 像素模板的编译、全帧渲染与 44.1 kHz DSP 音效烘焙（不含网络耗时）。`;
+    }
     if (btnRunBench && pixelCount > 0) {
       btnRunBench.textContent = `在当前浏览器实测 ${pixelCount} 套模板`;
     }

@@ -27,11 +27,16 @@ import { fileURLToPath } from "node:url";
 import { createRegistry } from "../assets/registry.js";
 import { PIXEL_NODE_TYPES } from "../core/categories.js";
 import { createVfxFile, validateVfxFile } from "../core/vfx-file.js";
+import { inspectVfxRender } from "../core/inspector.js";
+import { remixVfxFile } from "../core/remix.js";
+import { buildDerivedPalette, PALETTE_DERIVE_PRESETS } from "../core/palette-derive.js";
 import { renderClip } from "../core/pipeline.js";
 import { bakeClipAudio, MATERIALS } from "../audio/clip-audio.js";
 import { TRAIT_AUDIO_FX } from "../audio/trait_fx.js";
 import { getElementKit } from "../audio/element_kits.js";
-import { encodePng, encodeWav, prepareProject, renderToDir } from "../node/render.mjs";
+import { encodePng, encodeWav, parseAtlasFormats, prepareProject, renderToDir } from "../node/render.mjs";
+import { batchRenderMatrix } from "../node/batch.mjs";
+import { assertPathWithinRoot, validateSafeDir, writeFileAtomic } from "../node/fs-safe.mjs";
 import { runDoctor } from "./doctor.mjs";
 
 const PRESETS = [
@@ -53,12 +58,15 @@ const USAGE = [
   "  list",
   "  validate [file.vfx.json | --all]",
   "  create <preset> <out.vfx.json> [--name=<name>]",
-  "  render <file.vfx.json|proj.json> <outDir> [--prefix=<p>]",
+  "  render <file.vfx.json|proj.json> <outDir> [--prefix=<p>] [--gif] [--apng] [--atlas=<fmt>] [--trim] [--fps=<1..120>] [--scale=<1..4>]",
+  "  inspect <file.vfx.json> [--no-audio] [--per-frame]",
+  "  remix <file.vfx.json> [outDir] [--count=<1..24>] [--seed=<int>] [--palettes=a,b] [--elements=a,b] [--traits=a,b] [--hue-shift=<-180..180>] [--vary-symmetry] [--vary-timing] [--prefix=<p>] [--stdout]",
+  "  batch <file|dir> <outDir> [--palettes=...] [--elements=...] [--seeds=...] [--prefix=<p>] [--gif] [--apng] [--atlas=<fmt>] [--trim] [--fps=<n>] [--scale=<1..4>] [--inspect] [--no-contact] [--max=<1..64>]",
   "  mc <file.vfx.json|dir> <outDir> [--pack=<RP>] [--ns=<ns>] [--name=<n>] [--frame=<8..128>] [--size=<num>] [--fps=<num>] [--material=<m>] [--anchor=auto|head|centroid|none] [--max-frame=count|index] [--split]",
   "  mc3d <file.vfx.json|dir> <outDir> [--ns=<ns>] [--no-manifest]",
   "  check <texture|body|trait|element> <asset.js> [--audio]",
   "  generate <body|texture|trait|element|palette> \"<prompt>\" [--mode=fast|deep] [--audio] [--out=<file>] [--sketch=<req.json>] [--edit-kind=<k> --edit-id=<id>] [--regenerate]",
-  "  palette install <palette.json>",
+  "  palette <install <palette.json> | list | derive <baseId> [options]>",
   "  preview [port]",
   "  mcp",
   "",
@@ -101,9 +109,58 @@ const COMMAND_HELP = {
   ].join("\n"),
   render: [
     "VFX Studio SDK CLI — render",
-    "Usage: vfx render <file.vfx.json|project.json> <outDir> [--prefix=<p>]",
+    "Usage: vfx render <file.vfx.json|project.json> <outDir> [options]",
     "Options:",
-    "  --prefix=<name>              Output filename prefix (no path separators)"
+    "  --prefix=<name>              Output filename prefix (no path separators)",
+    "  --gif                        Also export animated GIF89a (<prefix>_anim.gif)",
+    "  --apng                       Also export full-alpha APNG (<prefix>_anim.png)",
+    "  --atlas=<fmt>                Export engine atlas: aseprite | godot | unity | phaser | css | all (comma-separated)",
+    "  --trim                       Trim transparent borders when packing atlas PNG",
+    "  --fps=<1..120>               Override playback FPS for animated/atlas outputs",
+    "  --scale=<1..4>               Integer nearest-neighbor pixel scale for GIF/APNG/atlas (default: 1)"
+  ].join("\n"),
+  inspect: [
+    "VFX Studio SDK CLI — inspect",
+    "Usage: vfx inspect <file.vfx.json> [--no-audio] [--per-frame]",
+    "Computes deterministic visual/audio quality telemetry, 0..6 white-box histogram, score (0..100), and grade (S..D).",
+    "Options:",
+    "  --no-audio                   Skip audio synthesis and acoustic telemetry",
+    "  --per-frame                  Include per-frame coverage, centroid, and bbox metrics"
+  ].join("\n"),
+  remix: [
+    "VFX Studio SDK CLI — remix",
+    "Usage: vfx remix <file.vfx.json> [outDir] [options]",
+    "Generates deterministic procedural variants of a vfx-file/1 graph.",
+    "Options:",
+    "  --count=<1..24>              Number of variants to generate (default: 6)",
+    "  --seed=<int>                 Deterministic PRNG seed (default: 1337)",
+    "  --palettes=a,b               Comma-separated candidate palette ids",
+    "  --elements=a,b               Comma-separated candidate element ids (enables element variation)",
+    "  --traits=a,b                 Comma-separated candidate trait ids (enables trait variation)",
+    "  --hue-shift=<-180..180>      Progressive hue shift per variant in degrees",
+    "  --vary-symmetry              Vary mirror / radial symmetry transforms",
+    "  --vary-timing                Vary layer timeScale and timeOffset",
+    "  --prefix=<name>              Optional output filename prefix",
+    "  --stdout                     Print full variant JSON payloads to stdout"
+  ].join("\n"),
+  batch: [
+    "VFX Studio SDK CLI — batch",
+    "Usage: vfx batch <file|dir> <outDir> [options]",
+    "Expands inputs x palettes x elements x seeds into a multi-core batch render with peak contact sheet and manifest.",
+    "Options:",
+    "  --palettes=a,b               Comma-separated palette ids to expand across",
+    "  --elements=a,b               Comma-separated element ids to expand across",
+    "  --seeds=1,2                  Comma-separated integer seeds to expand across",
+    "  --prefix=<name>              Optional variant slug prefix",
+    "  --gif                        Also export GIF89a per variant",
+    "  --apng                       Also export APNG per variant",
+    "  --atlas=<fmt>                Export engine atlas format(s) per variant",
+    "  --trim                       Trim transparent borders on atlas PNGs",
+    "  --fps=<1..120>               Override FPS for exports",
+    "  --scale=<1..4>               Pixel scale for contact sheet / GIF / APNG / atlas (default: 1)",
+    "  --inspect                    Attach visual/audio quality scores and summary to batch-manifest.json",
+    "  --no-contact                 Skip writing batch_contact_sheet.png",
+    "  --max=<1..64>                Maximum matrix combinations allowed (default: 64)"
   ].join("\n"),
   mc: [
     "VFX Studio SDK CLI — mc",
@@ -149,8 +206,11 @@ const COMMAND_HELP = {
   ].join("\n"),
   palette: [
     "VFX Studio SDK CLI — palette",
-    "Usage: vfx palette install <palette.json>",
-    "Installs a 7-step hex color palette into projects/.catalog.json."
+    "Usage:",
+    "  vfx palette install <palette.json>",
+    "  vfx palette list",
+    "  vfx palette derive <baseId> [--id=<id>] [--name=<name>] [--hue=<deg>] [--sat=<n>] [--temp=<n>] [--contrast=<n>] [--invert] [--preset=<name>] [--out=<file>] [--install]",
+    `Derive presets: ${Object.keys(PALETTE_DERIVE_PRESETS).join(" | ")}`
   ].join("\n"),
   preview: [
     "VFX Studio SDK CLI — preview",
@@ -170,21 +230,29 @@ const COMMAND_FLAGS = {
   list: new Set(),
   validate: new Set(["all"]),
   create: new Set(["name"]),
-  render: new Set(["prefix"]),
+  render: new Set(["prefix", "gif", "apng", "atlas", "trim", "fps", "scale"]),
+  inspect: new Set(["no-audio", "per-frame"]),
+  remix: new Set(["count", "seed", "palettes", "elements", "traits", "hue-shift", "vary-symmetry", "vary-timing", "prefix", "stdout"]),
+  batch: new Set(["palettes", "elements", "seeds", "prefix", "gif", "apng", "atlas", "trim", "fps", "scale", "inspect", "no-contact", "max"]),
   mc: new Set(["pack", "ns", "name", "frame", "size", "fps", "material", "anchor", "max-frame", "split"]),
   mc3d: new Set(["ns", "no-manifest"]),
   check: new Set(["audio"]),
   generate: new Set(["mode", "audio", "out", "sketch", "edit-kind", "edit-id", "regenerate"]),
-  palette: new Set(),
+  palette: new Set(["id", "name", "hue", "sat", "temp", "contrast", "invert", "preset", "out", "install"]),
   preview: new Set(),
   mcp: new Set(),
   help: new Set()
 };
 const VALUE_FLAGS = new Set([
   "name", "prefix", "mode", "out", "sketch", "edit-kind", "edit-id", "install-cli", "port",
-  "pack", "ns", "frame", "size", "fps", "material", "anchor", "max-frame"
+  "pack", "ns", "frame", "size", "fps", "material", "anchor", "max-frame",
+  "atlas", "scale", "count", "seed", "palettes", "elements", "traits", "hue-shift", "seeds", "max",
+  "id", "hue", "sat", "temp", "contrast", "preset"
 ]);
-const BOOLEAN_FLAGS = new Set(["all", "audio", "fix", "json", "install", "regenerate", "y", "help", "split", "no-manifest"]);
+const BOOLEAN_FLAGS = new Set([
+  "all", "audio", "fix", "json", "install", "regenerate", "y", "help", "split", "no-manifest",
+  "gif", "apng", "trim", "no-audio", "per-frame", "vary-symmetry", "vary-timing", "stdout", "inspect", "no-contact", "invert"
+]);
 
 // @section parse_args | 解析 CLI 位置参数与长短选项并防止布尔选项吞噬参数
 export function parseArgs(args) {
@@ -213,7 +281,7 @@ export function parseArgs(args) {
         const name = a.slice(2);
         if (BOOLEAN_FLAGS.has(name)) {
           flags[name] = true;
-        } else if (i + 1 < args.length && !args[i + 1].startsWith("-")) {
+        } else if (i + 1 < args.length && (!args[i + 1].startsWith("-") || (VALUE_FLAGS.has(name) && /^-\d+(?:\.\d+)?$/.test(args[i + 1])))) {
           flags[name] = args[++i];
         } else {
           flags[name] = true;
@@ -790,6 +858,55 @@ export function createPreviewServer(rootDir) {
   });
 }
 
+// @section parse_cli_int_range | 解析并校验指定整数闭区间的命令行数值选项
+function parseCliIntRange(raw, optName, min, max) {
+  const text = String(raw).trim();
+  if (!/^-?\d+$/.test(text)) {
+    throw new Error(`Invalid --${optName} "${raw}". Expected an integer between ${min} and ${max}`);
+  }
+  const n = Number.parseInt(text, 10);
+  if (!Number.isInteger(n) || n < min || n > max) {
+    throw new Error(`Invalid --${optName} "${raw}". Expected an integer between ${min} and ${max}`);
+  }
+  return n;
+}
+
+// @section parse_cli_num_range | 解析并校验指定浮点闭区间的命令行数值选项
+function parseCliNumRange(raw, optName, min, max) {
+  const text = String(raw).trim();
+  const n = text ? Number(text) : NaN;
+  if (!Number.isFinite(n) || n < min || n > max) {
+    throw new Error(`Invalid --${optName} "${raw}". Expected a number between ${min} and ${max}`);
+  }
+  return n;
+}
+
+// @section parse_cli_csv | 解析逗号分隔的非空字符串参数列表
+function parseCliCsv(raw, optName) {
+  const list = String(raw ?? "").split(",").map(s => s.trim()).filter(Boolean);
+  if (!list.length) {
+    throw new Error(`Option --${optName} requires at least one non-empty value`);
+  }
+  return [...new Set(list)];
+}
+
+// @section parse_cli_csv_ints | 解析逗号分隔的整数种子参数列表
+function parseCliCsvInts(raw, optName) {
+  const parts = parseCliCsv(raw, optName);
+  const out = [];
+  for (const p of parts) {
+    if (!/^-?\d+$/.test(p)) {
+      throw new Error(`Invalid integer "${p}" in --${optName}`);
+    }
+    const n = Number.parseInt(p, 10);
+    if (!Number.isSafeInteger(n)) {
+      throw new Error(`Out-of-range integer "${p}" in --${optName}`);
+    }
+    out.push(n);
+  }
+  return out;
+}
+
 // @section print_help | 输出顶层或指定子命令的帮助说明
 function printHelp(cmd) {
   if (cmd && Object.prototype.hasOwnProperty.call(COMMAND_HELP, cmd)) {
@@ -984,8 +1101,214 @@ async function runCli(argv) {
       }
     }
     try {
+      const fps = flags.fps !== undefined ? parseCliNumRange(flags.fps, "fps", 1, 120) : undefined;
+      const scale = flags.scale !== undefined ? parseCliIntRange(flags.scale, "scale", 1, 4) : 1;
+      const atlas = typeof flags.atlas === "string" ? flags.atlas : "";
+      if (atlas) parseAtlasFormats(atlas);
       const result = renderToDir(rest[1], rest[2], {
         prefix,
+        gif: Boolean(flags.gif),
+        apng: Boolean(flags.apng),
+        atlas,
+        trim: Boolean(flags.trim),
+        fps,
+        scale,
+        customPalettes: loadCatalogPalettes(sdkRoot),
+        extraAssets: await loadOptionalGeneratedAssets()
+      });
+      console.log(JSON.stringify(result, null, 2));
+    } catch (err) {
+      failJson(err.message);
+    }
+  } else if (cmd === "inspect") {
+    const srcArg = rest[1];
+    if (!srcArg) {
+      console.error(COMMAND_HELP.inspect);
+      process.exitCode = 1;
+      return;
+    }
+    const srcErr = validatePathArg(srcArg, "Input path");
+    if (srcErr) {
+      failJson(srcErr);
+      return;
+    }
+    try {
+      const raw = JSON.parse(fs.readFileSync(path.resolve(srcArg), "utf8"));
+      const { project, registry } = prepareProject(raw, {
+        customPalettes: loadCatalogPalettes(sdkRoot),
+        extraAssets: await loadOptionalGeneratedAssets()
+      });
+      const res = renderClip(project, registry);
+      const audio = flags["no-audio"] ? null : bakeClipAudio(res, project, registry);
+      const report = inspectVfxRender(res, {
+        audio,
+        project: { ...project, playback: raw.playback || null },
+        registry,
+        perFrame: Boolean(flags["per-frame"])
+      });
+      console.log(JSON.stringify(report, null, 2));
+      if (!report.ok) process.exitCode = 1;
+    } catch (err) {
+      failJson(err.message);
+    }
+  } else if (cmd === "remix") {
+    const srcArg = rest[1];
+    const outDirArg = rest[2];
+    const toStdout = Boolean(flags.stdout);
+    if (!srcArg || (!outDirArg && !toStdout)) {
+      console.error(COMMAND_HELP.remix);
+      process.exitCode = 1;
+      return;
+    }
+    const srcErr = validatePathArg(srcArg, "Input path");
+    if (srcErr) {
+      failJson(srcErr);
+      return;
+    }
+    if (outDirArg) {
+      const outErr = validatePathArg(outDirArg, "Output directory");
+      if (outErr) {
+        failJson(outErr);
+        return;
+      }
+    }
+    const prefix = typeof flags.prefix === "string" ? flags.prefix : "";
+    if (prefix) {
+      const prefixErr = validateSafeSegment(prefix, "prefix");
+      if (prefixErr) {
+        failJson(prefixErr);
+        return;
+      }
+    }
+    try {
+      const count = flags.count !== undefined ? parseCliIntRange(flags.count, "count", 1, 24) : 6;
+      const seed = flags.seed !== undefined ? parseCliIntRange(flags.seed, "seed", -2147483648, 2147483647) : 1337;
+      const hueShift = flags["hue-shift"] !== undefined ? parseCliNumRange(flags["hue-shift"], "hue-shift", -180, 180) : 0;
+      const palettes = flags.palettes !== undefined ? parseCliCsv(flags.palettes, "palettes") : null;
+      const elements = flags.elements !== undefined ? parseCliCsv(flags.elements, "elements") : null;
+      const traits = flags.traits !== undefined ? parseCliCsv(flags.traits, "traits") : null;
+      const raw = JSON.parse(fs.readFileSync(path.resolve(srcArg), "utf8"));
+      const customPalettes = loadCatalogPalettes(sdkRoot);
+      const extraAssets = await loadOptionalGeneratedAssets();
+      const reg = createRegistry(
+        [...(Array.isArray(raw.customPalettes) ? raw.customPalettes : []), ...customPalettes],
+        extraAssets
+      );
+      const check = validateVfxFile(raw, reg);
+      if (!check.ok) {
+        failJson(`Invalid VFX file: ${check.errors.join("; ")}`);
+        return;
+      }
+      const remixed = remixVfxFile(raw, reg, {
+        count,
+        seed,
+        palettes,
+        elements,
+        traits,
+        varySeed: true,
+        varyPalette: true,
+        varyElement: Boolean(elements && elements.length > 0),
+        varyTrait: Boolean(traits && traits.length > 0),
+        varySymmetry: Boolean(flags["vary-symmetry"]),
+        varyTiming: Boolean(flags["vary-timing"]),
+        hueShift
+      });
+      const writtenFiles = [];
+      let absOut = null;
+      if (outDirArg) {
+        absOut = validateSafeDir(outDirArg, { label: "outDir" });
+        fs.mkdirSync(absOut, { recursive: true });
+        for (let i = 0; i < remixed.variants.length; i++) {
+          const v = remixed.variants[i];
+          const safeId = String(v.file?.id || `variant_${i + 1}`)
+            .replace(/[^a-zA-Z0-9_-]+/g, "_")
+            .replace(/^_+|_+$/g, "") || `variant_${i + 1}`;
+          const fname = `${prefix ? `${prefix}_` : ""}${safeId}.vfx.json`;
+          const fp = assertPathWithinRoot(absOut, path.join(absOut, fname));
+          writeFileAtomic(fp, JSON.stringify(v.file, null, 2) + "\n", "utf8");
+          writtenFiles.push(fp);
+        }
+      }
+      if (toStdout) {
+        console.log(JSON.stringify({
+          ...remixed,
+          ...(absOut ? { outDir: absOut, files: writtenFiles } : {})
+        }, null, 2));
+      } else {
+        console.log(JSON.stringify({
+          ok: remixed.ok,
+          sourceId: remixed.sourceId,
+          seed: remixed.seed,
+          count: remixed.count,
+          outDir: absOut,
+          files: writtenFiles,
+          variants: remixed.variants.map((v, idx) => ({
+            index: v.index,
+            id: v.file.id,
+            name: v.file.name,
+            label: v.label,
+            seed: v.seed,
+            changes: v.changes,
+            valid: v.valid,
+            path: writtenFiles[idx]
+          }))
+        }, null, 2));
+      }
+      if (!remixed.ok) process.exitCode = 1;
+    } catch (err) {
+      failJson(err.message);
+    }
+  } else if (cmd === "batch") {
+    const srcArg = rest[1];
+    const outArg = rest[2];
+    if (!srcArg || !outArg) {
+      console.error(COMMAND_HELP.batch);
+      process.exitCode = 1;
+      return;
+    }
+    const srcErr = validatePathArg(srcArg, "Input path");
+    if (srcErr) {
+      failJson(srcErr);
+      return;
+    }
+    const outErr = validatePathArg(outArg, "Output directory");
+    if (outErr) {
+      failJson(outErr);
+      return;
+    }
+    const prefix = typeof flags.prefix === "string" ? flags.prefix : "";
+    if (prefix) {
+      const prefixErr = validateSafeSegment(prefix, "prefix");
+      if (prefixErr) {
+        failJson(prefixErr);
+        return;
+      }
+    }
+    try {
+      const palettes = flags.palettes !== undefined ? parseCliCsv(flags.palettes, "palettes") : null;
+      const elements = flags.elements !== undefined ? parseCliCsv(flags.elements, "elements") : null;
+      const seeds = flags.seeds !== undefined ? parseCliCsvInts(flags.seeds, "seeds") : null;
+      const fps = flags.fps !== undefined ? parseCliNumRange(flags.fps, "fps", 1, 120) : undefined;
+      const scale = flags.scale !== undefined ? parseCliIntRange(flags.scale, "scale", 1, 4) : 1;
+      const maxItems = flags.max !== undefined ? parseCliIntRange(flags.max, "max", 1, 64) : 64;
+      const atlas = typeof flags.atlas === "string" ? flags.atlas : "";
+      if (atlas) parseAtlasFormats(atlas);
+      const result = batchRenderMatrix({
+        inputs: srcArg,
+        palettes,
+        elements,
+        seeds,
+        outDir: outArg,
+        prefix,
+        contactSheet: !flags["no-contact"],
+        scale,
+        gif: Boolean(flags.gif),
+        apng: Boolean(flags.apng),
+        atlas,
+        trim: Boolean(flags.trim),
+        fps,
+        inspect: Boolean(flags.inspect),
+        maxItems,
         customPalettes: loadCatalogPalettes(sdkRoot),
         extraAssets: await loadOptionalGeneratedAssets()
       });
@@ -1322,23 +1645,121 @@ async function runCli(argv) {
     }
   } else if (cmd === "palette") {
     const action = rest[1];
-    const file = rest[2];
-    if (action !== "install" || !file) {
+    if (action === "list") {
+      const reg = createRegistry(loadCatalogPalettes(sdkRoot));
+      const palettes = reg.list("palette").map(p => ({
+        id: p.id,
+        name: p.name,
+        colors: p.palette || p.colors,
+        custom: Boolean(p.custom)
+      }));
+      console.log(JSON.stringify({
+        ok: true,
+        count: palettes.length,
+        presets: Object.keys(PALETTE_DERIVE_PRESETS),
+        palettes
+      }, null, 2));
+    } else if (action === "derive") {
+      const baseId = rest[2];
+      if (!baseId) {
+        console.error(COMMAND_HELP.palette);
+        process.exitCode = 1;
+        return;
+      }
+      try {
+        const reg = createRegistry(loadCatalogPalettes(sdkRoot));
+        const basePal = reg.get("palette", baseId);
+        if (!basePal) {
+          failJson(`Unknown base palette "${baseId}". Run \`vfx palette list\` to inspect available palettes`);
+          return;
+        }
+        if (flags.preset !== undefined && !Object.prototype.hasOwnProperty.call(PALETTE_DERIVE_PRESETS, flags.preset)) {
+          failJson(`Unknown --preset "${flags.preset}". Expected one of: ${Object.keys(PALETTE_DERIVE_PRESETS).join(", ")}`);
+          return;
+        }
+        if (flags.id !== undefined && !VALID_ID_RE.test(String(flags.id))) {
+          failJson('Invalid --id: must be a 1-64 char string matching /^[a-z0-9_-]+$/i');
+          return;
+        }
+        if (flags.out !== undefined) {
+          const outErr = validatePathArg(flags.out, "Option --out");
+          if (outErr) {
+            failJson(outErr);
+            return;
+          }
+        }
+        const hueShift = flags.hue !== undefined ? parseCliNumRange(flags.hue, "hue", -360, 360) : 0;
+        const saturation = flags.sat !== undefined ? parseCliNumRange(flags.sat, "sat", 0, 4) : 1;
+        const temperature = flags.temp !== undefined ? parseCliNumRange(flags.temp, "temp", -1, 1) : 0;
+        const contrast = flags.contrast !== undefined ? parseCliNumRange(flags.contrast, "contrast", 0.1, 4) : 1;
+        const derived = buildDerivedPalette(
+          basePal,
+          {
+            preset: typeof flags.preset === "string" ? flags.preset : undefined,
+            hueShift,
+            saturation,
+            temperature,
+            contrast,
+            invert: Boolean(flags.invert)
+          },
+          {
+            id: typeof flags.id === "string" ? flags.id : undefined,
+            name: typeof flags.name === "string" ? flags.name : undefined
+          }
+        );
+        const paletteOut = {
+          id: derived.id,
+          name: derived.name,
+          description: derived.description,
+          colors: derived.colors
+        };
+        let writtenTo = null;
+        if (typeof flags.out === "string") {
+          writtenTo = writeFileAtomic(path.resolve(flags.out), JSON.stringify(paletteOut, null, 2) + "\n", "utf8");
+        }
+        let installed = false;
+        if (flags.install) {
+          const { installPalette } = await loadStudioAgent();
+          const res = installPalette(paletteOut);
+          if (!res.ok) {
+            failJson(res.error || "Failed to install derived palette");
+            return;
+          }
+          installed = true;
+        }
+        console.log(JSON.stringify({
+          ok: true,
+          baseId,
+          palette: paletteOut,
+          ...(writtenTo ? { writtenTo } : {}),
+          ...(installed ? { installed: true } : {})
+        }, null, 2));
+      } catch (err) {
+        failJson(err.message);
+      }
+    } else if (action === "install") {
+      const file = rest[2];
+      if (!file) {
+        console.error(COMMAND_HELP.palette);
+        process.exitCode = 1;
+        return;
+      }
+      let payload;
+      try {
+        payload = JSON.parse(fs.readFileSync(path.resolve(file), "utf8"));
+      } catch (err) {
+        failJson(`Failed to read palette file "${file}": ${err.message}`);
+        return;
+      }
+      const { installPalette } = await loadStudioAgent();
+      const result = installPalette(payload);
+      console.log(JSON.stringify(result, null, 2));
+      if (!result.ok) process.exitCode = 1;
+    } else {
       console.error(COMMAND_HELP.palette);
       process.exitCode = 1;
       return;
     }
-    let payload;
-    try {
-      payload = JSON.parse(fs.readFileSync(path.resolve(file), "utf8"));
-    } catch (err) {
-      failJson(`Failed to read palette file "${file}": ${err.message}`);
-      return;
-    }
-    const { installPalette } = await loadStudioAgent();
-    const result = installPalette(payload);
-    console.log(JSON.stringify(result, null, 2));
-    if (!result.ok) process.exitCode = 1;
   } else if (cmd === "preview") {
     let port;
     try {

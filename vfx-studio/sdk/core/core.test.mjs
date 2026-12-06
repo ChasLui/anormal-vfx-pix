@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 import { createRegistry, ASSET_TYPES } from "../assets/registry.js";
 import { PIPELINE_MODES, MC_NODE_TYPES } from "./categories.js";
-import { renderClip, renderClipFrame } from "./pipeline.js";
+import { renderClip, renderClipFrame, renderClipFrames, remapLayerFrame } from "./pipeline.js";
 import {
   compileVfxFile,
   createVfxFile,
@@ -15,6 +15,9 @@ import {
   makeDefaultMcShaderNode,
   validateVfxFile
 } from "./vfx-file.js";
+import { PALETTE_DERIVE_PRESETS, buildDerivedPalette, derivePaletteColors, hexListToRgb } from "./palette-derive.js";
+import { inspectVfxRender } from "./inspector.js";
+import { remixVfxFile } from "./remix.js";
 import { bakeSeamlessCurlFlowmapRgba, bakeSeamlessNoiseRgba } from "./noise-baker.js";
 import { encodePngRgba, encodePngRgbaCompositeSheet, encodeWavPcm16 } from "../node/media-encode.mjs";
 import { extractAllBuiltinPalettes } from "../node/worker-pool.mjs";
@@ -32,7 +35,7 @@ import { EMITTER_DEFAULTS, renderEmitterFrame } from "./emitter.js";
 import { renderProjectileFrame } from "./projectile.js";
 import { renderBeamFrame } from "./beam.js";
 import { renderCustomShapeFrame } from "./custom-shape.js";
-import { composeSurface } from "./compositor.js";
+import { blendRgba, composeSurface } from "./compositor.js";
 import { IndexSurface } from "./index-surface.js";
 import {
   SR,
@@ -1273,4 +1276,415 @@ test("MC3D regressions: namespace, frameCount sync, incremental array backup, sy
   const foundPal = extractedPals.find(p => p.id === "custom_named_pal");
   assert.ok(foundPal);
   assert.equal(foundPal.name, "炽金自定义");
+});
+
+test("palette-derive guarantees Rec.709 monotonicity, determinism, presets, and invert behavior", () => {
+  const azure = ["#070418", "#18104a", "#322596", "#2c6fe0", "#45dcff", "#bcf7ff", "#ffffff"];
+  const luma = ([r, g, b]) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
+
+  // All 6 presets exist and produce 7 lowercase #rrggbb strings
+  const expectedPresets = ["shift_warm", "shift_cool", "high_contrast", "negative", "cyber_shift", "golden_hour"];
+  for (const preset of expectedPresets) {
+    assert.ok(PALETTE_DERIVE_PRESETS[preset], `missing preset ${preset}`);
+    const derived = derivePaletteColors(azure, { preset });
+    assert.equal(derived.length, 7);
+    for (const hex of derived) assert.match(hex, /^#[0-9a-f]{6}$/);
+    const rgbs = hexListToRgb(derived);
+    if (preset !== "negative") {
+      for (let i = 1; i < 7; i++) {
+        assert.ok(luma(rgbs[i]) >= luma(rgbs[i - 1]), `preset ${preset} broke Rec.709 monotonicity at index ${i}`);
+      }
+    } else {
+      // Negative inverts dark-to-bright into bright-to-dark
+      assert.ok(luma(rgbs[0]) > luma(rgbs[6]));
+    }
+  }
+
+  // Extreme non-inverted transforms still uphold Rec.709 monotonicity
+  const extremeA = derivePaletteColors(azure, { hueShift: 147, saturation: 2.2, temperature: -0.9, contrast: 2.4 });
+  const extremeB = derivePaletteColors(azure, { hueShift: 147, saturation: 2.2, temperature: -0.9, contrast: 2.4 });
+  assert.deepEqual(extremeA, extremeB, "derivePaletteColors must be deterministic");
+  const extRgb = hexListToRgb(extremeA);
+  for (let i = 1; i < 7; i++) {
+    assert.ok(luma(extRgb[i]) >= luma(extRgb[i - 1]), `extreme transform broke monotonicity at ${i}`);
+  }
+
+  // buildDerivedPalette generates deterministic drv_<baseId>_<hex6> IDs
+  const basePal = { id: "azure", name: "霁蓝", colors: azure };
+  const p1 = buildDerivedPalette(basePal, { preset: "cyber_shift" });
+  const p2 = buildDerivedPalette(basePal, { preset: "cyber_shift" });
+  assert.deepEqual(p1, p2);
+  assert.equal(p1.type, "palette");
+  assert.match(p1.id, /^drv_azure_[0-9a-f]{6}$/);
+  assert.equal(p1.rgb.length, 7);
+  const customNamed = buildDerivedPalette(basePal, { hueShift: 45 }, { id: "my_custom_drv", name: "自定义派生" });
+  assert.equal(customNamed.id, "my_custom_drv");
+  assert.equal(customNamed.name, "自定义派生");
+});
+
+test("IndexSurface.applySymmetry supports mirrorX, mirrorY, and radialSymmetry with scratch reuse", () => {
+  const W = 32, H = 32;
+  const surf = new IndexSurface(W, H);
+
+  // mirrorX: bilateral horizontal symmetry around W-1-x
+  surf.put(6, 10, 5);
+  surf.addLight(6, 10, 3, 0.8);
+  surf.applySymmetry({ mirrorX: true });
+  assert.equal(surf.level[10 * W + 6], 5);
+  assert.equal(surf.level[10 * W + (W - 1 - 6)], 5);
+  assert.ok(surf.light[10 * W + (W - 1 - 6)] > 0.7);
+
+  // mirrorY: bilateral vertical symmetry around H-1-y and updates _lMaxY
+  surf.clear();
+  surf.put(8, 5, 6);
+  surf.addLight(8, 5, 2, 0.9);
+  surf.applySymmetry({ mirrorY: true });
+  assert.equal(surf.level[5 * W + 8], 6);
+  assert.equal(surf.level[(H - 1 - 5) * W + 8], 6);
+  assert.ok(surf._lMaxY >= H - 1 - 5);
+  assert.ok(surf.light[(H - 1 - 5) * W + 8] > 0.8);
+
+  // radialSymmetry: 4-fold rotation around (W-1)/2, (H-1)/2
+  surf.clear();
+  surf.disk(24, 15, 2, 6);
+  surf.addLight(24, 15, 3, 0.7);
+  surf.applySymmetry({ radialSymmetry: 4 });
+  const firstScratchRef = surf._symLevel;
+  assert.ok(firstScratchRef instanceof Uint8Array);
+  // 4 cardinal points around center (15.5, 15.5): right(24,15), top(15,7), left(7,16), bottom(16,24)
+  assert.equal(surf.level[15 * W + 24], 6);
+  assert.ok(surf.level[16 * W + 7] === 6 || surf.level[15 * W + 7] === 6);
+  assert.ok(surf.level[7 * W + 15] === 6 || surf.level[7 * W + 16] === 6);
+  assert.ok(surf.level[24 * W + 16] === 6 || surf.level[24 * W + 15] === 6);
+  assert.ok(surf._lMinY <= 9 && surf._lMaxY >= 22);
+
+  // Second call reuses scratch buffers without reallocating
+  surf.applySymmetry({ radialSymmetry: 6 });
+  assert.equal(surf._symLevel, firstScratchRef);
+});
+
+test("blendRgba covers over, max, add, subtract, mask modes and opacity scaling", () => {
+  const makePx = (r, g, b, a) => new Uint8ClampedArray([r, g, b, a]);
+
+  // over with opacity 0.5 onto transparent dst
+  const dOver = makePx(0, 0, 0, 0);
+  blendRgba(dOver, makePx(200, 100, 50, 255), "over", 0.5);
+  assert.equal(dOver[0], 200);
+  assert.ok(Math.abs(dOver[3] - 128) <= 1);
+
+  // max picks per-channel maximum
+  const dMax = makePx(100, 220, 40, 255);
+  blendRgba(dMax, makePx(180, 50, 200, 255), "max", 1);
+  assert.deepEqual([...dMax], [180, 220, 200, 255]);
+
+  // add clamps at 255
+  const dAdd = makePx(200, 150, 50, 255);
+  blendRgba(dAdd, makePx(100, 150, 60, 255), "add", 1);
+  assert.deepEqual([...dAdd], [255, 255, 110, 255]);
+
+  // subtract reduces RGB and lowers alpha
+  const dSub = makePx(200, 200, 200, 255);
+  blendRgba(dSub, makePx(100, 100, 100, 255), "subtract", 1);
+  assert.equal(dSub[0], 100);
+  assert.ok(dSub[3] < 200 && dSub[3] > 0);
+
+  // mask clips dst where src alpha is 0 and preserves where src alpha is 255
+  const dMask = new Uint8ClampedArray([255, 100, 50, 255, 255, 100, 50, 255]);
+  const sMask = new Uint8ClampedArray([0, 0, 0, 0, 10, 20, 30, 255]);
+  blendRgba(dMask, sMask, "mask", 1);
+  assert.deepEqual([...dMask.subarray(0, 4)], [0, 0, 0, 0]);
+  assert.deepEqual([...dMask.subarray(4, 8)], [255, 100, 50, 255]);
+});
+
+test("pipeline multipliers (timeOffset, timeScale, seamlessLoop, symmetry, blend, paletteTransform) match across serial, cache, single-frame, sparse, and parallel", async () => {
+  const { registerNodeParallelBackend, unregisterNodeParallelBackend, shutdownWorkerPool } = await import("../node/parallel.mjs");
+  const registry = createRegistry();
+
+  // vfx-file validation for new fields + customPalettes fix
+  const file = createVfxFile("curve", { name: "mult_probe", playback: { frames: 20, fps: 24 } });
+  file.customPalettes = [
+    { id: "file_custom_pal", name: "文件内自定义", colors: ["#080814", "#1b1d3c", "#344075", "#5170b5", "#76b2ef", "#bbe4ff", "#ffffff"] }
+  ];
+  const palNode = file.graph.nodes.find(n => n.type === "palette");
+  palNode.data.assetId = "file_custom_pal";
+  palNode.data.derive = { preset: "shift_warm", hueShift: 15 };
+  const ribNode = file.graph.nodes.find(n => n.type === "ribbon");
+  ribNode.data.transform = { mirrorX: true, radialSymmetry: 4 };
+  ribNode.data.blend = "add";
+  ribNode.data.opacity = 0.8;
+  ribNode.data.timeOffset = 3;
+  ribNode.data.timeScale = 1.5;
+  ribNode.data.seamlessLoop = true;
+
+  const valOk = validateVfxFile(file, registry);
+  assert.equal(valOk.ok, true, `expected customPalettes + multiplier fields valid: ${valOk.errors.join("; ")}`);
+
+  // Reject invalid optional fields
+  const badBlend = structuredClone(file);
+  badBlend.graph.nodes.find(n => n.type === "ribbon").data.blend = "multiply";
+  assert.equal(validateVfxFile(badBlend, registry).ok, false);
+  const badScale = structuredClone(file);
+  badScale.graph.nodes.find(n => n.type === "ribbon").data.timeScale = 0;
+  assert.equal(validateVfxFile(badScale, registry).ok, false);
+  const badRadial = structuredClone(file);
+  badRadial.graph.nodes.find(n => n.type === "ribbon").data.transform.radialSymmetry = 99;
+  assert.equal(validateVfxFile(badRadial, registry).ok, false);
+
+  // Verify remapLayerFrame arithmetic
+  const mapShift = remapLayerFrame({ layer: { kind: "ribbon", frameStart: 5, timeOffset: 4, timeScale: 1, seamlessLoop: false } }, 9, 20);
+  assert.equal(mapShift.frame, 5);
+  assert.equal(mapShift.secondaryFrame, null);
+  const mapLoop = remapLayerFrame({ layer: { kind: "ribbon", frameStart: 5, timeOffset: 0, timeScale: 1, seamlessLoop: true } }, 0, 20);
+  assert.equal(mapLoop.wrapped, true);
+  assert.equal(mapLoop.frame, 0);
+  assert.equal(mapLoop.secondaryFrame, 10);
+
+  // Build 2-layer project combining stateless + stateful (afterimage + seamlessLoop + timeScale != 1) + custom blend/opacity/symmetry/derive
+  const proj = {
+    id: "mult_parity",
+    name: "Multiplier Parity",
+    stage: { width: 128, height: 128 },
+    clip: { frameCount: 16, fps: 24 },
+    layers: [
+      {
+        id: "l_base",
+        kind: "ribbon",
+        seed: 101,
+        textureId: "crescent_blade",
+        paletteId: "azure",
+        paletteTransform: { preset: "cyber_shift" },
+        frameStart: 2,
+        frameEnd: 12,
+        peakFrame: 7,
+        geometry: ribNode.data.geometry,
+        transform: { mirrorX: true, radialSymmetry: 3 },
+        timeOffset: 2,
+        timeScale: 1.25,
+        seamlessLoop: true,
+        traits: []
+      },
+      {
+        id: "l_top",
+        kind: "body",
+        bodyId: "hit_burst",
+        seed: 202,
+        paletteId: "crimson",
+        frameStart: 0,
+        blend: "add",
+        opacity: 0.75,
+        timeOffset: 1,
+        timeScale: 0.8,
+        seamlessLoop: true,
+        traits: [{ instanceId: "tr_ai", traitId: "afterimage", params: { ghosts: 3, decay: 0.75 } }]
+      }
+    ]
+  };
+
+  // Sequential reference
+  unregisterNodeParallelBackend();
+  const seq = renderClip(proj, registry);
+  assert.ok(litPixels(seq.frames) > 0);
+
+  // Layer-cache path bit-exact match
+  const cache = new Map();
+  const cachedRes = renderClip(proj, registry, cache);
+  for (let f = 0; f < seq.frameCount; f++) {
+    assert.deepEqual(cachedRes.frames[f].front, seq.frames[f].front, `layerCache front mismatch f=${f}`);
+    assert.deepEqual(cachedRes.frames[f].back, seq.frames[f].back, `layerCache back mismatch f=${f}`);
+  }
+
+  // Single-frame & sparse frames bit-exact match
+  const sparseIdx = [0, 3, 7, 15];
+  const sparse = renderClipFrames(proj, registry, sparseIdx);
+  for (let i = 0; i < sparseIdx.length; i++) {
+    const f = sparseIdx[i];
+    assert.deepEqual(sparse.frames[i].front, seq.frames[f].front, `sparse front mismatch f=${f}`);
+    assert.deepEqual(sparse.frames[i].back, seq.frames[f].back, `sparse back mismatch f=${f}`);
+    const single = renderClipFrame(proj, registry, f);
+    assert.deepEqual(single.front, seq.frames[f].front, `single front mismatch f=${f}`);
+    assert.deepEqual(single.back, seq.frames[f].back, `single back mismatch f=${f}`);
+  }
+
+  // Parallel backend (both stateless multi-layer with multipliers AND stateful+seamlessLoop fallback)
+  const statelessProj = { ...proj, layers: [proj.layers[0], { ...proj.layers[1], traits: [] }] };
+  const seqStateless = renderClip(statelessProj, registry);
+  registerNodeParallelBackend();
+  try {
+    const parStateful = renderClip(proj, registry);
+    const parStateless = renderClip(statelessProj, registry);
+    for (let f = 0; f < seq.frameCount; f++) {
+      assert.deepEqual(parStateful.frames[f].front, seq.frames[f].front, `parallel stateful+loop front mismatch f=${f}`);
+      assert.deepEqual(parStateful.frames[f].back, seq.frames[f].back, `parallel stateful+loop back mismatch f=${f}`);
+      assert.deepEqual(parStateless.frames[f].front, seqStateless.frames[f].front, `parallel stateless front mismatch f=${f}`);
+      assert.deepEqual(parStateless.frames[f].back, seqStateless.frames[f].back, `parallel stateless back mismatch f=${f}`);
+    }
+    assert.deepEqual(parStateless.telemetry, seqStateless.telemetry);
+  } finally {
+    unregisterNodeParallelBackend();
+    shutdownWorkerPool();
+  }
+});
+
+test("inspector.js evaluates visual + audio telemetry, exact levelHistogram, scoring, and all warning codes", () => {
+  const registry = createRegistry();
+  const file = createVfxFile("curve", { name: "inspect_probe", playback: { frames: 16, fps: 24 } });
+  const proj = compileVfxFile(file, registry);
+  const render = renderClip(proj, registry);
+  const audio = bakeClipAudio(render, proj, registry);
+
+  const rep = inspectVfxRender(render, { audio, project: proj, registry, perFrame: true });
+  assert.equal(rep.ok, true);
+  assert.equal(rep.width, 128);
+  assert.equal(rep.height, 128);
+  assert.equal(rep.frameCount, render.frameCount);
+  assert.equal(rep.visual.levelHistogram.length, 7);
+  assert.ok(rep.visual.activeFrameCount > 0);
+  assert.ok(rep.visual.uniqueColorCount > 1);
+  assert.ok(rep.score >= 0 && rep.score <= 100);
+  assert.ok(["S", "A", "B", "C", "D"].includes(rep.grade));
+  assert.equal(rep.frames.length, render.frameCount);
+  assert.ok(rep.audio && rep.audio.sampleRate === SR && rep.audio.clippingSamples === 0);
+
+  // Fallback RGBA histogram (without project/registry)
+  const fallbackRep = inspectVfxRender(render);
+  assert.equal(fallbackRep.ok, true);
+  assert.equal(fallbackRep.visual.levelHistogram.length, 7);
+  assert.equal(fallbackRep.audio, undefined);
+
+  // Trigger EMPTY_CLIP + AUDIO_SILENT
+  const emptyFrame = () => ({ front: new Uint8ClampedArray(16 * 16 * 4), back: new Uint8ClampedArray(16 * 16 * 4) });
+  const emptyRep = inspectVfxRender(
+    { width: 16, height: 16, fps: 24, frames: [emptyFrame(), emptyFrame()] },
+    { audio: { wetL: new Float32Array(256), wetR: new Float32Array(256), sr: 44100, impacts: [] } }
+  );
+  assert.equal(emptyRep.ok, false);
+  const emptyCodes = new Set(emptyRep.warnings.map(w => w.code));
+  assert.ok(emptyCodes.has("EMPTY_CLIP"));
+  assert.ok(emptyCodes.has("AUDIO_SILENT"));
+
+  // Trigger CANVAS_CLIPPING, HOT_CORE_OVERBLOWN, LOW_RIM_CONTRAST, LOOP_SEAM_POP, AUDIO_CLIPPING
+  const f0 = new Uint8ClampedArray(16 * 16 * 4);
+  for (let y = 0; y < 8; y++) {
+    for (let x = 0; x < 8; x++) {
+      const o = (y * 16 + x) * 4;
+      f0[o] = 255; f0[o + 1] = 255; f0[o + 2] = 255; f0[o + 3] = 255;
+    }
+  }
+  const f1 = new Uint8ClampedArray(16 * 16 * 4);
+  for (let y = 8; y < 16; y++) {
+    for (let x = 8; x < 16; x++) {
+      const o = (y * 16 + x) * 4;
+      f1[o] = 255; f1[o + 1] = 255; f1[o + 2] = 255; f1[o + 3] = 255;
+    }
+  }
+  const clipAudioL = new Float32Array(64).fill(1.2);
+  const clipAudioR = new Float32Array(64).fill(-1.1);
+  const badRep = inspectVfxRender(
+    { width: 16, height: 16, fps: 24, frames: [{ front: f0, back: new Uint8ClampedArray(16 * 16 * 4) }, { front: f1, back: new Uint8ClampedArray(16 * 16 * 4) }] },
+    { audio: { wetL: clipAudioL, wetR: clipAudioR, sr: 44100, impacts: [] } }
+  );
+  const badCodes = new Set(badRep.warnings.map(w => w.code));
+  assert.ok(badCodes.has("CANVAS_CLIPPING"), `missing CANVAS_CLIPPING in ${[...badCodes]}`);
+  assert.ok(badCodes.has("HOT_CORE_OVERBLOWN"), `missing HOT_CORE_OVERBLOWN in ${[...badCodes]}`);
+  assert.ok(badCodes.has("LOW_RIM_CONTRAST"), `missing LOW_RIM_CONTRAST in ${[...badCodes]}`);
+  assert.ok(badCodes.has("LOOP_SEAM_POP"), `missing LOOP_SEAM_POP in ${[...badCodes]}`);
+  assert.ok(badCodes.has("AUDIO_CLIPPING"), `missing AUDIO_CLIPPING in ${[...badCodes]}`);
+});
+
+test("remix.js generates deterministic, valid, non-mutating variants across all variation switches", () => {
+  const registry = createRegistry();
+  const src = createVfxFile("curve", { id: "remix_src", name: "基准斩击" });
+  const srcSnapshot = structuredClone(src);
+  const opts = {
+    count: 5,
+    seed: 4242,
+    varySeed: true,
+    varyPalette: true,
+    varyElement: true,
+    varyTrait: true,
+    varySymmetry: true,
+    varyTiming: true,
+    hueShift: 45
+  };
+
+  const runA = remixVfxFile(src, registry, opts);
+  const runB = remixVfxFile(src, registry, opts);
+
+  assert.deepEqual(src, srcSnapshot, "remixVfxFile must not mutate source file");
+  assert.equal(runA.ok, true, `variants failed validation: ${JSON.stringify(runA.variants.map(v => v.errors))}`);
+  assert.equal(runA.count, 5);
+  assert.equal(runA.sourceId, "remix_src");
+  assert.equal(runA.seed, 4242);
+  assert.deepEqual(runA, runB, "remixVfxFile must be 100% deterministic");
+
+  for (const v of runA.variants) {
+    assert.equal(v.valid, true, `variant ${v.index} errors: ${v.errors.join("; ")}`);
+    assert.ok(v.changes.length >= 6);
+    const compiled = compileVfxFile(v.file, registry);
+    const single = renderClipFrame(compiled, registry, Math.min(8, compiled.clip.frameCount - 1));
+    assert.equal(single.front.length, 128 * 128 * 4);
+  }
+});
+
+test("mc3d compiler resolves fileObj.customPalettes and palette node data.derive", () => {
+  const registry = createRegistry();
+  const baseFile = createVfxFile("mc3d_slash", { id: "mc3d_drv_probe", name: "MC3D Derive Probe" });
+  baseFile.customPalettes = [
+    {
+      id: "mc3d_file_pal",
+      name: "秘境青焰",
+      colors: ["#041214", "#0c2d33", "#185662", "#288ca0", "#4cd4eb", "#b8f4ff", "#f6ffff"]
+    }
+  ];
+  const palNode = baseFile.graph.nodes.find(n => n.type === "palette");
+  palNode.data.assetId = "mc3d_file_pal";
+
+  const plainScene = compileMc3dScene(baseFile, registry);
+  assert.equal(plainScene.layers[0].palette.id, "mc3d_file_pal");
+  assert.equal(plainScene.layers[0].palette.colorsHex[0], "#041214");
+
+  const derivedFile = structuredClone(baseFile);
+  derivedFile.graph.nodes.find(n => n.type === "palette").data.derive = { preset: "shift_warm", hueShift: 30 };
+  const derivedScene = compileMc3dScene(derivedFile, registry);
+  const expectedHex = derivePaletteColors(baseFile.customPalettes[0].colors, { preset: "shift_warm", hueShift: 30 });
+  assert.deepEqual(derivedScene.layers[0].palette.colorsHex, expectedHex);
+  assert.notDeepEqual(derivedScene.layers[0].palette.midRgb, plainScene.layers[0].palette.midRgb);
+});
+
+test("chromatic_split copies dy padding rows so dirty scratch memory cannot leak across frames", () => {
+  const registry = createRegistry();
+  const trait = registry.get("trait", "chromatic_split");
+  assert.ok(trait);
+
+  const dirty = new IndexSurface(32, 32);
+  dirty.level.fill(6);
+  trait.apply(dirty, { impact: 0.9 }, { offset: 2, intensity: 1.0 });
+
+  const makeProbe = () => {
+    const s = new IndexSurface(32, 32);
+    for (let y = 10; y <= 14; y++) {
+      for (let x = 10; x <= 14; x++) {
+        s.level[y * 32 + x] = 5;
+        s.zone[y * 32 + x] = 1;
+      }
+    }
+    return s;
+  };
+
+  const afterDirty = makeProbe();
+  trait.apply(afterDirty, { impact: 0.9 }, { offset: 2, intensity: 1.0 });
+
+  // Clean scratch by running on an empty-padded surface first, then compare bit-for-bit
+  const cleanZero = new IndexSurface(32, 32);
+  cleanZero.level[16 * 32 + 16] = 2;
+  cleanZero.level[1 * 32 + 1] = 2;
+  cleanZero.level[30 * 32 + 30] = 2;
+  trait.apply(cleanZero, { impact: 0.9 }, { offset: 2, intensity: 1.0 });
+
+  const afterClean = makeProbe();
+  trait.apply(afterClean, { impact: 0.9 }, { offset: 2, intensity: 1.0 });
+
+  assert.deepEqual(Array.from(afterDirty.level), Array.from(afterClean.level));
+  // Specifically verify the row y = minY - dy (= 9) at x + dx (= 13..17) received highlight lv >= 5
+  assert.ok(afterDirty.level[9 * 32 + 15] >= 5, `expected highlight on row minY-1, got ${afterDirty.level[9 * 32 + 15]}`);
 });

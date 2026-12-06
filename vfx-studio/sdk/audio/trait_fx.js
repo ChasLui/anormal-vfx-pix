@@ -861,5 +861,174 @@ export const TRAIT_AUDIO_FX = {
       }
       if (ctx.expandCore) ctx.expandCore(0, n);
     }
+  },
+
+  // =========================================================================
+  // 13. PIXEL DITHER (像素抖动) — Lightweight Ordered Retro Bit-Quantization
+  // =========================================================================
+  pixel_dither: {
+    kind: "insert",
+    audioTag: "有序复古像素量化颗粒",
+    // @section trait_pixel_dither | 轻量确定性有序微量化与柔和采样保持插入处理
+    apply(ctx) {
+      const { coreL, coreR, meta, elemKit, params } = ctx;
+      const n = Math.min(coreL.length, coreR.length);
+      if (n < 2) return;
+      const strength = clamp(params.strength ?? 0.65, 0.2, 1.0);
+      const cutoff = clamp(Math.round(params.cutoff ?? 4), 2, 5);
+      const levels = Math.max(8, Math.round(lerp(42, 12, strength)));
+      const invLevels = 1 / levels;
+      const holdStep = Math.max(1, Math.round(lerp(1, 4, strength * (cutoff / 5))));
+      const wet = clamp(0.28 + strength * 0.45, 0.15, 0.72);
+      const dry = 1 - wet;
+      const ditherAmp = invLevels * 0.45;
+      const rng = mulberry32((meta.seed || 7) + 1313);
+      let hL = 0, hR = 0, cnt = 0;
+
+      for (let i = 0; i < n; i++) {
+        if (cnt === 0) {
+          const d = (rng() - rng()) * ditherAmp;
+          hL = Math.round((coreL[i] + d) * levels) * invLevels;
+          hR = Math.round((coreR[i] - d) * levels) * invLevels;
+          cnt = holdStep;
+        }
+        cnt--;
+        coreL[i] = coreL[i] * dry + hL * wet;
+        coreR[i] = coreR[i] * dry + hR * wet;
+      }
+      if (elemKit) {
+        const tmpL = allocTraitBuf(ctx, 16, n, false);
+        const tmpR = allocTraitBuf(ctx, 17, n, false);
+        elemKit.colorAudio(coreL, coreR, 0.42 * strength, tmpL, tmpR);
+        coreL.set(tmpL);
+        coreR.set(tmpR);
+      }
+      if (ctx.expandCore) ctx.expandCore(0, n);
+    }
+  },
+
+  // =========================================================================
+  // 14. HEAT SHIMMER (热浪折射) — Convective Stereo Delay Shimmer Send
+  // =========================================================================
+  heat_shimmer: {
+    kind: "send",
+    audioTag: "热浪对流立体声微颤折射",
+    // @section trait_heat_shimmer | 基于上升热浪调制延迟的立体声微颤发送轨
+    apply(ctx) {
+      const { midL, midR, meta, elemKit, params } = ctx;
+      const n = Math.min(midL.length, midR.length);
+      const outL = allocTraitBuf(ctx, 14, n, true);
+      const outR = allocTraitBuf(ctx, 15, n, true);
+      const amp = clamp(params.amp ?? 2.5, 1, 5);
+      const freq = clamp(params.freq ?? 0.16, 0.08, 0.30);
+      const rateHz = lerp(2.4, 7.2, (freq - 0.08) / 0.22);
+      const midDelay = Math.round(0.0042 * SR);
+      const span = Math.round(lerp(0.0008, 0.0028, (amp - 1) / 4) * SR);
+      const wStep = (TWO_PI * rateHz) / SR;
+      const cD = Math.cos(wStep), sD = Math.sin(wStep);
+      let c = 1, s = 0;
+
+      for (let i = 0; i < n; i++) {
+        const pL = i - (midDelay + span * s);
+        const pR = i - (midDelay + span * c);
+        if (pL >= 1 && pL < n - 1) {
+          const k = pL | 0, f = pL - k;
+          outL[i] = (midL[k] + (midL[k + 1] - midL[k]) * f) * 0.72;
+        }
+        if (pR >= 1 && pR < n - 1) {
+          const k = pR | 0, f = pR - k;
+          outR[i] = (midR[k] + (midR[k + 1] - midR[k]) * f) * 0.72;
+        }
+        const nc = c * cD - s * sD;
+        s = s * cD + c * sD;
+        c = nc;
+      }
+      biquadStereo(outL, outR, "bandpass", 1350, 0.9, 0, SR, outL, outR);
+      let res = { L: outL, R: outR, a0: 0, a1: n };
+      if (elemKit) {
+        const tmpL = allocTraitBuf(ctx, 16, n, true);
+        const tmpR = allocTraitBuf(ctx, 17, n, true);
+        res = colorInRange(elemKit, outL, outR, 0.75, tmpL, tmpR, 0, n, n);
+        addEnvelopeFollowedBed(res.L, res.R, elemKit, meta.env, 0.18, 0.31);
+        res.a0 = 0; res.a1 = n;
+      }
+      return { L: res.L, R: res.R, gain: clamp(0.32 + amp * 0.06, 0.30, 0.62), a0: res.a0, a1: res.a1 };
+    }
+  },
+
+  // =========================================================================
+  // 15. RUNIC ORBIT (符文环轨) — Orbiting Harmonic Chime & Stereo Pan Send
+  // =========================================================================
+  runic_orbit: {
+    kind: "send",
+    audioTag: "符文轨道立体声环绕晶鸣",
+    // @section trait_runic_orbit | 随轨道相位环绕摆动的符文泛音晶鸣发送轨
+    apply(ctx) {
+      const { midL, meta, elemKit, params } = ctx;
+      const n = midL.length;
+      const outL = allocTraitBuf(ctx, 14, n, true);
+      const outR = allocTraitBuf(ctx, 15, n, true);
+      const count = clamp(Math.round(params.count ?? 5), 3, 8);
+      const radius = clamp(params.radius ?? 28, 16, 42);
+      const baseScale = [659.25, 880.0, 987.77, 1318.51, 1479.98, 1760.0];
+      const pitchMul = (elemKit ? elemKit.pitchDrift : 1.0) * lerp(1.12, 0.88, (radius - 16) / 26);
+      const twoPiOverSr = TWO_PI / SR;
+      const orbitHz = lerp(1.4, 3.2, (count - 3) / 5);
+      const invSr = 1 / SR;
+      let a0 = n, a1 = 0;
+
+      const envRange = envelopeActiveRange(meta.env, n);
+      const s0 = envRange ? envRange[0] : 0;
+      const s1 = envRange ? envRange[1] : n;
+      if (s0 < s1) {
+        a0 = s0; a1 = s1;
+        const voices = Math.min(4, count);
+        const cr = new Float64Array(voices), cm = new Float64Array(voices);
+        const cdr = new Float64Array(voices), cdi = new Float64Array(voices);
+        for (let k = 0; k < voices; k++) {
+          const hz = baseScale[k % baseScale.length] * pitchMul;
+          const w = twoPiOverSr * hz;
+          cr[k] = 0.24 / (1 + k * 0.25); cm[k] = 0;
+          cdr[k] = Math.cos(w); cdi[k] = Math.sin(w);
+        }
+        const panStep = twoPiOverSr * orbitHz;
+        const cP = Math.cos(panStep), sP = Math.sin(panStep);
+        let cp = Math.cos(panStep * s0), sp = Math.sin(panStep * s0);
+        for (let i = s0; i < s1; i++) {
+          const env = sampleEnvelope(meta.env, i);
+          if (env > 0.02) {
+            let sig = 0;
+            for (let k = 0; k < voices; k++) sig += cm[k];
+            const gL = (0.62 - sp * 0.36) * env;
+            const gR = (0.62 + sp * 0.36) * env;
+            outL[i] += sig * gL;
+            outR[i] += sig * gR;
+          }
+          for (let k = 0; k < voices; k++) {
+            const nr = cr[k] * cdr[k] - cm[k] * cdi[k];
+            cm[k] = cr[k] * cdi[k] + cm[k] * cdr[k];
+            cr[k] = nr;
+          }
+          const ncp = cp * cP - sp * sP;
+          sp = sp * cP + cp * sP;
+          cp = ncp;
+        }
+      }
+      let res = { L: outL, R: outR, a0: a0 < a1 ? a0 : 0, a1: a0 < a1 ? a1 : 0 };
+      if (elemKit) {
+        const tmpL = allocTraitBuf(ctx, 16, n, true);
+        const tmpR = allocTraitBuf(ctx, 17, n, true);
+        if (a0 < a1) {
+          res = colorInRange(elemKit, outL, outR, 0.72, tmpL, tmpR, a0, a1, n);
+        } else {
+          res = { L: tmpL, R: tmpR, a0: 0, a1: 0 };
+        }
+        if (meta.impacts?.length) {
+          addElementImpactHits(res.L, res.R, elemKit, meta.impacts, 0.35, (meta.seed || 17) + 1505);
+          res.a0 = 0; res.a1 = n;
+        }
+      }
+      return { L: res.L, R: res.R, gain: 0.48, a0: res.a0, a1: res.a1 };
+    }
   }
 };

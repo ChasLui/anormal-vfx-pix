@@ -4,6 +4,7 @@
  * normalized 3D scene specification with resolved shaders, palettes, traits, and 5-pass post-fx.
  */
 import { clamp, hexToRgb } from "../core/math.js";
+import { derivePaletteColors, hexListToRgb } from "../core/palette-derive.js";
 import { LAYER_NODE_TYPES } from "../core/categories.js";
 import { PROJECTILE_DEFAULTS } from "../core/projectile.js";
 import { BEAM_DEFAULTS } from "../core/beam.js";
@@ -19,7 +20,11 @@ const ELEMENT_PALETTE_MAP = {
   void: "elem_void",
   dark: "elem_void",
   holy: "elem_holy",
-  arcane: "amethyst",
+  wind: "elem_wind",
+  water: "elem_water",
+  earth: "elem_earth",
+  blood: "elem_blood",
+  arcane: "elem_arcane",
   physical: "azure"
 };
 
@@ -46,22 +51,63 @@ function normRgb(rgb255) {
   ];
 }
 
-// @section resolve_palette_obj | 解析图层色板并计算泛光主色
-function resolvePaletteObj(paletteId, elementId, fileElements, registry) {
+// @section has_palette_derive | 判断派生变换对象是否包含非默认参数
+function hasPaletteDerive(opts) {
+  if (!opts || typeof opts !== "object" || Array.isArray(opts)) return false;
+  return Boolean(
+    opts.preset
+    || (Number.isFinite(opts.hueShift) && opts.hueShift !== 0)
+    || (Number.isFinite(opts.saturation) && opts.saturation !== 1)
+    || (Number.isFinite(opts.satScale) && opts.satScale !== 1)
+    || (Number.isFinite(opts.temperature) && opts.temperature !== 0)
+    || (Number.isFinite(opts.contrast) && opts.contrast !== 1)
+    || (Number.isFinite(opts.lightShift) && opts.lightShift !== 0)
+    || opts.invert === true
+    || opts.monotonic === false
+  );
+}
+
+// @section resolve_palette_obj | 解析图层色板（含自定义色板与派生变换）并计算泛光主色
+function resolvePaletteObj(paletteId, elementId, fileElements, registry, customPalettes = null, deriveOpts = null) {
   let pid = paletteId;
   if (!pid && elementId) pid = ELEMENT_PALETTE_MAP[elementId];
   if (!pid && Array.isArray(fileElements) && fileElements.length) {
     pid = ELEMENT_PALETTE_MAP[fileElements[0]];
   }
-  const pal = registry?.get?.("palette", pid)
-    || registry?.get?.("palette", "azure")
-    || registry?.get?.("palette", "mono");
-  const rgb = (pal?.rgb || []).map(normRgb);
+  let pal = registry?.get?.("palette", pid) || null;
+  if (!pal && pid && Array.isArray(customPalettes)) {
+    const found = customPalettes.find(cp => cp && typeof cp === "object" && cp.id === pid);
+    if (found) {
+      const hexList = Array.isArray(found.colors) ? found.colors : (Array.isArray(found.palette) ? found.palette : null);
+      pal = {
+        id: found.id,
+        name: found.name || found.id,
+        colors: hexList || [],
+        rgb: Array.isArray(found.rgb) ? found.rgb : (hexList ? hexListToRgb(hexList) : []),
+        derive: found.derive || null
+      };
+    }
+  }
+  if (!pal) {
+    pal = registry?.get?.("palette", "azure")
+      || registry?.get?.("palette", "mono");
+  }
+  const mergedDerive = (pal?.derive && deriveOpts)
+    ? { ...pal.derive, ...deriveOpts }
+    : (deriveOpts || pal?.derive || null);
+  let colorsHex = Array.isArray(pal?.colors) ? pal.colors : [];
+  let rgb255 = Array.isArray(pal?.rgb) ? pal.rgb : (colorsHex.length ? hexListToRgb(colorsHex) : []);
+  if (hasPaletteDerive(mergedDerive)) {
+    const baseSrc = colorsHex.length ? colorsHex : rgb255;
+    colorsHex = derivePaletteColors(baseSrc, mergedDerive);
+    rgb255 = hexListToRgb(colorsHex);
+  }
+  const rgb = rgb255.map(normRgb);
   while (rgb.length < 7) rgb.push([1, 1, 1]);
   return {
     id: pal?.id || "azure",
     name: pal?.name || "霁蓝",
-    colorsHex: pal?.colors || [],
+    colorsHex,
     rgb,
     rimRgb: rgb[1],
     midRgb: rgb[3],
@@ -243,6 +289,7 @@ export function compileMc3dScene(fileObj, registry, renderRes = null) {
     const incoming = wiresByTo.get(n.id) || [];
     let textureId = (n.type === "ribbon" || n.type === "curve") ? (n.data?.brushId || "crescent_blade") : null;
     let paletteId = null;
+    let paletteDerive = null;
     let elementId = null;
     let shaderNode = null;
     const traits = {};
@@ -255,13 +302,21 @@ export function compileMc3dScene(fileObj, registry, renderRes = null) {
         textureId = src.data?.assetId || textureId;
       } else if (w.port === "palette" && src.type === "palette") {
         paletteId = src.data?.assetId || null;
+        paletteDerive = (src.data?.derive && typeof src.data.derive === "object" && !Array.isArray(src.data.derive))
+          ? src.data.derive
+          : null;
       } else if (w.port === "element" && src.type === "element") {
         elementId = src.data?.assetId || null;
         if (!paletteId) {
           const elemWires = wiresByTo.get(src.id);
           const epw = elemWires ? elemWires.find(x => x.port === "palette") : null;
           const epn = epw ? byId.get(epw.from) : null;
-          if (epn && !epn.bypass && epn.type === "palette") paletteId = epn.data?.assetId || null;
+          if (epn && !epn.bypass && epn.type === "palette") {
+            paletteId = epn.data?.assetId || null;
+            if (!paletteDerive && epn.data?.derive && typeof epn.data.derive === "object" && !Array.isArray(epn.data.derive)) {
+              paletteDerive = epn.data.derive;
+            }
+          }
         }
       } else if (w.port === "shader" && src.type === "mc_shader") {
         shaderNode = src;
@@ -274,7 +329,11 @@ export function compileMc3dScene(fileObj, registry, renderRes = null) {
       }
     }
 
-    const palette = resolvePaletteObj(paletteId, elementId, fileObj?.elements, registry);
+    const layerDerive = (n.data?.paletteTransform && typeof n.data.paletteTransform === "object" && !Array.isArray(n.data.paletteTransform))
+      ? n.data.paletteTransform
+      : null;
+    const effDerive = (paletteDerive && layerDerive) ? { ...paletteDerive, ...layerDerive } : (layerDerive || paletteDerive);
+    const palette = resolvePaletteObj(paletteId, elementId, fileObj?.elements, registry, fileObj?.customPalettes, effDerive);
     const elemDef = elementId ? registry?.get?.("element", elementId) : null;
     const shaderId = shaderNode?.data?.assetId || inferDefaultShaderId(n, textureId, elementId);
     const shaderDef = registry?.get?.("mc_shader", shaderId)
@@ -383,7 +442,9 @@ export function compileMc3dScene(fileObj, registry, renderRes = null) {
 
   // Pick dominant palette & center/peak times for lighting and post-fx
   const primaryLayer = layers[0] || null;
-  const primaryPalette = primaryLayer ? primaryLayer.palette : resolvePaletteObj(null, null, fileObj?.elements, registry);
+  const primaryPalette = primaryLayer
+    ? primaryLayer.palette
+    : resolvePaletteObj(null, null, fileObj?.elements, registry, fileObj?.customPalettes);
   const peakFrames = [...new Set(layers.map(l => Math.round(clamp(safeNum(l.peakFrame, 0), 0, frameCount - 1))))];
   if (Array.isArray(renderRes?.telemetry)) {
     for (const t of renderRes.telemetry) {

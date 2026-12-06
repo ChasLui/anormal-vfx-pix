@@ -15,6 +15,12 @@
 
 ## 最新更新说明 (What's New)
 
+- **四层白模资产扩军、管线倍增器、多引擎导出 SDK、质量遥测与变体矩阵**：
+  - **内置资产与模板全面扩容**：内置 **23 套 7 阶色板**（含程序化色相/饱和度/色温/对比度/反相派生引擎 `sdk/core/palette-derive.js`）、**11 种元素粒子**（新增风 / 水 / 土 / 血 / 奥术及完整三件套 DSP 声纹）、**13 种动态修饰**（新增色差分离 / 速度线 / 引力拉扯 / 像素抖动 / 热浪折射 / 符文环与 DSP 声纹）、**9 种预设笔触**（新增疾风漩涡 / 水波浪纹 / 荆棘藤蔓 / 符文光带）、**14 种白模爆发主体**（新增陨星坠击 / 寒冰碎裂 / 魔法阵 / 龙卷漩涡 / 圣光柱）与 **26 套内置模板**（22 套 2D 像素 + 4 套 MC 3D）。
+  - **核心管线组合倍增器（`sdk/core/pipeline.js` & `vfx-file/1`）**：图层原生支持 **空间对称**（`mirrorX` / `mirrorY` / `radialSymmetry 2..16`）、**5 种融合模式与透明度**（`over / max / add / subtract / mask` + `opacity`）、**时间重映射与无缝双相循环**（`timeOffset` / `timeScale` / `seamlessLoop`）以及 **节点级色板派生**（`palette.data.derive` / `layer.paletteTransform`）。
+  - **零依赖浏览器安全多格式导出 SDK（`vfx-studio/sdk/export/`）**：新增纯 ESM 浏览器+Node 通用导出模块，内置无损 **GIF89a** 动图编码、全透明 **APNG** 动图编码、透明裁切雪碧图打包器（`packSpriteSheet`）及 **Aseprite JSON / Godot 4 `.tres` / Phaser 3 Atlas / Unity Atlas / CSS `@keyframes`** 五大引擎清单直出。
+  - **质量遥测与确定性变体引擎（`sdk/core/{inspector,remix}.js`）**：新增 `inspectVfxRender`（综合 S..D 评级、覆盖率、峰值帧、白模 `0..6` 分布、循环接缝连续度、音画同步与告警诊断码）与 `remixVfxFile`（基于 `mulberry32` 的确定性批量程序化变体生成）。
+  - **Agent / CLI / Studio / 演练台全栈联动**：MCP 扩展至 **16 个工具**（新增 `vfx_inspect` / `vfx_remix` / `vfx_batch` / `vfx_derive_palette`）；CLI 新增 `inspect` / `remix` / `batch` / `palette derive|list` 与 `render --gif --apng --atlas --trim`；VFX Studio 舞台新增 **洋葱皮 (`O`)**、**0.25×–2× 变速播放（联动 WebAudio）**、**Ping-Pong 往返**、**逐帧步进**、**实时质量与白模 0..6 遥测 HUD**、**多格式浏览器直出菜单**、顶栏 **「变体矩阵」弹窗** 与节点折叠高级参数抽屉；GitHub Pages 演练台同步上线动态资产统计、GIF/APNG/Godot/Aseprite 直出、实时质量徽章与色相/Remix 快捷条。
 - **便携 WebAssembly SIMD128 加速核与 Node.js 多核并行后端（PR #7）**：
   - 零外部依赖内置三大自包含 **WASM SIMD128** 加速模块（`sdk/core/wasm-pixel.js` ~80 KB、`sdk/core/wasm-noise.js` ~46.5 KB、`sdk/audio/wasm-audio.js` ~107 KB），由 `scripts/wasm-src/{pixel,noise_png,audio}.c` 经 `zig cc -target wasm32-freestanding -O3 -msimd128 -nostdlib` 编译生成（`npm run wasm:build` 一键复现）；浏览器与 Node >= 20 通用（浏览器分发目录零 `node:*` 导入），支持自动纯 JS 回退与 `VFX_NO_WASM=1` 开关。
   - 新增 Node.js 持久化 `.unref()` `worker_threads` 多核并行后端（`vfx-studio/sdk/node/parallel.mjs`），采用 `SharedArrayBuffer` + `Atomics` 缓存行间隔门铃槽（`VFX_WORKERS=0|N`，默认 `min(7, cpus - 1)` worker + 主线程），并提供 `registerNodeParallelBackend` / `renderPipelineBatchParallel` / `renderPreviewsParallel` / `bakeClipsAudioParallel` 等批量接口；MC 3D 多模板导出（`sdk/mc3d/exporter.js`）同步接入多核并行 CPU 预处理（主线程保留安全落盘与符号链接校验）。
@@ -27,7 +33,7 @@
   - 文生特效弹窗与多曲线画板支持随时展开 **「详情 ▾」** 实时查看思考过程、生成代码与阶段日志；思考阶段可随时点击 **「立即出代码」** 跳过剩余思考直出代码；中断或失败后自动保留可微调的思考方案并支持 **「基于已思考继续生成」**；自动识别 `~/.claude/settings.json` 中的第三方 Anthropic 兼容端点走流式直连。
 - **Minecraft 2D/3D 桥接与 5-Pass 深度后处理管线（Upstream PR #1 · Contributed by [@Moki-fit](https://github.com/Moki-fit)）**：
   - 新增 `vfx.mjs mc`（2D 翻转书粒子条带图集 + `particle.json` + WAV + `sound_definitions` 增量合并）与 `vfx.mjs mc3d`（参数化 `poly_mesh` + ES100/ES300 GLSL + 5-Pass 深度后处理 + Python 2.7 ModSDK 运行时 + 静态校验器）。
-  - VFX Studio 右侧舞台默认保持 **2D 像素** 预览，支持一键切换（打开 `mc3d` 模板自动切换）至 **3D MC** WebGL1 实时体素场景，内置 6 种 MC 3D 着色器节点、6 种深度后处理节点与 3 套 MC 3D 模板（共 18 套内置模板），并在无 WebGL1 环境下自动回退 2D。
+  - VFX Studio 右侧舞台默认保持 **2D 像素** 预览，支持一键切换（打开 `mc3d` 模板自动切换）至 **3D MC** WebGL1 实时体素场景，内置 6 种 MC 3D 着色器节点、6 种深度后处理节点与 4 套 MC 3D 模板（共 26 套内置模板），并在无 WebGL1 环境下自动回退 2D。
 - **Agent 工程化、性能/安全加固与在线演练台**：
   - 提供零依赖 MCP stdio server、Code Mode API 与 CLI 三层 Agent 入口，以及独立受限 Node 子进程 5 帧沙箱门禁、跨平台端口顺延、CI/CodeQL 安全扫描与纯 ESM GitHub Pages 在线演练台。
 - **统一 AI 通道配置与跨平台一键适配**：
@@ -79,11 +85,11 @@
 
 ## 核心特性
 
-1. **正交四层白模渲染管线**
-   - **形态对象 (Shape / Body / Ribbon / Projectile / Beam / Emitter)**：只负责 `128×128` 网格上的 `0..6` 阶白模亮度层级与 2D 速度场，零颜色耦合。
-   - **动态修饰 (Trait)**：拖尾残影、边缘电弧、FBM 侵蚀、星芒闪光等可叠加后处理层。
-   - **元素粒子 (Element)**：火、冰、雷、毒、虚空、圣光等物理微粒与声学材质。
-   - **7 阶色板 (Palette)**：明度单调递增的 7 阶像素色板，一键换色即可将同一白模切换为任意元素风格。
+1. **正交四层白模渲染管线与组合倍增器**
+   - **形态对象 (Shape / Body / Ribbon / Projectile / Beam / Emitter)**：14 种白模爆发主体 + 9 种预设笔触（共 23 种形态资产），在 `128×128` 网格输出 `0..6` 阶白模亮度层级与 2D 速度场，零颜色耦合；内置图层级空间对称（镜像 / 径向对称）、5 种融合模式与透明度、时间偏移/倍速与无缝双相循环。
+   - **动态修饰 (Trait)**：13 种可叠加后处理层（残影、边缘电弧、FBM 侵蚀、故障撕裂、冲击帧、十字星芒、冲击波纹、色差分离、速度线、引力拉扯、像素抖动、热浪折射、符文环）与对应 DSP 声纹。
+   - **元素粒子 (Element)**：11 种物理微粒与声学材质（火、冰、雷、毒、虚空、圣光、风、水、土、血、奥术）。
+   - **7 阶色板 (Palette)**：23 套内置明度单调递增 7 阶色板 + 程序化派生引擎（色相/饱和度/色温/对比度/反相 + 6 预设，自动保障 Rec.709 亮度单调递增），一键换色即可将同一白模切换为任意风格。
 2. **多曲线 & 范围分镜画板**
    - **自由手绘平滑纠正**：绘制中实时稳笔滤波，松手后自动去回钩、无收缩平滑并以 Catmull-Rom 样条渲染，支持选择模式下拖动稀疏锚点与 `Ctrl+Z` / `Cmd+Z` 多步撤销。
    - **圆 / 椭圆范围工具**：以圆心向外拖拽生成圆形（按住 `Shift`）或椭圆轮廓，支持中心平移、横纵半径缩放与自由角度旋转，专为地面法阵、冲击波、护盾等区域特效设计。
@@ -143,11 +149,11 @@ http://127.0.0.1:4180/app/
 
 ### 快速上手流程
 
-1. **体验内置模板**：在左侧「工程文件」中打开任意 `.vfx.json`（15 套 2D + 3 套 MC 3D 模板），右侧舞台即刻播放像素动画与同步音效；打开 `mc3d` 模板自动切至 `3D MC` 视图。
-2. **自由组合节点**：切换到左侧「节点库」，将任意「形态对象 / 动态修饰 / 元素粒子 / 色板 / MC 着色器 / MC 后处理」拖入画布并连线，实时预览换色与叠加效果。
+1. **体验内置模板**：在左侧「工程文件」中打开任意 `.vfx.json`（22 套 2D + 4 套 MC 3D，共 26 套内置模板），右侧舞台即刻播放像素动画与同步音效；支持洋葱皮 (`O`)、0.25×–2× 变速、Ping-Pong 往返、逐帧步进与实时质量遥测 HUD；打开 `mc3d` 模板自动切至 `3D MC` 视图。
+2. **自由组合与程序化变体**：切换到左侧「节点库」，将任意「形态对象 / 动态修饰 / 元素粒子 / 色板 / MC 着色器 / MC 后处理」拖入画布并连线，展开节点内「高级管线 / 程序化派生」折叠区精调对称、融合、时间或色相，或点击顶栏 **「变体矩阵」** 一键探索 6 组确定性变体并应用/另存。
 3. **右键文生特效**：在画布空白处点击 **鼠标右键**（或点击底部输入框），选择生成类型并输入描述（如 `紫黑空间裂隙爆发`），可在「详情 ▾」实时查看思考与代码、按需点击「立即出代码」，自动通过沙箱验收后直接热加载上画布。
 4. **多曲线分镜生成主体**：在节点库点击 `+ 自定义形态（打开多曲线画板）`，绘制方向轨迹与椭圆范围、拖动底部时间轴编排先后帧、填写每条备注（如 `无数飞剑沿着这个方向汇聚`），点击 **AI 生成特效主体** 即可在画板内实时预览与试听。
-5. **导出成品**：在右侧舞台面板点击导出 **PNG 序列帧图集**、**WAV 音效**、**1024×1024 透明高清 MP4** 或 **MC 3D (RP+BP)** 资源包。
+5. **多格式一键导出**：在右侧舞台面板点击导出 **PNG 序列帧图集**、**WAV 音效**、**1024×1024 透明高清 MP4**、**MC 3D (RP+BP)** 资源包，或展开 **「更多导出 ▾」** 纯浏览器直出 **GIF / APNG / Aseprite JSON + 紧致图集 / Godot 4 `.tres` / Unity Atlas / Phaser 3 Atlas / CSS `@keyframes`**。
 
 > [!TIP]
 > **Codex 自定义 Provider 提示**：使用自定义 Codex provider 时，如果「测试连通性」提示响应流断开或重连，可在「AI 配置 → 本机 CLI → Codex」的 **Codex HTTP/SSE 自定义 provider** 中填写 Codex 配置里当前 `model_provider` 的 ID（例如 `custom`）。测试成功后保存，生成请求也会通过 HTTP/SSE 连接该 provider，且仅作用于工作室发起的 Codex 调用，不会改写本机 `~/.codex/config.toml`。
@@ -158,7 +164,7 @@ http://127.0.0.1:4180/app/
 # 校验全套资产、音画一致性与模板
 node vfx-studio/sdk/cli/vfx.mjs validate --all
 
-# 一键执行完整工程门禁（skill:sync → skill:check → lint:syntax → validate:all → test [99 tests] → pages:build --check）
+# 一键执行完整工程门禁（skill:sync → skill:check → lint:syntax → validate:all → test [121 tests] → pages:build --check）
 npm run check
 ```
 
@@ -187,10 +193,15 @@ node vfx-studio/sdk/cli/vfx.mjs mc3d vfx-studio/sdk/templates/mc3d_molten_slash.
 # MCP stdio server（仓库根 .mcp.json 已为 Claude Code 注册）
 node vfx-studio/agent/mcp.mjs
 
-# CLI：创建 / 校验 / 渲染 / 资产门禁 / 文生特效
+# CLI：创建 / 校验 / 渲染（含多格式导出）/ 质量体检 / 批量变体 / 色板派生 / 资产门禁 / 文生特效
 node vfx-studio/sdk/cli/vfx.mjs create impact out/thunder.vfx.json --name="雷霆坠击"
 node vfx-studio/sdk/cli/vfx.mjs validate --all
-node vfx-studio/sdk/cli/vfx.mjs render out/thunder.vfx.json out/thunder
+node vfx-studio/sdk/cli/vfx.mjs render out/thunder.vfx.json out/thunder --gif --apng --atlas=aseprite,godot,unity,phaser,css --trim
+node vfx-studio/sdk/cli/vfx.mjs inspect out/thunder.vfx.json --audio
+node vfx-studio/sdk/cli/vfx.mjs remix out/thunder.vfx.json out/variants --count=6 --seed=42
+node vfx-studio/sdk/cli/vfx.mjs batch vfx-studio/sdk/templates out/batch --gif --atlas=godot
+node vfx-studio/sdk/cli/vfx.mjs palette list
+node vfx-studio/sdk/cli/vfx.mjs palette derive azure --preset=cyber_shift --out=derived.json
 node vfx-studio/sdk/cli/vfx.mjs check body assets/thunder.js
 node vfx-studio/sdk/cli/vfx.mjs generate palette "赤金余烬" --out=palette.json
 node vfx-studio/sdk/cli/vfx.mjs palette install palette.json
@@ -200,11 +211,12 @@ node vfx-studio/sdk/cli/vfx.mjs palette install palette.json
 // Code Mode：在任意 Node 进程中直接调用
 import * as vfx from "./vfx-studio/agent/api.mjs";
 const { file } = vfx.createFile({ preset: "impact", name: "雷霆坠击" });
+const report = vfx.inspectFile(file);
 const preview = vfx.renderPreviewFile(file);
-const out = vfx.renderFile(file, { outDir: "out/thunder" });
+const out = vfx.renderFile(file, { outDir: "out/thunder", gif: true, atlas: ["aseprite", "godot"], trim: true });
 ```
 
-MCP 工具（12 项）：`vfx_catalog` / `vfx_validate` / `vfx_create` / `vfx_render` / `vfx_export_mc3d` / `vfx_preview` / `vfx_check_asset` / `vfx_install_asset` / `vfx_install_palette` / `vfx_generate`（支持 `resumeThinking` / `resumeCode` 思考草稿续跑）/ `vfx_job`（支持轮询、取消与 `handoff` 手动接管直出代码）/ `vfx_run`。
+MCP 工具（16 项）：`vfx_catalog` / `vfx_validate` / `vfx_create` / `vfx_render` / `vfx_export_mc3d` / `vfx_preview` / `vfx_inspect` / `vfx_remix` / `vfx_batch` / `vfx_derive_palette` / `vfx_check_asset` / `vfx_install_asset` / `vfx_install_palette` / `vfx_generate`（支持 `resumeThinking` / `resumeCode` 思考草稿续跑）/ `vfx_job`（支持轮询、取消与 `handoff` 手动接管直出代码）/ `vfx_run`。
 Node 批量离线渲染还可直接导入 `vfx-studio/sdk/node/parallel.mjs` 调用多核并行管线。Agent 契约见 [AGENTS.md](AGENTS.md)，API 参考见 [vfx-studio/agent/README.md](vfx-studio/agent/README.md)。修改 `vfx-studio/sdk` 后运行 `npm run skill:sync` 同步 Skill 副本，或直接执行 `npm run check` 运行全量门禁。
 
 更多版本迭代与 Bug 修复记录见 [CHANGELOG.md](CHANGELOG.md)。
@@ -219,7 +231,7 @@ Node 批量离线渲染还可直接导入 `vfx-studio/sdk/node/parallel.mjs` 调
   - `vfx-studio/sdk/core/wasm-pixel.js`（内嵌 ~80 KB WASM，`isWasmPixelReady()`）：像素光栅化、距离场、暗边与合成热点；
   - `vfx-studio/sdk/core/wasm-noise.js`（内嵌 ~46.5 KB WASM，`getWasmNoisePng()`）：256×256 四方连续噪声、Curl Flowmap 与 CRC32；
   - `vfx-studio/sdk/audio/wasm-audio.js`（内嵌 ~107 KB WASM，`HAS_WASM_AUDIO`）：DSP 滤波、元素/修饰声纹、限幅与 PCM16 编码。
-  - 所有浏览器分发目录（`vfx-studio/sdk/{assets,audio,character,core,preview,schema,templates}`）严格**零 `node:*` 导入**，遇到不支持 WASM SIMD128 或设置 `VFX_NO_WASM=1` 时自动无损回退纯 JS。
+  - 所有浏览器分发目录（`vfx-studio/sdk/{assets,audio,character,core,export,preview,schema,templates}`）严格**零 `node:*` 导入**，遇到不支持 WASM SIMD128 或设置 `VFX_NO_WASM=1` 时自动无损回退纯 JS。
 - **Node.js 持久化多核并行后端**（`vfx-studio/sdk/node/{worker-pool,render-worker,parallel}.mjs` + `sdk/core/pipeline.js` 浏览器安全钩子）：
   - 基于 `.unref()` 持久化 `worker_threads` 与 `SharedArrayBuffer` / `Atomics` 缓存行间隔独立门铃槽，主线程作为 shard 0 共同参与计算，默认启用 `min(7, cpus - 1)` 个 worker + 主线程（不阻塞进程正常退出）。
   - `vfx-studio/sdk/mc3d/exporter.js` 在导出多套 MC 3D 模板时自动调用 Worker 池并行执行 CPU 预处理，同时在主线程保留安全文件写入与符号链接边界校验。
@@ -283,15 +295,16 @@ shutdownWorkerPool();
 ├── vfx-studio/                     # VFX Studio 工作室与核心零依赖引擎
 │   ├── server.mjs                  # 本地 HTTP + 文件系统 + AI 生成 + MP4/MC3D 导出服务
 │   ├── ai/                         # AI 文生特效管道、代码区块索引与 5 帧受限沙箱
-│   ├── app/                        # 前端可视化节点画布、多曲线画板、2D/3D MC 舞台预览与实时追踪抽屉
+│   ├── app/                        # 前端可视化节点画布、多曲线画板、2D/3D MC 舞台（洋葱皮/变速/遥测 HUD/直出/变体矩阵）
 │   ├── sdk/                        # 零依赖纯 ESM 四层像素特效与 DSP 音效 SDK
-│   │   ├── core/                   # IndexSurface、管线、合成器、噪声烘焙与 wasm-pixel / wasm-noise SIMD128 核
-│   │   ├── assets/                 # 内置色板、元素粒子、动态修饰、笔触、主体与 MC 着色器/后处理
+│   │   ├── core/                   # IndexSurface、管线倍增器、合成器、色板派生、质量遥测、变体引擎与 WASM SIMD128 核
+│   │   ├── export/                 # 零依赖浏览器安全导出 SDK（GIF89a / APNG / 紧致雪碧图 + 5 引擎清单）
+│   │   ├── assets/                 # 23 色板 / 11 元素 / 13 特性 / 9 笔触 / 14 主体与 6+6 MC 着色器/后处理
 │   │   ├── audio/                  # 遥测驱动三层程序化 DSP 音频合成引擎与 wasm-audio SIMD128 核
 │   │   ├── mc3d/                   # Minecraft 3D 参数化网格、ES100/ES300 GLSL、Python 运行时与校验器
-│   │   ├── templates/              # 18 套内置特效工程模板（15 套 2D + 3 套 MC 3D）
-│   │   ├── cli/                    # CLI 批量校验、渲染、资产门禁、doctor 与 MC 2D/3D 导出
-│   │   └── node/                   # Node 渲染、PNG/WAV 编码与 worker_threads 多核并行后端（parallel.mjs）
+│   │   ├── templates/              # 26 套内置特效工程模板（22 套 2D + 4 套 MC 3D）
+│   │   ├── cli/                    # CLI 批量校验、渲染、体检、变体、批处理、色板派生、doctor 与 MC 2D/3D 导出
+│   │   └── node/                   # Node 渲染、PNG/WAV/GIF/APNG/Atlas 编码与 worker_threads 多核并行后端（parallel.mjs）
 │   ├── agent/                      # Agent API、MCP server 与 Code Mode worker
 │   └── docs/                       # 像素特效设计原则 + Minecraft 桥接文档
 ├── scripts/                        # 仓库工程脚本与 WASM 源码

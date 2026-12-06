@@ -10,7 +10,7 @@
  *     .nojekyll
  *     index.html / site.css / site.js
  *     assets/*                     (from docs/assets/)
- *     sdk/{assets,audio,character,core,preview,schema,templates}/
+ *     sdk/{assets,audio,character,core,export,preview,schema,templates}/
  *     sdk/templates/index.json     (generated manifest of built-in templates)
  */
 import fs from "node:fs";
@@ -23,7 +23,7 @@ import { validateVfxFile } from "../vfx-studio/sdk/core/vfx-file.js";
 const SCRIPTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPTS_DIR, "..");
 
-const BROWSER_SDK_SUBDIRS = ["assets", "audio", "character", "core", "preview", "schema", "templates"];
+const BROWSER_SDK_SUBDIRS = ["assets", "audio", "character", "core", "export", "preview", "schema", "templates"];
 const IGNORED_NAMES = new Set([".DS_Store", "Thumbs.db"]);
 const TEST_FILE_RX = /\.test\.m?js$/;
 

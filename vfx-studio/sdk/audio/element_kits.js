@@ -982,6 +982,641 @@ const KIT_BUILDERS = {
         return { L: dstL, R: dstR };
       }
     };
+  },
+
+  // =========================================================================
+  // 🌪️ WIND — Sweeping turbulent air stream + resonant flute-sheen + whip gusts
+  // =========================================================================
+  // @section kit_wind | 合成风元素疾风气旋底噪、破风鞭瞬态与双峰扫频染色器
+  wind() {
+    const rng = mulberry32(7007);
+    const raw = createStereo(2.0);
+    const rawL = raw.L, rawR = raw.R;
+    const invSr = 1 / SR;
+    const twoPiOverSr = TWO_PI / SR;
+    let brL = 0, brR = 0, gust = 0.55;
+    let phW = 0;
+    for (let i = 0; i < raw.len; i++) {
+      if ((i & 15) === 0) gust = 0.48 + 0.52 * fbm1((i * invSr) * 4.6);
+      brL = brL * 0.90 + (rng() * 2 - 1) * 0.22;
+      brR = brR * 0.90 + (rng() * 2 - 1) * 0.22;
+      const whHz = 820 + 480 * gust;
+      phW += twoPiOverSr * whHz * SIN_LUT_SCALE;
+      const whistle = SIN_LUT[(phW | 0) & SIN_LUT_MASK] * 0.12 * gust;
+      rawL[i] = brL * 1.9 * gust + whistle;
+      rawR[i] = brR * 1.9 * gust - whistle * 0.7;
+    }
+    biquadStereo(rawL, rawR, "highpass", 360, 0.7, 0, SR, rawL, rawR);
+    biquadStereo(rawL, rawR, "lowpass", 4200, 0.75, 0, SR, rawL, rawR);
+    const loop = makeSeamlessLoop(rawL, rawR);
+
+    const hits = [0, 1, 2].map(v => {
+      const h = createStereo(0.28);
+      const hL = h.L, hR = h.R;
+      const hr = mulberry32(7100 + v * 43);
+      const invLen = 1 / h.len;
+      const piOverSr = Math.PI / SR;
+      let lpL = 0, bpL = 0, lpR = 0, bpR = 0, fc = 0.25;
+      const envMul = Math.exp(-5.2 * invLen);
+      let envDec = 1;
+      for (let i = 0; i < h.len; i++) {
+        if ((i & 15) === 0) {
+          const u = i * invLen;
+          const freq = lerp(2800 + v * 320, 620, Math.pow(u, 0.6));
+          fc = clamp(2 * fastSinSmall(piOverSr * freq), 0.02, 1.25);
+        }
+        const nL = hr() * 2 - 1, nR = hr() * 2 - 1;
+        bpL += fc * (nL - lpL - 0.30 * bpL); lpL += fc * bpL;
+        bpR += fc * (nR - lpR - 0.30 * bpR); lpR += fc * bpR;
+        const atk = i < 90 ? i / 90 : 1;
+        const env = atk * envDec;
+        envDec *= envMul;
+        hL[i] = fastTanh(bpL * env * 1.65);
+        hR[i] = fastTanh(bpR * env * 1.65);
+      }
+      biquadStereo(hL, hR, "highpass", 420, 0.75, 0, SR, hL, hR);
+      return h;
+    });
+
+    return {
+      id: "wind",
+      audioTag: "疾风扫频气旋 + 破空哨鸣",
+      pitchDrift: 1.06,
+      loopL: loop.L,
+      loopR: loop.R,
+      hits,
+      // @section wind_color_audio | 风元素扫频空气共振与高频气流高架染色
+      colorAudio(L, R, intensity = 1.0, outL = null, outR = null, start = 0, end = -1, outBlend = 1) {
+        const n = Math.min(L.length, R.length);
+        const dstL = outL || new Float32Array(n);
+        const dstR = outR || new Float32Array(n);
+        const s0 = start > 0 ? (start < n ? start : n) : 0;
+        const s1 = end >= 0 && end < n ? end : n;
+        if (s0 >= s1) return { L: dstL, R: dstR };
+        computeBiquadCoeffs("highshelf", 2600, 0.75, 4.5 * intensity, SR, _bqC);
+        const b0 = _bqC[0], b1 = _bqC[1], b2 = _bqC[2], a1 = _bqC[3], a2 = _bqC[4];
+        const mix = clamp(intensity * 0.78) * outBlend;
+        const dryKeep = 1 - mix + 0.42 * mix;
+        const wetScale = 0.95 * mix;
+        const piOverSr = Math.PI / SR;
+        const wLfo = (TWO_PI * 4.2) / SR;
+        const cD = Math.cos(wLfo * 16), sD = Math.sin(wLfo * 16);
+        let cLfo = Math.cos(wLfo * s0), sLfo = Math.sin(wLfo * s0);
+        let lpL = 0, bpL = 0, lpR = 0, bpR = 0;
+        let zL1 = 0, zL2 = 0, zR1 = 0, zR2 = 0;
+        let i = s0;
+        while (i < s1) {
+          const blkEnd = i + 16 < s1 ? i + 16 : s1;
+          const fL = 780 + 1320 * (0.5 + 0.5 * sLfo);
+          const fR = 780 + 1320 * (0.5 + 0.5 * cLfo);
+          const fcL = clamp(2 * fastSinSmall(piOverSr * fL), 0.02, 1.15);
+          const fcR = clamp(2 * fastSinSmall(piOverSr * fR), 0.02, 1.15);
+          const nc = cLfo * cD - sLfo * sD;
+          sLfo = sLfo * cD + cLfo * sD;
+          cLfo = nc;
+          for (; i < blkEnd; i++) {
+            const xL = L[i], xR = R[i];
+            bpL += fcL * (xL - lpL - 0.42 * bpL); lpL += fcL * bpL;
+            bpR += fcR * (xR - lpR - 0.42 * bpR); lpR += fcR * bpR;
+            const mL = xL * dryKeep + bpL * wetScale;
+            const yL = b0 * mL + zL1;
+            zL1 = b1 * mL - a1 * yL + zL2;
+            zL2 = b2 * mL - a2 * yL;
+            dstL[i] = yL;
+            const mR = xR * dryKeep + bpR * wetScale;
+            const yR = b0 * mR + zR1;
+            zR1 = b1 * mR - a1 * yR + zR2;
+            zR2 = b2 * mR - a2 * yR;
+            dstR[i] = yR;
+          }
+        }
+        return { L: dstL, R: dstR };
+      }
+    };
+  },
+
+  // =========================================================================
+  // 💧 WATER — Rushing liquid cascade + resonant droplet pops + fluid chorus
+  // =========================================================================
+  // @section kit_water | 合成水元素奔涌浪底、飞溅水花瞬态与流体立体声合唱染色器
+  water() {
+    const rng = mulberry32(8008);
+    const raw = createStereo(2.0);
+    const rawL = raw.L, rawR = raw.R;
+    const invSr = 1 / SR;
+    const twoPiOverSr = TWO_PI / SR;
+    let brL = 0, brR = 0, swell = 0.55;
+    for (let i = 0; i < raw.len; i++) {
+      if ((i & 15) === 0) swell = 0.50 + 0.50 * fbm1((i * invSr) * 3.8);
+      brL = brL * 0.91 + (rng() * 2 - 1) * 0.20;
+      brR = brR * 0.91 + (rng() * 2 - 1) * 0.20;
+      rawL[i] = brL * 1.75 * swell;
+      rawR[i] = brR * 1.75 * swell;
+    }
+    biquadStereo(rawL, rawR, "highpass", 350, 0.7, 0, SR, rawL, rawR);
+    biquadStereo(rawL, rawR, "lowpass", 3400, 0.75, 0, SR, rawL, rawR);
+    for (let b = 0; b < 48; b++) {
+      const pos = Math.floor(rng() * (raw.len - 1800));
+      const f0 = lerp(380, 920, rng());
+      const f1 = f0 * lerp(1.8, 2.9, rng());
+      const dur = Math.floor(lerp(0.014, 0.036, rng()) * SR);
+      const pan = rng() * 2 - 1;
+      const gL = (1 - Math.max(0, pan) * 0.5) * 0.42;
+      const gR = (1 + Math.min(0, pan) * 0.5) * 0.42;
+      const logR = Math.log(f1 / f0);
+      const invDur = 1 / dur;
+      const eStep = Math.PI * invDur;
+      const cE = Math.cos(eStep), sE = Math.sin(eStep);
+      let ce = 1, se = 0, ph = 0;
+      for (let k = 0; k < dur; k++) {
+        const u = k * invDur;
+        const hz = f0 * Math.exp(logR * u * u);
+        ph += twoPiOverSr * hz * SIN_LUT_SCALE;
+        const s = SIN_LUT[(ph | 0) & SIN_LUT_MASK] * se;
+        rawL[pos + k] += s * gL;
+        rawR[pos + k] += s * gR;
+        const nce = ce * cE - se * sE; se = se * cE + ce * sE; ce = nce;
+      }
+    }
+    const loop = makeSeamlessLoop(rawL, rawR);
+
+    const hits = [0, 1, 2].map(v => {
+      const h = createStereo(0.30);
+      const hL = h.L, hR = h.R;
+      const hr = mulberry32(8200 + v * 47);
+      const invLen = 1 / h.len;
+      const piOverSr = Math.PI / SR;
+      let lp = 0, bp = 0, fc = 0.22;
+      const envMul = Math.exp(-4.6 * invLen);
+      let envDec = 1;
+      for (let i = 0; i < h.len; i++) {
+        if ((i & 15) === 0) {
+          const u = i * invLen;
+          const freq = lerp(2200 + v * 200, 480, Math.pow(u, 0.55));
+          fc = clamp(2 * fastSinSmall(piOverSr * freq), 0.02, 1.2);
+        }
+        const wn = hr() * 2 - 1;
+        bp += fc * (wn - lp - 0.35 * bp); lp += fc * bp;
+        const env = (i < 80 ? i / 80 : 1) * envDec;
+        envDec *= envMul;
+        hL[i] = bp * env * 1.4;
+        hR[i] = bp * env * 1.32;
+      }
+      for (let d = 0; d < 6; d++) {
+        const off = Math.floor(hr() * 0.12 * SR);
+        const bf = lerp(460, 1180, hr());
+        const dLen = 900;
+        const eStep = Math.PI / dLen;
+        const cE = Math.cos(eStep), sE = Math.sin(eStep);
+        let ce = 1, se = 0, ph = 0;
+        const kEnd = off + dLen < h.len ? dLen : h.len - off;
+        const pan = hr() * 2 - 1;
+        const gL = (pan < 0 ? 0.42 : 0.22), gR = (pan > 0 ? 0.42 : 0.22);
+        for (let k = 0; k < kEnd; k++) {
+          const u = k / dLen;
+          ph += twoPiOverSr * bf * (1 + u * 1.75) * SIN_LUT_SCALE;
+          const s = SIN_LUT[(ph | 0) & SIN_LUT_MASK] * se;
+          hL[off + k] += s * gL;
+          hR[off + k] += s * gR;
+          const nce = ce * cE - se * sE; se = se * cE + ce * sE; ce = nce;
+        }
+      }
+      return h;
+    });
+
+    return {
+      id: "water",
+      audioTag: "流体立体声合唱 + 浪花气泡",
+      pitchDrift: 0.96,
+      loopL: loop.L,
+      loopR: loop.R,
+      hits,
+      // @section water_color_audio | 水元素正交调制立体声流体合唱与水感峰滤波染色
+      colorAudio(L, R, intensity = 1.0, outL = null, outR = null, start = 0, end = -1, outBlend = 1) {
+        const n = Math.min(L.length, R.length);
+        const srcL = outL === L ? new Float32Array(L) : L;
+        const srcR = outR === R ? new Float32Array(R) : R;
+        const dstL = outL || new Float32Array(n);
+        const dstR = outR || new Float32Array(n);
+        const s0 = start > 0 ? (start < n ? start : n) : 0;
+        const s1 = end >= 0 && end < n ? end : n;
+        if (s0 >= s1) return { L: dstL, R: dstR };
+        computeBiquadCoeffs("peaking", 920, 1.15, 4.2 * intensity, SR, _bqC);
+        const b0 = _bqC[0], b1 = _bqC[1], b2 = _bqC[2], a1 = _bqC[3], a2 = _bqC[4];
+        const mix = clamp(intensity * 0.72) * outBlend;
+        const dryKeep = 1 - mix * 0.55;
+        const wetScale = 0.65 * mix;
+        const midD = (5.4 * SR) / 1000;
+        const spanD = (2.1 * SR) / 1000;
+        const wLfo = (TWO_PI * 3.1) / SR;
+        const cD = Math.cos(wLfo), sD = Math.sin(wLfo);
+        let c = Math.cos(wLfo * s0), s = Math.sin(wLfo * s0);
+        let zL1 = 0, zL2 = 0, zR1 = 0, zR2 = 0;
+        for (let i = s0; i < s1; i++) {
+          const xL = srcL[i], xR = srcR[i];
+          let pL = i - (midD + spanD * s);
+          let tapL = 0;
+          if (pL >= s0 && pL < s1 - 1) {
+            const k = pL | 0, f = pL - k;
+            tapL = srcL[k] + (srcL[k + 1] - srcL[k]) * f;
+          }
+          let pR = i - (midD + spanD * c);
+          let tapR = 0;
+          if (pR >= s0 && pR < s1 - 1) {
+            const k = pR | 0, f = pR - k;
+            tapR = srcR[k] + (srcR[k + 1] - srcR[k]) * f;
+          }
+          const mL = xL * dryKeep + tapL * wetScale;
+          const yL = b0 * mL + zL1;
+          zL1 = b1 * mL - a1 * yL + zL2;
+          zL2 = b2 * mL - a2 * yL;
+          dstL[i] = yL;
+
+          const mR = xR * dryKeep + tapR * wetScale;
+          const yR = b0 * mR + zR1;
+          zR1 = b1 * mR - a1 * yR + zR2;
+          zR2 = b2 * mR - a2 * yR;
+          dstR[i] = yR;
+
+          const nc = c * cD - s * sD;
+          s = s * cD + c * sD;
+          c = nc;
+        }
+        return { L: dstL, R: dstR };
+      }
+    };
+  },
+
+  // =========================================================================
+  // 🪨 EARTH — Grinding basalt rumble + gravel clatter + dry stone crunch
+  // =========================================================================
+  // @section kit_earth | 合成土元素碎石滚动底噪、岩裂瞬态与厚重岩质饱和染色器
+  earth() {
+    const rng = mulberry32(9009);
+    const raw = createStereo(2.0);
+    const rawL = raw.L, rawR = raw.R;
+    const invSr = 1 / SR;
+    const twoPiOverSr = TWO_PI / SR;
+    let brL = 0, brR = 0, rumble = 0.5;
+    for (let i = 0; i < raw.len; i++) {
+      if ((i & 15) === 0) rumble = 0.45 + 0.55 * fbm1((i * invSr) * 8.5);
+      brL = brL * 0.94 + (rng() * 2 - 1) * 0.18;
+      brR = brR * 0.94 + (rng() * 2 - 1) * 0.18;
+      rawL[i] = brL * 2.1 * rumble;
+      rawR[i] = brR * 2.1 * rumble;
+    }
+    biquadStereo(rawL, rawR, "highpass", 340, 0.75, 0, SR, rawL, rawR);
+    biquadStereo(rawL, rawR, "lowpass", 2400, 0.85, 0, SR, rawL, rawR);
+    for (let g = 0; g < 64; g++) {
+      const pos = Math.floor(rng() * (raw.len - 480));
+      const dur = 80 + Math.floor(rng() * 220);
+      const hz = lerp(420, 1450, rng());
+      const pan = rng() * 2 - 1;
+      const gL = (pan < 0 ? 0.52 : 0.24), gR = (pan > 0 ? 0.52 : 0.24);
+      const w = twoPiOverSr * hz;
+      const dStep = Math.exp(-1 / (dur * 0.22));
+      const dr = Math.cos(w) * dStep, di = Math.sin(w) * dStep;
+      let re = 1, im = 0, nEnv = 0.65;
+      for (let k = 0; k < dur; k++) {
+        const s = (im * 0.6 + (rng() * 2 - 1) * nEnv * 0.5);
+        rawL[pos + k] += s * gL;
+        rawR[pos + k] += s * gR;
+        nEnv *= dStep;
+        const nr = re * dr - im * di; im = re * di + im * dr; re = nr;
+      }
+    }
+    const loop = makeSeamlessLoop(rawL, rawR);
+
+    const hits = [0, 1, 2].map(v => {
+      const h = createStereo(0.32);
+      const hL = h.L, hR = h.R;
+      const hr = mulberry32(9300 + v * 59);
+      const invLen = 1 / h.len;
+      const envMul = Math.exp(-5.8 * invLen);
+      let envDec = 1, lpL = 0, lpR = 0;
+      for (let i = 0; i < h.len; i++) {
+        const wnL = hr() * 2 - 1, wnR = hr() * 2 - 1;
+        lpL = lpL * 0.82 + wnL * 0.18;
+        lpR = lpR * 0.82 + wnR * 0.18;
+        const atk = i < 45 ? i / 45 : 1;
+        const e = atk * envDec;
+        envDec *= envMul;
+        hL[i] = fastTanh(lpL * 3.2) * e;
+        hR[i] = fastTanh(lpR * 3.2) * e;
+      }
+      for (let c = 0; c < 10; c++) {
+        const off = Math.floor(hr() * 0.16 * SR);
+        const dur = 120 + Math.floor(hr() * 240);
+        const hz = lerp(480, 1900, hr());
+        const pan = hr() * 2 - 1;
+        const gL = (pan < 0 ? 0.45 : 0.20), gR = (pan > 0 ? 0.45 : 0.20);
+        const dStep = Math.exp(-1 / (dur * 0.20));
+        const w = twoPiOverSr * hz;
+        const dr = Math.cos(w) * dStep, di = Math.sin(w) * dStep;
+        let re = 1, im = 0;
+        const kEnd = off + dur < h.len ? dur : h.len - off;
+        for (let k = 0; k < kEnd; k++) {
+          hL[off + k] += im * gL;
+          hR[off + k] += im * gR;
+          const nr = re * dr - im * di; im = re * di + im * dr; re = nr;
+        }
+      }
+      biquadStereo(hL, hR, "lowpass", 2800, 0.8, 0, SR, hL, hR);
+      return h;
+    });
+
+    return {
+      id: "earth",
+      audioTag: "玄岩重压饱和 + 碎砾崩裂",
+      pitchDrift: 0.86,
+      loopL: loop.L,
+      loopR: loop.R,
+      hits,
+      // @section earth_color_audio | 土元素低中频岩体增益、轻度低通阻尼与砾石饱和染色
+      colorAudio(L, R, intensity = 1.0, outL = null, outR = null, start = 0, end = -1, outBlend = 1) {
+        const n = Math.min(L.length, R.length);
+        const dstL = outL || new Float32Array(n);
+        const dstR = outR || new Float32Array(n);
+        const s0 = start > 0 ? (start < n ? start : n) : 0;
+        const s1 = end >= 0 && end < n ? end : n;
+        if (s0 >= s1) return { L: dstL, R: dstR };
+        computeBiquadCoeffs("peaking", 360, 0.95, 5.2 * intensity, SR, _bqC);
+        const b0 = _bqC[0], b1 = _bqC[1], b2 = _bqC[2], a1 = _bqC[3], a2 = _bqC[4];
+        const drive = 1 + 1.9 * intensity;
+        const mix = clamp(intensity * 0.82) * outBlend;
+        const dryKeep = 1 - mix;
+        const wetScale = 0.86 * mix;
+        let zL1 = 0, zL2 = 0, zR1 = 0, zR2 = 0;
+        let lpL = 0, lpR = 0;
+        for (let i = s0; i < s1; i++) {
+          const xL = L[i];
+          const wL = b0 * xL + zL1;
+          zL1 = b1 * xL - a1 * wL + zL2;
+          zL2 = b2 * xL - a2 * wL;
+          lpL = lpL * 0.32 + wL * 0.68;
+          const uL = lpL * drive;
+          const tL = uL <= -4 ? -1 : (uL >= 4 ? 1 : TANH_LUT[((uL + 4) * TANH_LUT_SCALE) | 0]);
+          dstL[i] = xL * dryKeep + tL * wetScale;
+
+          const xR = R[i];
+          const wR = b0 * xR + zR1;
+          zR1 = b1 * xR - a1 * wR + zR2;
+          zR2 = b2 * xR - a2 * wR;
+          lpR = lpR * 0.32 + wR * 0.68;
+          const uR = lpR * drive;
+          const tR = uR <= -4 ? -1 : (uR >= 4 ? 1 : TANH_LUT[((uR + 4) * TANH_LUT_SCALE) | 0]);
+          dstR[i] = xR * dryKeep + tR * wetScale;
+        }
+        return { L: dstL, R: dstR };
+      }
+    };
+  },
+
+  // =========================================================================
+  // 🩸 BLOOD — Viscous arterial whip + dark metallic overtone + wet squelch
+  // =========================================================================
+  // @section kit_blood | 合成血元素粘稠脉动底噪、血鞭甩溅瞬态与暗铁共振染色器
+  blood() {
+    const rng = mulberry32(10101);
+    const raw = createStereo(2.0);
+    const rawL = raw.L, rawR = raw.R;
+    const invSr = 1 / SR;
+    const twoPiOverSr = TWO_PI / SR;
+    let brL = 0, brR = 0, pulse = 0.5;
+    for (let i = 0; i < raw.len; i++) {
+      if ((i & 15) === 0) {
+        const t = i * invSr;
+        pulse = 0.45 + 0.55 * (0.5 + 0.5 * Math.sin(TWO_PI * 2.4 * t + fbm1(t * 5.0) * 1.8));
+      }
+      brL = brL * 0.92 + (rng() * 2 - 1) * 0.22;
+      brR = brR * 0.92 + (rng() * 2 - 1) * 0.22;
+      rawL[i] = brL * 1.8 * pulse;
+      rawR[i] = brR * 1.8 * pulse;
+    }
+    biquadStereo(rawL, rawR, "highpass", 350, 0.75, 0, SR, rawL, rawR);
+    biquadStereo(rawL, rawR, "lowpass", 3200, 0.8, 0, SR, rawL, rawR);
+    for (let q = 0; q < 42; q++) {
+      const pos = Math.floor(rng() * (raw.len - 2000));
+      const f0 = lerp(980, 1650, rng());
+      const f1 = f0 * lerp(0.28, 0.48, rng());
+      const dur = Math.floor(lerp(0.016, 0.040, rng()) * SR);
+      const pan = rng() * 2 - 1;
+      const gL = (1 - Math.max(0, pan) * 0.45) * 0.46;
+      const gR = (1 + Math.min(0, pan) * 0.45) * 0.46;
+      const logR = Math.log(f1 / f0);
+      const invDur = 1 / dur;
+      const eStep = Math.PI * invDur;
+      const cE = Math.cos(eStep), sE = Math.sin(eStep);
+      let ce = 1, se = 0, ph = 0;
+      for (let k = 0; k < dur; k++) {
+        const u = k * invDur;
+        const hz = f0 * Math.exp(logR * Math.sqrt(u));
+        ph += twoPiOverSr * hz * SIN_LUT_SCALE;
+        const s = fastTanh(SIN_LUT[(ph | 0) & SIN_LUT_MASK] * 2.2) * se * 0.65;
+        rawL[pos + k] += s * gL;
+        rawR[pos + k] += s * gR;
+        const nce = ce * cE - se * sE; se = se * cE + ce * sE; ce = nce;
+      }
+    }
+    const loop = makeSeamlessLoop(rawL, rawR);
+
+    const hits = [0, 1, 2].map(v => {
+      const h = createStereo(0.30);
+      const hL = h.L, hR = h.R;
+      const hr = mulberry32(10400 + v * 67);
+      const invLen = 1 / h.len;
+      const piOverSr = Math.PI / SR;
+      let lp = 0, bp = 0, fc = 0.25;
+      const envMul = Math.exp(-4.8 * invLen);
+      let envDec = 1;
+      for (let i = 0; i < h.len; i++) {
+        if ((i & 15) === 0) {
+          const u = i * invLen;
+          const freq = lerp(1750 + v * 160, 340, Math.pow(u, 0.5));
+          fc = clamp(2 * fastSinSmall(piOverSr * freq), 0.02, 1.2);
+        }
+        const wn = hr() * 2 - 1;
+        bp += fc * (wn - lp - 0.26 * bp); lp += fc * bp;
+        const atk = i < 55 ? i / 55 : 1;
+        const env = atk * envDec;
+        envDec *= envMul;
+        const sat = fastTanh(bp * 2.2) * env;
+        hL[i] = sat * 0.92;
+        hR[i] = sat * 0.86;
+      }
+      biquadStereo(hL, hR, "highpass", 280, 0.75, 0, SR, hL, hR);
+      return h;
+    });
+
+    return {
+      id: "blood",
+      audioTag: "血煞非对称过载 + 粘稠湿溅",
+      pitchDrift: 0.92,
+      loopL: loop.L,
+      loopR: loop.R,
+      hits,
+      // @section blood_color_audio | 血元素非对称暗饱和与共鸣湿润峰染色
+      colorAudio(L, R, intensity = 1.0, outL = null, outR = null, start = 0, end = -1, outBlend = 1) {
+        const n = Math.min(L.length, R.length);
+        const dstL = outL || new Float32Array(n);
+        const dstR = outR || new Float32Array(n);
+        const s0 = start > 0 ? (start < n ? start : n) : 0;
+        const s1 = end >= 0 && end < n ? end : n;
+        if (s0 >= s1) return { L: dstL, R: dstR };
+        computeBiquadCoeffs("peaking", 720, 1.35, 5.4 * intensity, SR, _bqC);
+        const b0 = _bqC[0], b1 = _bqC[1], b2 = _bqC[2], a1 = _bqC[3], a2 = _bqC[4];
+        const drive = 1 + 2.3 * intensity;
+        const bias = -0.07 * intensity;
+        const biasU = bias * drive;
+        const biasTanh = biasU <= -4 ? -1 : (biasU >= 4 ? 1 : TANH_LUT[((biasU + 4) * TANH_LUT_SCALE) | 0]);
+        const mix = clamp(intensity * 0.82) * outBlend;
+        const dryKeep = 1 - mix;
+        const wetScale = 0.84 * mix;
+        let zL1 = 0, zL2 = 0, zR1 = 0, zR2 = 0;
+        for (let i = s0; i < s1; i++) {
+          const xL = L[i];
+          const wL = b0 * xL + zL1;
+          zL1 = b1 * xL - a1 * wL + zL2;
+          zL2 = b2 * xL - a2 * wL;
+          const uL = (wL + bias) * drive;
+          const tL = uL <= -4 ? -1 : (uL >= 4 ? 1 : TANH_LUT[((uL + 4) * TANH_LUT_SCALE) | 0]);
+          dstL[i] = xL * dryKeep + (tL - biasTanh) * wetScale;
+
+          const xR = R[i];
+          const wR = b0 * xR + zR1;
+          zR1 = b1 * xR - a1 * wR + zR2;
+          zR2 = b2 * xR - a2 * wR;
+          const uR = (wR + bias) * drive;
+          const tR = uR <= -4 ? -1 : (uR >= 4 ? 1 : TANH_LUT[((uR + 4) * TANH_LUT_SCALE) | 0]);
+          dstR[i] = xR * dryKeep + (tR - biasTanh) * wetScale;
+        }
+        return { L: dstL, R: dstR };
+      }
+    };
+  },
+
+  // =========================================================================
+  // ✨ ARCANE — Mystical Lydian crystal resonance + FM glyph chimes
+  // =========================================================================
+  // @section kit_arcane | 合成奥术星辉和弦底噪、符文钟瞬态与双梳星辉染色器
+  arcane() {
+    const rng = mulberry32(11111);
+    const raw = createStereo(2.0);
+    const rawL = raw.L, rawR = raw.R;
+    const freqs = [523.25, 739.99, 987.77, 1479.98, 2093.0];
+    const twoPiOverSr = TWO_PI / SR;
+    const nF = freqs.length;
+    const rc = new Float64Array(nF), rs = new Float64Array(nF), drc = new Float64Array(nF), drs = new Float64Array(nF);
+    const pc = new Float64Array(nF), ps = new Float64Array(nF), dpc = new Float64Array(nF), dps = new Float64Array(nF);
+    for (let k = 0; k < nF; k++) {
+      const amp = 0.25 / (k * 0.35 + 1);
+      rc[k] = Math.cos(k * 1.1) * amp;
+      rs[k] = Math.sin(k * 1.1) * amp;
+      const wf = twoPiOverSr * freqs[k];
+      drc[k] = Math.cos(wf); drs[k] = Math.sin(wf);
+      pc[k] = 1; ps[k] = 0;
+      const wp = twoPiOverSr * (1.1 + k * 0.38);
+      dpc[k] = Math.cos(wp); dps[k] = Math.sin(wp);
+    }
+    for (let i = 0; i < raw.len; i++) {
+      let sL = 0, sR = 0;
+      for (let k = 0; k < nF; k++) {
+        const w = rs[k];
+        const pan38 = ps[k] * 0.38;
+        sL += w * (0.62 - pan38);
+        sR += w * (0.62 + pan38);
+        let nr = rc[k] * drc[k] - rs[k] * drs[k];
+        rs[k] = rs[k] * drc[k] + rc[k] * drs[k];
+        rc[k] = nr;
+        nr = pc[k] * dpc[k] - ps[k] * dps[k];
+        ps[k] = ps[k] * dpc[k] + pc[k] * dps[k];
+        pc[k] = nr;
+      }
+      const air = (rng() * 2 - 1) * 0.10;
+      rawL[i] = sL + air;
+      rawR[i] = sR + air;
+    }
+    biquadStereo(rawL, rawR, "highpass", 420, 0.7, 0, SR, rawL, rawR);
+    const loop = makeSeamlessLoop(rawL, rawR);
+
+    const hits = [0, 1, 2].map(v => {
+      const h = createStereo(0.34);
+      const hL = h.L, hR = h.R;
+      const base = [739.99, 987.77, 1174.66][v];
+      const ratios = [1, 1.414, 2.0, 2.756];
+      const cr = new Float64Array(4), cm = new Float64Array(4), cdr = new Float64Array(4), cdi = new Float64Array(4);
+      for (let c = 0; c < 4; c++) {
+        const amp = 0.38 / (c * 0.35 + 1);
+        const w = twoPiOverSr * base * ratios[c];
+        const dec = Math.exp(-(7.0 + c * 2.4) / SR);
+        cr[c] = amp; cm[c] = 0;
+        cdr[c] = Math.cos(w) * dec; cdi[c] = Math.sin(w) * dec;
+      }
+      for (let i = 0; i < h.len; i++) {
+        const att = i < 65 ? i / 65 : 1;
+        const m0 = cm[0], m1 = cm[1], m2 = cm[2], m3 = cm[3];
+        hL[i] = (m0 + m1 * 0.6 + m2 + m3 * 0.5) * att;
+        hR[i] = (m0 * 0.6 + m1 + m2 * 0.5 + m3) * att;
+        for (let c = 0; c < 4; c++) {
+          const nr = cr[c] * cdr[c] - cm[c] * cdi[c];
+          cm[c] = cr[c] * cdi[c] + cm[c] * cdr[c];
+          cr[c] = nr;
+        }
+      }
+      return h;
+    });
+
+    return {
+      id: "arcane",
+      audioTag: "奥术失谐梳状共振 + 符文晶鸣",
+      pitchDrift: 1.09,
+      loopL: loop.L,
+      loopR: loop.R,
+      hits,
+      // @section arcane_color_audio | 奥术元素失谐立体声梳状共振与星辉高架染色
+      colorAudio(L, R, intensity = 1.0, outL = null, outR = null, start = 0, end = -1, outBlend = 1) {
+        const n = Math.min(L.length, R.length);
+        const dstL = outL || new Float32Array(n);
+        const dstR = outR || new Float32Array(n);
+        const s0 = start > 0 ? (start < n ? start : n) : 0;
+        const s1 = end >= 0 && end < n ? end : n;
+        if (s0 >= s1) return { L: dstL, R: dstR };
+        const fb = clamp(0.54 * intensity, -0.95, 0.95);
+        const wMix = clamp(0.46 * intensity, 0, 1);
+        const dry = 1 - wMix * 0.42;
+        const dL = Math.max(4, Math.min(510, Math.round((5.1 * SR) / 1000)));
+        const dR = Math.max(4, Math.min(510, Math.round((5.85 * SR) / 1000)));
+        _comb1L.fill(0, 0, dL);
+        _comb1R.fill(0, 0, dR);
+        let pL = 0, pR = 0;
+        computeBiquadCoeffs("highshelf", 3600, 0.75, 5.5 * intensity, SR, _bqC);
+        const b0 = _bqC[0], b1 = _bqC[1], b2 = _bqC[2], a1 = _bqC[3], a2 = _bqC[4];
+        let zL1 = 0, zL2 = 0, zR1 = 0, zR2 = 0;
+        const obDry = 1 - outBlend;
+        for (let i = s0; i < s1; i++) {
+          const xL = L[i];
+          const tapL = _comb1L[pL];
+          _comb1L[pL] = xL + tapL * fb;
+          if (++pL === dL) pL = 0;
+          const mL = xL * dry + tapL * wMix;
+          const yL = b0 * mL + zL1;
+          zL1 = b1 * mL - a1 * yL + zL2;
+          zL2 = b2 * mL - a2 * yL;
+          dstL[i] = outBlend === 1 ? yL : (xL * obDry + yL * outBlend);
+
+          const xR = R[i];
+          const tapR = _comb1R[pR];
+          _comb1R[pR] = xR + tapR * fb;
+          if (++pR === dR) pR = 0;
+          const mR = xR * dry + tapR * wMix;
+          const yR = b0 * mR + zR1;
+          zR1 = b1 * mR - a1 * yR + zR2;
+          zR2 = b2 * mR - a2 * yR;
+          dstR[i] = outBlend === 1 ? yR : (xR * obDry + yR * outBlend);
+        }
+        return { L: dstL, R: dstR };
+      }
+    };
   }
 };
 

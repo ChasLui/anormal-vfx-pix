@@ -15,6 +15,7 @@ const MAX_HISTORY = 50;
 let seq = 1;
 const uid = p => `${p}_${Date.now().toString(36)}_${(seq++).toString(36)}`;
 
+// @section make_curve_layer_data | 生成默认运动曲线条带图层数据结构
 export function makeCurveLayerData(name = "主运动曲线", W = 128, H = 128, offset = [0, 0]) {
   const base = swordsmanDefaultCurve(W, H).map(p => [
     Number((p[0] + offset[0]).toFixed(1)),
@@ -44,17 +45,20 @@ export function makeCurveLayerData(name = "主运动曲线", W = 128, H = 128, o
   };
 }
 
+// @section resolve_element_palette | 解析元素节点上游绑定的独立色板标识
 function resolveElementPalette(graph, byId, elemNodeId) {
   const pw = graph.wires.find(x => x.to === elemNodeId && x.port === "palette");
   const pn = pw ? byId.get(pw.from) : null;
   return (pn && !pn.bypass && pn.type === "palette") ? (pn.data?.assetId || null) : null;
 }
 
+// @section collect_layer_inputs | 收集单图层节点全部上游纹理色板元素与特性输入
 function collectLayerInputs(graph, byId, targetId) {
   const incoming = graph.wires.filter(w => w.to === targetId);
   let hasTexture = false;
   let textureId = "crescent_blade";
   let paletteId = null;
+  let paletteDerive = null;
   let elementId = null;
   let elementPaletteId = null;
   const traits = [];
@@ -64,8 +68,12 @@ function collectLayerInputs(graph, byId, targetId) {
     if (w.port === "texture" && src.type === "texture") {
       hasTexture = true;
       textureId = src.data?.assetId || "crescent_blade";
-    } else if (w.port === "palette" && src.type === "palette") paletteId = src.data?.assetId || null;
-    else if (w.port === "element" && src.type === "element") {
+    } else if (w.port === "palette" && src.type === "palette") {
+      paletteId = src.data?.assetId || null;
+      paletteDerive = (src.data?.derive && typeof src.data.derive === "object" && !Array.isArray(src.data.derive))
+        ? src.data.derive
+        : null;
+    } else if (w.port === "element" && src.type === "element") {
       elementId = src.data?.assetId || null;
       elementPaletteId = resolveElementPalette(graph, byId, src.id);
     } else if (w.port === "trait" && src.type === "trait") {
@@ -81,7 +89,35 @@ function collectLayerInputs(graph, byId, targetId) {
       });
     }
   }
-  return { hasTexture, textureId, paletteId, elementId, elementPaletteId, traits };
+  return { hasTexture, textureId, paletteId, paletteDerive, elementId, elementPaletteId, traits };
+}
+
+// @section pick_standalone_extras | 为单节点预览提取可选对称融合时间与色板派生参数
+function pickStandaloneExtras(d, paletteDerive) {
+  const extras = {};
+  if (d && typeof d === "object") {
+    if (d.transform && typeof d.transform === "object" && !Array.isArray(d.transform)) {
+      const tf = {};
+      if (d.transform.mirrorX === true) tf.mirrorX = true;
+      if (d.transform.mirrorY === true) tf.mirrorY = true;
+      if (Number.isFinite(d.transform.radialSymmetry) && Math.round(d.transform.radialSymmetry) > 1) {
+        tf.radialSymmetry = Math.max(2, Math.min(16, Math.round(d.transform.radialSymmetry)));
+      }
+      if (Object.keys(tf).length > 0) extras.transform = tf;
+    }
+    if (typeof d.blend === "string" && d.blend !== "over") extras.blend = d.blend;
+    if (Number.isFinite(d.opacity) && d.opacity < 1) extras.opacity = Math.max(0, Math.min(1, d.opacity));
+    if (Number.isFinite(d.timeOffset) && d.timeOffset !== 0) extras.timeOffset = d.timeOffset;
+    if (Number.isFinite(d.timeScale) && d.timeScale !== 1) extras.timeScale = d.timeScale;
+    if (d.seamlessLoop === true) extras.seamlessLoop = true;
+  }
+  const merged = (paletteDerive && d?.paletteTransform && typeof d.paletteTransform === "object")
+    ? { ...paletteDerive, ...d.paletteTransform }
+    : (d?.paletteTransform || paletteDerive);
+  if (merged && typeof merged === "object" && Object.keys(merged).length > 0) {
+    extras.paletteTransform = merged;
+  }
+  return extras;
 }
 
 // @section compile_file | 复用 SDK 权威编译器将节点图编译为渲染工程
@@ -93,10 +129,12 @@ export function compileFile(fileObj, registry) {
   return compileVfxFile(fileObj, registry);
 }
 
+// @section compile_standalone_curve | 编译单个条带曲线节点用于节点卡缩略预览
 export function compileStandaloneCurveNode(graph, curveNode) {
   const byId = new Map(graph.nodes.map(n => [n.id, n]));
   const inp = collectLayerInputs(graph, byId, curveNode.id);
   const d = curveNode.data || {};
+  const extras = pickStandaloneExtras(d, inp.paletteDerive);
   const fps = 24;
   const frameCount = Math.max(20, (d.frameEnd ?? 15) + 3);
   return {
@@ -119,16 +157,19 @@ export function compileStandaloneCurveNode(graph, curveNode) {
       peakFrame: d.peakFrame ?? 10,
       geometry: d.geometry || makeCurveLayerData().geometry,
       zSplit: d.zSplit || { enabled: false, at: 0.42, backFirst: true },
-      traits: inp.traits
+      traits: inp.traits,
+      ...extras
     }]
   };
 }
 
+// @section compile_standalone_body | 编译单个爆发主体节点用于节点卡缩略预览
 export function compileStandaloneBodyNode(graph, bodyNode, registry) {
   const byId = new Map(graph.nodes.map(n => [n.id, n]));
   const inp = collectLayerInputs(graph, byId, bodyNode.id);
   const bodyId = bodyNode.data?.assetId || "hit_burst";
   const def = registry?.get("body", bodyId);
+  const extras = pickStandaloneExtras(bodyNode.data, inp.paletteDerive);
   const fps = 24;
   const frameCount = Math.max(12, Math.round((def?.durationSec || 1.0) * fps));
   return {
@@ -151,7 +192,8 @@ export function compileStandaloneBodyNode(graph, bodyNode, registry) {
       offsetY: bodyNode.data?.offsetY ?? 0,
       scale: bodyNode.data?.scale ?? 1,
       motion: bodyNode.data?.motion || null,
-      traits: inp.traits
+      traits: inp.traits,
+      ...extras
     }]
   };
 }

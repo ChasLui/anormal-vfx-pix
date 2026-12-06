@@ -1,0 +1,105 @@
+{
+  "format": "vfx-file/1",
+  "id": "tpl_aoe_meteor_impact",
+  "name": "陨星天降",
+  "category": "aoe",
+  "subtype": "陨石",
+  "elements": [
+    "fire",
+    "earth"
+  ],
+  "pipeline": "pixel",
+  "playback": {
+    "mode": "oneshot",
+    "frames": 30,
+    "fps": 24
+  },
+  "anchor": {
+    "type": "ground",
+    "offset": [
+      0,
+      0
+    ],
+    "scale": 1
+  },
+  "graph": {
+    "nodes": [
+      {
+        "id": "n_pal",
+        "type": "palette",
+        "x": 60,
+        "y": 60,
+        "data": {
+          "assetId": "solar_flare"
+        }
+      },
+      {
+        "id": "n_el",
+        "type": "element",
+        "x": 60,
+        "y": 170,
+        "data": {
+          "assetId": "earth"
+        }
+      },
+      {
+        "id": "n_tr_1",
+        "type": "trait",
+        "x": 60,
+        "y": 280,
+        "data": {
+          "assetId": "heat_shimmer",
+          "params": {
+            "amp": 2.0,
+            "freq": 0.16
+          }
+        }
+      },
+      {
+        "id": "n_tr_2",
+        "type": "trait",
+        "x": 60,
+        "y": 390,
+        "data": {
+          "assetId": "shock_rings",
+          "params": {
+            "rings": 2,
+            "power": 1.15
+          }
+        }
+      },
+      {
+        "id": "n_body",
+        "type": "body",
+        "x": 360,
+        "y": 160,
+        "data": {
+          "assetId": "meteor_strike",
+          "frameStart": 0,
+          "offsetX": 0,
+          "offsetY": 0,
+          "scale": 1
+        }
+      }
+    ],
+    "wires": [
+      { "id": "w1", "from": "n_pal", "to": "n_body", "port": "palette" },
+      { "id": "w2", "from": "n_el", "to": "n_body", "port": "element" },
+      { "id": "w3", "from": "n_tr_1", "to": "n_body", "port": "trait" },
+      { "id": "w4", "from": "n_tr_2", "to": "n_body", "port": "trait" }
+    ]
+  },
+  "stage": {
+    "scene": "plains",
+    "actor": "swordsman",
+    "target": "dummy",
+    "zoom": 2,
+    "triggerFrame": 8
+  },
+  "meta": {
+    "source": "template",
+    "prompt": null,
+    "createdAt": "2026-12-06T04:45:00.000Z",
+    "updatedAt": "2026-12-06T04:45:00.000Z"
+  }
+}

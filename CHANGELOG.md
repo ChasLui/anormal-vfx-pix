@@ -6,6 +6,16 @@
 
 ## 2026-12-06
 
+### 四层资产扩容、核心管线倍增器、多格式导出 SDK、质量遥测、变体矩阵与 Studio / 演练台全面升级
+- **新增（四层白模资产库与 26 套模板）**：内置资产扩容至 **23 套 7 阶色板**（新增 5 套元素色板 + 5 套高表现设计师色板 + `sdk/core/palette-derive.js` 程序化色板派生与 6 预设）、**11 种元素粒子**（新增 `wind / water / earth / blood / arcane` 及完整 DSP 三件套）、**13 种动态修饰**（新增 `chromatic_split / speed_lines / gravity_pull / pixel_dither / heat_shimmer / runic_orbit` 及 DSP 声纹）、**9 种预设笔触**（新增 `wind_vortex / water_wave / thorn_vine / rune_ribbon`）、**14 种白模主体**（新增 `meteor_strike / ice_shatter / magic_circle / tornado_vortex / holy_pillar`）及 **26 套内置模板**（22 套 2D 像素 + 4 套 MC 3D）。
+- **新增（核心管线倍增器与遥测/变体内核）**：`sdk/core/pipeline.js` 与 `vfx-file/1` 编译器新增图层级 **空间对称**（`mirrorX / mirrorY / radialSymmetry`）、**5 种融合模式与不透明度**（`over / max / add / subtract / mask` + `opacity`）、**时间重映射与双相无缝循环**（`timeOffset / timeScale / seamlessLoop`）及 **色板派生**（`palette.data.derive` / `layer.paletteTransform`）；新增确定性视觉+音频质量遥测器 `sdk/core/inspector.js`（`inspectVfxRender`，S..D 评级、白模 0..6 分布、循环连续度与告警码）与程序化变体引擎 `sdk/core/remix.js`（`remixVfxFile`）。
+- **新增（零依赖浏览器安全多格式导出 SDK）**：新增 `vfx-studio/sdk/export/`（零 `node:*` 导入，浏览器与 Node 通用），内置无损 **GIF89a** 编码、全透明 **APNG/PNG** 编码、透明裁切雪碧图打包器（`packSpriteSheet`）与 **Aseprite JSON / Godot 4 `.tres` / Phaser 3 Atlas / Unity Atlas / CSS `@keyframes`** 五大引擎清单直出。
+- **新增（CLI & Agent 16 工具）**：MCP 扩展至 **16 个工具**（新增 `vfx_inspect` / `vfx_remix` / `vfx_batch` / `vfx_derive_palette`）；CLI 新增 `inspect` / `remix` / `batch` / `palette derive|list` 与 `render --gif --apng --atlas --trim`。
+- **升级（VFX Studio 与 GitHub Pages 演示站）**：
+  - VFX Studio 舞台新增纯瞬态 **洋葱皮 (`O`)**、**0.25×–2× 变速播放（联动 WebAudio）**、**Ping-Pong 往返**、**逐帧步进 (`←`/`→`/`Space`)**、**实时像素质量与白模 0..6 遥测 HUD**（`#sp-hud-telemetry`）及 **一键浏览器直出多格式菜单**（`#sp-btn-export-more`）；
+  - 新增顶栏 **「变体矩阵」** 弹窗（`vfx-studio/app/remix-modal.js`，6 组峰值帧极速预览 + 质量分，支持保留 50 步撤销的应用与另存为新特效），并在图层/色板节点新增默认收起的 `.gn-adv` 高级管线与程序化派生折叠面板；
+  - GitHub Pages 演示站（`site/`）全面改为动态资产计数，新增 **GIF / APNG / Godot `.tres` / Aseprite JSON** 浏览器直出按钮、实时 **质量遥测徽章** 与 **色相派生 / 随机变体 (Remix)** 快捷条，保持 Safari 响应式布局与严格 CSP。
+
 ### 合入 PR #9（GitHub Pages Safari 响应式布局修复 · `525c24a` / `0e258a2`）
 - **修复**：调整 `site/site.css` 基准测试统计卡片（`.bench-stats`）列宽比例与窄屏断点（`<= 1140px` 切换三列布局），避免 Safari 下统计文本截断；为 `.hero` 与 `.section` 补充 `scroll-margin-top: 76px`，修复吸顶导航跳转锚点时遮挡章节标题的问题。
 
