@@ -294,6 +294,7 @@ export class GraphCanvas {
     this.viewport = document.getElementById("graph-viewport");
     this.world = document.getElementById("graph-world");
     this.nodesLayer = document.getElementById("nodes-layer");
+    this.wiresSvg = document.getElementById("wires-svg");
     this.wiresGroup = document.getElementById("wires-group");
     this.wireDraft = document.getElementById("wire-draft");
     this.zoomVal = document.getElementById("cam-zoom-val");
@@ -304,13 +305,72 @@ export class GraphCanvas {
     this.nodeEls = new Map();
     this.miniCanvases = new Map();
     this._activeDragCleanup = null;
+    this._wireRaf = 0;
+    this._wireBoundsPoints = [];
+    this._draftEndpoints = null;
+    this._nodeResizeObserver = null;
+    this._viewportResizeObserver = null;
+    this._onWindowResize = () => this.scheduleRenderWires();
 
     // Marquee selection box element
     this.marqueeEl = document.createElement("div");
     this.marqueeEl.className = "marquee-box hidden";
     this.viewport.appendChild(this.marqueeEl);
 
+    this._initLayoutObservers();
     this._bindViewport();
+    this.applyCamera();
+  }
+
+  // @section init_layout_observers | 监听节点尺寸视口变化与字体就绪以实时同步连线
+  _initLayoutObservers() {
+    if (typeof ResizeObserver === "function") {
+      this._nodeResizeObserver = new ResizeObserver(() => {
+        this.scheduleRenderWires();
+      });
+      this._viewportResizeObserver = new ResizeObserver(() => {
+        this.scheduleRenderWires();
+      });
+      if (this.viewport) this._viewportResizeObserver.observe(this.viewport);
+    }
+    window.addEventListener("resize", this._onWindowResize, { passive: true });
+    if (document.fonts?.ready) {
+      document.fonts.ready.then(() => this.scheduleRenderWires()).catch(() => {});
+    }
+  }
+
+  // @section schedule_render_wires | 合并同帧多次布局变化为单次连线重绘
+  scheduleRenderWires() {
+    if (this._wireRaf) return;
+    this._wireRaf = requestAnimationFrame(() => {
+      this._wireRaf = 0;
+      this.renderWires();
+    });
+  }
+
+  // @section sync_node_positions | 同步节点数据坐标至 DOM 并重绘连线
+  syncNodePositions() {
+    if (!this.store) return;
+    for (const node of this.store.nodes) {
+      const el = this.nodeEls.get(node.id);
+      if (el) {
+        el.style.left = `${node.x}px`;
+        el.style.top = `${node.y}px`;
+      }
+    }
+    this.renderWires();
+  }
+
+  // @section graph_canvas_destroy | 清理画布观察者与窗口事件监听
+  destroy() {
+    this._cancelActiveDrag();
+    if (this._wireRaf) {
+      cancelAnimationFrame(this._wireRaf);
+      this._wireRaf = 0;
+    }
+    this._nodeResizeObserver?.disconnect();
+    this._viewportResizeObserver?.disconnect();
+    window.removeEventListener("resize", this._onWindowResize);
   }
 
   _cancelActiveDrag() {
@@ -439,14 +499,23 @@ export class GraphCanvas {
       this.applyCamera();
     }, { passive: false });
 
-    document.getElementById("btn-cam-in")?.addEventListener("click", () => {
-      this.cam.scale = clamp(this.cam.scale + 0.12, 0.36, 1.8);
+    const zoomAroundCenter = delta => {
+      const rect = this.viewport.getBoundingClientRect();
+      const ws = document.getElementById("workspace-3col");
+      const leftEl = document.querySelector(".ide-left");
+      const rightEl = document.querySelector(".ide-right");
+      const leftInset = ws?.classList.contains("left-collapsed") ? 0 : (leftEl?.offsetWidth || 0);
+      const rightInset = ws?.classList.contains("stage-collapsed") ? 0 : (rightEl?.offsetWidth || 0);
+      const mx = leftInset + Math.max(120, rect.width - leftInset - rightInset) * 0.5;
+      const my = rect.height * 0.5;
+      const prev = this.cam.scale;
+      this.cam.scale = clamp(prev + delta, 0.36, 1.8);
+      this.cam.x = mx - (mx - this.cam.x) * (this.cam.scale / prev);
+      this.cam.y = my - (my - this.cam.y) * (this.cam.scale / prev);
       this.applyCamera();
-    });
-    document.getElementById("btn-cam-out")?.addEventListener("click", () => {
-      this.cam.scale = clamp(this.cam.scale - 0.12, 0.36, 1.8);
-      this.applyCamera();
-    });
+    };
+    document.getElementById("btn-cam-in")?.addEventListener("click", () => zoomAroundCenter(0.12));
+    document.getElementById("btn-cam-out")?.addEventListener("click", () => zoomAroundCenter(-0.12));
 
     this.viewport.addEventListener("dragover", e => {
       if (!e.dataTransfer.types.includes("application/vfx-asset")) return;
@@ -487,9 +556,10 @@ export class GraphCanvas {
 
   screenToWorld(sx, sy) {
     const rect = this.viewport.getBoundingClientRect();
+    const scale = this.cam.scale || 1;
     return {
-      x: (sx - rect.left - this.cam.x) / this.cam.scale,
-      y: (sy - rect.top - this.cam.y) / this.cam.scale
+      x: (sx - rect.left - (this.viewport.clientLeft || 0) - this.cam.x) / scale,
+      y: (sy - rect.top - (this.viewport.clientTop || 0) - this.cam.y) / scale
     };
   }
 
@@ -529,15 +599,31 @@ export class GraphCanvas {
 
   rebuildNodes() {
     this._cancelActiveDrag();
+    this._nodeResizeObserver?.disconnect();
+    // Preserve expanded advanced <details> panels across rebuilds so tidy/wiring never collapses them
+    const openDetailsIds = new Set();
+    for (const [id, prevEl] of this.nodeEls) {
+      if (prevEl.querySelector("details.gn-adv")?.open) openDetailsIds.add(id);
+    }
     this.nodesLayer.innerHTML = "";
     this.nodeEls.clear();
     this.miniCanvases.clear();
     if (!this.store) {
       this.wiresGroup.innerHTML = "";
+      this._wireBoundsPoints = [];
+      this._syncWiresSvgBounds([]);
       return;
     }
     for (const node of this.store.nodes) this._createNodeEl(node);
+    for (const id of openDetailsIds) {
+      const det = this.nodeEls.get(id)?.querySelector("details.gn-adv");
+      if (det) det.open = true;
+    }
+    if (this._nodeResizeObserver) {
+      for (const el of this.nodeEls.values()) this._nodeResizeObserver.observe(el);
+    }
     this.renderWires();
+    this.scheduleRenderWires();
   }
 
   _resolveAiEditableAsset(node) {
@@ -1522,22 +1608,113 @@ export class GraphCanvas {
     }
   }
 
+  // @section port_world_pos | 基于未变换 DOM 布局偏移精确计算端口世界坐标
   _portWorldPos(nodeId, portType, dir) {
     const el = this.nodeEls.get(nodeId);
     if (!el) return null;
     const dot = el.querySelector(`.port-dot[data-port="${cssEsc(portType)}"][data-dir="${cssEsc(dir)}"]`);
     if (!dot) return null;
+
+    // Walk untransformed layout offsets from dot up to its .gnode container.
+    // Immune to cam.scale / CSS transform / hover scale / compositor desync.
+    let ox = 0;
+    let oy = 0;
+    let cur = dot;
+    let reachedNode = false;
+    while (cur && cur !== el) {
+      ox += cur.offsetLeft || 0;
+      oy += cur.offsetTop || 0;
+      const parent = cur.offsetParent;
+      if (!parent) break;
+      ox += (parent.clientLeft || 0) - (parent.scrollLeft || 0);
+      oy += (parent.clientTop || 0) - (parent.scrollTop || 0);
+      if (parent === el) {
+        reachedNode = true;
+        break;
+      }
+      cur = parent;
+    }
+
+    if (reachedNode) {
+      const node = this.store?.getNode(nodeId);
+      const nx = Number.isFinite(node?.x) ? node.x : (el.offsetLeft || 0);
+      const ny = Number.isFinite(node?.y) ? node.y : (el.offsetTop || 0);
+      // .port-dot uses `top: 50%; transform: translateY(-50%)`, so dot.offsetTop is
+      // already the vertical center of .gn-ports-row; horizontally it is not translated.
+      return {
+        x: nx + ox + (dot.offsetWidth || 12) * 0.5,
+        y: ny + oy
+      };
+    }
+
     const wr = this.world.getBoundingClientRect();
     const dr = dot.getBoundingClientRect();
+    const scale = this.cam.scale || 1;
     return {
-      x: (dr.left + dr.width * 0.5 - wr.left) / this.cam.scale,
-      y: (dr.top + dr.height * 0.5 - wr.top) / this.cam.scale
+      x: (dr.left + dr.width * 0.5 - wr.left) / scale,
+      y: (dr.top + dr.height * 0.5 - wr.top) / scale
     };
   }
 
+  // @section bezier_wire_path | 生成前向与回环均平滑无尖刺的三次贝塞尔连线路径
   _bezier(p0, p1) {
-    const dx = Math.max(54, Math.abs(p1.x - p0.x) * 0.48);
+    const spanX = p1.x - p0.x;
+    const dx = clamp(Math.abs(spanX) * 0.48, 52, 240);
+    if (spanX < -16 && Math.abs(p1.y - p0.y) < 36) {
+      const lift = (p1.y >= p0.y ? -1 : 1) * 44;
+      return `M ${p0.x} ${p0.y} C ${p0.x + dx} ${p0.y + lift}, ${p1.x - dx} ${p1.y + lift}, ${p1.x} ${p1.y}`;
+    }
     return `M ${p0.x} ${p0.y} C ${p0.x + dx} ${p0.y}, ${p1.x - dx} ${p1.y}, ${p1.x} ${p1.y}`;
+  }
+
+  // @section sync_wires_svg_bounds | 动态贴合全部连线与草稿线包围盒并保持 1 比 1 像素坐标
+  _syncWiresSvgBounds(points = []) {
+    if (!this.wiresSvg) return;
+    const allPts = this._draftEndpoints ? [...points, ...this._draftEndpoints] : points;
+    const applyBox = (x0, y0, w, h) => {
+      this.wiresSvg.style.left = `${x0}px`;
+      this.wiresSvg.style.top = `${y0}px`;
+      this.wiresSvg.style.width = `${w}px`;
+      this.wiresSvg.style.height = `${h}px`;
+      this.wiresSvg.setAttribute("width", String(w));
+      this.wiresSvg.setAttribute("height", String(h));
+      this.wiresSvg.removeAttribute("viewBox");
+      const tf = (x0 === 0 && y0 === 0) ? "" : `translate(${-x0}, ${-y0})`;
+      if (this.wiresGroup) {
+        if (tf) this.wiresGroup.setAttribute("transform", tf);
+        else this.wiresGroup.removeAttribute("transform");
+      }
+      if (this.wireDraft) {
+        if (tf) this.wireDraft.setAttribute("transform", tf);
+        else this.wireDraft.removeAttribute("transform");
+      }
+    };
+    if (!allPts.length) {
+      applyBox(0, 0, 1, 1);
+      return;
+    }
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (let i = 0; i < allPts.length; i++) {
+      const p = allPts[i];
+      if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
+      if (p.x < minX) minX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y > maxY) maxY = p.y;
+    }
+    if (!Number.isFinite(minX)) {
+      applyBox(0, 0, 1, 1);
+      return;
+    }
+    const pad = 260;
+    const x0 = Math.floor(minX - pad);
+    const y0 = Math.floor(minY - pad);
+    const w = Math.max(1, Math.ceil(maxX + pad) - x0);
+    const h = Math.max(1, Math.ceil(maxY + pad) - y0);
+    applyBox(x0, y0, w, h);
   }
 
   _startWireDrag(fromNode, portType, startEvt) {
@@ -1546,10 +1723,15 @@ export class GraphCanvas {
     this.wireDraft.classList.remove("hidden");
     this.wireDraft.setAttribute("stroke", PORT_COLORS[portType] || "#8b92a1");
     const onMove = ev => {
-      this.wireDraft.setAttribute("d", this._bezier(p0, this.screenToWorld(ev.clientX, ev.clientY)));
+      const p1 = this.screenToWorld(ev.clientX, ev.clientY);
+      this._draftEndpoints = [p0, p1];
+      this._syncWiresSvgBounds(this._wireBoundsPoints);
+      this.wireDraft.setAttribute("d", this._bezier(p0, p1));
     };
     this._registerWindowDrag(onMove, ev => {
       this.wireDraft.classList.add("hidden");
+      this._draftEndpoints = null;
+      this._syncWiresSvgBounds(this._wireBoundsPoints);
       if (!this.store || !ev || ev.type !== "pointerup") return;
       const hits = document.elementsFromPoint(ev.clientX, ev.clientY);
       const tp = hits.find(h => h.classList?.contains("port-dot") && h.dataset.dir === "in" && h.dataset.port === portType);
@@ -1565,13 +1747,20 @@ export class GraphCanvas {
     onMove(startEvt);
   }
 
+  // @section render_wires | 重绘全部节点连线并同步 SVG 世界坐标视窗
   renderWires() {
     this.wiresGroup.innerHTML = "";
-    if (!this.store) return;
+    this._wireBoundsPoints = [];
+    if (!this.store) {
+      this._syncWiresSvgBounds([]);
+      return;
+    }
+    const pts = [];
     for (const w of this.store.wires) {
       const p0 = this._portWorldPos(w.from, w.port, "out");
       const p1 = this._portWorldPos(w.to, w.port, "in");
       if (!p0 || !p1) continue;
+      pts.push(p0, p1);
       const fn = this.store.getNode(w.from), tn = this.store.getNode(w.to);
       const isBypassed = Boolean(fn?.bypass || tn?.bypass);
       const isBad = !isAllowedNodeType(fn?.type) || !isAllowedNodeType(tn?.type);
@@ -1586,6 +1775,8 @@ export class GraphCanvas {
       });
       this.wiresGroup.appendChild(path);
     }
+    this._wireBoundsPoints = pts;
+    this._syncWiresSvgBounds(pts);
   }
 
   _isNodeVisible(node) {

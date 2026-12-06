@@ -209,7 +209,7 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
   will-change: transform;
 }
 .wires-svg {
-  position: absolute; top: 0; left: 0; width: 6000px; height: 4000px;
+  position: absolute; top: 0; left: 0; width: 1px; height: 1px;
   overflow: visible; pointer-events: none; z-index: 5;
 }
 .wire-path {

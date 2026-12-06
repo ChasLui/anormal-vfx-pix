@@ -459,6 +459,10 @@ const tabs = new TabManager({
       if (reason === "graph" || reason === "wires") {
         rebuildRegistry(tab.store.file);
         canvas.rebuildNodes();
+      } else if (reason === "move") {
+        canvas.syncNodePositions();
+      } else {
+        canvas.scheduleRenderWires();
       }
       if (reason === "mc3d_param") {
         stagePanel.refreshMc3dScene(registry, getRuntime("__file_stage__")?.render || null);
@@ -1952,7 +1956,10 @@ function tidyActiveGraph() {
       h: el?.offsetHeight || 160
     };
   });
-  requestAnimationFrame(() => canvas.fitCamera());
+  requestAnimationFrame(() => {
+    canvas.fitCamera();
+    canvas.scheduleRenderWires();
+  });
   showToast("已一键整理节点排版");
 }
 
@@ -1977,11 +1984,13 @@ document.getElementById("btn-toggle-stage").addEventListener("click", e => {
   const ws = document.getElementById("workspace-3col");
   const collapsed = ws.classList.toggle("stage-collapsed");
   e.target.classList.toggle("active", !collapsed);
+  canvas.scheduleRenderWires();
 });
 document.getElementById("btn-toggle-left").addEventListener("click", e => {
   const ws = document.getElementById("workspace-3col");
   const collapsed = ws.classList.toggle("left-collapsed");
   e.currentTarget.classList.toggle("active", !collapsed);
+  canvas.scheduleRenderWires();
 });
 document.getElementById("btn-refresh-tree").addEventListener("click", () => refreshTree());
 document.getElementById("btn-new-folder")?.addEventListener("click", () => sidebar.callbacks.onCreateFolder(""));

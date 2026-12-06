@@ -911,3 +911,85 @@ test("BakePool: lazy multi-worker fan-out, progressive preview, out-of-order mer
   pool.destroy();
   assert.ok(spawned.every(w => w.terminated), "destroy() must terminate all workers");
 });
+
+test("GraphCanvas: pure layout port coords, 1:1 SVG translate bounds, and layout-change resync", async () => {
+  const { GraphCanvas } = await import("./app/graph-canvas.js");
+  const mockAttrs = () => {
+    const attrs = new Map();
+    return {
+      style: {},
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      removeAttribute: k => attrs.delete(k),
+      getAttribute: k => (attrs.has(k) ? attrs.get(k) : null)
+    };
+  };
+
+  // Exercise _portWorldPos and _syncWiresSvgBounds directly without requiring full DOM
+  const nodeEl = {
+    offsetLeft: 100,
+    offsetTop: 200,
+    clientLeft: 1,
+    clientTop: 1,
+    scrollLeft: 0,
+    scrollTop: 0
+  };
+  const rowEl = {
+    offsetLeft: 11,
+    offsetTop: 84,
+    clientLeft: 0,
+    clientTop: 0,
+    scrollLeft: 0,
+    scrollTop: 0,
+    offsetParent: nodeEl
+  };
+  const dotEl = {
+    offsetLeft: 199,
+    offsetTop: 10,
+    offsetWidth: 12,
+    offsetHeight: 12,
+    offsetParent: rowEl
+  };
+  nodeEl.querySelector = () => dotEl;
+
+  const wiresSvg = mockAttrs();
+  const wiresGroup = mockAttrs();
+  const wireDraft = mockAttrs();
+  const fakeCanvas = Object.create(GraphCanvas.prototype);
+  fakeCanvas.nodeEls = new Map([["n1", nodeEl]]);
+  fakeCanvas.store = { getNode: id => (id === "n1" ? { id: "n1", x: -320, y: -150 } : null) };
+  fakeCanvas.cam = { x: 250, y: 120, scale: 0.5 };
+  fakeCanvas.wiresSvg = wiresSvg;
+  fakeCanvas.wiresGroup = wiresGroup;
+  fakeCanvas.wireDraft = wireDraft;
+  fakeCanvas._draftEndpoints = null;
+
+  // Must stay identical across arbitrary cam.scale values (immune to scale/transform mismatch)
+  const posAtHalf = fakeCanvas._portWorldPos("n1", "palette", "out");
+  fakeCanvas.cam.scale = 1.75;
+  const posAt175 = fakeCanvas._portWorldPos("n1", "palette", "out");
+  assert.deepEqual(posAtHalf, { x: -320 + 199 + 11 + 1 + 6, y: -150 + 10 + 84 + 1 });
+  assert.deepEqual(posAt175, posAtHalf, "World port position must be invariant to camera scale");
+
+  // Dynamic 1:1 SVG bounds cover negative and >6000 coords without viewBox scaling
+  fakeCanvas._syncWiresSvgBounds([{ x: -420, y: -260 }, { x: 6800, y: 4300 }]);
+  assert.equal(wiresSvg.getAttribute("viewBox"), null, "Must avoid viewBox scaling mismatch");
+  assert.equal(wiresSvg.style.left, "-680px");
+  assert.equal(wiresSvg.style.top, "-520px");
+  assert.equal(wiresSvg.getAttribute("width"), "7740");
+  assert.equal(wiresSvg.getAttribute("height"), "5080");
+  assert.equal(wiresGroup.getAttribute("transform"), "translate(680, 520)");
+  assert.equal(wireDraft.getAttribute("transform"), "translate(680, 520)");
+
+  // Empty wire list collapses SVG cleanly to 1x1 at origin
+  fakeCanvas._syncWiresSvgBounds([]);
+  assert.equal(wiresSvg.style.left, "0px");
+  assert.equal(wiresSvg.style.top, "0px");
+  assert.equal(wiresSvg.getAttribute("width"), "1");
+  assert.equal(wiresSvg.getAttribute("height"), "1");
+  assert.equal(wiresGroup.getAttribute("transform"), null);
+
+  // Backward near-horizontal wire avoids straight-through node crossing
+  const backPath = fakeCanvas._bezier({ x: 400, y: 120 }, { x: 100, y: 124 });
+  assert.match(backPath, /^M 400 120 C /);
+  assert.notEqual(backPath, "M 400 120 C 544 120, -44 124, 100 124");
+});
