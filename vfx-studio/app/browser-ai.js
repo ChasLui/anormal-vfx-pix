@@ -36,6 +36,7 @@ const DEFAULT_BROWSER_AI_CONFIG = Object.freeze({
 });
 
 const _memoryStorage = new Map();
+const _sessionSecrets = { apiKey: "", anthropicApiKey: "" };
 let _jobSeq = 1;
 
 const ELEMENT_RULES = [
@@ -163,12 +164,12 @@ function readInternalConfig() {
   return {
     provider,
     baseUrl: typeof saved.baseUrl === "string" && saved.baseUrl.trim() ? saved.baseUrl.trim() : DEFAULT_BROWSER_AI_CONFIG.baseUrl,
-    apiKey: typeof saved.apiKey === "string" ? saved.apiKey.trim() : "",
+    apiKey: _sessionSecrets.apiKey,
     model: typeof saved.model === "string" && saved.model.trim() ? saved.model.trim() : DEFAULT_BROWSER_AI_CONFIG.model,
     anthropicBaseUrl: typeof saved.anthropicBaseUrl === "string" && saved.anthropicBaseUrl.trim()
       ? saved.anthropicBaseUrl.trim()
       : DEFAULT_BROWSER_AI_CONFIG.anthropicBaseUrl,
-    anthropicApiKey: typeof saved.anthropicApiKey === "string" ? saved.anthropicApiKey.trim() : "",
+    anthropicApiKey: _sessionSecrets.anthropicApiKey,
     anthropicModel: typeof saved.anthropicModel === "string" && saved.anthropicModel.trim()
       ? saved.anthropicModel.trim()
       : DEFAULT_BROWSER_AI_CONFIG.anthropicModel,
@@ -232,19 +233,24 @@ export function saveBrowserAiConfig(patch = {}) {
     nextAntKey = String(patch.anthropicApiKey).trim();
   }
 
-  const next = {
+  _sessionSecrets.apiKey = nextApiKey;
+  _sessionSecrets.anthropicApiKey = nextAntKey;
+
+  const persistedPublic = {
     provider: nextProvider,
     baseUrl: cleanBaseUrl,
-    apiKey: nextApiKey,
     model: String(patch.model ?? prev.model).trim() || DEFAULT_BROWSER_AI_CONFIG.model,
     anthropicBaseUrl: cleanAntUrl,
-    anthropicApiKey: nextAntKey,
     anthropicModel: String(patch.anthropicModel ?? prev.anthropicModel).trim() || DEFAULT_BROWSER_AI_CONFIG.anthropicModel,
     anthropicVersion: String(patch.anthropicVersion ?? prev.anthropicVersion).trim() || "2023-06-01"
   };
 
-  writeStorageRaw(BROWSER_AI_STORAGE_KEY, JSON.stringify(next));
-  return formatPublicConfig(next);
+  writeStorageRaw(BROWSER_AI_STORAGE_KEY, JSON.stringify(persistedPublic));
+  return formatPublicConfig({
+    ...persistedPublic,
+    apiKey: nextApiKey,
+    anthropicApiKey: nextAntKey
+  });
 }
 
 // @section build_openai_endpoint | 规范化 OpenAI 兼容聊天补全端点 URL

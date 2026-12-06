@@ -1362,9 +1362,34 @@ async function handleApi(req, res, urlObj) {
           onProgress: wantsNdjson ? ev => writeNdjson({ type: "progress", ...ev }) : null
         });
         if (!res.writableEnded && !res.destroyed) {
-          const safeResult = result && typeof result === "object"
-            ? (result.ok ? result : { ...result, error: sanitizeHttpErrorMessage(result.error, "生成失败") })
-            : { ok: false, error: "生成失败" };
+          let safeResult;
+          if (result && typeof result === "object" && result.ok) {
+            safeResult = {
+              ok: true,
+              isJson: Boolean(result.isJson),
+              edited: Boolean(result.edited),
+              ...(result.surgical !== undefined ? { surgical: Boolean(result.surgical) } : {}),
+              ...(Array.isArray(result.locatedSections) ? { locatedSections: result.locatedSections } : {}),
+              ...(result.appliedPatches !== undefined ? { appliedPatches: result.appliedPatches } : {}),
+              ...(result.hasBackup !== undefined ? { hasBackup: Boolean(result.hasBackup) } : {}),
+              ...(result.mode !== undefined ? { mode: result.mode } : {}),
+              ...(result.targetKind !== undefined ? { targetKind: result.targetKind } : {}),
+              ...(result.entry !== undefined ? { entry: result.entry } : {}),
+              ...(result.meta !== undefined ? { meta: result.meta } : {}),
+              ...(result.data !== undefined ? { data: result.data } : {}),
+              ...(result.attempts !== undefined ? { attempts: result.attempts } : {}),
+              ...(result.timing !== undefined ? { timing: result.timing } : {})
+            };
+          } else if (result && typeof result === "object") {
+            safeResult = {
+              ok: false,
+              error: sanitizeHttpErrorMessage(result.error, "生成失败"),
+              ...(result.cancelled ? { cancelled: true } : {}),
+              ...(result.resumeDraft ? { resumeDraft: result.resumeDraft } : {})
+            };
+          } else {
+            safeResult = { ok: false, error: "生成失败" };
+          }
           if (wantsNdjson) {
             writeNdjson({ type: "result", data: safeResult });
             res.end();
@@ -1373,7 +1398,8 @@ async function handleApi(req, res, urlObj) {
           }
         }
       } catch (genErr) {
-        console.error("[VFX Studio /api/generate error]", genErr?.message || "unknown error");
+        const errCode = typeof genErr?.code === "string" ? genErr.code.replace(/[^\w.-]/g, "") : "ERR_GENERATE";
+        console.error("[VFX Studio /api/generate error] code=%s", errCode);
         if (!res.writableEnded && !res.destroyed) {
           let secrets = [];
           try {
@@ -1406,7 +1432,7 @@ async function handleApi(req, res, urlObj) {
       ? sanitizeHttpErrorMessage(err?.message, "Bad request")
       : "Internal server error";
     if (status >= 500) {
-      console.error("[VFX Studio API error]", err?.message || "Internal server error");
+      console.error("[VFX Studio API error] status=%d", status);
     }
     if (res.headersSent) {
       res.end(JSON.stringify({ ok: false, error: clientError }));

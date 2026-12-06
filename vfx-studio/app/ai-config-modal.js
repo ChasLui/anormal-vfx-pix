@@ -139,7 +139,7 @@ export class AiConfigModal {
               <ul class="aic-offline-list">
                 <li>纯浏览器本地确定性语义解析：直接将中英文描述合成为完整 2D/3D 特效工程、7 阶 Rec.709 色板、投射物、循环发射器与多曲线形态。</li>
                 <li>无需填写任何密钥、零网络延迟、零费用，支持在 GitHub Pages 与离线环境下开箱即用。</li>
-                <li>如需接入云端大模型，可切换至「OpenAI 兼容直连」或「Anthropic 兼容直连」（BYOK，密钥仅保存在本机浏览器 localStorage）。</li>
+                <li>如需接入云端大模型，可切换至「OpenAI 兼容直连」或「Anthropic 兼容直连」（BYOK，密钥仅驻留当前页面内存，不落盘 localStorage）。</li>
               </ul>
             </div>
             <div class="aic-cli-browser-note">提示：本机 CLI（claude / codex / gemini）仅在本地 Node 服务模式（npm start）下可用。</div>
@@ -194,7 +194,7 @@ export class AiConfigModal {
               <input id="aic-oai-model" class="aic-inp" type="text" placeholder="gpt-4o-mini / deepseek-chat / gemini-2.5-pro" autocomplete="off" />
             </div>
             <div class="aic-browser-tip hidden" id="aic-oai-browser-tip">
-              浏览器直连模式 (BYOK)：API Key 仅存储在您的本机浏览器 localStorage，绝不经过第三方服务器。直连需目标端点支持浏览器 CORS（推荐 OpenRouter 或支持 CORS 的中转/DeepSeek）。
+              浏览器直连模式 (BYOK)：API Key 仅保存在当前标签页内存中（不落盘 localStorage，关闭页面即销毁），绝不经过第三方服务器。直连需目标端点支持浏览器 CORS（推荐 OpenRouter 或支持 CORS 的中转/DeepSeek）。
             </div>
             <div class="aic-note" id="aic-oai-note">支持任意 OpenAI 兼容接口（自动补全 /chat/completions、SSE 流式保活与截断自动续写）。</div>
           </section>
@@ -229,7 +229,7 @@ export class AiConfigModal {
               </div>
             </div>
             <div class="aic-browser-tip hidden" id="aic-ant-browser-tip">
-              浏览器直连模式 (BYOK)：API Key 仅保存在本机浏览器 localStorage，请求会自动附带 anthropic-dangerous-direct-browser-access 头。如遇 CORS 限制，可改用「离线智能合成」或本地运行 npm start。
+              浏览器直连模式 (BYOK)：API Key 仅保存在当前标签页内存中（不落盘 localStorage，关闭页面即销毁），请求会自动附带 anthropic-dangerous-direct-browser-access 头。如遇 CORS 限制，可改用「离线智能合成」或本地运行 npm start。
             </div>
             <div class="aic-note" id="aic-ant-note">支持官方 Anthropic 与兼容 Messages 协议的中转/国产端点（自动补全 /v1/messages 与 SSE 流式续写）。</div>
           </section>
