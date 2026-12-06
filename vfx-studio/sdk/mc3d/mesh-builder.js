@@ -234,9 +234,11 @@ function buildCurvedVoxelVolume(acc, scale, params, anchorType, mode) {
   const segsU = 16;
   const segsV = 16;
 
+  // @section build_curved_voxel_volume:crossed_planes | 光束弹道与圆柱三交叉体素平面构建
   // Beams / projectiles / cylinders: 3 crossed volumetric planes (0°, 60°, 120°) for full 360° 3D thickness
   if (mode === "beam3d" || mode === "projectile3d" || mode === "cylinder") {
     const angles = [0, Math.PI / 3, (Math.PI * 2) / 3];
+    const isVerticalAxis = mode === "cylinder";
     for (let ai = 0; ai < angles.length; ai++) {
       const ca = Math.cos(angles[ai]);
       const sa = Math.sin(angles[ai]);
@@ -252,11 +254,11 @@ function buildCurvedVoxelVolume(acc, scale, params, anchorType, mode) {
           for (let c = 0; c <= segsU; c++) {
             const u = c / segsU;
             const nx = u * 2.0 - 1.0;
-            const lx = nx * half;
-            const ly = ny * half * ca - offN * sa;
-            const lz = ny * half * sa + offN * ca;
+            const lx = isVerticalAxis ? (nx * half * ca - offN * sa) : (nx * half);
+            const ly = isVerticalAxis ? (ny * half) : (ny * half * ca - offN * sa);
+            const lz = isVerticalAxis ? (nx * half * sa + offN * ca) : (ny * half * sa + offN * ca);
             const p = applyLayerTransform([lx, ly, lz], params, anchorType);
-            const n = normalize3(0, -sa, ca);
+            const n = isVerticalAxis ? normalize3(-sa, 0, ca) : normalize3(0, -sa, ca);
             row.push(acc.addVertex(p, n, u, v, k, 4, Math.abs(zf), zf));
           }
           rows.push(row);

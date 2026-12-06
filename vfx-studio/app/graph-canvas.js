@@ -7,8 +7,17 @@ import { renderTexturePreview } from "../sdk/core/preview.js";
 import { clamp } from "../sdk/core/math.js";
 import { LAYER_NODE_TYPES, PIXEL_NODE_TYPES } from "../sdk/core/categories.js";
 import { makeDefaultMotion } from "../sdk/core/vfx-file.js";
-import { derivePaletteColors } from "../sdk/core/palette-derive.js";
+import { derivePaletteColors, PALETTE_DERIVE_PRESETS } from "../sdk/core/palette-derive.js";
 import { esc, safeHex, cssEsc } from "./html.js";
+
+const PALETTE_PRESET_LABELS = {
+  shift_warm: "暖色偏移 (shift_warm)",
+  shift_cool: "冷色偏移 (shift_cool)",
+  high_contrast: "高对比 (high_contrast)",
+  negative: "反相负片 (negative)",
+  cyber_shift: "赛博色移 (cyber_shift)",
+  golden_hour: "熔金暮光 (golden_hour)"
+};
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const PORT_COLORS = {
@@ -30,6 +39,20 @@ const numVal = (v, fallback) => {
   return Number.isFinite(n) ? n : fallback;
 };
 
+// @section format_time_offset | 将整数或小数时间偏移格式化为可读帧文本
+function formatTimeOffset(v) {
+  const txt = Math.abs(v - Math.round(v)) < 1e-4 ? String(Math.round(v)) : String(Number(v.toFixed(2)));
+  return v > 0 ? `+${txt}` : txt;
+}
+
+// @section read_derive_sat | 兼容读取 saturation 与历史别名 satScale 数值
+function readDeriveSat(drv) {
+  if (!drv || typeof drv !== "object") return 1;
+  if (Number.isFinite(drv.saturation)) return drv.saturation;
+  if (Number.isFinite(drv.satScale)) return drv.satScale;
+  return 1;
+}
+
 // @section count_layer_adv_active | 统计图层高级管线倍增器中非默认配置项数量
 function countLayerAdvActive(d) {
   let n = 0;
@@ -37,10 +60,11 @@ function countLayerAdvActive(d) {
   if (d?.transform?.mirrorY) n++;
   if (numVal(d?.transform?.radialSymmetry, 1) > 1) n++;
   if (typeof d?.blend === "string" && d.blend !== "over") n++;
-  if (Number.isFinite(d?.opacity) && d.opacity < 1) n++;
-  if (Number.isFinite(d?.timeOffset) && d.timeOffset !== 0) n++;
-  if (Number.isFinite(d?.timeScale) && d.timeScale !== 1) n++;
+  if (Number.isFinite(d?.opacity) && d.opacity < 0.999) n++;
+  if (Number.isFinite(d?.timeOffset) && Math.abs(d.timeOffset) >= 1e-4) n++;
+  if (Number.isFinite(d?.timeScale) && Math.abs(d.timeScale - 1) >= 1e-4) n++;
   if (d?.seamlessLoop === true) n++;
+  n += countPaletteDeriveActive(d?.paletteTransform);
   return n;
 }
 
@@ -48,27 +72,43 @@ function countLayerAdvActive(d) {
 function countPaletteDeriveActive(drv) {
   if (!drv || typeof drv !== "object") return 0;
   let n = 0;
-  if (Number.isFinite(drv.hueShift) && drv.hueShift !== 0) n++;
-  if (Number.isFinite(drv.saturation) && drv.saturation !== 1) n++;
-  if (Number.isFinite(drv.temperature) && drv.temperature !== 0) n++;
-  if (Number.isFinite(drv.contrast) && drv.contrast !== 1) n++;
+  if (typeof drv.preset === "string" && drv.preset in PALETTE_DERIVE_PRESETS) n++;
+  if (Number.isFinite(drv.hueShift) && Math.abs(drv.hueShift) >= 1e-4) n++;
+  const sat = readDeriveSat(drv);
+  if (Math.abs(sat - 1) >= 1e-4) n++;
+  if (Number.isFinite(drv.temperature) && Math.abs(drv.temperature) >= 1e-4) n++;
+  if (Number.isFinite(drv.contrast) && Math.abs(drv.contrast - 1) >= 1e-4) n++;
+  if (Number.isFinite(drv.lightShift) && Math.abs(drv.lightShift) >= 1e-4) n++;
   if (drv.invert === true) n++;
+  if (drv.monotonic === false) n++;
   return n;
+}
+
+// @section prune_derive_obj | 清理回归默认值的色板派生或图层色板变换字段
+function pruneDeriveObj(owner, key) {
+  const drv = owner?.[key];
+  if (!drv || typeof drv !== "object" || Array.isArray(drv)) {
+    if (owner) delete owner[key];
+    return;
+  }
+  if (drv.saturation === undefined && Number.isFinite(drv.satScale)) {
+    drv.saturation = drv.satScale;
+  }
+  delete drv.satScale;
+  if (typeof drv.preset !== "string" || !(drv.preset in PALETTE_DERIVE_PRESETS)) delete drv.preset;
+  if (!Number.isFinite(drv.hueShift) || Math.abs(drv.hueShift) < 1e-4) delete drv.hueShift;
+  if (!Number.isFinite(drv.saturation) || Math.abs(drv.saturation - 1) < 1e-4) delete drv.saturation;
+  if (!Number.isFinite(drv.temperature) || Math.abs(drv.temperature) < 1e-4) delete drv.temperature;
+  if (!Number.isFinite(drv.contrast) || Math.abs(drv.contrast - 1) < 1e-4) delete drv.contrast;
+  if (!Number.isFinite(drv.lightShift) || Math.abs(drv.lightShift) < 1e-4) delete drv.lightShift;
+  if (drv.invert !== true) delete drv.invert;
+  if (drv.monotonic !== false) delete drv.monotonic;
+  if (Object.keys(drv).length === 0) delete owner[key];
 }
 
 // @section prune_palette_derive | 自动清理回归默认值的色板派生字段保持工程干净
 function prunePaletteDerive(node) {
-  const drv = node.data?.derive;
-  if (!drv || typeof drv !== "object") {
-    delete node.data.derive;
-    return;
-  }
-  if (!Number.isFinite(drv.hueShift) || drv.hueShift === 0) delete drv.hueShift;
-  if (!Number.isFinite(drv.saturation) || Math.abs(drv.saturation - 1) < 1e-4) delete drv.saturation;
-  if (!Number.isFinite(drv.temperature) || Math.abs(drv.temperature) < 1e-4) delete drv.temperature;
-  if (!Number.isFinite(drv.contrast) || Math.abs(drv.contrast - 1) < 1e-4) delete drv.contrast;
-  if (drv.invert !== true) delete drv.invert;
-  if (Object.keys(drv).length === 0) delete node.data.derive;
+  pruneDeriveObj(node.data, "derive");
 }
 
 // @section prune_layer_adv | 自动清理回归默认值的图层高级管线字段保持工程干净
@@ -78,16 +118,65 @@ function pruneLayerAdv(d) {
     if (d.transform.mirrorY !== true) delete d.transform.mirrorY;
     if (!Number.isFinite(d.transform.radialSymmetry) || Math.round(d.transform.radialSymmetry) <= 1) {
       delete d.transform.radialSymmetry;
-    } else {
-      d.transform.radialSymmetry = clamp(Math.round(d.transform.radialSymmetry), 2, 12);
     }
     if (Object.keys(d.transform).length === 0) delete d.transform;
   }
   if (!d.blend || d.blend === "over") delete d.blend;
   if (!Number.isFinite(d.opacity) || d.opacity >= 0.999) delete d.opacity;
-  if (!Number.isFinite(d.timeOffset) || Math.round(d.timeOffset) === 0) delete d.timeOffset;
-  if (!Number.isFinite(d.timeScale) || Math.abs(d.timeScale - 1) < 1e-3) delete d.timeScale;
+  if (!Number.isFinite(d.timeOffset) || Math.abs(d.timeOffset) < 1e-4) delete d.timeOffset;
+  if (!Number.isFinite(d.timeScale) || Math.abs(d.timeScale - 1) < 1e-4) delete d.timeScale;
   if (d.seamlessLoop !== true) delete d.seamlessLoop;
+  pruneDeriveObj(d, "paletteTransform");
+}
+
+// @section build_derive_controls_html | 构建共享的色板派生与图层色板变换表单控件片段
+function buildDeriveControlsHtml(drv, attrKey, valAttrKey, resetAct) {
+  const src = (drv && typeof drv === "object") ? drv : {};
+  const preset = (typeof src.preset === "string" && src.preset in PALETTE_DERIVE_PRESETS) ? src.preset : "";
+  const hue = clamp(numVal(src.hueShift, 0), -360, 360);
+  const sat = clamp(readDeriveSat(src), 0, 4);
+  const temp = clamp(numVal(src.temperature, 0), -1, 1);
+  const cont = clamp(numVal(src.contrast, 1), 0.1, 4);
+  const light = clamp(numVal(src.lightShift, 0), -1, 1);
+  const inv = src.invert === true;
+  const mono = src.monotonic !== false;
+  const presetOpts = [
+    `<option value="" ${!preset ? "selected" : ""}>无预设</option>`,
+    ...Object.keys(PALETTE_DERIVE_PRESETS).map(k =>
+      `<option value="${esc(k)}" ${preset === k ? "selected" : ""}>${esc(PALETTE_PRESET_LABELS[k] || k)}</option>`
+    )
+  ].join("");
+  return `
+    <div class="field-row">
+      <div class="field-top"><span>派生预设</span></div>
+      <select class="gn-select" ${attrKey}="preset">${presetOpts}</select>
+    </div>
+    <div class="field-row">
+      <div class="field-top"><span>色相偏移</span><span ${valAttrKey}="hueShift">${hue > 0 ? `+${Math.round(hue)}` : Math.round(hue)}°</span></div>
+      <input type="range" ${attrKey}="hueShift" min="-360" max="360" step="5" value="${hue}" />
+    </div>
+    <div class="field-row">
+      <div class="field-top"><span>饱和度</span><span ${valAttrKey}="saturation">${sat.toFixed(2)}×</span></div>
+      <input type="range" ${attrKey}="saturation" min="0" max="4" step="0.05" value="${sat}" />
+    </div>
+    <div class="field-row">
+      <div class="field-top"><span>冷暖色温</span><span ${valAttrKey}="temperature">${temp > 0 ? `+${temp.toFixed(2)}` : temp.toFixed(2)}</span></div>
+      <input type="range" ${attrKey}="temperature" min="-1" max="1" step="0.05" value="${temp}" />
+    </div>
+    <div class="field-row">
+      <div class="field-top"><span>对比度</span><span ${valAttrKey}="contrast">${cont.toFixed(2)}×</span></div>
+      <input type="range" ${attrKey}="contrast" min="0.1" max="4" step="0.05" value="${cont}" />
+    </div>
+    <div class="field-row">
+      <div class="field-top"><span>明度偏移</span><span ${valAttrKey}="lightShift">${light > 0 ? `+${light.toFixed(2)}` : light.toFixed(2)}</span></div>
+      <input type="range" ${attrKey}="lightShift" min="-1" max="1" step="0.02" value="${light}" />
+    </div>
+    <div class="gn-adv-foot">
+      <label class="gn-adv-chk"><input type="checkbox" ${attrKey}="invert" ${inv ? "checked" : ""} /><span>反相</span></label>
+      <label class="gn-adv-chk"><input type="checkbox" ${attrKey}="monotonic" ${mono ? "checked" : ""} /><span>明度单调</span></label>
+      <button type="button" class="tbtn xs" data-act="${esc(resetAct)}">重置</button>
+    </div>
+  `;
 }
 
 // @section build_layer_adv_html | 构建图层节点折叠式对称融合与时间重映射面板
@@ -96,11 +185,12 @@ function buildLayerAdvHtml(node) {
   const tf = d.transform || {};
   const mx = tf.mirrorX === true;
   const my = tf.mirrorY === true;
-  const rad = clamp(Math.round(numVal(tf.radialSymmetry, 1)), 1, 12);
+  const rad = clamp(Math.round(numVal(tf.radialSymmetry, 1)), 1, 16);
   const blend = typeof d.blend === "string" ? d.blend : "over";
   const opacity = clamp(numVal(d.opacity, 1), 0, 1);
-  const tOff = clamp(Math.round(numVal(d.timeOffset, 0)), -30, 30);
-  const tScale = clamp(numVal(d.timeScale, 1), 0.25, 4);
+  const rawOff = numVal(d.timeOffset, 0);
+  const tOff = clamp(rawOff, -240, 240);
+  const tScale = clamp(numVal(d.timeScale, 1), 0.1, 8);
   const loop = d.seamlessLoop === true;
   const activeCount = countLayerAdvActive(d);
   const blendOpts = [
@@ -113,7 +203,7 @@ function buildLayerAdvHtml(node) {
   return `
     <details class="gn-adv">
       <summary class="gn-adv-sum">
-        <span>高级管线 · 对称 / 融合 / 时间</span>
+        <span>高级管线 · 对称 / 融合 / 时间 / 调色</span>
         <span class="gn-adv-badge ${activeCount ? "on" : ""}" data-adv-count>${activeCount ? `${activeCount} 项` : "默认"}</span>
       </summary>
       <div class="gn-adv-body">
@@ -124,7 +214,7 @@ function buildLayerAdvHtml(node) {
         </div>
         <div class="field-row">
           <div class="field-top"><span>径向对称</span><span data-adv-val="radialSymmetry">${rad > 1 ? `${rad} 折` : "关闭"}</span></div>
-          <input type="range" data-adv="radialSymmetry" min="1" max="12" step="1" value="${rad}" />
+          <input type="range" data-adv="radialSymmetry" min="1" max="16" step="1" value="${rad}" />
         </div>
         <div class="field-row">
           <div class="field-top"><span>融合模式</span></div>
@@ -135,13 +225,15 @@ function buildLayerAdvHtml(node) {
           <input type="range" data-adv="opacity" min="0" max="1" step="0.05" value="${opacity}" />
         </div>
         <div class="field-row">
-          <div class="field-top"><span>时间偏移</span><span data-adv-val="timeOffset">${tOff > 0 ? `+${tOff}` : tOff} 帧</span></div>
-          <input type="range" data-adv="timeOffset" min="-30" max="30" step="1" value="${tOff}" />
+          <div class="field-top"><span>时间偏移</span><span data-adv-val="timeOffset">${formatTimeOffset(tOff)} 帧</span></div>
+          <input type="range" data-adv="timeOffset" min="-240" max="240" step="0.5" value="${tOff}" />
         </div>
         <div class="field-row">
           <div class="field-top"><span>时间倍速</span><span data-adv-val="timeScale">${tScale.toFixed(2)}×</span></div>
-          <input type="range" data-adv="timeScale" min="0.25" max="4" step="0.05" value="${tScale}" />
+          <input type="range" data-adv="timeScale" min="0.1" max="8" step="0.05" value="${tScale}" />
         </div>
+        <div class="gn-adv-subhdr">图层色板变换 (paletteTransform)</div>
+        ${buildDeriveControlsHtml(d.paletteTransform, "data-lpt", "data-lpt-val", "reset-layer-pt")}
       </div>
     </details>
   `;
@@ -150,11 +242,6 @@ function buildLayerAdvHtml(node) {
 // @section build_palette_derive_html | 构建色板节点折叠式程序化派生面板
 function buildPaletteDeriveHtml(node) {
   const drv = node.data?.derive || {};
-  const hue = clamp(Math.round(numVal(drv.hueShift, 0)), -180, 180);
-  const sat = clamp(numVal(drv.saturation, 1), 0, 2.5);
-  const temp = clamp(numVal(drv.temperature, 0), -1, 1);
-  const cont = clamp(numVal(drv.contrast, 1), 0.5, 2);
-  const inv = drv.invert === true;
   const activeCount = countPaletteDeriveActive(drv);
   return `
     <details class="gn-adv">
@@ -163,31 +250,13 @@ function buildPaletteDeriveHtml(node) {
         <span class="gn-adv-badge ${activeCount ? "on" : ""}" data-drv-count>${activeCount ? `${activeCount} 项` : "默认"}</span>
       </summary>
       <div class="gn-adv-body">
-        <div class="field-row">
-          <div class="field-top"><span>色相偏移</span><span data-drv-val="hueShift">${hue > 0 ? `+${hue}` : hue}°</span></div>
-          <input type="range" data-drv="hueShift" min="-180" max="180" step="5" value="${hue}" />
-        </div>
-        <div class="field-row">
-          <div class="field-top"><span>饱和度</span><span data-drv-val="saturation">${sat.toFixed(2)}×</span></div>
-          <input type="range" data-drv="saturation" min="0" max="2.5" step="0.05" value="${sat}" />
-        </div>
-        <div class="field-row">
-          <div class="field-top"><span>冷暖色温</span><span data-drv-val="temperature">${temp > 0 ? `+${temp.toFixed(2)}` : temp.toFixed(2)}</span></div>
-          <input type="range" data-drv="temperature" min="-1" max="1" step="0.05" value="${temp}" />
-        </div>
-        <div class="field-row">
-          <div class="field-top"><span>对比度</span><span data-drv-val="contrast">${cont.toFixed(2)}×</span></div>
-          <input type="range" data-drv="contrast" min="0.5" max="2" step="0.05" value="${cont}" />
-        </div>
-        <div class="gn-adv-foot">
-          <label class="gn-adv-chk"><input type="checkbox" data-drv="invert" ${inv ? "checked" : ""} /><span>反相</span></label>
-          <button type="button" class="tbtn xs" data-act="reset-derive">重置</button>
-        </div>
+        ${buildDeriveControlsHtml(drv, "data-drv", "data-drv-val", "reset-derive")}
       </div>
     </details>
   `;
 }
 
+// @section get_tex_preview | 生成并按纹理对象引用缓存白模笔触预览数据地址
 function getTexPreview(tex, monoRgb) {
   if (!tex || !monoRgb) return "";
   if (texPreviewCache.has(tex)) return texPreviewCache.get(tex);
@@ -201,6 +270,7 @@ function getTexPreview(tex, monoRgb) {
   return url;
 }
 
+// @section alpha_blend | 按标准 Porter-Duff Over 混合两张像素缓冲
 export function alphaBlend(dst, src, mul = 1) {
   for (let i = 0; i < dst.length; i += 4) {
     const sa = (src[i + 3] / 255) * mul;
@@ -215,6 +285,7 @@ export function alphaBlend(dst, src, mul = 1) {
   }
 }
 
+// @section graph_canvas_class | 无限缩放拖拽节点图画布与连线交互控制器
 export class GraphCanvas {
   constructor(cb) {
     this.store = null;
@@ -553,8 +624,13 @@ export class GraphCanvas {
     } else if (node.type === "element") {
       const elem = reg.get("element", assetId);
       const pw = incoming.find(w => w.port === "palette");
-      const boundPal = pw ? reg.get("palette", this.store.getNode(pw.from)?.data?.assetId) : null;
-      const boundColors = Array.isArray(boundPal?.colors) ? boundPal.colors : [];
+      const palNode = pw ? this.store.getNode(pw.from) : null;
+      const activePalNode = (palNode && !palNode.bypass && palNode.type === "palette") ? palNode : null;
+      const boundPal = activePalNode ? reg.get("palette", activePalNode.data?.assetId) : null;
+      const rawBoundColors = Array.isArray(boundPal?.colors) ? boundPal.colors : [];
+      const boundColors = (activePalNode?.data?.derive && rawBoundColors.length)
+        ? derivePaletteColors(rawBoundColors, activePalNode.data.derive)
+        : rawBoundColors;
       const rise = numVal(elem?.motion?.rise, 0);
       const riseTxt = rise < 0 ? "上升" : (rise > 0 ? "下坠" : "凝滞");
       el.innerHTML = `
@@ -669,6 +745,11 @@ export class GraphCanvas {
     } else if (node.type === "ribbon" || node.type === "curve") {
       const d = node.data;
       const trCount = incoming.filter(w => w.port === "trait").length;
+      const texWire = incoming.find(w => w.port === "texture");
+      const texSrc = texWire ? this.store.getNode(texWire.from) : null;
+      const hasWiredTex = Boolean(texSrc && !texSrc.bypass && texSrc.type === "texture");
+      const wiredTexDef = hasWiredTex ? reg.get("texture", texSrc.data?.assetId) : null;
+      const wiredTexLabel = wiredTexDef?.name || texSrc?.data?.assetId || "已连线";
       const brushOpts = reg.list("texture").map(t =>
         `<option value="${esc(t.id)}" ${(d.brushId || "crescent_blade") === t.id ? "selected" : ""}>${esc(t.name)}</option>`
       ).join("");
@@ -681,6 +762,11 @@ export class GraphCanvas {
         </div>
         <div class="gn-body">
           <div class="curve-ports-grid" style="padding:2px 0 6px;">
+            <div class="gn-ports-row">
+              <div class="port-dot left ${hasPort("texture") ? "wired" : ""}" data-port="texture" data-dir="in" style="color:${PORT_COLORS.texture}"></div>
+              <span>笔触纹理</span>
+              <span class="mono-sm" style="color:var(--text-dim)">${hasWiredTex ? esc(wiredTexLabel) : "内置预设"}</span>
+            </div>
             <div class="gn-ports-row">
               <div class="port-dot left ${hasPort("palette") ? "wired" : ""}" data-port="palette" data-dir="in" style="color:${PORT_COLORS.palette}"></div>
               <span>色板</span>
@@ -703,8 +789,11 @@ export class GraphCanvas {
             </div>
           </div>
           <div class="field-row" style="margin-bottom:6px;">
-            <div class="field-top"><span>预设笔触</span></div>
-            <select class="gn-select" data-act="ribbon-brush">${brushOpts}</select>
+            <div class="field-top">
+              <span>预设笔触</span>
+              ${hasWiredTex ? `<span class="mono-sm" style="color:var(--accent)">由连线纹理覆盖</span>` : ""}
+            </div>
+            <select class="gn-select ${hasWiredTex ? "is-overridden" : ""}" data-act="ribbon-brush" ${hasWiredTex ? "disabled" : ""} title="${hasWiredTex ? "已接入外部笔触纹理连线，断开连线后可切换内置预设" : "选择内置条带笔触"}">${brushOpts}</select>
           </div>
           <canvas class="mini-body-canvas" width="128" height="128" title="点击编辑内置运动曲线"></canvas>
           <div class="curve-actions">
@@ -875,10 +964,13 @@ export class GraphCanvas {
         });
       });
       el.querySelector("[data-act='edit-proj-curve']").addEventListener("click", () => {
-        if (!d.motion) d.motion = makeDefaultMotion("projectile", true);
-        d.motion.enabled = true;
-        d.path = "curve";
-        this.store.emit("graph");
+        if (!d.motion?.enabled || d.path !== "curve") {
+          this.store.pushHistory();
+          if (!d.motion) d.motion = makeDefaultMotion("projectile", true);
+          d.motion.enabled = true;
+          d.path = "curve";
+          this.store.emit("graph");
+        }
         this.cb.onOpenCurveEditor(node.id);
       });
       el.querySelectorAll("input[type='range'][data-pk]").forEach(inp => {
@@ -1047,9 +1139,12 @@ export class GraphCanvas {
         this.store.emit("graph");
       });
       el.querySelector("[data-act='edit-emit-curve']").addEventListener("click", () => {
-        if (!d.motion) d.motion = makeDefaultMotion("emitter", true);
-        d.motion.enabled = true;
-        this.store.emit("graph");
+        if (!d.motion?.enabled) {
+          this.store.pushHistory();
+          if (!d.motion) d.motion = makeDefaultMotion("emitter", true);
+          d.motion.enabled = true;
+          this.store.emit("graph");
+        }
         this.cb.onOpenCurveEditor(node.id);
       });
       el.querySelectorAll("input[type='range'][data-ek]").forEach(inp => {
@@ -1239,6 +1334,72 @@ export class GraphCanvas {
     this.nodesLayer.appendChild(el);
   }
 
+  // @section bind_derive_controls | 为色板派生或图层色板变换控件绑定统一交互事件
+  _bindDeriveControls(det, owner, key, attrKey, valAttrKey, resetAct, onAfterChange) {
+    det.querySelector(`select[${attrKey}="preset"]`)?.addEventListener("change", e => {
+      this.store.pushHistory();
+      const val = e.target.value;
+      owner[key] = { ...(owner[key] || {}), preset: val || undefined };
+      pruneDeriveObj(owner, key);
+      onAfterChange();
+    });
+
+    det.querySelectorAll(`input[type='range'][${attrKey}]`).forEach(inp => {
+      inp.addEventListener("pointerdown", e => { e.stopPropagation(); this.store.pushHistory(); });
+      inp.addEventListener("input", e => {
+        const k = e.target.getAttribute(attrKey);
+        const v = parseFloat(e.target.value);
+        if (!Number.isFinite(v)) return;
+        owner[key] = { ...(owner[key] || {}), [k]: v };
+        const valEl = det.querySelector(`[${valAttrKey}="${cssEsc(k)}"]`);
+        if (valEl) {
+          if (k === "hueShift") valEl.textContent = `${v > 0 ? `+${Math.round(v)}` : Math.round(v)}°`;
+          else if (k === "temperature" || k === "lightShift") valEl.textContent = `${v > 0 ? `+${v.toFixed(2)}` : v.toFixed(2)}`;
+          else valEl.textContent = `${v.toFixed(2)}×`;
+        }
+        pruneDeriveObj(owner, key);
+        onAfterChange();
+      });
+    });
+
+    det.querySelector(`input[type='checkbox'][${attrKey}="invert"]`)?.addEventListener("change", e => {
+      this.store.pushHistory();
+      owner[key] = { ...(owner[key] || {}), invert: e.target.checked };
+      pruneDeriveObj(owner, key);
+      onAfterChange();
+    });
+
+    det.querySelector(`input[type='checkbox'][${attrKey}="monotonic"]`)?.addEventListener("change", e => {
+      this.store.pushHistory();
+      owner[key] = { ...(owner[key] || {}), monotonic: e.target.checked };
+      pruneDeriveObj(owner, key);
+      onAfterChange();
+    });
+
+    det.querySelector(`[data-act="${cssEsc(resetAct)}"]`)?.addEventListener("click", () => {
+      this.store.pushHistory();
+      delete owner[key];
+      const presetSel = det.querySelector(`select[${attrKey}="preset"]`);
+      if (presetSel) presetSel.value = "";
+      const setRange = (k, val, label) => {
+        const inp = det.querySelector(`input[${attrKey}="${cssEsc(k)}"]`);
+        if (inp) inp.value = String(val);
+        const valEl = det.querySelector(`[${valAttrKey}="${cssEsc(k)}"]`);
+        if (valEl) valEl.textContent = label;
+      };
+      setRange("hueShift", 0, "0°");
+      setRange("saturation", 1, "1.00×");
+      setRange("temperature", 0, "0.00");
+      setRange("contrast", 1, "1.00×");
+      setRange("lightShift", 0, "0.00");
+      const invChk = det.querySelector(`input[${attrKey}="invert"]`);
+      if (invChk) invChk.checked = false;
+      const monoChk = det.querySelector(`input[${attrKey}="monotonic"]`);
+      if (monoChk) monoChk.checked = true;
+      onAfterChange();
+    });
+  }
+
   // @section bind_layer_adv_events | 绑定图层节点高级对称融合与时间控件交互事件
   _bindLayerAdvEvents(el, node) {
     const det = el.querySelector(".gn-adv");
@@ -1286,24 +1447,30 @@ export class GraphCanvas {
         if (!Number.isFinite(v)) return;
         const valEl = det.querySelector(`[data-adv-val="${cssEsc(k)}"]`);
         if (k === "radialSymmetry") {
-          const rad = clamp(Math.round(v), 1, 12);
+          const rad = clamp(Math.round(v), 1, 16);
           node.data.transform = { ...(node.data.transform || {}), radialSymmetry: rad };
           if (valEl) valEl.textContent = rad > 1 ? `${rad} 折` : "关闭";
         } else if (k === "opacity") {
           node.data.opacity = clamp(v, 0, 1);
           if (valEl) valEl.textContent = `${Math.round(node.data.opacity * 100)}%`;
         } else if (k === "timeOffset") {
-          const off = clamp(Math.round(v), -30, 30);
+          const off = clamp(v, -240, 240);
           node.data.timeOffset = off;
-          if (valEl) valEl.textContent = `${off > 0 ? `+${off}` : off} 帧`;
+          if (valEl) valEl.textContent = `${formatTimeOffset(off)} 帧`;
         } else if (k === "timeScale") {
-          node.data.timeScale = clamp(v, 0.25, 4);
+          node.data.timeScale = clamp(v, 0.1, 8);
           if (valEl) valEl.textContent = `${node.data.timeScale.toFixed(2)}×`;
         }
         pruneLayerAdv(node.data);
         syncBadge();
         this.store.emit("param", node.id);
       });
+    });
+
+    this._bindDeriveControls(det, node.data, "paletteTransform", "data-lpt", "data-lpt-val", "reset-layer-pt", () => {
+      pruneLayerAdv(node.data);
+      syncBadge();
+      this.store.emit("param", node.id);
     });
   }
 
@@ -1322,54 +1489,23 @@ export class GraphCanvas {
         badge.textContent = c ? `${c} 项` : "默认";
         badge.classList.toggle("on", c > 0);
       }
-      if (rampEl && baseColors.length) {
+      if (baseColors.length) {
         const shown = node.data?.derive ? derivePaletteColors(baseColors, node.data.derive) : baseColors;
-        rampEl.innerHTML = shown.map(col => `<span style="background:${safeHex(col)}"></span>`).join("");
+        const swatchesHtml = shown.map(col => `<span style="background:${safeHex(col)}"></span>`).join("");
+        if (rampEl) rampEl.innerHTML = swatchesHtml;
+        for (const w of this.store.wires) {
+          if (w.from !== node.id || w.port !== "palette") continue;
+          const targetNode = this.store.getNode(w.to);
+          if (targetNode?.type === "element") {
+            const elemRamp = this.nodeEls.get(targetNode.id)?.querySelector(".ramp-strip");
+            if (elemRamp) elemRamp.innerHTML = swatchesHtml;
+          }
+        }
       }
     };
 
-    det.querySelectorAll("input[type='range'][data-drv]").forEach(inp => {
-      inp.addEventListener("pointerdown", e => { e.stopPropagation(); this.store.pushHistory(); });
-      inp.addEventListener("input", e => {
-        const k = e.target.dataset.drv;
-        const v = parseFloat(e.target.value);
-        if (!Number.isFinite(v)) return;
-        node.data.derive = { ...(node.data.derive || {}), [k]: v };
-        const valEl = det.querySelector(`[data-drv-val="${cssEsc(k)}"]`);
-        if (valEl) {
-          if (k === "hueShift") valEl.textContent = `${v > 0 ? `+${Math.round(v)}` : Math.round(v)}°`;
-          else if (k === "temperature") valEl.textContent = `${v > 0 ? `+${v.toFixed(2)}` : v.toFixed(2)}`;
-          else valEl.textContent = `${v.toFixed(2)}×`;
-        }
-        prunePaletteDerive(node);
-        syncRampAndBadge();
-        this.store.emit("param", node.id);
-      });
-    });
-
-    det.querySelector("input[type='checkbox'][data-drv='invert']")?.addEventListener("change", e => {
-      this.store.pushHistory();
-      node.data.derive = { ...(node.data.derive || {}), invert: e.target.checked };
+    this._bindDeriveControls(det, node.data, "derive", "data-drv", "data-drv-val", "reset-derive", () => {
       prunePaletteDerive(node);
-      syncRampAndBadge();
-      this.store.emit("param", node.id);
-    });
-
-    det.querySelector("[data-act='reset-derive']")?.addEventListener("click", () => {
-      this.store.pushHistory();
-      delete node.data.derive;
-      const setRange = (k, val, label) => {
-        const inp = det.querySelector(`input[data-drv="${cssEsc(k)}"]`);
-        if (inp) inp.value = String(val);
-        const valEl = det.querySelector(`[data-drv-val="${cssEsc(k)}"]`);
-        if (valEl) valEl.textContent = label;
-      };
-      setRange("hueShift", 0, "0°");
-      setRange("saturation", 1, "1.00×");
-      setRange("temperature", 0, "0.00");
-      setRange("contrast", 1, "1.00×");
-      const invChk = det.querySelector("input[data-drv='invert']");
-      if (invChk) invChk.checked = false;
       syncRampAndBadge();
       this.store.emit("param", node.id);
     });

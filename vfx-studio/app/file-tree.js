@@ -20,6 +20,13 @@ const NODE_GROUPS = [
     icon: `<svg viewBox="0 0 16 16"><path d="M2.5 5.5L8 2.5l5.5 3L8 8.5zM2.5 8.5L8 11.5l5.5-3M2.5 11.2L8 14l5.5-2.8" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>`
   },
   {
+    id: "textures",
+    label: "笔触纹理",
+    color: "#a8b3cf",
+    desc: "白模笔触纹理节点（可连至条带、弹道或激光）",
+    icon: `<svg viewBox="0 0 16 16"><path d="M2.5 11.5c2.2-5 5.4-7.5 11-8.5-1.4 4.8-4.5 7.8-11 8.5z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>`
+  },
+  {
     id: "traits",
     label: "动态修饰",
     color: "#6ca6f8",
@@ -56,6 +63,7 @@ const NODE_GROUPS = [
   }
 ];
 
+// @section sidebar_controller_class | 管理左侧项目文件树与正交节点库侧边栏控制器
 export class SidebarController {
   constructor(opts) {
     this.treeEl = opts.treeEl;
@@ -354,10 +362,12 @@ export class SidebarController {
       m.appendChild(d);
     };
 
-    addBtn("新建空白特效", () => this.callbacks.onCreateBlank(parentFolder, "curve"));
+    addBtn("新建空白特效", () => this.callbacks.onCreateBlank(parentFolder, "blank"));
+    addBtn("曲线刀光起步", () => this.callbacks.onCreateBlank(parentFolder, "curve"));
     if (this.templates.length) {
-      addHeader("从模板新建");
-      for (const tpl of this.templates.slice(0, 8)) {
+      addSep();
+      addHeader(`从模板新建 (${this.templates.length})`);
+      for (const tpl of this.templates) {
         addBtn(tpl.name, () => this.callbacks.onCreateFromTemplate(parentFolder, tpl));
       }
     }
@@ -426,6 +436,12 @@ export class SidebarController {
         { kind: "emitter", assetId: "frost", name: "寒霜冰晶", tag: "循环", desc: "环绕浮游棱晶与闪烁高光", color: "#58d6ff" },
         { kind: "emitter", assetId: "heal", name: "治疗星尘", tag: "循环", desc: "底座光圈与上升十字星", color: "#58d6ff" }
       ];
+    } else if (groupId === "textures") {
+      raw = this.registry.list("texture").map(a => ({
+        kind: "texture", assetId: a.id, name: a.name, tag: a.aiGenerated ? "AI" : "笔触",
+        aiGenerated: Boolean(a.aiGenerated), aiKind: a.aiGenerated ? "texture" : null,
+        desc: a.description || "可连线白模笔触纹理（条带 / 弹道 / 激光）", color: "#a8b3cf"
+      }));
     } else if (groupId === "traits") {
       raw = this.registry.list("trait").map(a => ({
         kind: "trait", assetId: a.id, name: a.name, tag: a.aiGenerated ? "AI" : "修饰",

@@ -595,8 +595,9 @@ export function encodeGifRgbaFrames(
   parts.push(lsd);
   parts.push(palette.gct);
 
-  if (loop !== false && loop !== null && Number.isInteger(loop) && loop >= 0) {
-    const loopCount = Math.min(65535, loop);
+  const effectiveLoop = loop === true ? 0 : loop;
+  if (effectiveLoop !== false && effectiveLoop !== null && Number.isInteger(effectiveLoop) && effectiveLoop >= 0) {
+    const loopCount = Math.min(65535, effectiveLoop);
     const netscape = new Uint8Array(19);
     netscape[0] = 0x21;
     netscape[1] = 0xff;

@@ -19,9 +19,8 @@ import { esc } from "./html.js";
 
 const LEVEL_BAR_COLORS = ["#3a4152", "#4d5870", "#5f7090", "#6f89b5", "#86a9de", "#b7d1f7", "#ffffff"];
 
-// @section load_mc3d_runtime | 惰性按需加载三维舞台编译器与渲染器依赖
-
 let _mc3dRuntimePromise = null;
+// @section load_mc3d_runtime | 惰性按需加载三维舞台编译器与渲染器依赖
 async function loadMc3dRuntime() {
   if (!_mc3dRuntimePromise) {
     _mc3dRuntimePromise = Promise.all([
@@ -42,6 +41,7 @@ async function loadMc3dRuntime() {
   return _mc3dRuntimePromise;
 }
 
+// @section stage_panel_class | 管理右侧二维像素与三维体素游戏预览舞台面板
 export class StagePanel {
   constructor(opts) {
     this.el = opts.el;
@@ -68,8 +68,11 @@ export class StagePanel {
     this.anchorSel = this.el.querySelector("#sp-anchor");
     this.sceneSel = this.el.querySelector("#sp-scene");
     this.zoomSel = this.el.querySelector("#sp-zoom");
+    this.playbackModeSel = this.el.querySelector("#sp-playback-mode");
+    this.playbackFramesInp = this.el.querySelector("#sp-playback-frames");
     this.triggerInp = this.el.querySelector("#sp-trigger");
     this.triggerValEl = this.el.querySelector("#sp-trigger-val");
+    this._triggerHistoryPushed = false;
     this.playBtn = this.el.querySelector("#sp-btn-play");
     this.prevBtn = this.el.querySelector("#sp-btn-prev");
     this.nextBtn = this.el.querySelector("#sp-btn-next");
@@ -258,13 +261,49 @@ export class StagePanel {
     });
     this.zoomSel.addEventListener("change", () => {
       const store = this.cb.getStore();
-      if (store) store.updateStage({ zoom: parseInt(this.zoomSel.value, 10) || 2 });
+      if (store) store.updateStage({ zoom: clamp(parseInt(this.zoomSel.value, 10) || 2, 1, 4) });
+    });
+    this.playbackModeSel?.addEventListener("change", () => {
+      const store = this.cb.getStore();
+      if (!store) return;
+      const mode = this.playbackModeSel.value;
+      store.pushHistory();
+      store.file.playback = { fps: 24, frames: 20, ...(store.file.playback || {}), mode };
+      store.emit("stage");
+      this.syncMeta();
+    });
+    this.playbackFramesInp?.addEventListener("change", () => {
+      const store = this.cb.getStore();
+      if (!store) return;
+      const frames = clamp(Math.round(parseInt(this.playbackFramesInp.value, 10) || 20), 1, 240);
+      this.playbackFramesInp.value = String(frames);
+      store.pushHistory();
+      store.file.playback = { fps: 24, mode: "oneshot", ...(store.file.playback || {}), frames };
+      store.emit("stage");
+      this.syncMeta();
+    });
+    this.triggerInp.addEventListener("pointerdown", () => {
+      const store = this.cb.getStore();
+      if (store) {
+        store.pushHistory();
+        this._triggerHistoryPushed = true;
+      }
     });
     this.triggerInp.addEventListener("input", () => {
       const v = parseInt(this.triggerInp.value, 10) || 0;
       this.triggerValEl.textContent = `第 ${v} 帧`;
       const store = this.cb.getStore();
-      if (store) store.updateStage({ triggerFrame: v });
+      if (store) {
+        const recordHistory = !this._triggerHistoryPushed;
+        this._triggerHistoryPushed = true;
+        store.updateStage({ triggerFrame: v }, { recordHistory });
+      }
+    });
+    this.triggerInp.addEventListener("change", () => {
+      this._triggerHistoryPushed = false;
+    });
+    this.triggerInp.addEventListener("pointerup", () => {
+      this._triggerHistoryPushed = false;
     });
     this.playBtn.addEventListener("click", () => {
       this.cb.onTogglePlay();
@@ -379,12 +418,22 @@ export class StagePanel {
     }
     const f = store.file;
     const anchor = f.anchor?.type || "weapon";
-    const normalizedAnchor = ["weapon", "target", "ground", "caster_to_target", "body"].includes(anchor) ? anchor : "weapon";
+    const normalizedAnchor = ["weapon", "target", "ground", "caster_to_target", "body", "caster"].includes(anchor) ? anchor : "weapon";
 
     if (this.metaAnchorEl) this.metaAnchorEl.textContent = ANCHOR_LABELS[normalizedAnchor] || "纯特效";
     if (this.anchorSel) this.anchorSel.value = normalizedAnchor;
     this.sceneSel.value = f.stage?.scene || "cathedral";
-    this.zoomSel.value = String(f.stage?.zoom || 2);
+    this.zoomSel.value = String(clamp(f.stage?.zoom || 2, 1, 4));
+    if (this.playbackModeSel) {
+      const pm = f.playback?.mode || "oneshot";
+      this.playbackModeSel.value = ["oneshot", "loop", "travel"].includes(pm) ? pm : "oneshot";
+    }
+    if (this.playbackFramesInp) {
+      const pf = clamp(Math.round(f.playback?.frames || 20), 1, 240);
+      if (document.activeElement !== this.playbackFramesInp) {
+        this.playbackFramesInp.value = String(pf);
+      }
+    }
     const tf = f.stage?.triggerFrame ?? 6;
     this.triggerInp.value = String(tf);
     this.triggerValEl.textContent = `第 ${tf} 帧`;
@@ -555,8 +604,15 @@ export class StagePanel {
     const anchor = f.anchor?.type || "weapon";
     const sceneId = f.stage?.scene || "cathedral";
     const triggerFrame = f.stage?.triggerFrame ?? 6;
-    const baseZoom = clamp(f.stage?.zoom ?? 2, 1, 3);
+    const baseZoom = clamp(f.stage?.zoom ?? 2, 1, 4);
     const zoom = baseZoom * (cw / 320);
+    const anchorScale = (Number.isFinite(f.anchor?.scale) && f.anchor.scale > 0)
+      ? clamp(f.anchor.scale, 0.1, 4)
+      : 1;
+    const effZoom = zoom * anchorScale;
+    const rawOff = Array.isArray(f.anchor?.offset) ? f.anchor.offset : [0, 0];
+    const anchorOffX = (Number.isFinite(rawOff[0]) ? rawOff[0] : 0) * zoom;
+    const anchorOffY = (Number.isFinite(rawOff[1]) ? rawOff[1] : 0) * zoom;
 
     ctx.imageSmoothingEnabled = false;
     let shakeX = 0, shakeY = 0;
@@ -574,8 +630,8 @@ export class StagePanel {
     drawStageBackdrop(ctx, logicalW, logicalH, sceneId, nowSec);
     ctx.restore();
 
-    let vfxDrawX = (cw - W * zoom) * 0.5;
-    let vfxDrawY = (ch - H * zoom) * 0.5;
+    let vfxDrawX = (cw - W * effZoom) * 0.5 + anchorOffX;
+    let vfxDrawY = (ch - H * effZoom) * 0.5 + anchorOffY;
     if (anchor === "ground") vfxDrawY += 22 * (ch / 320);
 
     const isProjectile = anchor === "caster_to_target";
@@ -587,8 +643,8 @@ export class StagePanel {
 
     const drawX = Math.round(vfxDrawX);
     const drawY = Math.round(vfxDrawY);
-    const drawW = Math.round(W * zoom);
-    const drawH = Math.round(H * zoom);
+    const drawW = Math.round(W * effZoom);
+    const drawH = Math.round(H * effZoom);
 
     if (this.onionSkin && N > 1) {
       const isLoop = f.playback?.mode === "loop";
@@ -625,6 +681,24 @@ export class StagePanel {
       ctx.save();
       ctx.scale(cw / logicalW, ch / logicalH);
       drawTrainingDummy(ctx, logicalW * 0.5, logicalH * 0.76, curF, -999);
+      ctx.restore();
+    } else if (anchor === "caster") {
+      ctx.save();
+      ctx.scale(cw / logicalW, ch / logicalH);
+      const cx = logicalW * 0.5, cy = logicalH * 0.52;
+      ctx.strokeStyle = "rgba(134, 211, 178, 0.34)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 7, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(cx - 11, cy); ctx.lineTo(cx - 4, cy);
+      ctx.moveTo(cx + 4, cy); ctx.lineTo(cx + 11, cy);
+      ctx.moveTo(cx, cy - 11); ctx.lineTo(cx, cy - 4);
+      ctx.moveTo(cx, cy + 4); ctx.lineTo(cx, cy + 11);
+      ctx.stroke();
+      ctx.fillStyle = "rgba(255, 255, 255, 0.5)";
+      ctx.fillRect(cx - 1, cy - 1, 2, 2);
       ctx.restore();
     } else if (anchor === "target" || anchor === "ground") {
       ctx.save();
@@ -667,9 +741,9 @@ export class StagePanel {
     if (this.triggerInp && this.triggerInp.max !== maxTrig) {
       this.triggerInp.max = maxTrig;
     }
-    const curF = has2d
+    const curF = rt
       ? clamp(rt.frame, 0, N - 1)
-      : (this.cb.isPlaying() ? Math.floor((nowSec * fps) % N) : 0);
+      : 0;
 
     if (has3d) {
       this.stage3d.render(curF, nowSec, rt?.render || null);

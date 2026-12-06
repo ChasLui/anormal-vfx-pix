@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import crypto from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 import { createRegistry, ASSET_TYPES } from "../assets/registry.js";
@@ -158,10 +160,25 @@ test("validator and render preparation reject ribbon nodes without geometry", ()
   assert.doesNotThrow(() => renderClipFrame(project, registry, 5));
 });
 
-test("render preparation validates structure without requiring catalog palettes", () => {
+test("render preparation validates palette IDs against registry and resolves embedded customPalettes", () => {
   const file = createVfxFile("curve");
   file.graph.nodes.find(node => node.type === "palette").data.assetId = "missing_custom_palette";
-  assert.doesNotThrow(() => prepareProject(file));
+  assert.throws(() => prepareProject(file), /Invalid VFX file.*missing_custom_palette/);
+
+  const withEmbedded = structuredClone(file);
+  withEmbedded.customPalettes = [{
+    id: "missing_custom_palette",
+    name: "嵌入青焰",
+    colors: ["#060c14", "#102438", "#1e4264", "#366c9c", "#5ca2d6", "#a2d6f8", "#f0fbff"]
+  }];
+  const prepDefault = prepareProject(withEmbedded);
+  assert.ok(prepDefault.registry.get("palette", "missing_custom_palette"));
+  assert.equal(prepDefault.project.layers[0].paletteId, "missing_custom_palette");
+
+  const baseReg = createRegistry();
+  const prepWithReg = prepareProject(withEmbedded, { registry: baseReg });
+  assert.ok(prepWithReg.registry.get("palette", "missing_custom_palette"));
+  assert.equal(prepWithReg.project.layers[0].paletteId, "missing_custom_palette");
 });
 
 test("validator rejects wire ports that do not match the source node", () => {
@@ -720,14 +737,14 @@ test("MC3D registry assets, presets, schema 3D stage fields, and wire validation
   assert.equal(validateVfxFile(badTarget, registry).ok, false);
 });
 
-test("all 3 mc3d_*.vfx.json templates pass validateVfxFile, compileVfxFile, and compileMc3dScene", () => {
+test("all discovered mc3d_*.vfx.json templates pass validateVfxFile, compileVfxFile, and compileMc3dScene", () => {
   const registry = createRegistry();
   const templatesDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "templates");
-  const templateNames = [
-    "mc3d_hex_aegis_beam.vfx.json",
-    "mc3d_ink_gold_crescent.vfx.json",
-    "mc3d_molten_slash.vfx.json"
-  ];
+  const templateNames = fs.readdirSync(templatesDir)
+    .filter(name => name.startsWith("mc3d_") && name.endsWith(".vfx.json"))
+    .sort();
+  assert.ok(templateNames.length >= 4, `expected at least 4 mc3d templates, found ${templateNames.length}`);
+  assert.ok(templateNames.includes("mc3d_cyber_rune_slash.vfx.json"));
   for (const name of templateNames) {
     const raw = JSON.parse(fs.readFileSync(path.join(templatesDir, name), "utf8"));
     const v = validateVfxFile(raw, registry);
@@ -850,29 +867,46 @@ test("mc3d compiler, mesh-builder, glsl-templates, and python-templates handle a
   assert.ok(!profPy.includes("NaN"));
 });
 
-test("mc3d exporter and validator pass end-to-end on all 3 mc3d templates and reject unsafe paths/inputs", () => {
+test("mc3d exporter and validator pass end-to-end on all discovered mc3d templates and reject unsafe paths/inputs", () => {
   const registry = createRegistry();
   const templatesDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "templates");
-  const files = [
-    "mc3d_molten_slash.vfx.json",
-    "mc3d_ink_gold_crescent.vfx.json",
-    "mc3d_hex_aegis_beam.vfx.json"
-  ].map(name => JSON.parse(fs.readFileSync(path.join(templatesDir, name), "utf8")));
+  const mc3dNames = fs.readdirSync(templatesDir)
+    .filter(name => name.startsWith("mc3d_") && name.endsWith(".vfx.json"))
+    .sort();
+  assert.ok(mc3dNames.length >= 4, `expected at least 4 mc3d templates, found ${mc3dNames.length}`);
+  assert.ok(mc3dNames.includes("mc3d_cyber_rune_slash.vfx.json"));
+  const files = mc3dNames.map(name => JSON.parse(fs.readFileSync(path.join(templatesDir, name), "utf8")));
 
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "vfx-mc3d-test-"));
   const outsideRoot = fs.mkdtempSync(path.join(os.tmpdir(), "vfx-mc3d-outside-"));
   const outDir = path.join(tmpRoot, "pack_out");
+  const longOutDir = path.join(tmpRoot, "pack_long");
   try {
     const res = exportVfxToMc3d(files, registry, { outDir, namespace: "testpack", allowedRoot: tmpRoot });
     assert.equal(res.ok, true, `MC3D export validation failed: ${res.validation.errors.join("; ")}`);
-    assert.equal(res.effects.length, 3);
-    assert.equal(res.validation.checks.effectsChecked, 3);
-    assert.equal(res.validation.checks.noisePngsChecked, 6);
+    assert.equal(res.effects.length, files.length);
+    assert.equal(res.validation.checks.effectsChecked, files.length);
+    assert.equal(res.validation.checks.noisePngsChecked, files.length * 2);
     assert.equal(res.validation.checks.pyFilesChecked, 6);
-    assert.ok(fs.existsSync(res.manifestPath));
+    assert.ok(fs.readFileSync(res.manifestPath, "utf8").length > 0);
 
     const inkEff = res.effects.find(e => e.slug === "mc3d_ink_gold_crescent");
     assert.equal(inkEff.isDualInk, true);
+
+    const hexBeamEff = res.effects.find(e => e.slug === "mc3d_hex_aegis_beam");
+    assert.ok(hexBeamEff, "mc3d_hex_aegis_beam must be exported");
+    assert.equal(hexBeamEff.layerCount, 2);
+
+    const cyberEff = res.effects.find(e => e.slug === "mc3d_cyber_rune_slash");
+    assert.ok(cyberEff, "mc3d_cyber_rune_slash must be exported");
+
+    // Synthetic 120-frame MC3D file preserves frameCount === 120 without truncation
+    const longFile = structuredClone(files[0]);
+    longFile.id = "mc3d_long_120";
+    longFile.playback = { ...(longFile.playback || {}), frames: 120, fps: 24 };
+    const longRes = exportVfxToMc3d([longFile], registry, { outDir: longOutDir, namespace: "testlong", allowedRoot: tmpRoot });
+    assert.equal(longRes.ok, true, `120-frame MC3D export failed: ${longRes.validation.errors.join("; ")}`);
+    assert.equal(longRes.effects[0].frameCount, 120);
 
     // Corrupt entity.material triggers .bak backup and clean recovery on re-export
     const entMatPath = path.join(outDir, "RP", "materials", "entity.material");
@@ -1687,4 +1721,411 @@ test("chromatic_split copies dy padding rows so dirty scratch memory cannot leak
   assert.deepEqual(Array.from(afterDirty.level), Array.from(afterClean.level));
   // Specifically verify the row y = minY - dy (= 9) at x + dx (= 13..17) received highlight lv >= 5
   assert.ok(afterDirty.level[9 * 32 + 15] >= 5, `expected highlight on row minY-1, got ${afterDirty.level[9 * 32 + 15]}`);
+});
+
+test("all 26 templates and every built-in element, trait, texture, and body render with audio and inspect cleanly", () => {
+  const registry = createRegistry();
+  const templatesDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "templates");
+  const templateNames = fs.readdirSync(templatesDir).filter(f => f.endsWith(".vfx.json")).sort();
+  assert.ok(templateNames.length >= 26, `expected >= 26 templates, got ${templateNames.length}`);
+  assert.ok(templateNames.includes("status_frost_orbit.vfx.json"));
+
+  for (const name of templateNames) {
+    const raw = JSON.parse(fs.readFileSync(path.join(templatesDir, name), "utf8"));
+    const check = validateVfxFile(raw, registry);
+    assert.equal(check.ok, true, `${name} failed validateVfxFile: ${check.errors.join("; ")}`);
+
+    const proj = compileVfxFile(raw, registry);
+    const render = renderClip(proj, registry);
+    let totalLit = 0;
+    for (const frame of render.frames) {
+      for (let i = 3; i < frame.front.length; i += 4) {
+        if (frame.front[i] > 0 || frame.back[i] > 0) { totalLit++; break; }
+      }
+      if (totalLit > 0) break;
+    }
+    assert.ok(totalLit > 0, `${name} rendered completely empty frames`);
+
+    const audio = bakeClipAudio(render, proj, registry);
+    let peakAudio = 0;
+    for (let i = 0; i < audio.wetL.length; i++) {
+      const a = Math.max(Math.abs(audio.wetL[i]), Math.abs(audio.wetR[i]));
+      if (a > peakAudio) peakAudio = a;
+    }
+    assert.ok(peakAudio > 1e-4, `${name} produced silent audio (peak=${peakAudio})`);
+
+    const report = inspectVfxRender(render, { audio, project: proj, registry });
+    const warnCodes = report.warnings.map(w => w.code);
+    assert.equal(warnCodes.includes("AUDIO_SILENT"), false, `${name} triggered AUDIO_SILENT`);
+    assert.equal(warnCodes.includes("LOOP_SEAM_POP"), false, `${name} triggered LOOP_SEAM_POP`);
+  }
+
+  // Every built-in element (11), trait (13), texture (9), and body (14) renders cleanly without throwing
+  const elements = registry.list("element");
+  const traits = registry.list("trait");
+  const textures = registry.list("texture");
+  const bodies = registry.list("body");
+  assert.equal(elements.length, 11);
+  assert.equal(traits.length, 13);
+  assert.equal(textures.length, 9);
+  assert.equal(bodies.length, 14);
+
+  const baseCurve = compileVfxFile(createVfxFile("curve", { playback: { frames: 4, fps: 24 } }), registry);
+  baseCurve.clip.frameCount = 4;
+  const baseBody = compileVfxFile(createVfxFile("impact", { playback: { frames: 4, fps: 24 } }), registry);
+  baseBody.clip.frameCount = 4;
+
+  for (const el of elements) {
+    const p = structuredClone(baseBody);
+    p.layers[0].elementId = el.id;
+    const r = renderClip(p, registry);
+    assert.equal(r.frames.length, 4, `element ${el.id} frame count`);
+  }
+  for (const tr of traits) {
+    const p = structuredClone(baseBody);
+    p.layers[0].traits = [{ instanceId: `tr_${tr.id}`, traitId: tr.id, params: {} }];
+    const r = renderClip(p, registry);
+    assert.equal(r.frames.length, 4, `trait ${tr.id} frame count`);
+  }
+  for (const tex of textures) {
+    const p = structuredClone(baseCurve);
+    p.layers[0].textureId = tex.id;
+    const r = renderClip(p, registry);
+    assert.equal(r.frames.length, 4, `texture ${tex.id} frame count`);
+  }
+  for (const body of bodies) {
+    const p = structuredClone(baseBody);
+    p.layers[0].bodyId = body.id;
+    const r = renderClip(p, registry);
+    assert.equal(r.frames.length, 4, `body ${body.id} frame count`);
+  }
+});
+
+test("WASM SIMD128 and pure-JS (VFX_NO_WASM=1) produce bit-identical pixels/noise and matching audio DSP", async () => {
+  const templatesDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "templates");
+  const parityTemplates = [
+    "cast_magic_sigil.vfx.json",
+    "impact_ice_shatter.vfx.json",
+    "attack_flame_slash.vfx.json",
+    "attack_wind_gale.vfx.json",
+    "attack_crescent.vfx.json"
+  ];
+  const coreDir = path.dirname(fileURLToPath(import.meta.url));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vfx-wasm-parity-"));
+  const childOutPath = path.join(tmpDir, "child-result.json");
+  const parentDisabledWasm = process.env.VFX_NO_WASM === "1";
+
+  const sha256 = buf => crypto.createHash("sha256").update(buf).digest("hex");
+
+  try {
+    // Run in-process reference (WASM enabled unless parent was launched with VFX_NO_WASM=1)
+    const registry = createRegistry();
+    const localNoiseHash = sha256(bakeSeamlessNoiseRgba(32, 1337));
+    const localFlowHash = sha256(bakeSeamlessCurlFlowmapRgba(32, 2048));
+    const localData = {};
+
+    for (const name of parityTemplates) {
+      const raw = JSON.parse(fs.readFileSync(path.join(templatesDir, name), "utf8"));
+      const proj = compileVfxFile(raw, registry);
+      const render = renderClip(proj, registry);
+      const audio = bakeClipAudio(render, proj, registry);
+      const frameHasher = crypto.createHash("sha256");
+      for (const f of render.frames) {
+        frameHasher.update(f.front);
+        frameHasher.update(f.back);
+      }
+      localData[name] = {
+        pixelHash: frameHasher.digest("hex"),
+        dryL: audio.dryL,
+        dryR: audio.dryR,
+        wetL: audio.wetL,
+        wetR: audio.wetR
+      };
+    }
+
+    // Spawn opposite-mode child process (pure JS when parent uses WASM, or WASM when parent uses pure JS)
+    const childScript = `
+      import fs from "node:fs";
+      import path from "node:path";
+      import crypto from "node:crypto";
+      import { pathToFileURL } from "node:url";
+
+      const coreDir = ${JSON.stringify(coreDir)};
+      const templatesDir = ${JSON.stringify(templatesDir)};
+      const names = ${JSON.stringify(parityTemplates)};
+      const outPath = ${JSON.stringify(childOutPath)};
+
+      const { createRegistry } = await import(pathToFileURL(path.join(coreDir, "..", "assets", "registry.js")).href);
+      const { compileVfxFile } = await import(pathToFileURL(path.join(coreDir, "vfx-file.js")).href);
+      const { renderClip } = await import(pathToFileURL(path.join(coreDir, "pipeline.js")).href);
+      const { bakeClipAudio } = await import(pathToFileURL(path.join(coreDir, "..", "audio", "clip-audio.js")).href);
+      const { bakeSeamlessNoiseRgba, bakeSeamlessCurlFlowmapRgba } = await import(pathToFileURL(path.join(coreDir, "noise-baker.js")).href);
+      const { isWasmPixelReady } = await import(pathToFileURL(path.join(coreDir, "wasm-pixel.js")).href);
+      const { getWasmNoisePng } = await import(pathToFileURL(path.join(coreDir, "wasm-noise.js")).href);
+      const { HAS_WASM_AUDIO } = await import(pathToFileURL(path.join(coreDir, "..", "audio", "wasm-audio.js")).href);
+
+      const sha256 = buf => crypto.createHash("sha256").update(buf).digest("hex");
+      const toB64 = f32 => Buffer.from(f32.buffer, f32.byteOffset, f32.byteLength).toString("base64");
+
+      const registry = createRegistry();
+      const templates = {};
+      for (const name of names) {
+        const raw = JSON.parse(fs.readFileSync(path.join(templatesDir, name), "utf8"));
+        const proj = compileVfxFile(raw, registry);
+        const render = renderClip(proj, registry);
+        const audio = bakeClipAudio(render, proj, registry);
+        const frameHasher = crypto.createHash("sha256");
+        for (const f of render.frames) {
+          frameHasher.update(f.front);
+          frameHasher.update(f.back);
+        }
+        templates[name] = {
+          pixelHash: frameHasher.digest("hex"),
+          dryL: toB64(audio.dryL),
+          dryR: toB64(audio.dryR),
+          wetL: toB64(audio.wetL),
+          wetR: toB64(audio.wetR)
+        };
+      }
+      fs.writeFileSync(outPath, JSON.stringify({
+        wasmPixel: isWasmPixelReady(),
+        wasmNoise: Boolean(getWasmNoisePng()),
+        wasmAudio: Boolean(HAS_WASM_AUDIO),
+        noiseHash: sha256(bakeSeamlessNoiseRgba(32, 1337)),
+        flowHash: sha256(bakeSeamlessCurlFlowmapRgba(32, 2048)),
+        templates
+      }), "utf8");
+    `;
+
+    const childEnv = {
+      ...process.env,
+      VFX_NO_WASM: parentDisabledWasm ? "0" : "1",
+      VFX_WORKERS: "0"
+    };
+    const res = spawnSync(process.execPath, ["--input-type=module", "-e", childScript], {
+      env: childEnv,
+      encoding: "utf8",
+      timeout: 30000
+    });
+    assert.equal(res.status, 0, `parity child failed: ${res.stderr || res.stdout}`);
+
+    const child = JSON.parse(fs.readFileSync(childOutPath, "utf8"));
+    if (parentDisabledWasm) {
+      assert.equal(child.wasmPixel, true);
+      assert.equal(child.wasmNoise, true);
+      assert.equal(child.wasmAudio, true);
+    } else {
+      assert.equal(child.wasmPixel, false);
+      assert.equal(child.wasmNoise, false);
+      assert.equal(child.wasmAudio, false);
+    }
+
+    assert.equal(localNoiseHash, child.noiseHash, "seamless noise must be bit-identical between WASM and JS");
+    assert.equal(localFlowHash, child.flowHash, "curl flowmap must be bit-identical between WASM and JS");
+
+    const fromB64 = b64 => {
+      const buf = Buffer.from(b64, "base64");
+      const copy = new Uint8Array(buf.length);
+      copy.set(buf);
+      return new Float32Array(copy.buffer);
+    };
+
+    for (const name of parityTemplates) {
+      const loc = localData[name];
+      const rem = child.templates[name];
+      assert.equal(loc.pixelHash, rem.pixelHash, `pixel frames must be bit-identical for ${name}`);
+
+      const remDryL = fromB64(rem.dryL);
+      const remDryR = fromB64(rem.dryR);
+      const remWetL = fromB64(rem.wetL);
+      const remWetR = fromB64(rem.wetR);
+      assert.equal(loc.dryL.length, remDryL.length, `dryL length mismatch for ${name}`);
+      assert.equal(loc.wetL.length, remWetL.length, `wetL length mismatch for ${name}`);
+
+      let dryMaxDiff = 0;
+      for (let i = 0; i < loc.dryL.length; i++) {
+        const dL = Math.abs(loc.dryL[i] - remDryL[i]);
+        const dR = Math.abs(loc.dryR[i] - remDryR[i]);
+        if (dL > dryMaxDiff) dryMaxDiff = dL;
+        if (dR > dryMaxDiff) dryMaxDiff = dR;
+      }
+      assert.ok(dryMaxDiff < 1e-4, `${name} dry audio maxDiff=${dryMaxDiff} >= 1e-4`);
+
+      let wetSqSum = 0;
+      for (let i = 0; i < loc.wetL.length; i++) {
+        const dL = loc.wetL[i] - remWetL[i];
+        const dR = loc.wetR[i] - remWetR[i];
+        wetSqSum += dL * dL + dR * dR;
+      }
+      const wetRmsDiff = Math.sqrt(wetSqSum / Math.max(1, loc.wetL.length * 2));
+      assert.ok(wetRmsDiff < 1e-4, `${name} wet audio rmsDiff=${wetRmsDiff} >= 1e-4`);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Wave 1/2A fixes: compiler playback/anchor/satScale, strict validator, inspector opacity:0, lightShift ID, remix customPalettes/pools, parallel impacts & registry merge", async () => {
+  const registry = createRegistry();
+
+  // 1. compileVfxFile preserves playback/anchor and canonicalizes satScale -> saturation
+  const srcFile = createVfxFile("curve", {
+    id: "wave_compile_probe",
+    name: "Wave Compile Probe",
+    playback: { frames: 20, fps: 30, mode: "loop" },
+    anchor: { type: "ground", offset: [12, -16], scale: 1.5 }
+  });
+  const palNode = srcFile.graph.nodes.find(n => n.type === "palette");
+  palNode.data.derive = { satScale: 1.35, hueShift: 15 };
+  const ribNode = srcFile.graph.nodes.find(n => n.type === "ribbon");
+  ribNode.data.paletteTransform = { satScale: 1.25 };
+  const compiled = compileVfxFile(srcFile, registry);
+  assert.deepEqual(compiled.playback, { fps: 30, frames: 20, mode: "loop" });
+  assert.deepEqual(compiled.anchor, { type: "ground", offset: [12, -16], scale: 1.5 });
+  assert.equal(compiled.layers[0].paletteTransform.saturation, 1.25);
+  assert.equal(compiled.layers[0].paletteTransform.satScale, undefined);
+  assert.equal(compiled.layers[0].paletteTransform.hueShift, 15);
+
+  // 2. validateVfxFile rejects bad customPalettes, invalid projectile/emitter enums, frameStart > frameEnd, and mc_shader in pixel pipeline
+  const badCpNotArr = { ...createVfxFile("impact"), customPalettes: "nope" };
+  assert.equal(validateVfxFile(badCpNotArr, registry).ok, false);
+
+  const badCpEmpty = { ...createVfxFile("impact"), customPalettes: [{ id: "cp_empty" }] };
+  assert.equal(validateVfxFile(badCpEmpty, registry).ok, false);
+
+  const badCpColors = { ...createVfxFile("impact"), customPalettes: [{ id: "cp_bad", colors: ["#111111", "not_hex"] }] };
+  assert.equal(validateVfxFile(badCpColors, registry).ok, false);
+
+  const badProj = createVfxFile("projectile");
+  const projNode = badProj.graph.nodes.find(n => n.type === "projectile");
+  projNode.data.shape = "laser_cube";
+  projNode.data.path = "zigzag";
+  projNode.data.easing = "bounce";
+  const projCheck = validateVfxFile(badProj, registry);
+  assert.equal(projCheck.ok, false);
+  assert.match(projCheck.errors.join("\n"), /shape 无效/);
+  assert.match(projCheck.errors.join("\n"), /path 无效/);
+  assert.match(projCheck.errors.join("\n"), /easing 无效/);
+
+  const badEmit = createVfxFile("emitter");
+  badEmit.graph.nodes.find(n => n.type === "emitter").data.pattern = "tornado";
+  assert.equal(validateVfxFile(badEmit, registry).ok, false);
+
+  const badFrames = createVfxFile("curve");
+  const badRib = badFrames.graph.nodes.find(n => n.type === "ribbon");
+  badRib.data.frameStart = 12;
+  badRib.data.frameEnd = 4;
+  assert.equal(validateVfxFile(badFrames, registry).ok, false);
+
+  const pixelWithMcShader = createVfxFile("curve");
+  pixelWithMcShader.pipeline = "pixel";
+  pixelWithMcShader.graph.nodes.push(makeDefaultMcShaderNode("n_mc_bad", "molten_emissive", 100, 100));
+  pixelWithMcShader.graph.wires.push({ id: "w_mc_bad", from: "n_mc_bad", to: pixelWithMcShader.graph.nodes.find(n => n.type === "ribbon").id, port: "shader" });
+  const mcCheck = validateVfxFile(pixelWithMcShader, registry);
+  assert.equal(mcCheck.ok, false);
+  assert.match(mcCheck.errors.join("\n"), /pixel 管线不支持 mc_shader/);
+  assert.match(mcCheck.errors.join("\n"), /pixel 管线不支持 shader 连线/);
+
+  // 3. inspector.js skips opacity: 0 layers in exact white-box levelHistogram
+  const invisibleProj = {
+    stage: { width: 32, height: 32 },
+    clip: { frameCount: 2, fps: 24 },
+    layers: [{
+      id: "hidden_alpha_layer",
+      kind: "body",
+      bodyId: "hit_burst",
+      paletteId: "azure",
+      frameStart: 0,
+      seed: 1,
+      opacity: 0
+    }]
+  };
+  const invRender = renderClip(invisibleProj, registry);
+  const invReport = inspectVfxRender(invRender, { project: invisibleProj, registry });
+  assert.deepEqual(invReport.visual.levelHistogram, [32 * 32 * 2, 0, 0, 0, 0, 0, 0]);
+
+  // 4. palette-derive.js includes lightShift in derived ID
+  const basePal = registry.get("palette", "azure");
+  const d0 = buildDerivedPalette(basePal, { hueShift: 10, lightShift: 0 });
+  const d1 = buildDerivedPalette(basePal, { hueShift: 10, lightShift: 0.15 });
+  assert.notEqual(d0.id, d1.id, "lightShift must change derived palette ID");
+
+  // 5. remixVfxFile supports embedded customPalettes & 11-element / 13-trait fallback pools when registry=null
+  const embFile = createVfxFile("curve", { id: "emb_remix_src", name: "嵌入色板变体" });
+  embFile.customPalettes = [{
+    id: "emb_custom_pal",
+    name: "嵌入苍炎",
+    colors: ["#080a12", "#142038", "#243c64", "#3c68a4", "#64a0e0", "#a8d8ff", "#f2fbff"]
+  }];
+  const embRemix = remixVfxFile(embFile, registry, {
+    count: 2,
+    seed: 17,
+    palettes: ["emb_custom_pal"]
+  });
+  assert.equal(embRemix.ok, true, JSON.stringify(embRemix.variants.map(v => v.errors)));
+  assert.equal(embRemix.variants[0].file.graph.nodes.find(n => n.type === "palette").data.assetId, "emb_custom_pal");
+
+  const fallbackRemix = remixVfxFile(createVfxFile("curve"), null, {
+    count: 13,
+    seed: 9001,
+    varyElement: true,
+    varyTrait: true
+  });
+  assert.equal(fallbackRemix.ok, true);
+  const seenElements = new Set(
+    fallbackRemix.variants.map(v => v.file.graph.nodes.find(n => n.type === "element")?.data?.assetId).filter(Boolean)
+  );
+  const seenTraits = new Set(
+    fallbackRemix.variants.flatMap(v => v.file.graph.nodes.filter(n => n.type === "trait").map(n => n.data?.assetId)).filter(Boolean)
+  );
+  assert.equal(seenElements.size, 11, `expected all 11 fallback elements, got ${[...seenElements].join(",")}`);
+  assert.equal(seenTraits.size, 13, `expected all 13 fallback traits, got ${[...seenTraits].join(",")}`);
+
+  // 6. renderPipelineBatchParallel returns real impacts & merges customPalettes when opts.registry is passed
+  const { renderPipelineBatchParallel, shutdownWorkerPool } = await import("../node/parallel.mjs");
+  const batchFileA = createVfxFile("impact", { id: "par_imp_a", playback: { frames: 12, fps: 24 } });
+  batchFileA.customPalettes = [{
+    id: "par_inline_pal",
+    name: "并行嵌入色板",
+    colors: ["#0b0408", "#200c16", "#42182c", "#742c4c", "#b04874", "#e48ab0", "#ffebf4"]
+  }];
+  batchFileA.graph.nodes.find(n => n.type === "palette").data.assetId = "par_inline_pal";
+  const batchFileB = createVfxFile("curve", { id: "par_imp_b", playback: { frames: 12, fps: 24 } });
+  try {
+    const batchOut = renderPipelineBatchParallel([batchFileA, batchFileB], { registry });
+    assert.equal(batchOut.length, 2);
+    assert.ok(Array.isArray(batchOut[0].impacts) && batchOut[0].impacts.length > 0, "impact clip should return real impacts");
+    assert.ok(Array.isArray(batchOut[1].impacts) && batchOut[1].impacts.length > 0, "curve clip should return real impacts");
+    assert.ok(batchOut[0].frontPng.length > 0);
+  } finally {
+    shutdownWorkerPool();
+  }
+});
+
+test("derive-only customPalettes honor basePaletteId without double-derive and WASM tanh_lut_f guards NaN", async () => {
+  const { resolveLayerPalette } = await import("./pipeline.js");
+  const { derivePaletteColors, hexListToRgb } = await import("./palette-derive.js");
+  const baseReg = createRegistry();
+  const fireColors = baseReg.get("palette", "elem_fire").colors;
+  const expectedRgb = hexListToRgb(derivePaletteColors(fireColors, { hueShift: 120 }));
+  const regWithDerived = createRegistry([
+    { id: "my_fire_rot", basePaletteId: "elem_fire", derive: { hueShift: 120 } }
+  ]);
+  const resolved = resolveLayerPalette({ paletteId: "my_fire_rot" }, regWithDerived);
+  assert.deepEqual(resolved, expectedRgb, "derive-only customPalette should derive once from basePaletteId=elem_fire");
+
+  const { HAS_WASM_AUDIO, wasmTraitPowerOutline } = await import("../audio/wasm-audio.js");
+  if (HAS_WASM_AUDIO && typeof wasmTraitPowerOutline === "function") {
+    const n = 32;
+    const midL = new Float32Array(n);
+    const midR = new Float32Array(n);
+    const outL = new Float32Array(n);
+    const outR = new Float32Array(n);
+    midL[10] = Number.NaN;
+    midR[10] = Number.NaN;
+    const ok = wasmTraitPowerOutline(midL, midR, outL, outR, n, null, 0, 1, 2.0, 0.0, 0.0);
+    assert.equal(ok, true);
+    assert.equal(outL[10], 0, `expected NaN input to yield 0, got ${outL[10]}`);
+    assert.equal(outR[10], 0, `expected NaN input to yield 0, got ${outR[10]}`);
+  }
 });

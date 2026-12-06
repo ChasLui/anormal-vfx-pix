@@ -6,6 +6,7 @@
 import { createRegistry } from "../sdk/assets/registry.js";
 import { renderClip } from "../sdk/core/pipeline.js";
 import { bakeClipAudio } from "../sdk/audio/clip-audio.js";
+import { derivePaletteColors } from "../sdk/core/palette-derive.js";
 
 const layerCache = new Map();
 const loadedModules = new Map(); // url -> asset
@@ -75,11 +76,23 @@ async function processJob(payload) {
     if (!renderProject || typeof renderProject !== "object") {
       throw new Error("Missing renderProject payload");
     }
-    const palKey = JSON.stringify(customPalettes || []);
+    const normalizedPalettes = (Array.isArray(customPalettes) ? customPalettes : []).map(cp => {
+      if (!cp || typeof cp !== "object" || typeof cp.id !== "string") return null;
+      if (Array.isArray(cp.colors) && cp.colors.length === 7) return cp;
+      if (cp.derive && typeof cp.derive === "object") {
+        const refId = cp.basePaletteId || cp.baseId || "mono";
+        const basePal = registry.get("palette", refId) || registry.get("palette", "mono");
+        const baseColors = basePal?.colors || basePal?.palette || ["#0d0f14", "#2a2f3a", "#4a5262", "#737d90", "#a3acbd", "#d4d9e3", "#ffffff"];
+        const { derive: _bakedDerive, ...rest } = cp;
+        return { ...rest, colors: derivePaletteColors(baseColors, cp.derive) };
+      }
+      return cp;
+    }).filter(Boolean);
+    const palKey = JSON.stringify(normalizedPalettes);
     const genKey = JSON.stringify((generatedModules || []).map(g => g?.url || ""));
     if (palKey !== cachedPalKey || genKey !== cachedGenKey) {
       const extra = await syncGeneratedModules(generatedModules || []);
-      registry = createRegistry(customPalettes || [], extra);
+      registry = createRegistry(normalizedPalettes, extra);
       layerCache.clear();
       cachedPalKey = palKey;
       cachedGenKey = genKey;

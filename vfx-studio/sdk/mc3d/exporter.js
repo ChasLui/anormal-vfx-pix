@@ -131,11 +131,13 @@ function validateNamespace(rawNs) {
   if (rawNs.includes("\0") || rawNs.includes("/") || rawNs.includes("\\") || rawNs.includes("..")) {
     throw new Error(`Invalid namespace "${rawNs}": path separators, traversal, and null bytes are forbidden`);
   }
-  const clean = rawNs
+  let clean = rawNs
     .trim()
     .toLowerCase()
-    .replace(/[^a-z0-9_]+/g, "_")
-    .replace(/_+$/g, "");
+    .replace(/[^a-z0-9_]+/g, "_");
+  let end = clean.length;
+  while (end > 0 && clean.charCodeAt(end - 1) === 95) end -= 1;
+  clean = clean.slice(0, end);
   if (!clean || !/^[a-z][a-z0-9_]*$/.test(clean) || WIN_RESERVED_RE.test(clean)) {
     throw new Error(`Invalid namespace "${rawNs}": must start with a lowercase letter (a-z), match /^[a-z][a-z0-9_]*$/, and not be a reserved name`);
   }
@@ -353,10 +355,53 @@ function compileClipForAudioAndRelief(fileObj, registry) {
     pipeline: "pixel",
     clip: {
       fps: compiled.clip.fps,
-      frameCount: Math.min(96, Math.max(1, compiled.clip.frameCount))
+      frameCount: Math.min(240, Math.max(1, compiled.clip.frameCount))
     },
     customPalettes: Array.isArray(fileObj.customPalettes) ? fileObj.customPalettes : []
   };
+}
+
+// @section build_export_layers_meta | 提取全图层着色器网格与时间重映射导出元数据
+function buildExportLayersMetadata(scene, ns, slug) {
+  const rawLayers = Array.isArray(scene?.layers) ? scene.layers : [];
+  return rawLayers.map((l, idx) => {
+    const shaderKind = l?.mcShader?.shaderKind || "mc_energy_mesh";
+    const meshMode = l?.meshMode || "ribbon3d";
+    const params = l?.mcShader?.params || {};
+    const suffix = idx === 0 ? "" : `_l${idx}`;
+    const matName = `${ns}_${slug}${suffix}`;
+    const bodyMatName = `${ns}_${slug}${suffix}_body`;
+    return {
+      index: idx,
+      id: l?.id || `layer_${idx}`,
+      kind: l?.kind || "ribbon",
+      name: l?.name || `layer_${idx}`,
+      shaderKind,
+      shaderModeId: SHADER_MODE_IDS[shaderKind] ?? 0,
+      meshMode,
+      meshModeId: MESH_MODE_IDS[meshMode] ?? 0,
+      isDualInk: shaderKind === "mc_ink_gold",
+      scaleBlocks: Number.isFinite(params.scaleBlocks) ? params.scaleBlocks : 3.2,
+      elevation: Number.isFinite(params.elevation) ? params.elevation : 1.0,
+      glowWeight: Number.isFinite(params.glowWeight) ? params.glowWeight : 0.85,
+      tiltPitch: Number.isFinite(params.tiltPitch) ? params.tiltPitch : 0,
+      tiltRoll: Number.isFinite(params.tiltRoll) ? params.tiltRoll : 0,
+      curvature: Number.isFinite(params.curvature) ? params.curvature : 0.55,
+      extrudeDepth: Number.isFinite(params.extrudeDepth) ? params.extrudeDepth : 0.18,
+      frameStart: Number.isFinite(l?.frameStart) ? l.frameStart : 0,
+      frameEnd: Number.isFinite(l?.frameEnd) ? l.frameEnd : Math.max(0, (scene?.frameCount || 1) - 1),
+      peakFrame: Number.isFinite(l?.peakFrame) ? l.peakFrame : 0,
+      timeOffset: Number.isFinite(l?.timeOffset) ? l.timeOffset : 0,
+      timeScale: Number.isFinite(l?.timeScale) ? l.timeScale : 1,
+      seamlessLoop: Boolean(l?.seamlessLoop),
+      matName,
+      bodyMatName,
+      materialKey: `${matName}:entity_static`,
+      bodyMaterialKey: `${bodyMatName}:entity_static`,
+      rcDefaultId: `controller.render.${matName}`,
+      rcBodyId: `controller.render.${bodyMatName}`
+    };
+  });
 }
 
 // @section write_manifests_if_needed | 按需生成基岩版资源包与行为包 manifest.json
@@ -516,8 +561,20 @@ export function exportVfxToMc3d(fileObjs, registry, options = {}) {
     slugs[idx] = slug;
   }
 
+  // @section export_vfx_to_mc3d:parallel_guard | 超过 96 帧时走顺序路径避免并行工作器截断
   let parallelPrepared = null;
-  if (fileObjs.length > 1 && resolveWorkerCount() > 0) {
+  let canUseParallel = fileObjs.length > 1 && resolveWorkerCount() > 0;
+  if (canUseParallel) {
+    for (let idx = 0; idx < fileObjs.length; idx++) {
+      const f = fileObjs[idx];
+      const clipReg = buildClipRegistry(reg, f.customPalettes);
+      if (compileVfxFile(f, clipReg).clip.frameCount > 96) {
+        canUseParallel = false;
+        break;
+      }
+    }
+  }
+  if (canUseParallel) {
     const basePals = extractAllBuiltinPalettes(reg);
     if (basePals !== null) {
       const batchItems = new Array(fileObjs.length);
@@ -565,9 +622,12 @@ export function exportVfxToMc3d(fileObjs, registry, options = {}) {
     let glowWeight;
     let elevation;
     let sceneName;
+    let sceneFps;
+    let sceneFrameCount;
     let durationSec;
     let peakTimes;
     let pf;
+    let layersMeta;
     let geoJson;
     let noisePng;
     let flowPng;
@@ -616,6 +676,15 @@ export function exportVfxToMc3d(fileObjs, registry, options = {}) {
       vertCode = meta.vertex;
       fragCode = meta.fragment;
       ppShaders = meta.ppShaders;
+
+      const clipReg = buildClipRegistry(reg, fileObj.customPalettes);
+      const sceneMeta = compileMc3dScene(fileObj, clipReg);
+      const fragFcMatch = typeof fragCode === "string"
+        ? fragCode.match(/const\s+float\s+VFX_FRAME_COUNT\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*;/)
+        : null;
+      sceneFps = sceneMeta.fps;
+      sceneFrameCount = fragFcMatch ? Math.round(Number(fragFcMatch[1])) : (hasFrames ? sceneMeta.frameCount : 1);
+      layersMeta = buildExportLayersMetadata(sceneMeta, ns, slug);
     } else {
       const clipReg = buildClipRegistry(reg, fileObj.customPalettes);
       const clipProj = compileClipForAudioAndRelief(fileObj, clipReg);
@@ -632,9 +701,12 @@ export function exportVfxToMc3d(fileObjs, registry, options = {}) {
       glowWeight = primaryLayer?.mcShader?.params?.glowWeight ?? 0.85;
       elevation = primaryLayer?.mcShader?.params?.elevation ?? 1.0;
       sceneName = scene.name;
+      sceneFps = scene.fps;
+      sceneFrameCount = scene.frameCount;
       durationSec = scene.durationSec;
       peakTimes = scene.peakTimes || [];
       pf = scene.postfx || {};
+      layersMeta = buildExportLayersMetadata(scene, ns, slug);
       geoJson = serializeBedrockPolyMeshGeo(geometryId, scene.boundsBlocks);
 
       const noiseSeed = (primaryLayer?.seed || 1337) + idx * 31;
@@ -694,6 +766,13 @@ export function exportVfxToMc3d(fileObjs, registry, options = {}) {
     writeSafeFile(realOutDir, ppBlurVPath, ppShaders.ppBlurV, "utf8", verifiedDirs);
     writeSafeFile(realOutDir, ppComposePath, ppShaders.ppCompose, "utf8", verifiedDirs);
 
+    // @section export_vfx_to_mc3d:entity_materials | 注册主层与次级图层双遍实体材质及渲染控制器
+    const makeSamplerStates = () => [
+      { samplerIndex: 0, textureFilter: "Point", textureWrap: "Clamp" },
+      { samplerIndex: 1, textureFilter: "Bilinear", textureWrap: "Repeat" },
+      { samplerIndex: 2, textureFilter: "Bilinear", textureWrap: "Repeat" }
+    ];
+
     // 4. Incremental entity.material entries (Dual-Pass: Solid Pixel-Art Body + Selective Hot-Core Glow)
     entityMatJson.materials[bodyMaterialKey] = {
       vertexShader: `shaders/${ns}_${slug}.vertex`,
@@ -705,11 +784,7 @@ export function exportVfxToMc3d(fileObjs, registry, options = {}) {
       blendDst: "InvSourceAlpha",
       alphaSrc: "Zero",
       alphaDst: "One",
-      samplerStates: [
-        { samplerIndex: 0, textureFilter: "Point", textureWrap: "Clamp" },
-        { samplerIndex: 1, textureFilter: "Bilinear", textureWrap: "Repeat" },
-        { samplerIndex: 2, textureFilter: "Bilinear", textureWrap: "Repeat" }
-      ]
+      samplerStates: makeSamplerStates()
     };
 
     entityMatJson.materials[materialKey] = {
@@ -721,12 +796,38 @@ export function exportVfxToMc3d(fileObjs, registry, options = {}) {
       blendDst: "One",
       alphaSrc: "One",
       alphaDst: "Zero",
-      samplerStates: [
-        { samplerIndex: 0, textureFilter: "Point", textureWrap: "Clamp" },
-        { samplerIndex: 1, textureFilter: "Bilinear", textureWrap: "Repeat" },
-        { samplerIndex: 2, textureFilter: "Bilinear", textureWrap: "Repeat" }
-      ]
+      samplerStates: makeSamplerStates()
     };
+
+    const secondaryLayerCount = Math.min(layersMeta.length, 16);
+    for (let li = 1; li < secondaryLayerCount; li++) {
+      const lm = layersMeta[li];
+      const layerDefine = `VFX_LAYER_${li}`;
+      entityMatJson.materials[lm.bodyMaterialKey] = {
+        vertexShader: `shaders/${ns}_${slug}.vertex`,
+        fragmentShader: `shaders/${ns}_${slug}.fragment`,
+        defines: lm.isDualInk ? ["VFX_PASS_BODY", "VFX_PASS_INK", layerDefine] : ["VFX_PASS_BODY", layerDefine],
+        vertexFields: [{ field: "Position" }, { field: "Normal" }, { field: "UV0" }],
+        states: ["Blending", "DisableCulling", "DisableDepthWrite"],
+        blendSrc: "SourceAlpha",
+        blendDst: "InvSourceAlpha",
+        alphaSrc: "Zero",
+        alphaDst: "One",
+        samplerStates: makeSamplerStates()
+      };
+      entityMatJson.materials[lm.materialKey] = {
+        vertexShader: `shaders/${ns}_${slug}.vertex`,
+        fragmentShader: `shaders/${ns}_${slug}.fragment`,
+        defines: [layerDefine],
+        vertexFields: [{ field: "Position" }, { field: "Normal" }, { field: "UV0" }],
+        states: ["Blending", "DisableCulling", "DisableDepthWrite"],
+        blendSrc: "One",
+        blendDst: "One",
+        alphaSrc: "One",
+        alphaDst: "Zero",
+        samplerStates: makeSamplerStates()
+      };
+    }
 
     // 5. Incremental postprocess.material (5-pass chain; depth_enable ONLY on Pass 0)
     const passNames = [
@@ -772,31 +873,52 @@ export function exportVfxToMc3d(fileObjs, registry, options = {}) {
       ]
     };
 
-    // 6. Render controllers & client entity JSON (Dual-Pass: Body first, Additive Glow second)
+    // 6. Render controllers & client entity JSON (Dual-Pass: Body first, Additive Glow second, per layer)
+    const rcDefs = {
+      [rcBodyId]: {
+        geometry: "Geometry.default",
+        materials: [{ "*": "Material.body" }],
+        textures: ["Texture.default", "Texture.noise", "Texture.flow"]
+      },
+      [rcDefaultId]: {
+        geometry: "Geometry.default",
+        materials: [{ "*": "Material.default" }],
+        textures: ["Texture.default", "Texture.noise", "Texture.flow"]
+      }
+    };
+    const entityMaterials = { body: bodyMatName, default: matName };
+    const entityRenderControllers = [rcBodyId, rcDefaultId];
+    for (let li = 1; li < secondaryLayerCount; li++) {
+      const lm = layersMeta[li];
+      const bodySlot = `body_l${li}`;
+      const defSlot = `default_l${li}`;
+      entityMaterials[bodySlot] = lm.bodyMatName;
+      entityMaterials[defSlot] = lm.matName;
+      rcDefs[lm.rcBodyId] = {
+        geometry: "Geometry.default",
+        materials: [{ "*": `Material.${bodySlot}` }],
+        textures: ["Texture.default", "Texture.noise", "Texture.flow"]
+      };
+      rcDefs[lm.rcDefaultId] = {
+        geometry: "Geometry.default",
+        materials: [{ "*": `Material.${defSlot}` }],
+        textures: ["Texture.default", "Texture.noise", "Texture.flow"]
+      };
+      entityRenderControllers.push(lm.rcBodyId, lm.rcDefaultId);
+    }
     const rcObj = {
       format_version: "1.8.0",
-      render_controllers: {
-        [rcBodyId]: {
-          geometry: "Geometry.default",
-          materials: [{ "*": "Material.body" }],
-          textures: ["Texture.default", "Texture.noise", "Texture.flow"]
-        },
-        [rcDefaultId]: {
-          geometry: "Geometry.default",
-          materials: [{ "*": "Material.default" }],
-          textures: ["Texture.default", "Texture.noise", "Texture.flow"]
-        }
-      }
+      render_controllers: rcDefs
     };
     const rcPath = path.join(rpDir, "render_controllers", `${ns}_${slug}.render_controllers.json`);
     writeSafeFile(realOutDir, rcPath, JSON.stringify(rcObj, null, 2), "utf8", verifiedDirs);
 
     const entityDesc = {
       identifier: entityId,
-      materials: { body: bodyMatName, default: matName },
+      materials: entityMaterials,
       textures: { default: entityFramesRel, noise: entityNoiseRel, flow: entityFlowRel },
       geometry: { default: geometryId },
-      render_controllers: [rcBodyId, rcDefaultId]
+      render_controllers: entityRenderControllers
     };
     const entityPath = path.join(rpDir, "entity", `${ns}_${slug}.entity.json`);
     writeSafeFile(
@@ -834,6 +956,10 @@ export function exportVfxToMc3d(fileObjs, registry, options = {}) {
       isDualInk,
       shaderKind: primaryShaderKind,
       meshMode,
+      fps: sceneFps,
+      frameCount: sceneFrameCount,
+      layerCount: layersMeta.length,
+      layers: layersMeta,
       postName,
       postPassMaterials: passNames,
       hasPostFx,
@@ -936,6 +1062,10 @@ export function exportVfxToMc3d(fileObjs, registry, options = {}) {
         entityId: e.entityId,
         shaderKind: e.shaderKind,
         meshMode: e.meshMode,
+        fps: e.fps,
+        frameCount: e.frameCount,
+        layerCount: e.layerCount,
+        layers: e.layers,
         postName: e.postName,
         soundName: e.soundName,
         durationSec: e.durationSec

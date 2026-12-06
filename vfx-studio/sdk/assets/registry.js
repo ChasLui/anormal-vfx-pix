@@ -3,6 +3,7 @@
  * Supports runtime injection of user-created custom 7-step palettes.
  */
 import { hexToRgb } from "../core/math.js";
+import { derivePaletteColors } from "../core/palette-derive.js";
 
 import crescentBlade from "./textures/crescent_blade.js";
 import inkBrush from "./textures/ink_brush.js";
@@ -66,7 +67,20 @@ export function createRegistry(customPalettes = [], extraAssets = []) {
   for (const type of ASSET_TYPES) maps[type] = new Map(BUILTIN[type].map(a => [a.id, a]));
   const register = (type, asset) => {
     if (!maps[type] || !asset?.id) return;
-    maps[type].set(asset.id, prepareAsset({ ...asset, type }));
+    let next = { ...asset, type };
+    if (
+      type === "palette"
+      && !(Array.isArray(next.colors) && next.colors.length === 7)
+      && !(Array.isArray(next.palette) && next.palette.length === 7)
+      && next.derive && typeof next.derive === "object" && !Array.isArray(next.derive)
+    ) {
+      const refId = next.basePaletteId || next.baseId || "mono";
+      const basePal = maps.palette.get(refId) || maps.palette.get("mono");
+      const baseColors = basePal?.colors || basePal?.palette || ["#0d0f14", "#2a2f3a", "#4a5262", "#737d90", "#a3acbd", "#d4d9e3", "#ffffff"];
+      const { derive: _bakedDerive, ...rest } = next;
+      next = { ...rest, colors: derivePaletteColors(baseColors, next.derive) };
+    }
+    maps[type].set(asset.id, prepareAsset(next));
     revision += 1;
   };
   for (const cp of customPalettes) {

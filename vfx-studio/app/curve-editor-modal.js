@@ -16,6 +16,7 @@ import { esc } from "./html.js";
 const isRibbonNode = n => n && (n.type === "ribbon" || n.type === "curve");
 const isMotionNode = n => n && (n.type === "body" || n.type === "projectile" || n.type === "emitter");
 
+// @section ensure_motion | 确保图层节点持有合法的四点贝塞尔运动路径对象
 function ensureMotion(layer) {
   layer.data = layer.data || {};
   if (!layer.data.motion || !Array.isArray(layer.data.motion.points) || layer.data.motion.points.length !== 4) {
@@ -25,12 +26,14 @@ function ensureMotion(layer) {
 }
 
 const SVG_NS = "http://www.w3.org/2000/svg";
+// @section svg_el | 创建带属性集合的 SVG 矢量元素节点
 function svgEl(tag, attrs = {}) {
   const el = document.createElementNS(SVG_NS, tag);
   for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
   return el;
 }
 
+// @section curve_editor_modal_class | 多图层贝塞尔曲线定位与时间轴编辑弹窗控制器
 export class CurveEditorModal {
   constructor(store, cb) {
     this.store = store;
@@ -50,6 +53,8 @@ export class CurveEditorModal {
     this.rulerEl = document.getElementById("cm-ruler");
     this.tracksEl = document.getElementById("cm-layer-tracks");
     this.frameReadout = document.getElementById("cm-frame-readout");
+    this.playbackModeSel = document.getElementById("cm-playback-mode");
+    this.framesInp = document.getElementById("cm-frames");
     this.fpsSel = document.getElementById("cm-fps");
     this.playBtn = document.getElementById("cm-play");
 
@@ -154,10 +159,24 @@ export class CurveEditorModal {
     const zBtn = this.toolSeg.querySelector("[data-tool='zsplit']");
     if (zBtn) zBtn.classList.toggle("hidden", !isRibbon);
     this.fpsSel.value = String(this.store.file.playback?.fps || 24);
+    if (this.playbackModeSel) {
+      const pm = this.store.file.playback?.mode || "oneshot";
+      this.playbackModeSel.value = ["oneshot", "loop", "travel"].includes(pm) ? pm : "oneshot";
+    }
+    if (this.framesInp) {
+      const pf = clamp(Math.round(this.store.file.playback?.frames || 20), 1, 240);
+      this.framesInp.value = String(pf);
+    }
 
+    const rt = this.cb.getRuntime(this.previewNodeId);
+    const hasChar = Boolean(rt?.charFrames?.length);
     document.querySelectorAll("#cm-tool-seg .seg-btn").forEach(b => b.classList.toggle("active", b.dataset.tool === this.tool));
     document.querySelectorAll("#cm-view-seg .seg-btn").forEach(b => {
-      b.classList.remove("hidden");
+      if (b.dataset.view === "char") {
+        b.classList.toggle("hidden", !hasChar);
+      } else {
+        b.classList.remove("hidden");
+      }
       b.classList.toggle("active", this.view[b.dataset.view]);
     });
     this.playBtn.textContent = this.cb.isPlaying() ? "暂停" : "播放";
@@ -175,6 +194,23 @@ export class CurveEditorModal {
       this.renderLayerBar();
       this.renderTimeline();
     });
+    this.playbackModeSel?.addEventListener("change", () => {
+      if (!this.store) return;
+      const mode = this.playbackModeSel.value;
+      this.store.pushHistory();
+      this.store.file.playback = { fps: 24, frames: 20, ...(this.store.file.playback || {}), mode };
+      this.cb.onLayerChanged(this.previewNodeId, true);
+    });
+    this.framesInp?.addEventListener("change", () => {
+      if (!this.store) return;
+      const frames = clamp(Math.round(parseInt(this.framesInp.value, 10) || 20), 1, 240);
+      this.framesInp.value = String(frames);
+      this.store.pushHistory();
+      this.store.file.playback = { fps: 24, mode: "oneshot", ...(this.store.file.playback || {}), frames };
+      this.cb.onLayerChanged(this.previewNodeId, true);
+      this.renderTimeline();
+      this.renderStage();
+    });
     this.fpsSel.addEventListener("change", () => {
       if (!this.store) return;
       const fps = parseInt(this.fpsSel.value, 10) || 24;
@@ -182,6 +218,7 @@ export class CurveEditorModal {
       this.store.file.playback = this.store.file.playback || { fps: 24, frames: 20 };
       this.store.file.playback.fps = fps;
       this.cb.onLayerChanged(this.previewNodeId, true);
+      this.renderTimeline();
     });
     this.playBtn.addEventListener("click", () => {
       this.cb.togglePlaying();
@@ -894,7 +931,8 @@ export class CurveEditorModal {
         layer.data = layer.data || { frameStart: 0, offsetX: 0, offsetY: 0, scale: 1 };
         const bd = layer.data;
         const def = reg.get("body", layer.data?.assetId);
-        const dur = Math.min(N, def?.frames || 10);
+        const fps = rt.render.fps || this.store.file.playback?.fps || 24;
+        const dur = Math.min(N, Math.max(1, Math.round((def?.durationSec || 1.0) * fps)));
         const fs = clamp(bd.frameStart ?? 0, 0, N - 1);
         const fe = Math.min(N - 1, fs + dur - 1);
 
@@ -936,6 +974,111 @@ export class CurveEditorModal {
           window.addEventListener("pointercancel", onU);
           window.addEventListener("blur", onU);
         });
+        track.appendChild(span);
+      } else if (layer.type === "projectile") {
+        const d = layer.data || {};
+        const fs = clamp(d.frameStart ?? 1, 0, N - 1);
+        const fe = clamp(d.frameEnd ?? 15, fs, N - 1);
+        const span = document.createElement("div");
+        span.className = "tl-span proj-span";
+        span.style.left = `${(fs / N) * 100}%`;
+        span.style.width = `${((fe - fs + 1) / N) * 100}%`;
+        span.addEventListener("pointerdown", se => {
+          se.stopPropagation();
+          if (!isAct) this.selectLayer(layer.id);
+          this.store.pushHistory();
+          const rect = track.getBoundingClientRect();
+          const widthPx = Math.max(1, rect.width);
+          const os = fs, len = fe - fs, sx = se.clientX;
+          const onM = ev => {
+            if (!this.isOpen) return;
+            const df = Math.round(((ev.clientX - sx) / widthPx) * N);
+            const ns = clamp(os + df, 0, Math.max(0, N - 1 - len));
+            d.frameStart = ns;
+            d.frameEnd = ns + len;
+            this.cb.onLayerChanged(pid, false);
+            this.renderTimeline();
+            this.renderStage();
+          };
+          let finished = false;
+          const onU = () => {
+            if (finished) return;
+            finished = true;
+            window.removeEventListener("pointermove", onM);
+            window.removeEventListener("pointerup", onU);
+            window.removeEventListener("pointercancel", onU);
+            window.removeEventListener("blur", onU);
+            if (this._tlDragCleanup === onU) this._tlDragCleanup = null;
+            if (this.isOpen) this.cb.onLayerChanged(pid, true);
+          };
+          this._cancelTimelineDrag();
+          this._tlDragCleanup = onU;
+          window.addEventListener("pointermove", onM);
+          window.addEventListener("pointerup", onU);
+          window.addEventListener("pointercancel", onU);
+          window.addEventListener("blur", onU);
+        });
+        track.appendChild(span);
+      } else if (layer.type === "beam") {
+        const d = layer.data || {};
+        const fs = clamp(d.frameStart ?? 1, 0, N - 1);
+        const tot = Math.max(1, (d.chargeFrames ?? 4) + (d.holdFrames ?? 8) + (d.fadeFrames ?? 5));
+        const fe = clamp(fs + tot - 1, fs, N - 1);
+        const span = document.createElement("div");
+        span.className = "tl-span beam-span";
+        span.style.left = `${(fs / N) * 100}%`;
+        span.style.width = `${((fe - fs + 1) / N) * 100}%`;
+        span.addEventListener("pointerdown", se => {
+          se.stopPropagation();
+          if (!isAct) this.selectLayer(layer.id);
+          this.store.pushHistory();
+          const rect = track.getBoundingClientRect();
+          const widthPx = Math.max(1, rect.width);
+          const os = fs, sx = se.clientX;
+          const onM = ev => {
+            if (!this.isOpen) return;
+            const df = Math.round(((ev.clientX - sx) / widthPx) * N);
+            d.frameStart = clamp(os + df, 0, N - 1);
+            this.cb.onLayerChanged(pid, false);
+            this.renderTimeline();
+            this.renderStage();
+          };
+          let finished = false;
+          const onU = () => {
+            if (finished) return;
+            finished = true;
+            window.removeEventListener("pointermove", onM);
+            window.removeEventListener("pointerup", onU);
+            window.removeEventListener("pointercancel", onU);
+            window.removeEventListener("blur", onU);
+            if (this._tlDragCleanup === onU) this._tlDragCleanup = null;
+            if (this.isOpen) this.cb.onLayerChanged(pid, true);
+          };
+          this._cancelTimelineDrag();
+          this._tlDragCleanup = onU;
+          window.addEventListener("pointermove", onM);
+          window.addEventListener("pointerup", onU);
+          window.addEventListener("pointercancel", onU);
+          window.addEventListener("blur", onU);
+        });
+        track.appendChild(span);
+      } else if (layer.type === "emitter") {
+        const span = document.createElement("div");
+        span.className = "tl-span emitter-span";
+        span.style.left = "0%";
+        span.style.width = "100%";
+        track.appendChild(span);
+      } else if (layer.type === "custom_shape") {
+        const curves = Array.isArray(layer.data?.curves) ? layer.data.curves : [];
+        let fs = 0, fe = N - 1;
+        if (curves.length) {
+          fs = clamp(Math.min(...curves.map(c => Number.isFinite(c?.frameStart) ? c.frameStart : 0)), 0, N - 1);
+          fe = clamp(Math.max(...curves.map(c => Number.isFinite(c?.frameEnd) ? c.frameEnd : N - 1)), fs, N - 1);
+        }
+        const span = document.createElement("div");
+        span.className = "tl-span body-span";
+        span.style.left = `${(fs / N) * 100}%`;
+        span.style.width = `${((fe - fs + 1) / N) * 100}%`;
         track.appendChild(span);
       }
 

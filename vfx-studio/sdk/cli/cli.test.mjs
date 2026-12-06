@@ -696,3 +696,140 @@ test("CLI render --gif --apng --atlas --trim, inspect, remix, batch, and palette
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("CLI Wave 2A flags, doctor V9 checks, valid texture check, and batch anchor/loop/impacts + error paths", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vfx-cli-w2a-"));
+  const srcFile = path.join(dir, "loop_ground.vfx.json");
+  const batchDir = path.join(dir, "batch_out");
+  const texPlugin = path.join(dir, "valid_tex.js");
+  try {
+    // Prepare compact 12-frame loop file with custom ground anchor
+    assert.equal(run(["create", "curve", srcFile, "--name=CLI Loop Ground"]).status, 0);
+    const doc = JSON.parse(fs.readFileSync(srcFile, "utf8"));
+    doc.playback = { frames: 12, fps: 24, mode: "loop" };
+    doc.anchor = { type: "ground", offset: [16, -32], scale: 1 };
+    fs.writeFileSync(srcFile, JSON.stringify(doc, null, 2), "utf8");
+
+    // 1. inspect --audio no-op
+    const insAudio = run(["inspect", srcFile, "--audio"]);
+    assert.equal(insAudio.status, 0, insAudio.stderr);
+    const insAudioJson = JSON.parse(insAudio.stdout);
+    assert.equal(insAudioJson.ok, true);
+    assert.ok(insAudioJson.audio && insAudioJson.audio.sampleRate === 44100);
+
+    // 2. remix --no-vary-seed --no-vary-palette --vary-element --vary-trait
+    const baseSeed = doc.graph.nodes.find(n => n.type === "ribbon").data.seed;
+    const basePalId = doc.graph.nodes.find(n => n.type === "palette").data.assetId;
+    const rxRes = run([
+      "remix", srcFile, "--stdout",
+      "--count=3", "--seed=77",
+      "--no-vary-seed", "--no-vary-palette", "--vary-element", "--vary-trait"
+    ]);
+    assert.equal(rxRes.status, 0, rxRes.stderr);
+    const rxJson = JSON.parse(rxRes.stdout);
+    assert.equal(rxJson.ok, true);
+    assert.equal(rxJson.count, 3);
+    for (const v of rxJson.variants) {
+      assert.equal(v.file.graph.nodes.find(n => n.type === "ribbon").data.seed, baseSeed);
+      assert.equal(v.file.graph.nodes.find(n => n.type === "palette").data.assetId, basePalId);
+      assert.ok(v.file.graph.nodes.some(n => n.type === "element"));
+      assert.ok(v.file.graph.nodes.some(n => n.type === "trait"));
+    }
+
+    // 3. palette derive --light-shift=0.1 --no-monotonic --description="test"
+    const baseDerive = run(["palette", "derive", "azure"]);
+    assert.equal(baseDerive.status, 0, baseDerive.stderr);
+    const shiftDerive = run([
+      "palette", "derive", "azure",
+      "--light-shift=0.1", "--no-monotonic", "--description=test"
+    ]);
+    assert.equal(shiftDerive.status, 0, shiftDerive.stderr);
+    const shiftJson = JSON.parse(shiftDerive.stdout);
+    assert.equal(shiftJson.ok, true);
+    assert.equal(shiftJson.palette.description, "test");
+    assert.notEqual(shiftJson.palette.id, JSON.parse(baseDerive.stdout).palette.id);
+
+    // 4. palette list --hue=10 exits 1
+    const badListFlag = run(["palette", "list", "--hue=10"]);
+    assert.equal(badListFlag.status, 1);
+    assert.equal(JSON.parse(badListFlag.stderr).ok, false);
+
+    // 5. doctor --json reports wasm_simd, worker_pool, sdk_export, templates
+    const docJsonRes = run(["doctor", "--json"]);
+    assert.equal(docJsonRes.status, 0, docJsonRes.stderr);
+    const docReport = JSON.parse(docJsonRes.stdout);
+    const checkIds = new Set(docReport.checks.map(c => c.id));
+    for (const reqId of ["wasm_simd", "worker_pool", "sdk_export", "templates"]) {
+      assert.ok(checkIds.has(reqId), `doctor --json missing check id: ${reqId}`);
+    }
+
+    // 6. doctor --install-cli=bogus exits 1
+    const badInstallCli = run(["doctor", "--json", "--install-cli=bogus"]);
+    assert.equal(badInstallCli.status, 1);
+    const badInstallReport = JSON.parse(badInstallCli.stdout);
+    assert.equal(badInstallReport.ok, false);
+    assert.ok(badInstallReport.checks.some(c => c.id === "ai_cli_install" && c.status === "FAIL"));
+
+    // 7. vfx check happy-path on a valid temp texture plugin
+    fs.writeFileSync(texPlugin, `import { clamp } from "/sdk/core/math.js";
+export default {
+  id: "cli_test_tex",
+  type: "texture",
+  name: "CLI 测试笔触",
+  audio: { material: "steel" },
+  timeline(life, revealFrac) {
+    const r = clamp(life / Math.max(0.05, revealFrac), 0, 1);
+    return { uMin: 0, uMax: r, alpha: 1 - Math.max(0, (life - 0.6) / 0.4), wMul: 1 };
+  },
+  sample(ctx) {
+    const edge = 1 - Math.abs(ctx.v);
+    if (edge < 0.08) return 0;
+    if (edge > 0.78) return 6;
+    if (edge > 0.52) return 4;
+    return 2;
+  }
+};
+`, "utf8");
+    const checked = run(["check", "texture", texPlugin]);
+    assert.equal(checked.status, 0, checked.stderr || checked.stdout);
+    const checkJson = JSON.parse(checked.stdout);
+    assert.equal(checkJson.ok, true);
+    assert.equal(checkJson.meta.id, "cli_test_tex");
+
+    // 8. vfx batch error paths (invalid --seeds, --max overflow)
+    const badSeeds = run(["batch", srcFile, batchDir, "--seeds=1.5"]);
+    assert.equal(badSeeds.status, 1);
+    assert.equal(JSON.parse(badSeeds.stderr).ok, false);
+
+    const badSeedsNaN = run(["batch", srcFile, batchDir, "--seeds=abc"]);
+    assert.equal(badSeedsNaN.status, 1);
+    assert.equal(JSON.parse(badSeedsNaN.stderr).ok, false);
+
+    const maxOverflow = run(["batch", srcFile, batchDir, "--palettes=azure,crimson", "--seeds=1,2", "--max=2"]);
+    assert.equal(maxOverflow.status, 1);
+    assert.equal(JSON.parse(maxOverflow.stderr).ok, false);
+
+    // 9. vfx batch preserves anchor, loop, and impacts across exported engine manifests
+    const batchOk = run([
+      "batch", srcFile, batchDir,
+      "--palettes=azure", "--seeds=11",
+      "--gif", "--apng", "--atlas=aseprite,godot", "--inspect"
+    ]);
+    assert.equal(batchOk.status, 0, batchOk.stderr);
+    const batchJson = JSON.parse(batchOk.stdout);
+    assert.equal(batchJson.ok, true);
+    const item = batchJson.items[0];
+    const aseprite = JSON.parse(fs.readFileSync(item.files.aseprite, "utf8"));
+    assert.deepEqual(aseprite.meta.anchor, { x: 0.625, y: 0.6 });
+    assert.ok(Array.isArray(aseprite.meta.vfxEvents) && aseprite.meta.vfxEvents.length > 0, "batch aseprite should preserve impacts");
+    const godot = fs.readFileSync(item.files.godot, "utf8");
+    assert.match(godot, /"loop": true/);
+    assert.match(godot, /metadata\/vfx_anchor = Vector2\(0\.625, 0\.6\)/);
+    assert.match(godot, /metadata\/vfx_events = /);
+    // GIF infinite loop includes NETSCAPE2.0 when playback.mode === "loop"
+    const gifBytes = fs.readFileSync(item.files.gif);
+    assert.ok(gifBytes.includes(Buffer.from("NETSCAPE2.0", "ascii")));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

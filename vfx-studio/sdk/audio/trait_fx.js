@@ -1,5 +1,6 @@
 /**
- * Layer 2: 12 Reusable Element-Modifiable Trait Audio DSP Processors
+ * Layer 2: 13 Reusable Element-Modifiable Trait Audio DSP Processors
+ * (+ 2 legacy compatibility aliases: `light_bend`, `power_outline`)
  *
  * STRICT ARCHITECTURAL GUARANTEE:
  * - ZERO Body IDs anywhere in this file! Every Trait operates purely on:

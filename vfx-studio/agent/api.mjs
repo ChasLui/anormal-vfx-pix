@@ -38,6 +38,8 @@ import { batchRenderMatrix } from "../sdk/node/batch.mjs";
 import { assertPathWithinRoot, readFileIfExists, validateSafeDir, writeFileAtomic } from "../sdk/node/fs-safe.mjs";
 import { exportVfxToMc3d } from "../sdk/mc3d/exporter.js";
 import {
+  MAX_RESUME_CODE,
+  MAX_RESUME_THINKING,
   generateVfxAsset,
   getGeneratedModuleSource,
   loadGeneratedAssets,
@@ -58,9 +60,9 @@ const CATALOG_PATH = path.join(STUDIO_DIR, "projects", ".catalog.json");
 
 const MAX_ID_LEN = 64;
 const MAX_CODE_MODE_BYTES = 256 * 1024;
-const MAX_RESUME_THINKING_CHARS = 64 * 1024;
-const MAX_RESUME_CODE_CHARS = 128 * 1024;
 const VALID_ID_RE = /^[a-z0-9_-]{1,64}$/i;
+
+export { MAX_RESUME_THINKING, MAX_RESUME_CODE };
 
 export const GENERATED_ASSET_KINDS = ["texture", "body", "trait", "element"];
 export const PRESETS = [
@@ -138,7 +140,7 @@ function writeCatalog(catalog) {
 }
 
 // @section install_palette | 加锁校验并持久化自定义七阶色板
-export function installPalette({ id, name, colors } = {}) {
+export function installPalette({ id, name, colors, description } = {}) {
   if (!isValidId(id)) {
     return { ok: false, error: "id must be a 1-64 char string matching /^[a-z0-9_-]+$/i" };
   }
@@ -148,7 +150,15 @@ export function installPalette({ id, name, colors } = {}) {
   if (!Array.isArray(colors) || colors.length !== 7 || !colors.every(isHexColor)) {
     return { ok: false, error: "colors must be an array of 7 hex strings like #aabbcc" };
   }
-  const palette = { id, name: name.trim(), colors: colors.map(c => c.toLowerCase()) };
+  if (description !== undefined && description !== null && typeof description !== "string") {
+    return { ok: false, error: "description must be a string" };
+  }
+  const palette = {
+    id,
+    name: name.trim(),
+    ...(typeof description === "string" && description.trim() ? { description: description.trim() } : {}),
+    colors: colors.map(c => c.toLowerCase())
+  };
   const catalog = withFileLock(`${CATALOG_PATH}.lock`, () => {
     const current = readCatalog();
     current.customPalettes = [palette, ...current.customPalettes.filter(p => p.id !== id)];
@@ -634,7 +644,12 @@ export function derivePalette({
   };
 
   if (install === true) {
-    const installed = installPalette({ id: paletteOut.id, name: paletteOut.name, colors: paletteOut.colors });
+    const installed = installPalette({
+      id: paletteOut.id,
+      name: paletteOut.name,
+      description: paletteOut.description,
+      colors: paletteOut.colors
+    });
     if (!installed.ok) return installed;
     return {
       ok: true,
@@ -676,20 +691,22 @@ export function renderPreviewFile(input, options = {}) {
   return renderPreview(input, { ...opts, customPalettes, extraAssets });
 }
 
-// @section export_mc3d_file | 校验并导出单个 .vfx.json 为网易 Minecraft 3D 资源包与 ModSDK 包
-export function exportMc3dFile(input, { outDir, namespace = "pixvfx", includeManifests = true, extraAssets = [] } = {}) {
-  if (typeof outDir !== "string" || !outDir.trim() || outDir.includes("\0")) {
-    throw new Error("exportMc3dFile requires a valid non-empty outDir path");
-  }
+// @section export_mc3d_file | 校验目录边界并导出单个工程为网易 Minecraft 3D 资源包与 ModSDK 包
+export function exportMc3dFile(input, { outDir, namespace = "pixvfx", includeManifests = true, allowedRoot = null, extraAssets = [] } = {}) {
+  const absOut = validateSafeDir(outDir, { allowedRoot, label: "outDir" });
   const fileObj = loadInput(input);
-  const customPalettes = getCustomPalettes();
+  const customPalettes = [
+    ...(Array.isArray(fileObj.customPalettes) ? fileObj.customPalettes : []),
+    ...getCustomPalettes()
+  ];
   const reg = createRegistry(customPalettes, Array.isArray(extraAssets) ? extraAssets : []);
   const check = validateVfxFile(fileObj, reg);
   if (!check.ok) {
     return { ok: false, errors: check.errors, warnings: check.warnings };
   }
   return exportVfxToMc3d([fileObj], reg, {
-    outDir: path.resolve(outDir),
+    outDir: absOut,
+    ...(allowedRoot !== undefined && allowedRoot !== null ? { allowedRoot } : {}),
     namespace,
     includeManifests: includeManifests !== false
   });
@@ -760,16 +777,16 @@ export async function generateAsset(options = {}) {
     if (typeof resumeThinking !== "string") {
       throw new Error("resumeThinking must be a string");
     }
-    if (resumeThinking.length > MAX_RESUME_THINKING_CHARS) {
-      throw new Error(`resumeThinking exceeds ${MAX_RESUME_THINKING_CHARS} characters limit`);
+    if (resumeThinking.length > MAX_RESUME_THINKING) {
+      throw new Error(`resumeThinking exceeds ${MAX_RESUME_THINKING} characters limit`);
     }
   }
   if (resumeCode !== undefined) {
     if (typeof resumeCode !== "string") {
       throw new Error("resumeCode must be a string");
     }
-    if (resumeCode.length > MAX_RESUME_CODE_CHARS) {
-      throw new Error(`resumeCode exceeds ${MAX_RESUME_CODE_CHARS} characters limit`);
+    if (resumeCode.length > MAX_RESUME_CODE) {
+      throw new Error(`resumeCode exceeds ${MAX_RESUME_CODE} characters limit`);
     }
   }
   let sketchContext = rest.sketchContext;

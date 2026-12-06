@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 /**
- * Zero-dependency MCP (Model Context Protocol) stdio server for VFX Studio.
+ * Zero-dependency MCP (Model Context Protocol) stdio server for VFX Studio (16 tools).
  *
  * Tools:  vfx_catalog / vfx_validate / vfx_create / vfx_render / vfx_export_mc3d /
- *         vfx_preview / vfx_check_asset / vfx_install_asset / vfx_install_palette /
+ *         vfx_preview / vfx_inspect / vfx_remix / vfx_batch / vfx_derive_palette /
+ *         vfx_check_asset / vfx_install_asset / vfx_install_palette /
  *         vfx_generate (with resumeThinking/resumeCode) / vfx_job (poll/handoff/cancel) /
  *         vfx_run (code mode)
  * Resources: skill SOP, subskills, vfx-file schema, postfx principles,
@@ -20,6 +21,8 @@ import { fileURLToPath } from "node:url";
 import {
   CATALOG_TYPES,
   GENERATED_ASSET_KINDS,
+  MAX_RESUME_CODE,
+  MAX_RESUME_THINKING,
   PRESETS,
   batchRender,
   checkAsset,
@@ -40,15 +43,13 @@ import {
   validateFile
 } from "./api.mjs";
 import { PALETTE_DERIVE_PRESETS } from "../sdk/core/palette-derive.js";
-import { readFileIfExists } from "../sdk/node/fs-safe.mjs";
+import { readFileIfExists, validateSafeDir, writeFileAtomic } from "../sdk/node/fs-safe.mjs";
 
 const SERVER_NAME = "vfx-studio";
 const SERVER_VERSION = "1.1.0";
 const SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
 const MAX_HEADER_BYTES = 16 * 1024;
-const MAX_RESUME_THINKING_CHARS = 64 * 1024;
-const MAX_RESUME_CODE_CHARS = 128 * 1024;
 const CRLF2 = Buffer.from("\r\n\r\n");
 const LF2 = Buffer.from("\n\n");
 const HEADER_LINE_RE = /^(?:content-length|content-type)\s*:/i;
@@ -96,7 +97,13 @@ const TOOLS = [
       type: "object",
       properties: {
         preset: { type: "string", enum: PRESETS, default: "curve" },
+        id: { type: "string" },
         name: { type: "string" },
+        category: { type: "string" },
+        subtype: { type: "string" },
+        pipeline: { type: "string", enum: ["pixel", "mc3d"] },
+        prompt: { type: "string" },
+        source: { type: "string" },
         elements: { type: "array", items: { type: "string" } },
         playback: { type: "object" },
         anchor: { type: "object" },
@@ -122,7 +129,7 @@ const TOOLS = [
         atlas: { type: "string", description: "Engine atlas format(s): aseprite | godot | phaser | unity | css | all (or comma-separated)." },
         trim: { type: "boolean", default: false, description: "Trim transparent borders when packing atlas PNG." },
         fps: { type: "number", minimum: 1, maximum: 120, description: "Optional FPS override for animated/atlas outputs." },
-        scale: { type: "number", minimum: 1, maximum: 4, default: 1, description: "Nearest-neighbor pixel scale (1..4) for GIF/APNG/atlas." }
+        scale: { type: "integer", minimum: 1, maximum: 4, default: 1, description: "Nearest-neighbor pixel scale (1..4) for GIF/APNG/atlas." }
       },
       required: ["outDir"],
       anyOf: [{ required: ["file"] }, { required: ["path"] }],
@@ -207,6 +214,7 @@ const TOOLS = [
       properties: {
         id: { type: "string", description: "Palette id, referenced by palette nodes." },
         name: { type: "string" },
+        description: { type: "string" },
         colors: { type: "array", items: { type: "string" }, minItems: 7, maxItems: 7, description: "Seven monotonic hex colors, dark to bright." }
       },
       required: ["id", "name", "colors"],
@@ -230,17 +238,17 @@ const TOOLS = [
         regenerateWithSketch: { type: "boolean", default: false },
         resumeThinking: {
           type: "string",
-          maxLength: MAX_RESUME_THINKING_CHARS,
+          maxLength: MAX_RESUME_THINKING,
           description: "Optional saved thinking notes (max 64KB) to skip rethinking and jump directly into code generation."
         },
         resumeCode: {
           type: "string",
-          maxLength: MAX_RESUME_CODE_CHARS,
+          maxLength: MAX_RESUME_CODE,
           description: "Optional partial code draft (max 128KB) preserved alongside resumeThinking."
         },
         background: { type: "boolean", default: false, description: "Return a jobId immediately; poll, handoff, or cancel with vfx_job." }
       },
-      required: ["prompt"],
+      anyOf: [{ required: ["prompt"] }, { required: ["sketchContext"] }, { required: ["sketchPath"] }],
       additionalProperties: false
     },
     annotations: { readOnlyHint: false }
@@ -441,6 +449,9 @@ function validateToolArgs(toolDef, args) {
       Array.isArray(branch.required) && branch.required.every(req => args[req] !== undefined)
     );
     if (!matched) {
+      if (toolDef.name === "vfx_generate") {
+        return 'Missing required argument "prompt" for tool vfx_generate (or provide sketchContext / sketchPath)';
+      }
       const options = schema.anyOf.map(b => (b.required || []).join("+")).join(" or ");
       return `Provide at least one of: ${options}`;
     }
@@ -486,8 +497,15 @@ function validateToolArgs(toolDef, args) {
       return `Argument "${key}" must be one of: ${spec.enum.join(", ")}`;
     }
   }
-  if (toolDef.name === "vfx_generate" && !args.prompt.trim()) {
-    return 'Argument "prompt" must be a non-empty string';
+  if (toolDef.name === "vfx_generate") {
+    const hasPrompt = typeof args.prompt === "string" && args.prompt.trim().length > 0;
+    const hasSketch = Boolean(
+      (isPlainObject(args.sketchContext) && Array.isArray(args.sketchContext.curves) && args.sketchContext.curves.length > 0)
+      || (typeof args.sketchPath === "string" && args.sketchPath.trim().length > 0)
+    );
+    if (!hasPrompt && !hasSketch) {
+      return 'Argument "prompt" must be a non-empty string unless sketchPath or sketchContext with curves is provided';
+    }
   }
   if (toolDef.name === "vfx_job" && !args.jobId.trim()) {
     return 'Argument "jobId" must be a non-empty string';
@@ -691,9 +709,9 @@ async function callTool(name, args = {}, signal = null, onProgress = null) {
       }
       const created = createFile({ ...createArgs, extraAssets: await loadGeneratedAssets() });
       if (created.ok && writePath) {
-        const out = path.resolve(writePath);
-        fs.mkdirSync(path.dirname(out), { recursive: true });
-        fs.writeFileSync(out, JSON.stringify(created.file, null, 2) + "\n", "utf8");
+        const resolved = path.resolve(writePath);
+        validateSafeDir(path.dirname(resolved));
+        const out = writeFileAtomic(resolved, JSON.stringify(created.file, null, 2) + "\n", "utf8");
         created.writtenTo = out;
       }
       return jsonResult(created);
@@ -729,7 +747,8 @@ async function callTool(name, args = {}, signal = null, onProgress = null) {
         content: [
           { type: "image", data: png, mimeType: "image/png" },
           { type: "text", text: JSON.stringify(meta, null, 2) }
-        ]
+        ],
+        structuredContent: meta
       };
     }
     case "vfx_check_asset":
@@ -741,7 +760,9 @@ async function callTool(name, args = {}, signal = null, onProgress = null) {
     case "vfx_generate":
       return jsonResult(await generateAsset({
         targetKind: args.targetKind || "body",
-        prompt: args.prompt,
+        prompt: (typeof args.prompt === "string" && args.prompt.trim())
+          ? args.prompt
+          : (args.sketchContext?.name || "自定义曲线特效主体"),
         mode: args.mode,
         customAudio: args.customAudio,
         sketchContext: args.sketchContext,

@@ -31,7 +31,7 @@ function lumaBucketFromRgb(r, g, b) {
   return 6;
 }
 
-// @section sample_exact_level_histogram | 复用管线无合成路径精确采样白模 0..6 级直方图
+// @section sample_exact_level_histogram | 复用管线无合成路径精确采样白模 0..6 级直方图（含透明度与混合模式可见性修正）
 function sampleExactLevelHistogram(project, registry, W, H, N) {
   const hist = [0, 0, 0, 0, 0, 0, 0];
   const layers = (project.layers || []).filter(l => l && !l.hidden);
@@ -48,12 +48,41 @@ function sampleExactLevelHistogram(project, registry, W, H, N) {
   for (let f = 0; f < N; f++) {
     frameMax.fill(0);
     for (let li = 0; li < preps.length; li++) {
-      const res = renderPreparedLayerFrame(preps[li], f, project, surf, tmpSurf, states[li], null, null, registry, false);
-      if (!res) continue;
+      const prep = preps[li];
+      const blend = prep.blend;
+      const opacity = prep.opacity;
+      if (blend !== "mask" && opacity <= 0) continue;
+      if (blend === "mask" && opacity <= 0) {
+        frameMax.fill(0);
+        continue;
+      }
+      const res = renderPreparedLayerFrame(prep, f, project, surf, tmpSurf, states[li], null, null, registry, false);
+      if (!res) {
+        if (blend === "mask") frameMax.fill(0);
+        continue;
+      }
       const lvArr = surf.level;
-      for (let i = 0; i < lvArr.length; i++) {
-        const lv = lvArr[i];
-        if (lv > frameMax[i]) frameMax[i] = lv > 6 ? 6 : lv;
+      if (blend === "mask") {
+        const ltArr = surf.light;
+        for (let i = 0; i < lvArr.length; i++) {
+          if (frameMax[i] === 0) continue;
+          if (lvArr[i] === 0 && ltArr[i] <= 0.08) frameMax[i] = 0;
+        }
+      } else if (blend === "subtract") {
+        for (let i = 0; i < lvArr.length; i++) {
+          const dstLv = frameMax[i];
+          if (dstLv === 0) continue;
+          const srcLv = lvArr[i];
+          if (srcLv === 0) continue;
+          const clampedSrc = srcLv > 6 ? 6 : srcLv;
+          const nextLv = Math.round(dstLv - clampedSrc * opacity);
+          frameMax[i] = nextLv > 0 ? nextLv : 0;
+        }
+      } else {
+        for (let i = 0; i < lvArr.length; i++) {
+          const lv = lvArr[i];
+          if (lv > frameMax[i]) frameMax[i] = lv > 6 ? 6 : lv;
+        }
       }
     }
     for (let i = 0; i < frameMax.length; i++) {

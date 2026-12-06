@@ -1,10 +1,11 @@
 /**
  * Palettes: 7 colors mapped to white-box levels (0 = shadow/halo rim ... 6 = hot white core).
- * Includes 7 classic palettes + 6 element palettes extracted from elements/index.js,
+ * Includes 7 classic + 11 element + 5 stylistic = 23 palettes,
  * plus `generateMonotonicPalette(baseHex)` for creating custom pixel-crisp 7-step ramps.
  */
 import { clamp, hexToRgb, hslToHex } from "../../core/math.js";
 
+// @section rgb_to_hsl | 将 0..255 RGB 通道转换为色相饱和度亮度三元组
 function rgbToHsl(r, g, b) {
   r /= 255; g /= 255; b /= 255;
   const max = Math.max(r, g, b), min = Math.min(r, g, b);
@@ -20,6 +21,7 @@ function rgbToHsl(r, g, b) {
   return [h, s * 100, l * 100];
 }
 
+// @section generate_monotonic_palette | 由基准色生成亮度单调递增的七阶像素特效色板
 /**
  * Generate a luminance-monotonic 7-step pixel VFX palette from a single base hex color.
  * Applies subtle cool-shadow / warm-highlight hue shifting for painterly pixel depth.

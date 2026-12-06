@@ -5,7 +5,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
-import { createRegistry } from "../assets/registry.js";
+import { BUILTIN, createRegistry } from "../assets/registry.js";
 import { compileVfxFile, validateVfxFile, VFX_FILE_FORMAT } from "../core/vfx-file.js";
 import { renderClip, renderClipFrames } from "../core/pipeline.js";
 import { bakeClipAudio } from "../audio/clip-audio.js";
@@ -504,6 +504,25 @@ export function loadVfxInput(input) {
   return input;
 }
 
+// @section merge_registry_with_palettes | 在保留原注册表全部资产的前提下合并额外自定义色板
+function mergeRegistryWithPalettes(baseReg, extraPalettes, extraAssets = []) {
+  if (!extraPalettes.length && !extraAssets.length) return baseReg;
+  const builtinPalMap = new Map(BUILTIN.palette.map(p => [p.id, p]));
+  const baseCustomPalettes = typeof baseReg.list === "function"
+    ? baseReg.list("palette").filter(p => p && builtinPalMap.get(p.id) !== p)
+    : [];
+  const baseExtras = [];
+  if (typeof baseReg.list === "function") {
+    for (const type of ["texture", "body", "trait", "element", "mc_shader", "mc_postfx"]) {
+      const biMap = new Map((BUILTIN[type] || []).map(a => [a.id, a]));
+      for (const a of baseReg.list(type)) {
+        if (a && biMap.get(a.id) !== a) baseExtras.push(a);
+      }
+    }
+  }
+  return createRegistry([...extraPalettes, ...baseCustomPalettes], [...baseExtras, ...extraAssets]);
+}
+
 // @section prepare_project | 校验并编译 VFX 工程与资产注册表
 export function prepareProject(input, { registry = null, customPalettes = [], extraAssets = [] } = {}) {
   const raw = loadVfxInput(input);
@@ -511,10 +530,12 @@ export function prepareProject(input, { registry = null, customPalettes = [], ex
     ...(Array.isArray(raw.customPalettes) ? raw.customPalettes : []),
     ...customPalettes
   ];
-  const reg = registry || createRegistry(palettes, extraAssets);
+  const reg = registry
+    ? (palettes.length > 0 || extraAssets.length > 0 ? mergeRegistryWithPalettes(registry, palettes, extraAssets) : registry)
+    : createRegistry(palettes, extraAssets);
   const isVfxFile = raw.format === VFX_FILE_FORMAT;
   if (isVfxFile) {
-    const check = validateVfxFile(raw);
+    const check = validateVfxFile(raw, reg);
     if (!check.ok) throw new Error(`Invalid VFX file: ${check.errors.join("; ")}`);
   } else {
     if (raw.format !== undefined) {
@@ -1124,13 +1145,13 @@ export function writeExtraExports({
   // @section write_extra_exports:anim | 编码并写入可选的 GIF89a 与 APNG 动图
   if (gif) {
     const gifPath = path.join(absOut, `${base}_anim.gif`);
-    const gifBytes = encodeGifRgbaFrames(rgbaFrames, width, height, { fps, scale, loop: 0 });
+    const gifBytes = encodeGifRgbaFrames(rgbaFrames, width, height, { fps, scale, loop: loop ? 0 : false });
     writeFileAtomic(gifPath, gifBytes);
     extraFiles.gif = gifPath;
   }
   if (apng) {
     const apngPath = path.join(absOut, `${base}_anim.png`);
-    const apngBytes = encodeApngRgbaFrames(rgbaFrames, width, height, { fps, scale, loop: 0 });
+    const apngBytes = encodeApngRgbaFrames(rgbaFrames, width, height, { fps, scale, loop: loop ? 0 : 1 });
     writeFileAtomic(apngPath, apngBytes);
     extraFiles.apng = apngPath;
   }

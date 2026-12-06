@@ -7,6 +7,7 @@ import { bakeClipAudio } from "../sdk/audio/clip-audio.js";
 import { SR } from "../sdk/audio/dsp_core.js";
 import { clamp } from "../sdk/core/math.js";
 import { createVfxFile, migrateFromVfxGraph } from "../sdk/core/vfx-file.js";
+import { derivePaletteColors } from "../sdk/core/palette-derive.js";
 import {
   composeRenderFramesRgba,
   encodeGifRgbaFrames,
@@ -40,12 +41,40 @@ let generatedManifest = [];
 let loadedGenAssets = [];
 let registry = createRegistry(customPalettes, loadedGenAssets);
 
-function rebuildRegistry() {
-  registry = createRegistry(customPalettes, loadedGenAssets);
+// @section get_effective_custom_palettes | 合并全局自定义色板与当前工程内嵌自定义色板
+function getEffectiveCustomPalettes(fileObj = null) {
+  const embedded = Array.isArray(fileObj?.customPalettes)
+    ? fileObj.customPalettes.filter(p => p && typeof p.id === "string" && p.id.trim())
+    : [];
+  if (!embedded.length) return customPalettes;
+  const byId = new Map();
+  for (const p of customPalettes) {
+    if (p?.id) byId.set(p.id, p);
+  }
+  const baseReg = createRegistry([...byId.values()], loadedGenAssets);
+  for (const p of embedded) {
+    if (Array.isArray(p.colors) && p.colors.length === 7) {
+      byId.set(p.id, p);
+    } else if (p.derive && typeof p.derive === "object") {
+      const refId = p.basePaletteId || p.baseId || "mono";
+      const basePal = byId.get(refId) || baseReg.get("palette", refId) || baseReg.get("palette", "mono");
+      const baseColors = basePal?.colors || basePal?.palette || ["#0d0f14", "#2a2f3a", "#4a5262", "#737d90", "#a3acbd", "#d4d9e3", "#ffffff"];
+      const { derive: _bakedDerive, ...rest } = p;
+      byId.set(p.id, { ...rest, colors: derivePaletteColors(baseColors, p.derive) });
+    }
+  }
+  return [...byId.values()];
+}
+
+// @section rebuild_registry | 重建包含全局与工程内嵌自定义色板及动态资产的注册表
+function rebuildRegistry(fileObj = null) {
+  const activeFile = fileObj ?? (typeof tabs !== "undefined" ? tabs?.activeTab?.store?.file : null);
+  registry = createRegistry(getEffectiveCustomPalettes(activeFile), loadedGenAssets);
   if (window.__vfxStudio) window.__vfxStudio.registry = registry;
   return registry;
 }
 
+// @section hot_load_generated_entry | 动态热加载单条已生成的 ESM 资产插件
 async function hotLoadGeneratedEntry(entry) {
   if (!entry?.url) return null;
   try {
@@ -76,6 +105,7 @@ let audioCtx = null;
 let activeAudioSrc = null;
 let audioPlaySeq = 0;
 
+// @section stop_active_audio | 停止当前正在播放的舞台音效节点并断开连接
 function stopActiveAudio() {
   audioPlaySeq++;
   if (!activeAudioSrc) return;
@@ -86,6 +116,7 @@ function stopActiveAudio() {
   try { src.disconnect(); } catch {}
 }
 
+// @section ensure_audio_unlocked | 按需初始化并恢复浏览器 WebAudio 上下文
 function ensureAudioUnlocked() {
   try {
     if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: SR });
@@ -103,6 +134,7 @@ window.addEventListener("pagehide", () => {
   }
 });
 
+// @section play_stereo_buffer | 播放指定双声道浮点音频缓冲并同步当前倍速
 function playStereoBuffer(L, R) {
   if (muted || !L?.length || !R?.length) return;
   try {
@@ -139,6 +171,7 @@ function playStereoBuffer(L, R) {
 // Toast
 const toastEl = document.getElementById("toast");
 let toastTimer = null;
+// @section show_toast | 显示短暂浮动状态提示条并自动隐藏
 function showToast(msg) {
   toastEl.textContent = msg;
   toastEl.classList.remove("hidden");
@@ -152,6 +185,7 @@ const pendingWorkerJobs = new Map();
 const latestJobByKey = new Map();
 let jobSeq = 1;
 
+// @section handle_worker_failure | 处理后台烘焙线程异常并安全回退至主线程渲染
 function handleWorkerFailure(reason) {
   const dead = bakeWorker;
   bakeWorker = null;
@@ -189,26 +223,48 @@ try {
 
 // Per-key runtime cache (`__file_stage__` for the open file, plus mini-canvas node IDs)
 const runtimes = new Map();
+// @section get_runtime | 按运行态键名读取帧缓存与音频烘焙状态
 function getRuntime(key) {
   return runtimes.get(key) || null;
 }
 
+// @section make_file_id | 生成短随机工程唯一标识符
 function makeFileId() {
   if (typeof crypto?.randomUUID === "function") return crypto.randomUUID().replace(/-/g, "").slice(0, 8);
   return `${Date.now().toString(36)}${(jobSeq++).toString(36)}`.slice(-8);
 }
 
+// @section to_render_project | 按白模审视开关转换编译工程并剥离色板与元素注入
 function toRenderProject(compiled) {
-  return whitebox
-    ? { ...compiled, layers: compiled.layers.map(l => ({ ...l, paletteId: "mono", elementId: null })) }
-    : compiled;
+  if (!whitebox) return compiled;
+  return {
+    ...compiled,
+    layers: compiled.layers.map(l => {
+      const next = {
+        ...l,
+        paletteId: "mono",
+        elementId: null,
+        elementPaletteId: null,
+        traits: (l.traits || []).map(tr => {
+          const t = { ...tr, elementId: null, paletteId: null };
+          delete t.paletteDerive;
+          return t;
+        })
+      };
+      delete next.paletteTransform;
+      delete next.elementPaletteDerive;
+      return next;
+    })
+  };
 }
 
+// @section bake_runtime_key | 异步或同步烘焙指定键名的像素帧序列与音效缓冲
 function bakeRuntimeKey(key, compiled, opts = {}) {
   const existing = runtimes.get(key) || { frame: 0, acc: 0, version: 0, frameCache: new Map(), charFrames: [] };
   runtimes.set(key, existing);
   const renderProject = toRenderProject(compiled);
   const bakeAudio = key === "__file_stage__";
+  const effectivePalettes = getEffectiveCustomPalettes(tabs?.activeTab?.store?.file);
   const jobId = jobSeq++;
   latestJobByKey.set(key, jobId);
 
@@ -244,7 +300,7 @@ function bakeRuntimeKey(key, compiled, opts = {}) {
         nodeId: key,
         project: compiled,
         renderProject,
-        customPalettes,
+        customPalettes: effectivePalettes,
         generatedModules: generatedManifest,
         bakeAudio
       });
@@ -257,6 +313,7 @@ function bakeRuntimeKey(key, compiled, opts = {}) {
   }
 }
 
+// @section rebake_active_file | 重新编译并烘焙当前激活标签页的主舞台与节点缩略预览
 function rebakeActiveFile(sync = false) {
   const tab = tabs.activeTab;
   if (!tab) return;
@@ -289,6 +346,7 @@ function rebakeActiveFile(sync = false) {
 // CORE CONTROLLERS
 // =========================================================================
 const saveBadgeEl = document.getElementById("save-status");
+// @section sync_save_badge | 根据标签页脏标记与保存状态刷新顶部保存指示点
 function syncSaveBadge(tab) {
   if (!tab) {
     saveBadgeEl.className = "save-dot";
@@ -336,6 +394,7 @@ const tabs = new TabManager({
       if (tabs.activeTab !== tab) return;
       updateUndoRedoButtons();
       if (reason === "graph" || reason === "wires") {
+        rebuildRegistry(tab.store.file);
         canvas.rebuildNodes();
       }
       if (reason === "mc3d_param") {
@@ -367,11 +426,18 @@ const tabs = new TabManager({
     emptyEl.classList.add("hidden");
     if (kind === "open" || kind === "switch" || kind === "close") {
       stopActiveAudio();
+      rebuildRegistry(tab.store.file);
       const stageRt = runtimes.get("__file_stage__");
       if (stageRt) {
+        stageRt.render = null;
+        stageRt.baked = null;
         stageRt.frame = 0;
         stageRt.acc = 0;
+        stageRt.dir = 1;
+        stageRt.version++;
+        stageRt.frameCache.clear();
       }
+      stagePanel.clearPreview();
       canvas.setStore(tab.store);
       modal.setStore(tab.store);
       sidebar.setActiveFile(tab.path);
@@ -382,6 +448,7 @@ const tabs = new TabManager({
 });
 
 let ensuringTabPromise = null;
+// @section ensure_active_tab | 无打开工程时自动创建空白工程并激活标签页
 async function ensureActiveTab() {
   if (tabs.activeTab) return tabs.activeTab;
   if (ensuringTabPromise) return ensuringTabPromise;
@@ -435,6 +502,7 @@ const canvas = new GraphCanvas({
   onToast: showToast
 });
 
+// @section apply_generated_result | 应用文生特效结果并热加载节点至当前画布
 async function applyGeneratedResult(res, worldPos = null) {
   const tab = tabs.activeTab || await ensureActiveTab();
   const x = Math.round((worldPos?.x ?? (180 + ((tab?.store.nodes.length || 0) % 4) * 52)) - 40);
@@ -504,6 +572,7 @@ async function applyGeneratedResult(res, worldPos = null) {
   }
 }
 
+// @section update_ai_topbar_badge | 刷新顶栏 AI 通道连通性状态徽章文案
 function updateAiTopbarBadge(cfg) {
   const btn = document.getElementById("btn-ai-config");
   const dot = document.getElementById("ai-cfg-dot");
@@ -713,14 +782,22 @@ const modal = new CurveEditorModal(null, {
   onToast: showToast
 });
 
+// @section get_stage_playback_meta | 获取当前舞台含三维场景回退的有效总帧数与帧率
+function getStagePlaybackMeta() {
+  const rt = getRuntime("__file_stage__");
+  const frameCount = rt?.render?.frameCount || stagePanel?.mc3dScene?.frameCount || 0;
+  const fps = rt?.render?.fps || stagePanel?.mc3dScene?.fps || 24;
+  return { rt, frameCount, fps };
+}
+
 // @section stage_playback_helpers | 统一处理舞台播放暂停变速往返与逐帧步进控制
 function toggleStagePlay() {
   playing = !playing;
   if (playing) {
-    const rt = getRuntime("__file_stage__");
+    const { rt, frameCount } = getStagePlaybackMeta();
     if (rt) {
       rt.dir = 1;
-      if (rt.frame >= (rt.render?.frameCount || 1) - 1) rt.frame = 0;
+      if (frameCount > 0 && rt.frame >= frameCount - 1) rt.frame = 0;
     }
     auditionCurrentFile();
   } else {
@@ -731,12 +808,15 @@ function toggleStagePlay() {
 
 // @section step_stage_frame | 暂停播放并将当前舞台精确步进指定帧数
 function stepStageFrame(delta) {
-  const rt = getRuntime("__file_stage__");
-  if (!rt?.render?.frameCount) return;
+  let { rt, frameCount } = getStagePlaybackMeta();
+  if (!frameCount) return;
+  if (!rt) {
+    rt = { frame: 0, acc: 0, dir: 1, version: 0, frameCache: new Map(), charFrames: [] };
+    runtimes.set("__file_stage__", rt);
+  }
   playing = false;
   stopActiveAudio();
-  const N = rt.render.frameCount;
-  rt.frame = ((rt.frame + delta) % N + N) % N;
+  rt.frame = ((rt.frame + delta) % frameCount + frameCount) % frameCount;
   rt.acc = 0;
   stagePanel.syncMeta();
 }
@@ -784,6 +864,7 @@ const stagePanel = new StagePanel({
   }
 });
 
+// @section join_rel | 拼接项目目录与子路径为相对路径
 function joinRel(folderPath, name) {
   return folderPath ? `${folderPath}/${name}` : name;
 }
@@ -920,6 +1001,12 @@ const sidebar = new SidebarController({
       const dstPath = joinRel(targetFolder, base);
       if (srcPath === dstPath) return;
       try {
+        const affectedTabs = tabs.tabs.filter(t =>
+          t.dirty && (t.path === srcPath || (!srcPath.endsWith(".vfx.json") && t.path.startsWith(`${srcPath}/`)))
+        );
+        for (const dirtyTab of affectedTabs) {
+          await fsClient.saveNow(dirtyTab.path, dirtyTab.store.file);
+        }
         fsClient.cancelSave(srcPath);
         if (!srcPath.endsWith(".vfx.json")) fsClient.cancelSavesUnder(srcPath);
         await fsClient.move(srcPath, dstPath);
@@ -1033,6 +1120,7 @@ const sidebar = new SidebarController({
 // TAB BAR, AUDIO, EXPORTS & TOOLBAR
 // =========================================================================
 const tabBarEl = document.getElementById("tab-bar");
+// @section render_tab_bar | 渲染顶部多工程打开标签栏与关闭交互
 function renderTabBar() {
   tabBarEl.innerHTML = "";
   for (const t of tabs.tabs) {
@@ -1054,12 +1142,14 @@ function renderTabBar() {
   }
 }
 
+// @section update_undo_redo_buttons | 同步顶栏撤销与重做按钮的可用状态
 function updateUndoRedoButtons() {
   const s = tabs.activeTab?.store;
   document.getElementById("btn-undo").disabled = !s?.canUndo;
   document.getElementById("btn-redo").disabled = !s?.canRedo;
 }
 
+// @section audition_current_file | 试听当前打开特效已烘焙的立体声音效
 function auditionCurrentFile() {
   const tab = tabs.activeTab;
   if (!tab) return;
@@ -1067,6 +1157,7 @@ function auditionCurrentFile() {
   if (rt?.baked) playStereoBuffer(rt.baked.wetL, rt.baked.wetR);
 }
 
+// @section download_blob | 触发浏览器本地文件下载并延迟回收对象 URL
 function downloadBlob(blob, filename) {
   if (!blob) return;
   const url = URL.createObjectURL(blob);
@@ -1077,10 +1168,12 @@ function downloadBlob(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 1500);
 }
 
+// @section safe_file_base | 将工程名称清洗为跨平台安全导出文件前缀
 function safeFileBase(name) {
   return (String(name || "vfx").replace(/[\\/:*?"<>|\s]+/g, "_").replace(/^_+|_+$/g, "") || "vfx");
 }
 
+// @section encode_wav_blob | 将双声道浮点采样编码为 16-bit PCM WAV 二进制
 function encodeWavBlob(L, R) {
   const n = L.length, bytes = n * 4, buf = new ArrayBuffer(44 + bytes), dv = new DataView(buf);
   const ws = (o, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(o + i, s.charCodeAt(i)); };
@@ -1096,6 +1189,7 @@ function encodeWavBlob(L, R) {
   return new Blob([buf], { type: "audio/wav" });
 }
 
+// @section export_current_wav | 导出当前特效的立体声同步 WAV 音频文件
 function exportCurrentWav() {
   const tab = tabs.activeTab;
   if (!tab) return;
@@ -1109,6 +1203,7 @@ function exportCurrentWav() {
   showToast(`已导出 ${base}.wav`);
 }
 
+// @section blob_to_base64 | 将浏览器二进制 Blob 编码为纯 Base64 字符串
 function blobToBase64(blob) {
   return new Promise((resolve, reject) => {
     const fr = new FileReader();
@@ -1118,6 +1213,7 @@ function blobToBase64(blob) {
   });
 }
 
+// @section export_current_mp4 | 通过本地服务编码导出透明背景高清 MP4 视频
 async function exportCurrentMp4() {
   const tab = tabs.activeTab;
   const rt = getRuntime("__file_stage__");
@@ -1183,6 +1279,7 @@ async function exportCurrentMp4() {
   }
 }
 
+// @section export_current_png | 合成前后景并导出横向无损 PNG 序列图
 function exportCurrentPng() {
   const tab = tabs.activeTab;
   const rt = getRuntime("__file_stage__");
@@ -1232,53 +1329,61 @@ function exportCurrentFormat(fmt) {
   const base = safeFileBase(tab.store.file.name);
   const { width: W, height: H, fps } = rt.render;
   const isLoop = tab.store.file.playback?.mode === "loop";
+  const anchor = tab.store.file.anchor || null;
   try {
     const rgbaFrames = composeRenderFramesRgba(rt.render);
     if (fmt === "gif") {
-      const bytes = encodeGifRgbaFrames(rgbaFrames, W, H, { fps, scale: 2, transparentBg: true });
+      const bytes = encodeGifRgbaFrames(rgbaFrames, W, H, { fps, scale: 2, loop: isLoop ? 0 : false, transparentBg: true });
       downloadBlob(new Blob([bytes], { type: "image/gif" }), `${base}_anim.gif`);
       showToast(`已导出 ${base}_anim.gif（${W * 2}×${H * 2} · ${rgbaFrames.length} 帧）`);
       return;
     }
     if (fmt === "apng") {
-      const bytes = encodeApngRgbaFrames(rgbaFrames, W, H, { fps, scale: 2 });
+      const bytes = encodeApngRgbaFrames(rgbaFrames, W, H, { fps, scale: 2, loop: isLoop ? 0 : 1 });
       downloadBlob(new Blob([bytes], { type: "image/png" }), `${base}_anim.png`);
       showToast(`已导出 ${base}_anim.png（全 Alpha 通道 · ${rgbaFrames.length} 帧）`);
       return;
     }
     const packed = packSpriteSheet(rgbaFrames, W, H, { trim: true, padding: 1, scale: 1 });
     const atlasName = `${base}_atlas.png`;
-    if (fmt === "aseprite") {
-      const jsonText = JSON.stringify(formatAsepriteJson(packed, { imageName: atlasName, fps, name: base }), null, 2);
-      const pngBytes = encodePngRgba(packed.rgba, packed.sheetWidth, packed.sheetHeight);
-      downloadBlob(new Blob([jsonText], { type: "application/json" }), `${base}_aseprite.json`);
+    const pngBytes = encodePngRgba(packed.rgba, packed.sheetWidth, packed.sheetHeight);
+    const downloadAtlasCompanion = () => {
       setTimeout(() => downloadBlob(new Blob([pngBytes], { type: "image/png" }), atlasName), 120);
+    };
+    if (fmt === "aseprite") {
+      const jsonText = JSON.stringify(formatAsepriteJson(packed, { imageName: atlasName, fps, name: base, anchor }), null, 2);
+      downloadBlob(new Blob([jsonText], { type: "application/json" }), `${base}_aseprite.json`);
+      downloadAtlasCompanion();
       showToast(`已导出 ${base}_aseprite.json + ${atlasName}`);
       return;
     }
     if (fmt === "godot") {
-      const tres = formatGodotTres(packed, { imageName: atlasName, fps, name: base, loop: isLoop });
+      const tres = formatGodotTres(packed, { imageName: atlasName, fps, name: base, loop: isLoop, anchor });
       downloadBlob(new Blob([tres], { type: "text/plain;charset=utf-8" }), `${base}_godot.tres`);
-      showToast(`已导出 ${base}_godot.tres（搭配 ${atlasName} 使用）`);
+      downloadAtlasCompanion();
+      showToast(`已导出 ${base}_godot.tres + ${atlasName}`);
       return;
     }
     if (fmt === "unity") {
-      const jsonText = JSON.stringify(formatUnityAtlas(packed, { imageName: atlasName, fps, name: base }), null, 2);
+      const jsonText = JSON.stringify(formatUnityAtlas(packed, { imageName: atlasName, fps, name: base, anchor }), null, 2);
       downloadBlob(new Blob([jsonText], { type: "application/json" }), `${base}_unity.json`);
-      showToast(`已导出 ${base}_unity.json`);
+      downloadAtlasCompanion();
+      showToast(`已导出 ${base}_unity.json + ${atlasName}`);
       return;
     }
     if (fmt === "phaser") {
-      const jsonText = JSON.stringify(formatPhaserAtlas(packed, { imageName: atlasName, fps, name: base }), null, 2);
+      const jsonText = JSON.stringify(formatPhaserAtlas(packed, { imageName: atlasName, fps, name: base, anchor }), null, 2);
       downloadBlob(new Blob([jsonText], { type: "application/json" }), `${base}_phaser.json`);
-      showToast(`已导出 ${base}_phaser.json`);
+      downloadAtlasCompanion();
+      showToast(`已导出 ${base}_phaser.json + ${atlasName}`);
       return;
     }
     if (fmt === "css") {
-      const cssText = formatCssKeyframes(packed, { imageName: atlasName, fps, name: base, loop: true });
+      const cssText = formatCssKeyframes(packed, { imageName: atlasName, fps, name: base, loop: isLoop, anchor });
       downloadBlob(new Blob([cssText], { type: "text/css;charset=utf-8" }), `${base}_anim.css`);
+      downloadAtlasCompanion();
       navigator.clipboard?.writeText(cssText).catch(() => {});
-      showToast(`已导出 ${base}_anim.css（代码已复制到剪贴板）`);
+      showToast(`已导出 ${base}_anim.css + ${atlasName}（代码已复制到剪贴板）`);
     }
   } catch (err) {
     showToast(`导出 ${fmt.toUpperCase()} 失败：${err?.message || err}`);
@@ -1317,6 +1422,7 @@ async function exportCurrentMc3d() {
   }
 }
 
+// @section tidy_active_graph | 自动拓扑重排当前工程节点并居中适配视口
 function tidyActiveGraph() {
   const s = tabs.activeTab?.store;
   if (!s) return;
@@ -1460,13 +1566,13 @@ window.addEventListener("keydown", e => {
     e.preventDefault();
     const s = tabs.activeTab?.store;
     if (s?.selectedNodeIds.size) s.duplicateNodes(s.selectedNodeIds);
-  } else if (e.shiftKey && e.key.toLowerCase() === "l") {
+  } else if (!mod && !e.altKey && e.shiftKey && e.key.toLowerCase() === "l") {
     e.preventDefault();
     tidyActiveGraph();
-  } else if (e.key.toLowerCase() === "b") {
+  } else if (!mod && !e.altKey && e.key.toLowerCase() === "b") {
     const s = tabs.activeTab?.store;
     if (s?.selectedNodeIds.size) {
-      for (const id of s.selectedNodeIds) s.toggleBypass(id);
+      s.toggleBypassNodes(s.selectedNodeIds);
     }
   } else if (e.key === "Delete" || e.key === "Backspace") {
     const s = tabs.activeTab?.store;
@@ -1480,6 +1586,7 @@ window.addEventListener("keydown", e => {
 // =========================================================================
 // LEGACY LOCALSTORAGE MIGRATION + BOOTSTRAP
 // =========================================================================
+// @section migrate_legacy_storage | 将旧版浏览器本地工程迁移至磁盘项目目录
 async function migrateLegacyLocalStorage() {
   try {
     const raw = localStorage.getItem(LEGACY_STORAGE_KEY);
@@ -1499,6 +1606,7 @@ async function migrateLegacyLocalStorage() {
   } catch {}
 }
 
+// @section refresh_tree | 拉取最新项目目录树并刷新左侧边栏
 async function refreshTree() {
   try {
     const entries = await fsClient.fetchTree();
@@ -1510,6 +1618,7 @@ async function refreshTree() {
   }
 }
 
+// @section find_first_file | 深度优先查找目录树中的首个特效工程路径
 function findFirstFile(entries) {
   for (const item of entries || []) {
     if (item.type === "file") return item.path;
@@ -1521,6 +1630,7 @@ function findFirstFile(entries) {
   return null;
 }
 
+// @section boot_studio | 初始化工作室目录模板自定义资产并打开首个工程
 async function boot() {
   try {
     await migrateLegacyLocalStorage();
@@ -1555,23 +1665,29 @@ async function boot() {
 // Main Animation Loop
 let lastMs = performance.now();
 let rafId = 0;
+// @section animation_loop | 驱动主舞台与节点缩略图的倍速及往返动画步进循环
 function loop(now) {
   const dt = Math.min(0.05, (now - lastMs) / 1000);
   lastMs = now;
 
   if (!document.hidden) {
     if (playing) {
+      if (!runtimes.has("__file_stage__") && stagePanel.viewMode === "3d" && stagePanel.mc3dScene?.frameCount) {
+        runtimes.set("__file_stage__", { frame: 0, acc: 0, dir: 1, version: 0, frameCache: new Map(), charFrames: [] });
+      }
       for (const [key, rt] of runtimes) {
-        if (!rt.render || !rt.render.frameCount) continue;
+        const isStage = key === "__file_stage__";
+        const N = rt.render?.frameCount || (isStage && stagePanel.viewMode === "3d" ? (stagePanel.mc3dScene?.frameCount || 0) : 0);
+        if (!N) continue;
+        const fps = rt.render?.fps || (isStage ? (stagePanel.mc3dScene?.fps || 24) : 24);
         rt.acc += dt;
-        const effRate = key === "__file_stage__" ? playbackSpeed : 1;
-        const step = 1 / ((rt.render.fps || 24) * effRate);
+        const effRate = isStage ? playbackSpeed : 1;
+        const step = 1 / (fps * effRate);
         if (rt.acc >= step) {
           rt.acc %= step;
-          const N = rt.render.frameCount;
           let nextF;
           let wrappedStart = false;
-          if (key === "__file_stage__" && pingPong && N > 1) {
+          if (isStage && pingPong && N > 1) {
             let dir = rt.dir === -1 ? -1 : 1;
             nextF = rt.frame + dir;
             if (nextF >= N - 1) {
@@ -1588,7 +1704,7 @@ function loop(now) {
             wrappedStart = nextF === 0;
           }
           rt.frame = nextF;
-          if (key === "__file_stage__" && wrappedStart && rt.baked && (tabs.activeTab?.store.file.pipeline === "pixel" || tabs.activeTab?.store.file.pipeline === "mc3d")) {
+          if (isStage && wrappedStart && rt.baked && (tabs.activeTab?.store.file.pipeline === "pixel" || tabs.activeTab?.store.file.pipeline === "mc3d")) {
             playStereoBuffer(rt.baked.wetL, rt.baked.wetR);
           }
         }

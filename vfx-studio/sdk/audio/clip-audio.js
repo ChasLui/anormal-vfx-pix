@@ -42,12 +42,17 @@ const _activeRangeCache = new WeakMap();
 const _SILENT_SAFE_TRAITS = new Set([
   "afterimage", "fbm_erosion", "shock_rings", "edge_crackle",
   "glitch_tear", "impact_frame", "power_outline", "light_bend",
-  "chromatic_split", "speed_lines"
+  "chromatic_split", "speed_lines", "pixel_dither", "heat_shimmer",
+  "runic_orbit"
 ]);
-const _NO_MID_TRAITS = new Set(["edge_crackle", "shock_rings", "gravity_pull", "speed_lines", "cross_flare"]);
+const _NO_MID_TRAITS = new Set([
+  "edge_crackle", "shock_rings", "gravity_pull", "speed_lines",
+  "cross_flare", "runic_orbit"
+]);
 const _RANGE_AWARE_TRAITS = new Set([
   "afterimage", "light_bend", "edge_crackle", "shock_rings",
-  "gravity_pull", "fbm_erosion", "speed_lines", "cross_flare"
+  "gravity_pull", "fbm_erosion", "speed_lines", "cross_flare",
+  "runic_orbit"
 ]);
 let _dryInUse = false;
 let _composeInUse = false;
@@ -677,6 +682,50 @@ function synthBlockGeneral(bL, bR, i0, i1, rngA, fc1, fc2, invQ1, invQ2, gL, gR,
   return rngA;
 }
 
+// @section material_id_for_element | 按元素标识映射默认物理声学材质
+function materialIdForElement(elementId, fallback) {
+  switch (elementId) {
+    case "fire": return "flame";
+    case "ice":
+    case "holy":
+    case "arcane": return "glass";
+    case "thunder": return "arc";
+    case "wind":
+    case "water":
+    case "venom": return "air";
+    case "earth":
+    case "void":
+    case "blood": return "gravity";
+    default: return fallback;
+  }
+}
+
+// @section resolve_layer_material | 按图层类型与绑定资产或元素解析物理材质
+function resolveLayerMaterial(layer, registry) {
+  const kind = layer.kind || "ribbon";
+  if (kind === "body") {
+    const body = registry.get("body", layer.bodyId);
+    return MATERIALS[body?.audio?.material] || MATERIALS.steel;
+  }
+  const tex = layer.textureId ? registry.get("texture", layer.textureId) : null;
+  if (tex?.audio?.material && MATERIALS[tex.audio.material]) {
+    return MATERIALS[tex.audio.material];
+  }
+  if (kind === "ribbon" || kind === "curve") {
+    return MATERIALS.steel;
+  }
+  if (kind === "beam") {
+    return MATERIALS.arc;
+  }
+  if (kind === "emitter" || kind === "projectile") {
+    return MATERIALS[materialIdForElement(layer.elementId, "air")] || MATERIALS.air;
+  }
+  if (kind === "custom_shape") {
+    return MATERIALS[materialIdForElement(layer.elementId, "steel")] || MATERIALS.steel;
+  }
+  return MATERIALS.steel;
+}
+
 // @section build_dry_stem | 基于视觉遥测合成主体干声轨道（单态微内核调度避免去优化）
 export function buildDryStem(render, project, registry) {
   const fps = Number.isFinite(render.fps) && render.fps > 0 ? render.fps : 24;
@@ -710,11 +759,10 @@ export function buildDryStem(render, project, registry) {
   for (const [layerId, list] of byLayer) {
     const layer = project.layers.find(l => l.id === layerId);
     if (!layer || !list.length) continue;
-    const isBody = layer.kind === "body";
-    const srcAsset = isBody
-      ? registry.get("body", layer.bodyId)
-      : registry.get("texture", layer.textureId);
-    const mat = MATERIALS[srcAsset?.audio?.material] || MATERIALS.steel;
+    const kind = layer.kind || "ribbon";
+    const isBody = kind === "body";
+    const isRibbon = kind === "ribbon" || kind === "curve";
+    const mat = resolveLayerMaterial(layer, registry);
     list.sort((a, c) => a.frame - c.frame);
 
     const nPts = list.length;
@@ -722,17 +770,29 @@ export function buildDryStem(render, project, registry) {
     const ptsAdv = new Float64Array(nPts);
     const ptsPan = new Float64Array(nPts);
     const ptsErode = new Float64Array(nPts);
-    let maxAdv = isBody ? 1 : 8;
+    const usesHeadAdvance = !isBody && (isRibbon || list.some(t => Number.isFinite(t.head)));
+    let maxAdv = usesHeadAdvance ? 8 : 1;
     let layerAnyEnergy = false;
     for (let i = 0; i < nPts; i++) {
       const t = list[i];
       let rawEnergy;
       if (isBody) {
         rawEnergy = clamp(t.energy ?? (0.35 + (t.impact || 0) * 0.65), 0, 1);
-      } else {
+      } else if (isRibbon || Number.isFinite(t.head)) {
         const prevHead = i ? (list[i - 1].head ?? 0) : 0;
         rawEnergy = Math.max(0, (t.head ?? 0) - prevHead) * (t.length || 45);
         if (rawEnergy > maxAdv) maxAdv = rawEnergy;
+      } else if (Number.isFinite(t.energy)) {
+        const normE = clamp(t.energy, 0, 1);
+        rawEnergy = usesHeadAdvance ? normE * 8 : normE;
+      } else {
+        const area = t.area ?? 0.5;
+        if (area > 0) {
+          const normE = clamp((t.speed ?? 0.4) * (0.45 + 0.55 * area) + (t.impact || 0) * 0.4, 0, 1);
+          rawEnergy = usesHeadAdvance ? normE * 8 : normE;
+        } else {
+          rawEnergy = 0;
+        }
       }
       if (rawEnergy > 0) layerAnyEnergy = true;
       ptsT[i] = t.frame / fps;
@@ -1305,7 +1365,7 @@ export function bakeClipAudio(render, project, registry) {
       const bdef = registry.get("body", layer.bodyId);
       if (typeof bdef?.audioFx === "function") customAudioHooks.push({ fn: bdef.audioFx, params: {}, seedOffset: 17 });
     }
-    if ((layer.kind === "ribbon" || layer.kind === "curve") && layer.textureId) {
+    if (layer.kind !== "body" && layer.textureId) {
       const tdef = registry.get("texture", layer.textureId);
       if (typeof tdef?.audioFx === "function") customAudioHooks.push({ fn: tdef.audioFx, params: {}, seedOffset: 29 });
     }

@@ -325,7 +325,9 @@ export function encodeApngRgbaFrames(
   for (let f = 0; f < framesRgba.length; f++) {
     validateRgbaFrame(framesRgba[f], frameBytes, `framesRgba[${f}]`);
   }
-  const numPlays = Number.isInteger(loop) && loop >= 0 ? loop >>> 0 : 0;
+  const numPlays = loop === false
+    ? 1
+    : (Number.isInteger(loop) && loop >= 0 ? (loop >>> 0) : 0);
   const { delayNum, delayDen } = computeDelayFraction(fps);
 
   // @section apng_assemble_chunks | 按规范依次写入头块、动画控制块与连续序列帧块

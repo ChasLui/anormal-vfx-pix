@@ -109,12 +109,12 @@ Step 6 离线渲染 / 内置预览器交付（严禁自写 HTML）
   # 3. 离线把任意 .vfx.json 渲染为前后双层透明 PNG + 16-bit WAV + meta.json，并可选直出 GIF/APNG/五大引擎图集
   node sdk/cli/vfx.mjs render <file.vfx.json> <outDir> [--gif] [--apng] [--atlas=aseprite,godot,phaser,unity,css] [--trim]
 
-  # 4. 质量遥测体检 / 程序化变体生成 / 批量目录渲染 / 色板派生与列表
-  node sdk/cli/vfx.mjs inspect <file.vfx.json> [--audio] [--per-frame]
-  node sdk/cli/vfx.mjs remix <file.vfx.json> <outDir> [--count=6] [--seed=42]
-  node sdk/cli/vfx.mjs batch <dirOrFiles> <outDir> [--gif] [--apng] [--atlas=godot] [--trim]
+  # 4. 质量遥测体检（默认含音频遥测）/ 程序化变体生成 / 批量目录渲染 / 色板派生与列表
+  node sdk/cli/vfx.mjs inspect <file.vfx.json> [--no-audio] [--per-frame]
+  node sdk/cli/vfx.mjs remix <file.vfx.json> <outDir> [--count=6] [--seed=42] [--palettes=a,b] [--elements=a,b] [--traits=a,b] [--hue-shift=<-180..180>] [--vary-symmetry] [--vary-timing] [--prefix=<p>] [--stdout]
+  node sdk/cli/vfx.mjs batch <dirOrFiles> <outDir> [--palettes=...] [--elements=...] [--seeds=...] [--gif] [--apng] [--atlas=godot] [--trim] [--inspect] [--no-contact]
   node sdk/cli/vfx.mjs palette list
-  node sdk/cli/vfx.mjs palette derive <baseId> [--preset=cyber_shift] [--hue=30] [--out=derived.json]
+  node sdk/cli/vfx.mjs palette derive <baseId> [--preset=cyber_shift] [--hue=30] [--sat=1.1] [--temp=0.2] [--contrast=1.1] [--invert] [--out=derived.json] [--install]
 
   # 5. 一键启动内置零依赖音画预览台（http://127.0.0.1:4190/preview/viewer.html）
   node sdk/cli/vfx.mjs preview
@@ -128,7 +128,7 @@ Step 6 离线渲染 / 内置预览器交付（严禁自写 HTML）
   node sdk/cli/vfx.mjs mc3d <file.vfx.json|目录> <outDir> [--ns pixvfx] [--no-manifest]
   ```
 
-> 路径约定：Skill 内的 `sdk/` 是「部署到项目后」的生成副本；**在本仓库里引擎实际位于 `vfx-studio/sdk/`**，从仓库根执行时把命令里的 `sdk/` 换成 `vfx-studio/sdk/`（改完 `vfx-studio/sdk` 后运行 `npm run skill:sync` 同步副本；改完 `scripts/wasm-src/*.c` 后运行 `npm run wasm:build`；完整工程门禁运行 `npm run check`）。浏览器分发目录 `vfx-studio/sdk/{assets,audio,character,core,export,preview,schema,templates}` 严禁导入 `node:*`。
+> 路径约定：Skill 内的 `sdk/` 是「部署到项目后」的生成副本；**在本仓库里引擎实际位于 `vfx-studio/sdk/`**，从仓库根执行时把命令里的 `sdk/` 换成 `vfx-studio/sdk/`（改完 `vfx-studio/sdk` 后运行 `npm run skill:sync` 同步副本；改完 `scripts/wasm-src/*.c` 后运行 `npm run wasm:build`；完整工程门禁运行 `npm run check`）。浏览器分发目录 `vfx-studio/sdk/{assets,audio,character,core,export,preview,schema,stage,templates}` 严禁导入 `node:*` 或未保护 `Buffer` 引用。
 >
 > Minecraft 目标工程验收与 2D/3D 桥接规范见 [vfx-studio/docs/minecraft-bridge.md](../../../vfx-studio/docs/minecraft-bridge.md)：2D 翻转书按网易 / 基岩版实机工程规范校准（`max_frame` 取帧总数、贴图为垂直条带、材质 `particles_alpha`），3D 链路支持 `mc_shader` / `mc_postfx` 节点与完整 RP + BP 静态校验导出。
 
@@ -144,7 +144,8 @@ Step 6 离线渲染 / 内置预览器交付（严禁自写 HTML）
    - 标准闭环：`vfx_catalog → vfx_create → vfx_validate → vfx_inspect / vfx_preview（体检+看图验收）→ vfx_render`
 2. **Code Mode（可执行代码的 agent）**：
    ```js
-   import * as vfx from "vfx-studio/agent/api.mjs";
+   import * as vfx from "./vfx-studio/agent/api.mjs";
+   // 或通过 package.json exports：import * as vfx from "anormal-vfx-pix/agent";
    const { file } = vfx.createFile({ preset: "impact", name: "雷霆坠击" });
    const shot = vfx.renderPreviewFile(file);
    const out = vfx.renderFile(file, { outDir: "out/thunder" });

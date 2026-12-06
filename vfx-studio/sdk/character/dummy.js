@@ -8,6 +8,7 @@ const R = (c, x, y, w, h, col) => {
   c.fillRect(Math.round(x), Math.round(y), Math.round(w), Math.round(h));
 };
 
+// @section draw_training_dummy | 绘制带受击闪白与击退摇晃动画的木桩靶子
 export function drawTrainingDummy(ctx, cx, groundY, frameIdx, triggerFrame = 6) {
   const dt = frameIdx - triggerFrame;
   const hitFlash = dt >= 0 && dt <= 2;

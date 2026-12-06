@@ -10,7 +10,7 @@
  *     .nojekyll
  *     index.html / site.css / site.js
  *     assets/*                     (from docs/assets/)
- *     sdk/{assets,audio,character,core,export,preview,schema,templates}/
+ *     sdk/{assets,audio,character,core,export,preview,schema,stage,templates}/
  *     sdk/templates/index.json     (generated manifest of built-in templates)
  */
 import fs from "node:fs";
@@ -23,7 +23,7 @@ import { validateVfxFile } from "../vfx-studio/sdk/core/vfx-file.js";
 const SCRIPTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPTS_DIR, "..");
 
-const BROWSER_SDK_SUBDIRS = ["assets", "audio", "character", "core", "export", "preview", "schema", "templates"];
+const BROWSER_SDK_SUBDIRS = ["assets", "audio", "character", "core", "export", "preview", "schema", "stage", "templates"];
 const IGNORED_NAMES = new Set([".DS_Store", "Thumbs.db"]);
 const TEST_FILE_RX = /\.test\.m?js$/;
 
@@ -185,8 +185,8 @@ export function buildPages({ repoRoot = REPO_ROOT, outDir = path.join(REPO_ROOT,
   copiedFiles += 2;
 
   if (check) {
-    if (templates.length < 14) {
-      issues.push(`Expected at least 14 built-in templates, found ${templates.length}`);
+    if (templates.length < 26) {
+      issues.push(`Expected at least 26 built-in templates, found ${templates.length}`);
     }
     issues.push(...inspectHtmlFile(path.join(absOut, "index.html"), absOut));
     issues.push(...inspectHtmlFile(path.join(absOut, "sdk", "preview", "viewer.html"), absOut));

@@ -243,6 +243,7 @@ function runPipelineItemSeq(raw, opts, regOverride = null) {
     frameCount: N,
     fps: res.fps,
     bakeMs: audio.bakeMs,
+    impacts: Array.isArray(audio.impacts) ? audio.impacts : [],
     telemetry: res.telemetry,
     frontPng: encodePngSheet(res.frames.map(f => f.front), W, H, N),
     backPng: encodePngSheet(res.frames.map(f => f.back), W, H, N),
@@ -294,16 +295,17 @@ export function renderPipelineBatchParallel(rawVfxFiles, opts = {}) {
 
   for (let i = 0; i < rawVfxFiles.length; i++) {
     const loaded = loadVfxInput(rawVfxFiles[i]);
+    const extraPals = mergeCustomPalettes(
+      Array.isArray(loaded.customPalettes) ? loaded.customPalettes : [],
+      customPalettes
+    );
     let itemPals;
     let reg;
     if (regOpt) {
-      itemPals = basePals;
-      reg = regOpt;
+      itemPals = mergeCustomPalettes(extraPals, basePals);
+      reg = extraPals.length > 0 ? createRegistry(itemPals) : regOpt;
     } else {
-      itemPals = mergeCustomPalettes(
-        Array.isArray(loaded.customPalettes) ? loaded.customPalettes : [],
-        customPalettes
-      );
+      itemPals = extraPals;
       reg = itemPals.length > 0 ? createRegistry(itemPals) : defaultReg;
     }
     const prep = prepareProject(loaded, { registry: reg });
@@ -398,6 +400,7 @@ export function renderPipelineBatchParallel(rawVfxFiles, opts = {}) {
           frameCount: res.frameCount,
           fps: res.fps,
           bakeMs: meta.bakeMs,
+          impacts: Array.isArray(meta.impacts) ? meta.impacts : [],
           telemetry: res.telemetry,
           frontPng: pre.frontPng || encodePngSheet(res.frames.map(f => f.front), res.width, res.height, res.frameCount),
           backPng: pre.backPng || encodePngSheet(res.frames.map(f => f.back), res.width, res.height, res.frameCount),
@@ -424,6 +427,7 @@ export function renderPipelineBatchParallel(rawVfxFiles, opts = {}) {
         frameCount: meta.frameCount,
         fps: meta.fps,
         bakeMs: meta.bakeMs,
+        impacts: Array.isArray(meta.impacts) ? meta.impacts : [],
         telemetry: meta.telemetry,
         frontPng,
         backPng,

@@ -56,6 +56,7 @@ export const CELESTIAL_SWORD_BLUEPRINT = {
   }
 };
 
+// @section draw_rotated_ellipse_ring | 绘制支持虚线分段的旋转椭圆法阵光环
 function drawRotatedEllipseRing(surf, cx, cy, rx, ry, rot, width, lvCore, lvMid, lvEdge, dashMod = 0, phase = 0) {
   const cosR = Math.cos(rot), sinR = Math.sin(rot);
   const steps = Math.max(48, Math.ceil((rx + ry) * 3.8));
@@ -81,6 +82,7 @@ function drawRotatedEllipseRing(surf, cx, cy, rx, ry, rot, width, lvCore, lvMid,
   }
 }
 
+// @section draw_pixel_sword | 沿指定切向绘制带剑格的像素飞剑白模
 function drawPixelSword(surf, x, y, tx, ty, len, wid, lvBody = 5, lvCore = 6) {
   const nx = -ty, ny = tx;
   const tip = [x + tx * (len * 0.64), y + ty * (len * 0.64)];
@@ -95,6 +97,7 @@ function drawPixelSword(surf, x, y, tx, ty, len, wid, lvBody = 5, lvCore = 6) {
   surf.line(gx - nx * (wid * 2.1), gy - ny * (wid * 2.1), gx + nx * (wid * 2.1), gy + ny * (wid * 2.1), 6);
 }
 
+// @section draw_sovereign_greatsword | 绘制带血槽、翼形护手与消散蚀刻的巨剑主体
 function drawSovereignGreatsword(surf, cx, tipY, bladeLen, halfW, fadeU = 0, age = 0) {
   const guardY = tipY - bladeLen;
   const pommelY = guardY - 15;
@@ -162,6 +165,7 @@ export const celestialSwordArray = {
   durationSec: 2.16,
   defaultPalette: "aurum",
   audio: { material: "steel" },
+  // @section draw | 绘制太虚万剑归宗三阶段起剑、凝剑与斩落法阵
   draw(surf, t) {
     const bp = CELESTIAL_SWORD_BLUEPRINT;
     const sp1 = sampleCatmullRom(bp.curve1.points, 8);
@@ -471,6 +475,7 @@ export const heavenlyThunderDragon = {
   durationSec: 1.65,
   defaultPalette: "elem_thunder",
   audio: { material: "arc" },
+  // @section draw | 绘制九霄雷龙破云俯冲、凝滞与通天雷柱爆裂
   draw(surf, t) {
     const GX = 64, GY = 96;
     const dragonPath = sampleCatmullRom([[78, 6], [34, 30], [94, 52], [44, 74], [GX, GY]], 10);
@@ -693,6 +698,7 @@ export const heavenlyThunderDragon = {
 // =========================================================================
 // 3. DRAGON FLAME CLEAVE (赤莲龙炎破 — BEFORE Surgical Edit)
 // =========================================================================
+// @section render_dragon_cleave_core | 渲染赤莲龙炎破基础版与狱炎阵增强版核心画布
 function renderDragonCleaveCore(surf, t, enhanced = false) {
   const CX = 64, CY = enhanced ? 60 : 66;
   // @section draw:charge | 蓄焰凝核（0.00-0.22s）
@@ -845,6 +851,7 @@ export const dragonFlameCleave = {
   durationSec: 1.45,
   defaultPalette: "elem_fire",
   audio: { material: "flame" },
+  // @section draw | 绘制赤莲龙炎破标准版龙炎巨斩
   draw(surf, t) { return renderDragonCleaveCore(surf, t, false); },
   // @section audio_fx | 炎龙烈空斩火焰轰鸣与重击合成（递推加速）
   audioFx(L, R, ctx) {
@@ -926,6 +933,7 @@ export const dragonFlameCleavePro = {
   durationSec: 1.55,
   defaultPalette: "elem_fire",
   audio: { material: "flame" },
+  // @section draw | 绘制赤莲龙炎破狱炎阵增强版巨斩
   draw(surf, t) { return renderDragonCleaveCore(surf, t, true); },
   // @section audio_fx | 炎龙烈空斩增强版金属共鸣尾音（阻尼振荡器）
   audioFx(L, R, ctx) {
@@ -963,6 +971,7 @@ export const singularityEclipse = {
   durationSec: 1.60,
   defaultPalette: "elem_void",
   audio: { material: "gravity" },
+  // @section draw | 绘制终焉奇点引力坍缩、真空凝滞与维度碎裂
   draw(surf, t) {
     const CX = 64, CY = 64;
     let impact = 0;

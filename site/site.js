@@ -16,7 +16,10 @@ import {
   encodePngRgba,
   packSpriteSheet,
   formatAsepriteJson,
-  formatGodotTres
+  formatGodotTres,
+  formatPhaserAtlas,
+  formatUnityAtlas,
+  formatCssKeyframes
 } from "./sdk/export/index.js";
 import { isWasmPixelReady } from "./sdk/core/wasm-pixel.js";
 import { getWasmNoisePng } from "./sdk/core/wasm-noise.js";
@@ -357,14 +360,21 @@ function updateHuePreview() {
   }
   if (!hueSwatchStrip) return;
   let palId = state.paletteOverride;
+  let baseDerive = null;
   if (!palId && state.activeFileObj?.graph?.nodes) {
     const pn = state.activeFileObj.graph.nodes.find(n => n && !n.bypass && n.type === "palette");
     if (pn?.data?.assetId) palId = pn.data.assetId;
+    if (pn?.data?.derive && typeof pn.data.derive === "object" && !Array.isArray(pn.data.derive)) {
+      baseDerive = pn.data.derive;
+    }
   }
   const pal = registry.get("palette", palId || "azure") || registry.list("palette")[0];
   const baseColors = pal?.colors || pal?.palette || [];
-  const derived = state.hueShift !== 0
-    ? derivePaletteColors(baseColors, { hueShift: state.hueShift })
+  const effDerive = state.hueShift !== 0
+    ? { ...(baseDerive || {}), hueShift: state.hueShift }
+    : baseDerive;
+  const derived = effDerive
+    ? derivePaletteColors(baseColors, effDerive)
     : baseColors;
   hueSwatchStrip.innerHTML = derived.map(c => `<span style="background:${esc(c)}"></span>`).join("");
 }
@@ -379,18 +389,31 @@ function bakeCurrent(autoPlay = false) {
         layer.paletteId = "mono";
         layer.elementId = null;
         layer.elementPaletteId = null;
+        delete layer.elementPaletteDerive;
         delete layer.paletteTransform;
         for (const tr of layer.traits || []) {
           tr.elementId = null;
           tr.paletteId = null;
+          delete tr.paletteDerive;
         }
       } else {
         if (state.paletteOverride) {
           layer.paletteId = state.paletteOverride;
+          if (layer.elementPaletteId || layer.elementId) {
+            layer.elementPaletteId = state.paletteOverride;
+            delete layer.elementPaletteDerive;
+          }
+          for (const tr of layer.traits || []) {
+            if (tr.paletteId || tr.elementId) {
+              tr.paletteId = state.paletteOverride;
+              delete tr.paletteDerive;
+            }
+          }
         }
         if (state.elementOverride !== "__keep__") {
           layer.elementId = state.elementOverride || null;
           layer.elementPaletteId = state.paletteOverride || null;
+          delete layer.elementPaletteDerive;
         }
         if (state.hueShift !== 0) {
           layer.paletteTransform = { ...(layer.paletteTransform || {}), hueShift: state.hueShift };
@@ -500,7 +523,7 @@ function updateBenchStats({ engineLabel, totalMs, pixelMs, audioMs, totalFrames,
 }
 
 // @section set_benchmark_ui_busy | 切换基准测试运行时的按钮与混音台锁定状态
-function setBenchmarkUiBusy(running, targetCount = 15) {
+function setBenchmarkUiBusy(running, targetCount = 22) {
   state.benchmarkRunning = running;
   if (mixerCard) {
     mixerCard.classList.toggle("is-busy", running);
@@ -520,7 +543,7 @@ function cancelBrowserBenchmark() {
   if (!state.benchmarkRunning) return;
   benchRunId += 1;
   const targets = state.templates.filter(t => (t.pipeline || "pixel") !== "mc3d");
-  setBenchmarkUiBusy(false, targets.length || 15);
+  setBenchmarkUiBusy(false, targets.length || 22);
   if (benchProgressFill) benchProgressFill.style.width = "0%";
   resetBenchStats();
   setBenchStatus("已中止实测", "");
@@ -683,8 +706,9 @@ function exportGif() {
   if (!state.render?.frames?.length) return;
   try {
     const { width: W, height: H, fps } = state.render;
+    const isLoop = state.activeFileObj?.playback?.mode === "loop";
     const rgbaFrames = composeRenderFramesRgba(state.render);
-    const bytes = encodeGifRgbaFrames(rgbaFrames, W, H, { fps, scale: 2, transparentBg: true });
+    const bytes = encodeGifRgbaFrames(rgbaFrames, W, H, { fps, scale: 2, loop: isLoop ? 0 : false, transparentBg: true });
     const base = (state.activeFileObj?.id || "vfx").replace(/[^a-z0-9_-]+/gi, "_");
     downloadBlob(new Blob([bytes], { type: "image/gif" }), `${base}_anim.gif`);
     setStatus(`已直出 ${base}_anim.gif (${W * 2}×${H * 2})`, "ok");
@@ -698,8 +722,9 @@ function exportApng() {
   if (!state.render?.frames?.length) return;
   try {
     const { width: W, height: H, fps } = state.render;
+    const isLoop = state.activeFileObj?.playback?.mode === "loop";
     const rgbaFrames = composeRenderFramesRgba(state.render);
-    const bytes = encodeApngRgbaFrames(rgbaFrames, W, H, { fps, scale: 2 });
+    const bytes = encodeApngRgbaFrames(rgbaFrames, W, H, { fps, scale: 2, loop: isLoop ? 0 : 1 });
     const base = (state.activeFileObj?.id || "vfx").replace(/[^a-z0-9_-]+/gi, "_");
     downloadBlob(new Blob([bytes], { type: "image/png" }), `${base}_anim.png`);
     setStatus(`已直出 ${base}_anim.png (${W * 2}×${H * 2})`, "ok");
@@ -708,29 +733,8 @@ function exportApng() {
   }
 }
 
-// @section export_godot_tres | 纯浏览器直出 Godot 4 SpriteFrames 资源清单
-function exportGodotTres() {
-  if (!state.render?.frames?.length) return;
-  try {
-    const { width: W, height: H, fps } = state.render;
-    const rgbaFrames = composeRenderFramesRgba(state.render);
-    const packed = packSpriteSheet(rgbaFrames, W, H, { trim: true, padding: 1 });
-    const base = (state.activeFileObj?.id || "vfx").replace(/[^a-z0-9_-]+/gi, "_");
-    const tres = formatGodotTres(packed, {
-      imageName: `${base}_atlas.png`,
-      fps,
-      name: base,
-      loop: state.activeFileObj?.playback?.mode === "loop"
-    });
-    downloadBlob(new Blob([tres], { type: "text/plain;charset=utf-8" }), `${base}_godot.tres`);
-    setStatus(`已直出 ${base}_godot.tres`, "ok");
-  } catch (err) {
-    setStatus(`导出 Godot .tres 失败：${err?.message || err}`, "err");
-  }
-}
-
-// @section export_aseprite_json | 纯浏览器直出 Aseprite JSON 与紧致图集
-function exportAsepriteJson() {
+// @section export_atlas_bundle | 统一打包雪碧图并连同配套图集 PNG 一起触发下载
+function exportAtlasBundle(label, buildManifest) {
   if (!state.render?.frames?.length) return;
   try {
     const { width: W, height: H, fps } = state.render;
@@ -738,14 +742,63 @@ function exportAsepriteJson() {
     const packed = packSpriteSheet(rgbaFrames, W, H, { trim: true, padding: 1 });
     const base = (state.activeFileObj?.id || "vfx").replace(/[^a-z0-9_-]+/gi, "_");
     const atlasName = `${base}_atlas.png`;
-    const jsonText = JSON.stringify(formatAsepriteJson(packed, { imageName: atlasName, fps, name: base }), null, 2);
+    const isLoop = state.activeFileObj?.playback?.mode === "loop";
+    const anchor = state.activeFileObj?.anchor || null;
+    const { text, filename, mime, copyClipboard } = buildManifest({ packed, atlasName, fps, base, isLoop, anchor });
     const pngBytes = encodePngRgba(packed.rgba, packed.sheetWidth, packed.sheetHeight);
-    downloadBlob(new Blob([jsonText], { type: "application/json" }), `${base}_aseprite.json`);
+    downloadBlob(new Blob([text], { type: mime }), filename);
     setTimeout(() => downloadBlob(new Blob([pngBytes], { type: "image/png" }), atlasName), 120);
-    setStatus(`已直出 ${base}_aseprite.json + ${atlasName}`, "ok");
+    if (copyClipboard) navigator.clipboard?.writeText(text).catch(() => {});
+    setStatus(`已直出 ${filename} + ${atlasName}`, "ok");
   } catch (err) {
-    setStatus(`导出 Aseprite JSON 失败：${err?.message || err}`, "err");
+    setStatus(`导出 ${label} 失败：${err?.message || err}`, "err");
   }
+}
+
+// @section export_godot_tres | 纯浏览器直出 Godot 4 SpriteFrames 资源清单与配套图集
+function exportGodotTres() {
+  exportAtlasBundle("Godot .tres", ({ packed, atlasName, fps, base, isLoop, anchor }) => ({
+    text: formatGodotTres(packed, { imageName: atlasName, fps, name: base, loop: isLoop, anchor }),
+    filename: `${base}_godot.tres`,
+    mime: "text/plain;charset=utf-8"
+  }));
+}
+
+// @section export_aseprite_json | 纯浏览器直出 Aseprite JSON 与紧致图集
+function exportAsepriteJson() {
+  exportAtlasBundle("Aseprite JSON", ({ packed, atlasName, fps, base, anchor }) => ({
+    text: JSON.stringify(formatAsepriteJson(packed, { imageName: atlasName, fps, name: base, anchor }), null, 2),
+    filename: `${base}_aseprite.json`,
+    mime: "application/json"
+  }));
+}
+
+// @section export_unity_atlas | 纯浏览器直出 Unity Atlas JSON 与配套图集
+function exportUnityAtlas() {
+  exportAtlasBundle("Unity Atlas", ({ packed, atlasName, fps, base, anchor }) => ({
+    text: JSON.stringify(formatUnityAtlas(packed, { imageName: atlasName, fps, name: base, anchor }), null, 2),
+    filename: `${base}_unity.json`,
+    mime: "application/json"
+  }));
+}
+
+// @section export_phaser_atlas | 纯浏览器直出 Phaser 3 Atlas JSON 与配套图集
+function exportPhaserAtlas() {
+  exportAtlasBundle("Phaser 3 Atlas", ({ packed, atlasName, fps, base, anchor }) => ({
+    text: JSON.stringify(formatPhaserAtlas(packed, { imageName: atlasName, fps, name: base, anchor }), null, 2),
+    filename: `${base}_phaser.json`,
+    mime: "application/json"
+  }));
+}
+
+// @section export_css_keyframes | 纯浏览器直出 CSS 像素动画代码与配套图集
+function exportCssKeyframes() {
+  exportAtlasBundle("CSS 动画", ({ packed, atlasName, fps, base, isLoop, anchor }) => ({
+    text: formatCssKeyframes(packed, { imageName: atlasName, fps, name: base, loop: isLoop, anchor }),
+    filename: `${base}_anim.css`,
+    mime: "text/css;charset=utf-8",
+    copyClipboard: true
+  }));
 }
 
 // @section apply_quick_remix | 确定性递增种子生成单个随机变体并即时上台播放
@@ -907,6 +960,7 @@ function bindUi() {
   document.getElementById("btn-prev").addEventListener("click", () => {
     if (!state.render) return;
     state.playing = false;
+    stopSfx();
     document.getElementById("btn-play").textContent = "播放";
     state.frame = (state.frame - 1 + state.render.frameCount) % state.render.frameCount;
     paintFrame();
@@ -916,6 +970,7 @@ function bindUi() {
   document.getElementById("btn-next").addEventListener("click", () => {
     if (!state.render) return;
     state.playing = false;
+    stopSfx();
     document.getElementById("btn-play").textContent = "播放";
     state.frame = (state.frame + 1) % state.render.frameCount;
     paintFrame();
@@ -953,6 +1008,9 @@ function bindUi() {
   document.getElementById("btn-exp-apng")?.addEventListener("click", exportApng);
   document.getElementById("btn-exp-godot")?.addEventListener("click", exportGodotTres);
   document.getElementById("btn-exp-aseprite")?.addEventListener("click", exportAsepriteJson);
+  document.getElementById("btn-exp-unity")?.addEventListener("click", exportUnityAtlas);
+  document.getElementById("btn-exp-phaser")?.addEventListener("click", exportPhaserAtlas);
+  document.getElementById("btn-exp-css")?.addEventListener("click", exportCssKeyframes);
 
   hueShiftRange?.addEventListener("input", () => {
     if (state.benchmarkRunning) return;
@@ -971,12 +1029,15 @@ function bindUi() {
   window.addEventListener("keydown", e => {
     const t = e.target;
     if (t?.tagName === "INPUT" || t?.tagName === "SELECT" || t?.tagName === "TEXTAREA" || t?.isContentEditable) return;
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
     if (e.code === "Space") {
       e.preventDefault();
       document.getElementById("btn-play").click();
     } else if (e.code === "ArrowLeft") {
+      e.preventDefault();
       document.getElementById("btn-prev").click();
     } else if (e.code === "ArrowRight") {
+      e.preventDefault();
       document.getElementById("btn-next").click();
     }
   });
@@ -1030,7 +1091,8 @@ async function boot() {
       btn.className = "tpl-btn";
       btn.dataset.file = tpl.file;
       const isMc3d = (tpl.pipeline || "pixel") === "mc3d";
-      const frameTag = tpl.playback?.frameCount ? `${tpl.playback.frameCount} 帧` : "";
+      const tplFrames = tpl.playback?.frames ?? tpl.playback?.frameCount;
+      const frameTag = tplFrames ? `${tplFrames} 帧` : "";
       const tags = [frameTag, tpl.category, ...(tpl.elements || [])].filter(Boolean).join(" · ");
       const badgeHtml = isMc3d ? `<span class="tpl-badge mc3d">MC 3D</span>` : "";
       btn.innerHTML = `<span class="tpl-row"><span class="tpl-name">${esc(tpl.name || tpl.file)}</span>${badgeHtml}</span><span class="tpl-sub">${esc(tags || tpl.file)}</span>`;

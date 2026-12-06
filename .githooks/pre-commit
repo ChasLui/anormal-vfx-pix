@@ -13,41 +13,13 @@ if printf '%s\n' "$staged" | grep -qE '^(vfx-studio/projects/|dist-pages/|\.clau
   exit 1
 fi
 
-# 2. Verify syntax of staged JS/MJS files and block Math.random() in runtime code.
-js_files=$(printf '%s\n' "$staged" | grep -E '\.(js|mjs)$' || true)
-if [ -n "$js_files" ]; then
-  while IFS= read -r file; do
-    [ -f "$file" ] || continue
-    node --check "$file"
-    case "$file" in
-      *.test.js|*.test.mjs) ;;
-      vfx-studio/*|site/*|scripts/*)
-        if node -e '
-          const fs = require("node:fs");
-          const s = fs.readFileSync(process.argv[1], "utf8");
-          let out = "", i = 0, n = s.length;
-          while (i < n) {
-            const c = s[i], nx = s[i + 1];
-            if (c === "/" && nx === "/") { i += 2; while (i < n && s[i] !== "\n") i++; out += " "; }
-            else if (c === "/" && nx === "*") { i += 2; while (i < n && !(s[i] === "*" && s[i + 1] === "/")) i++; i += 2; out += " "; }
-            else if (c === "\x27" || c === "\"" || c === "`") {
-              const q = c; i++;
-              while (i < n) { if (s[i] === "\\") { i += 2; continue; } if (s[i] === q) { i++; break; } i++; }
-              out += " ";
-            } else { out += c; i++; }
-          }
-          process.exit(/\bMath\.random\s*\(/.test(out) ? 1 : 0);
-        ' "$file"; then
-          :
-        else
-          echo "error: non-deterministic Math.random() detected in $file (use mulberry32/hash2/ctx.rng)." >&2
-          exit 1
-        fi
-        ;;
-    esac
-  done <<EOF
-$js_files
-EOF
+# 2. Delegate syntax, determinism, browser-safe boundary, schema parity,
+#    Markdown link, and @section checks to scripts/check-repo.mjs.
+if printf '%s\n' "$staged" | grep -qE '\.(js|mjs|md)$|^vfx-studio/sdk/schema/'; then
+  if ! output=$(node scripts/check-repo.mjs 2>&1); then
+    printf '%s\n' "$output" >&2
+    exit 1
+  fi
 fi
 
 # 3. Remind to run skill:sync when vfx-studio/sdk/ changes.

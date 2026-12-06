@@ -128,9 +128,16 @@ function applyPaletteDerive(baseRgb, deriveOpts) {
 export function resolveLayerPalette(layer, registry) {
   const p = layer.paletteId ? registry.get("palette", layer.paletteId) : null;
   const baseRgb = p?.rgb || registry.get("palette", WHITE_BOX_PALETTE)?.rgb || FALLBACK_MONO_RGB;
-  const mergedDerive = (p?.derive && layer.paletteTransform)
-    ? { ...p.derive, ...layer.paletteTransform }
-    : (layer.paletteTransform || p?.derive || null);
+  const canon = raw => {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const out = { ...raw };
+    if (out.saturation === undefined && out.satScale !== undefined) out.saturation = out.satScale;
+    delete out.satScale;
+    return out;
+  };
+  const cPal = canon(p?.derive);
+  const cLayer = canon(layer.paletteTransform);
+  const mergedDerive = (cPal && cLayer) ? { ...cPal, ...cLayer } : (cLayer || cPal || null);
   return applyPaletteDerive(baseRgb, mergedDerive);
 }
 
@@ -608,7 +615,7 @@ function renderBaseShapeSingle(prep, f, project, surf, tmpSurf, registry) {
     surf.clear();
     tele = renderBeamFrame(surf, layer, tex, fBeam);
     if (!tele) return null;
-    const tot = Math.max(4, (layer.chargeFrames ?? 4) + (layer.holdFrames ?? 8) + (layer.fadeFrames ?? 5));
+    const tot = Math.max(1, cF + hF + fdF);
     life = clamp((fBeam - fS) / tot);
     impact = tele.impact || 0;
   } else if (kind === "emitter") {
@@ -870,6 +877,15 @@ function evalShockRingsPhase(prep, fLocal, project, surf) {
   return { impact, headX, headY, needsFull: false };
 }
 
+// @section resolve_decor_frame | 为无缝循环图层计算首尾对称的装饰帧号与随机种子相位
+function resolveDecorFrame(prep, f, frameCount) {
+  if (!prep.seamlessLoop) return f;
+  const N = Math.max(1, Number.isFinite(frameCount) ? Math.round(frameCount) : 20);
+  const loopF = ((Math.floor(f) % N) + N) % N;
+  const mirrored = Math.min(loopF, N - 1 - loopF);
+  return mirrored >> 1;
+}
+
 // @section warmup_layer_frame | 有状态特性精确热身捷径（跳过无关像素与合成）
 export function warmupLayerFrame(prep, f, project, surf, tmpSurf, layerStates, registry) {
   const { layer, kind, baseElement, baseNeedsDist, baseFieldsMask, baseElTint, traits } = prep;
@@ -903,6 +919,7 @@ export function warmupLayerFrame(prep, f, project, surf, tmpSurf, layerStates, r
     const { tele, impact, life } = base;
     const seed = layer.seed || 101;
     const stage = project.stage;
+    const decoF = resolveDecorFrame(prep, f, project.clip.frameCount);
     let fieldsDirty = true;
     let distValid = false;
 
@@ -912,8 +929,8 @@ export function warmupLayerFrame(prep, f, project, surf, tmpSurf, layerStates, r
       distValid = baseNeedsDist;
       surf.activeTint = baseElTint;
       baseElement.decorate(surf, surf.edgePoints, {
-        frame: f, life, impact, seed, tele, stage,
-        rng: mulberry32((layer.seed || 7) * 31 + f * 977)
+        frame: decoF, life, impact, seed, tele, stage,
+        rng: mulberry32((layer.seed || 7) * 31 + decoF * 977)
       });
       fieldsDirty = true;
       distValid = false;
@@ -938,10 +955,10 @@ export function warmupLayerFrame(prep, f, project, surf, tmpSurf, layerStates, r
       surf.activeTint = t.tintSlot;
       surf.activeZone = 0;
       t.def.apply(surf, {
-        frame: f, life, impact, seed, tele, stage,
+        frame: decoF, life, impact, seed, tele, stage,
         element: t.bound || baseElement,
         state: layerStates[t.slot.instanceId] || (layerStates[t.slot.instanceId] = {}),
-        rng: mulberry32((layer.seed || 7) * 131 + f * 7919 + t.tintSlot * 17)
+        rng: mulberry32((layer.seed || 7) * 131 + decoF * 7919 + t.tintSlot * 17)
       }, t.params);
       fieldsDirty = true;
       distValid = false;
@@ -961,6 +978,7 @@ export function renderPreparedLayerPrefix(prep, f, project, surf, tmpSurf, layer
   const { tele, impact, life } = base;
   const seed = layer.seed || 101;
   const stage = project.stage;
+  const decoF = resolveDecorFrame(prep, f, project.clip.frameCount);
   let fieldsDirty = true;
   let distValid = false;
 
@@ -970,8 +988,8 @@ export function renderPreparedLayerPrefix(prep, f, project, surf, tmpSurf, layer
     distValid = baseNeedsDist;
     surf.activeTint = baseElTint;
     baseElement.decorate(surf, surf.edgePoints, {
-      frame: f, life, impact, seed, tele, stage,
-      rng: mulberry32((layer.seed || 7) * 31 + f * 977)
+      frame: decoF, life, impact, seed, tele, stage,
+      rng: mulberry32((layer.seed || 7) * 31 + decoF * 977)
     });
     fieldsDirty = true;
     distValid = false;
@@ -989,10 +1007,10 @@ export function renderPreparedLayerPrefix(prep, f, project, surf, tmpSurf, layer
     surf.activeTint = tintSlot;
     surf.activeZone = 0;
     t.def.apply(surf, {
-      frame: f, life, impact, seed, tele, stage,
+      frame: decoF, life, impact, seed, tele, stage,
       element,
       state: layerStates[t.slot.instanceId] || (layerStates[t.slot.instanceId] = {}),
-      rng: mulberry32((layer.seed || 7) * 131 + f * 7919 + tintSlot * 17)
+      rng: mulberry32((layer.seed || 7) * 131 + decoF * 7919 + tintSlot * 17)
     }, t.params);
     fieldsDirty = true;
     distValid = false;
@@ -1008,6 +1026,7 @@ export function renderPreparedLayerSuffix(prep, f, project, surf, prefixRes, lay
   let { fieldsDirty, distValid } = prefixRes;
   const seed = layer.seed || 101;
   const stage = project.stage;
+  const decoF = resolveDecorFrame(prep, f, project.clip.frameCount);
 
   for (let ti = startTraitIdx; ti < traits.length; ti++) {
     const t = traits[ti];
@@ -1021,10 +1040,10 @@ export function renderPreparedLayerSuffix(prep, f, project, surf, prefixRes, lay
     surf.activeTint = tintSlot;
     surf.activeZone = 0;
     t.def.apply(surf, {
-      frame: f, life, impact, seed, tele, stage,
+      frame: decoF, life, impact, seed, tele, stage,
       element,
       state: layerStates[t.slot.instanceId] || (layerStates[t.slot.instanceId] = {}),
-      rng: mulberry32((layer.seed || 7) * 131 + f * 7919 + tintSlot * 17)
+      rng: mulberry32((layer.seed || 7) * 131 + decoF * 7919 + tintSlot * 17)
     }, t.params);
     fieldsDirty = true;
     distValid = false;
@@ -1049,6 +1068,7 @@ export function renderPreparedLayerFrame(prep, f, project, surf, tmpSurf, layerS
   const { tele, impact, life } = base;
   const seed = layer.seed || 101;
   const stage = project.stage;
+  const decoF = resolveDecorFrame(prep, f, project.clip.frameCount);
   let fieldsDirty = true;
   let distValid = false;
 
@@ -1058,8 +1078,8 @@ export function renderPreparedLayerFrame(prep, f, project, surf, tmpSurf, layerS
     distValid = baseNeedsDist;
     surf.activeTint = baseElTint;
     baseElement.decorate(surf, surf.edgePoints, {
-      frame: f, life, impact, seed, tele, stage,
-      rng: mulberry32((layer.seed || 7) * 31 + f * 977)
+      frame: decoF, life, impact, seed, tele, stage,
+      rng: mulberry32((layer.seed || 7) * 31 + decoF * 977)
     });
     fieldsDirty = true;
     distValid = false;
@@ -1077,10 +1097,10 @@ export function renderPreparedLayerFrame(prep, f, project, surf, tmpSurf, layerS
     surf.activeTint = tintSlot;
     surf.activeZone = 0;
     t.def.apply(surf, {
-      frame: f, life, impact, seed, tele, stage,
+      frame: decoF, life, impact, seed, tele, stage,
       element,
       state: layerStates[t.slot.instanceId] || (layerStates[t.slot.instanceId] = {}),
-      rng: mulberry32((layer.seed || 7) * 131 + f * 7919 + tintSlot * 17)
+      rng: mulberry32((layer.seed || 7) * 131 + decoF * 7919 + tintSlot * 17)
     }, t.params);
     fieldsDirty = true;
     distValid = false;

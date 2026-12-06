@@ -20,7 +20,10 @@ import { remixVfxFile } from "./sdk/core/remix.js";
 import { createRegistry } from "./sdk/assets/registry.js";
 import { findFfmpegExecutable } from "./sdk/cli/doctor.mjs";
 import { withFileLock } from "./sdk/node/catalog-lock.mjs";
+import { readFileIfExists, writeFileAtomic } from "./sdk/node/fs-safe.mjs";
 import {
+  MAX_RESUME_CODE,
+  MAX_RESUME_THINKING,
   readAiConfig,
   saveAiConfig,
   testAiConnection,
@@ -47,30 +50,32 @@ const TEMPLATES_DIR = path.join(DIR, "sdk", "templates");
 const PORT = Number(process.env.PORT) || 4180;
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_MP4_FRAMES = 600;
-const MAX_REMIX_COUNT = 16;
+const MAX_REMIX_COUNT = 24;
 const MAX_TREE_DEPTH = 16;
 const VALID_GENERATE_KINDS = new Set(["body", "texture", "trait", "element", "palette", "projectile_cfg", "emitter_cfg"]);
 const GENERATED_MODULE_KINDS = new Set(["body", "texture", "trait", "element"]);
 const ASSET_ID_RX = /^[a-z0-9_-]{1,64}$/i;
 const JOB_ID_RX = /^gen_[a-z0-9_-]{4,64}$/i;
-const MAX_RESUME_THINKING_CHARS = 64 * 1024;
-const MAX_RESUME_CODE_CHARS = 128 * 1024;
 const WIN_RESERVED_NAME_RX = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
 const LOCAL_HOST_HEADER_RX = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$/i;
 
+// @section paths_equal | 兼容 Windows 大小写不敏感的路径等价比较
 function pathsEqual(a, b) {
   return IS_WIN ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
+// @section is_sub_path | 判断目标路径是否严格位于父目录之内
 function isSubPath(parent, child) {
   const rel = path.relative(parent, child);
   return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
 }
 
+// @section is_local_hostname | 判断主机名是否为本机回环地址
 function isLocalHostname(hostname) {
   return hostname === "127.0.0.1" || hostname === "localhost" || hostname === "[::1]" || hostname === "::1";
 }
 
+// @section is_local_host_header | 校验 HTTP Host 请求头仅允许本机回环地址与端口
 function isLocalHostHeader(host, localPort) {
   if (!host) return true;
   if (typeof host !== "string") return false;
@@ -84,6 +89,7 @@ function isLocalHostHeader(host, localPort) {
   return true;
 }
 
+// @section is_local_origin | 校验 Origin 请求头匹配当前本机回环监听端口
 function isLocalOrigin(origin, port) {
   if (!origin) return true;
   if (typeof origin !== "string") return false;
@@ -97,11 +103,13 @@ function isLocalOrigin(origin, port) {
   }
 }
 
+// @section is_cross_site_request | 判断浏览器请求头是否标识为跨站请求
 function isCrossSiteRequest(req) {
   const sfs = String(req.headers["sec-fetch-site"] || "").trim().toLowerCase();
   return sfs === "cross-site";
 }
 
+// @section has_symlink_ancestor | 检查项目目录之下路径祖先是否包含符号链接或越界目标
 function hasSymlinkAncestor(fullPath) {
   let current = fullPath;
   while (!pathsEqual(current, PROJECTS_DIR)) {
@@ -167,6 +175,7 @@ const STATIC_CSP = [
   "frame-ancestors 'none'"
 ].join("; ");
 
+// @section ensure_projects_dir | 确保本地工程数据根目录存在
 function ensureProjectsDir() {
   fs.mkdirSync(PROJECTS_DIR, { recursive: true });
 }
@@ -187,12 +196,13 @@ function isValidCustomPalette(p) {
   );
 }
 
-// @section read_custom_palettes_disk | 从磁盘目录配置读取合法自定义色板列表
+// @section read_custom_palettes_disk | 无竞态从磁盘目录配置读取合法自定义色板列表
 function readCustomPalettesFromDisk() {
   const catPath = path.join(PROJECTS_DIR, ".catalog.json");
-  if (!fs.existsSync(catPath)) return [];
+  const raw = readFileIfExists(catPath, "utf8");
+  if (raw === null) return [];
   try {
-    const parsed = JSON.parse(fs.readFileSync(catPath, "utf8"));
+    const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed?.customPalettes)) return [];
     return parsed.customPalettes
       .filter(isValidCustomPalette)
@@ -251,7 +261,11 @@ function loadApiVfxInput(body) {
 // @section build_server_registry | 构建包含自定义色板与已校验生成资产的服务端注册表
 async function buildServerRegistry(fileObj = null) {
   const inlinePalettes = Array.isArray(fileObj?.customPalettes)
-    ? fileObj.customPalettes.filter(p => p && typeof p.id === "string" && Array.isArray(p.colors) && p.colors.length === 7)
+    ? fileObj.customPalettes.filter(p => (
+      p && typeof p.id === "string" && p.id.trim()
+      && ((Array.isArray(p.colors) && p.colors.length === 7)
+        || (p.derive && typeof p.derive === "object" && !Array.isArray(p.derive)))
+    ))
     : [];
   const customPalettes = [...inlinePalettes, ...readCustomPalettesFromDisk()];
   const extraAssets = await loadGeneratedAssets();
@@ -320,6 +334,7 @@ function resolveMc3dExportTarget(body, fileObj) {
   return { ns, slug, outDir };
 }
 
+// @section send_json | 输出带安全响应头的 JSON 响应并按需关闭连接
 function sendJson(res, status, payload, { close = false } = {}) {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
@@ -342,6 +357,7 @@ function sendJson(res, status, payload, { close = false } = {}) {
   res.end(body);
 }
 
+// @section send_plain | 输出带安全响应头的纯文本响应
 function sendPlain(res, status, message, extraHeaders = {}) {
   res.writeHead(status, {
     "Content-Type": "text/plain; charset=utf-8",
@@ -352,6 +368,7 @@ function sendPlain(res, status, message, extraHeaders = {}) {
   res.end(message);
 }
 
+// @section read_json_body | 有界读取并解析请求体 JSON 且防御超大载荷
 function readJsonBody(req, maxBytes = MAX_BODY_BYTES, { requireObject = false } = {}) {
   return new Promise((resolve, reject) => {
     const hardDropBytes = maxBytes + 8 * 1024 * 1024;
@@ -431,10 +448,12 @@ function readJsonBody(req, maxBytes = MAX_BODY_BYTES, { requireObject = false } 
   });
 }
 
+// @section resolve_ffmpeg_bin | 定位本机 ffmpeg 可执行路径用于视频导出
 function resolveFfmpegBin() {
   return findFfmpegExecutable() || "ffmpeg";
 }
 
+// @section encode_frames_to_mp4 | 将帧图像序列与可选音频编码为高清 MP4 视频
 function encodeFramesToMp4({ frames, fps = 24, wavBase64 = "", transparent = true, outSize = 1024, signal = null }) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -544,6 +563,7 @@ function encodeFramesToMp4({ frames, fps = 24, wavBase64 = "", transparent = tru
   });
 }
 
+// @section resolve_project_path | 安全解析项目目录内相对路径并拒绝穿越与保留名
 /**
  * Safely resolve a relative path inside PROJECTS_DIR.
  * Rejects absolute paths, path traversal (`..`), dotfiles, control chars, drive prefixes, and reserved names.
@@ -576,6 +596,7 @@ function resolveProjectPath(relInput, { requireVfxExt = false } = {}) {
   return { full, rel: segments.join("/"), segments };
 }
 
+// @section scan_tree | 递归扫描项目目录树并提取 vfx.json 摘要元数据
 function scanTree(dirPath, relPrefix = "", depth = 0) {
   if (depth > MAX_TREE_DEPTH || !fs.existsSync(dirPath)) return [];
   let entries;
@@ -631,6 +652,7 @@ function scanTree(dirPath, relPrefix = "", depth = 0) {
   return [...folders, ...files];
 }
 
+// @section list_templates | 枚举内置特效模板并按中文名称排序返回
 function listTemplates() {
   if (!fs.existsSync(TEMPLATES_DIR)) return [];
   const out = [];
@@ -653,27 +675,12 @@ function listTemplates() {
   return out;
 }
 
+// @section atomic_write_json | 通过跨平台临时文件原子写入 JSON 数据
 function atomicWriteJson(fullPath, obj) {
-  fs.mkdirSync(path.dirname(fullPath), { recursive: true });
-  const tmp = `${fullPath}.tmp.${process.pid}.${randomUUID()}`;
-  try {
-    fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), "utf8");
-    try {
-      fs.renameSync(tmp, fullPath);
-    } catch (err) {
-      if (IS_WIN && (err?.code === "EPERM" || err?.code === "EACCES" || err?.code === "EEXIST")) {
-        fs.copyFileSync(tmp, fullPath);
-        try { fs.unlinkSync(tmp); } catch {}
-      } else {
-        throw err;
-      }
-    }
-  } catch (err) {
-    try { fs.unlinkSync(tmp); } catch {}
-    throw err;
-  }
+  writeFileAtomic(fullPath, JSON.stringify(obj, null, 2), "utf8");
 }
 
+// @section handle_api | 分发并处理全部本地工作室 REST API 请求
 async function handleApi(req, res, urlObj) {
   const pathname = urlObj.pathname;
   const method = req.method || "GET";
@@ -687,21 +694,32 @@ async function handleApi(req, res, urlObj) {
     if (pathname === "/api/fs/file" && method === "GET") {
       const rel = urlObj.searchParams.get("path") || "";
       const { full, rel: cleanRel } = resolveProjectPath(rel, { requireVfxExt: true });
-      let st;
+      let fd = -1;
+      let raw;
       try {
-        st = fs.lstatSync(full);
-      } catch {
-        return sendJson(res, 404, { ok: false, error: "File not found" });
-      }
-      if (st.isSymbolicLink()) {
-        return sendJson(res, 403, { ok: false, error: "Symbolic links are not permitted" });
-      }
-      if (!st.isFile()) {
-        return sendJson(res, 404, { ok: false, error: "File not found" });
+        const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+        fd = fs.openSync(full, openFlags);
+        const st = fs.fstatSync(fd);
+        if (!st.isFile()) {
+          return sendJson(res, 404, { ok: false, error: "File not found" });
+        }
+        raw = fs.readFileSync(fd, "utf8");
+      } catch (err) {
+        if (err?.code === "ELOOP") {
+          return sendJson(res, 403, { ok: false, error: "Symbolic links are not permitted" });
+        }
+        if (err?.code === "ENOENT") {
+          return sendJson(res, 404, { ok: false, error: "File not found" });
+        }
+        throw err;
+      } finally {
+        if (fd >= 0) {
+          try { fs.closeSync(fd); } catch {}
+        }
       }
       let data;
       try {
-        data = JSON.parse(fs.readFileSync(full, "utf8"));
+        data = JSON.parse(raw);
       } catch {
         return sendJson(res, 422, { ok: false, error: "Project file contains invalid JSON" });
       }
@@ -713,7 +731,8 @@ async function handleApi(req, res, urlObj) {
       const { full, rel: cleanRel } = resolveProjectPath(rel, { requireVfxExt: true });
       const body = await readJsonBody(req, MAX_BODY_BYTES, { requireObject: true });
       const fileObj = body?.data && body.data.format ? body.data : body;
-      const check = validateVfxFile(fileObj);
+      const srvRegistry = await buildServerRegistry(fileObj);
+      const check = validateVfxFile(fileObj, srvRegistry);
       if (!check.ok) {
         return sendJson(res, 400, { ok: false, error: "Validation failed", errors: check.errors });
       }
@@ -791,12 +810,19 @@ async function handleApi(req, res, urlObj) {
 
     if (pathname === "/api/catalog" && method === "GET") {
       const catPath = path.join(PROJECTS_DIR, ".catalog.json");
-      let data = { hidden: [], customPalettes: [] };
-      if (fs.existsSync(catPath)) {
+      const data = { hidden: [], customPalettes: [] };
+      const raw = readFileIfExists(catPath, "utf8");
+      if (raw !== null) {
         try {
-          const parsed = JSON.parse(fs.readFileSync(catPath, "utf8"));
-          if (Array.isArray(parsed?.hidden)) data.hidden = parsed.hidden;
-          if (Array.isArray(parsed?.customPalettes)) data.customPalettes = parsed.customPalettes;
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed?.hidden)) {
+            data.hidden = [...new Set(parsed.hidden.filter(x => typeof x === "string"))];
+          }
+          if (Array.isArray(parsed?.customPalettes)) {
+            data.customPalettes = parsed.customPalettes
+              .filter(isValidCustomPalette)
+              .map(p => ({ ...p, name: p.name.trim(), colors: p.colors.map(c => c.toLowerCase()) }));
+          }
         } catch {}
       }
       return sendJson(res, 200, { ok: true, catalog: data });
@@ -1119,10 +1145,7 @@ async function handleApi(req, res, urlObj) {
 
     if (pathname === "/api/export/mc3d" && method === "POST") {
       const body = await readJsonBody(req, MAX_BODY_BYTES, { requireObject: true });
-      const fileObj = body?.file;
-      if (!fileObj || typeof fileObj !== "object" || Array.isArray(fileObj)) {
-        return sendJson(res, 400, { ok: false, error: "缺少待导出的特效工程数据" });
-      }
+      const fileObj = loadApiVfxInput(body);
       const { ns, outDir } = resolveMc3dExportTarget(body, fileObj);
       let exportVfxToMc3d;
       try {
@@ -1136,7 +1159,7 @@ async function handleApi(req, res, urlObj) {
       if (typeof exportVfxToMc3d !== "function") {
         return sendJson(res, 501, { ok: false, error: "MC3D 导出模块未安装或不可用" });
       }
-      const srvRegistry = await buildServerRegistry();
+      const srvRegistry = await buildServerRegistry(fileObj);
       const check = validateVfxFile(fileObj, srvRegistry);
       if (!check.ok) {
         return sendJson(res, 400, { ok: false, error: "Validation failed", errors: check.errors });
@@ -1201,10 +1224,10 @@ async function handleApi(req, res, urlObj) {
       }
       const resumeThinking = typeof body?.resumeThinking === "string" ? body.resumeThinking : "";
       const resumeCode = typeof body?.resumeCode === "string" ? body.resumeCode : "";
-      if (resumeThinking.length > MAX_RESUME_THINKING_CHARS) {
+      if (resumeThinking.length > MAX_RESUME_THINKING) {
         return sendJson(res, 400, { ok: false, error: "resumeThinking exceeds size limit" });
       }
-      if (resumeCode.length > MAX_RESUME_CODE_CHARS) {
+      if (resumeCode.length > MAX_RESUME_CODE) {
         return sendJson(res, 400, { ok: false, error: "resumeCode exceeds size limit" });
       }
       if (!VALID_GENERATE_KINDS.has(targetKind)) {
@@ -1319,6 +1342,7 @@ async function handleApi(req, res, urlObj) {
   }
 }
 
+// @section create_studio_server | 创建绑定本地安全策略的静态与 API 工作室 HTTP 服务
 export function createStudioServer() {
   ensureProjectsDir();
   const server = http.createServer((req, res) => {
@@ -1500,8 +1524,16 @@ export function listenWithFallback(server, preferredPort = PORT, host = "127.0.0
   });
 }
 
-const isMain = Boolean(process.argv[1]) && pathsEqual(path.resolve(process.argv[1]), fileURLToPath(import.meta.url));
-if (isMain) {
+// @section is_main_module | 兼容符号链接与大小写路径判断是否为直接入口执行
+function isMainEntry() {
+  if (!process.argv[1]) return false;
+  const resolveReal = p => {
+    try { return fs.realpathSync(p); } catch { return path.resolve(p); }
+  };
+  return pathsEqual(resolveReal(process.argv[1]), resolveReal(fileURLToPath(import.meta.url)));
+}
+
+if (isMainEntry()) {
   const server = createStudioServer();
   listenWithFallback(server, PORT, "127.0.0.1").then(({ port: actualPort, preferredPort, fallbackFrom }) => {
     if (fallbackFrom && actualPort !== preferredPort) {

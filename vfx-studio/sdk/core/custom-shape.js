@@ -12,6 +12,7 @@ export const CURVE_COLORS = [
   "#38bdf8", "#fb7185", "#a3e635", "#fbbf24", "#2dd4bf"
 ];
 
+// @section stabilize_point | 对手绘采样点执行指数移动平均防抖滤波
 /**
  * Live pointer stabilization (EMA low-pass filter) while drawing freehand strokes.
  */
@@ -20,10 +21,12 @@ export function stabilizePoint(prev, raw, alpha = 0.42) {
   return [lerp(prev[0], raw[0], alpha), lerp(prev[1], raw[1], alpha)];
 }
 
+// @section round_pt | 将画布坐标钳制并量化到一位小数
 function roundPt(p) {
   return [Number(clamp(p[0], 1, 127).toFixed(1)), Number(clamp(p[1], 1, 127).toFixed(1))];
 }
 
+// @section perp_dist | 计算二维点到线段的最短垂直距离
 function perpDist(p, a, b) {
   const dx = b[0] - a[0], dy = b[1] - a[1];
   const l2 = dx * dx + dy * dy;
@@ -32,6 +35,7 @@ function perpDist(p, a, b) {
   return Math.hypot(p[0] - (a[0] + t * dx), p[1] - (a[1] + t * dy));
 }
 
+// @section rdp_simplify | 使用道格拉斯普克算法简化折线点集
 function rdpSimplify(pts, eps) {
   if (pts.length <= 2) return pts.slice();
   let maxD = 0, idx = 0;
@@ -48,6 +52,7 @@ function rdpSimplify(pts, eps) {
   return [a, b];
 }
 
+// @section trim_hooks | 裁除手绘笔画起止端微小的反向回钩
 function trimHooks(pts) {
   if (pts.length < 6) return pts.slice();
   let start = 0, end = pts.length - 1;
@@ -76,6 +81,7 @@ function trimHooks(pts) {
   return pts.slice(start, end + 1);
 }
 
+// @section taubin_smooth | 对折线顶点执行无收缩陶宾平滑滤波
 function taubinSmooth(pts, passes = 3, lambda = 0.5, mu = -0.53) {
   if (pts.length <= 2) return pts.slice();
   let cur = pts.map(p => [p[0], p[1]]);
@@ -96,6 +102,7 @@ function taubinSmooth(pts, passes = 3, lambda = 0.5, mu = -0.53) {
   return cur;
 }
 
+// @section resample_uniform | 按弧长等距重采样折线控制点
 function resampleUniform(pts, targetCount) {
   if (pts.length <= 2) return pts.slice();
   const arc = buildPolylineArc(pts);
@@ -108,6 +115,7 @@ function resampleUniform(pts, targetCount) {
   return out;
 }
 
+// @section is_monotonic_arc | 判断折线是否为无反向拐弯的单调弧段
 function isMonotonicArc(pts) {
   if (pts.length <= 2) return true;
   if (pts.length > 18) return false;
@@ -132,6 +140,7 @@ function isMonotonicArc(pts) {
   return minor <= Math.max(0.22, major * 0.18);
 }
 
+// @section fit_cubic_bezier | 基于弦长最小二乘法将折线拟合为三次贝塞尔曲线
 /**
  * Fit a single cubic Bézier [P0, P1, P2, P3] to a polyline using chord-length least squares.
  */
@@ -213,6 +222,7 @@ export function fitCubicBezier(pts) {
   return { points: [p0, p1, p2, p3], maxError };
 }
 
+// @section sample_catmull_rom | 沿控制锚点采样平滑的卡特穆尔罗姆样条曲线
 /**
  * Evaluate a smooth centripetal-like Catmull-Rom spline through control anchors.
  * Guarantees 100% smooth C1 curve rendering for any freehand trajectory (S-curves, loops, arcs).
@@ -250,6 +260,7 @@ export function sampleCatmullRom(anchors, segsPerSpan = 6) {
   return out;
 }
 
+// @section sample_ellipse_points | 按旋转角采样闭合椭圆区域轮廓点集
 /**
  * Sample a rotated ellipse/circle contour centered at (cx, cy) with radii (rx, ry) and rotation (radians).
  */
@@ -268,6 +279,7 @@ export function sampleEllipsePoints(cx, cy, rx, ry, rotation = 0, steps = 48) {
   return out;
 }
 
+// @section correct_freehand_stroke | 自动去抖平滑并压缩手绘笔画为稀疏样条锚点
 /**
  * Auto-correct a freehand stroke:
  * - Guaranteed 100% smooth output for ANY shape (arcs, S-curves, loops, spirals)
@@ -329,6 +341,7 @@ export function correctFreehandStroke(rawPts, { level = "standard" } = {}) {
   return { mode: "freehand", points: finalAnchors, rawPoints: cleanRaw, fittedKind: "smooth" };
 }
 
+// @section smooth_existing_curve | 对已有贝塞尔或手绘曲线追加一次平滑迭代
 /**
  * Apply one additional smoothing pass to an existing curve in-place (returns updated fields).
  */
@@ -352,6 +365,7 @@ export function smoothExistingCurve(curve) {
   return { ...curve, points: smoothed };
 }
 
+// @section fit_curve_to_bezier | 将手绘曲线转换为可编辑四点三次贝塞尔曲线
 /**
  * Convert a freehand curve into an editable 4-point cubic Bézier curve.
  */
@@ -362,6 +376,7 @@ export function fitCurveToBezier(curve) {
   return { ...curve, mode: "bezier", points: fit.points.map(roundPt), fittedKind: "bezier" };
 }
 
+// @section summarize_curve_geometry | 提取单条曲线或区域的结构化几何与时序摘要
 /**
  * Compute structured geometric & timing summary of a curve or region for AI blueprint prompt injection.
  */
@@ -448,6 +463,7 @@ export function summarizeCurveGeometry(curve, frameCount = 24, fps = 24) {
   };
 }
 
+// @section simplify_and_smooth_stroke | 简化并切角平滑原始手绘折线为方向控制点
 /**
  * Simplify & smooth a raw freehand polyline into clean directional control points.
  */

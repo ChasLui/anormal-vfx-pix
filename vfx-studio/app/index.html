@@ -105,7 +105,7 @@
           <svg class="tg-ico" viewBox="0 0 16 16" aria-hidden="true">
             <path d="M8 2l1.4 3.6L13 7l-3.6 1.4L8 12l-1.4-3.6L3 7l3.6-1.4z" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/>
           </svg>
-          <input id="tg-input" class="tg-input" type="text" placeholder="右键画布或点击此处：文字生成特效节点..." />
+          <input id="tg-input" class="tg-input" type="text" placeholder="右键画布或点击此处：文字生成特效节点..." aria-label="文字生成特效节点" />
           <span class="tg-shortcut">右键</span>
         </div>
 
@@ -157,7 +157,7 @@
             <option value="2">2×</option>
           </select>
           <button type="button" id="sp-btn-pingpong" class="tbtn sm" title="Ping-Pong 往返播放" aria-pressed="false">往返</button>
-          <button type="button" id="sp-btn-onion" class="tbtn sm" title="洋葱皮轨迹叠加 (O)" aria-pressed="false">洋葱皮</button>
+          <button type="button" id="sp-btn-onion" class="tbtn sm sp-2d-only" title="洋葱皮轨迹叠加 (O)" aria-pressed="false">洋葱皮</button>
         </div>
 
         <div class="sp-wave-wrap">
@@ -191,6 +191,7 @@
               <option value="ground">地面爆发</option>
               <option value="caster_to_target">弹道命中</option>
               <option value="body">循环环绕</option>
+              <option value="caster">聚能中心</option>
             </select>
           </div>
 
@@ -241,7 +242,20 @@
               <option value="1">1×</option>
               <option value="2" selected>2×</option>
               <option value="3">3×</option>
+              <option value="4">4×</option>
             </select>
+          </div>
+          <div class="sp-row">
+            <label class="sp-lbl" for="sp-playback-mode">播放模式</label>
+            <select id="sp-playback-mode" class="sb-select">
+              <option value="oneshot">单次播放 (oneshot)</option>
+              <option value="loop">无缝循环 (loop)</option>
+              <option value="travel">路径飞行 (travel)</option>
+            </select>
+          </div>
+          <div class="sp-row">
+            <label class="sp-lbl" for="sp-playback-frames">总帧数</label>
+            <input id="sp-playback-frames" type="number" class="sb-select sp-num-inp" min="1" max="240" step="1" value="20" aria-label="总帧数" />
           </div>
           <div class="sp-row">
             <label class="sp-lbl" for="sp-trigger">触发帧 <em id="sp-trigger-val" class="sp-val">第 6 帧</em></label>
@@ -328,11 +342,18 @@
           </div>
           <div class="tb-group">
             <button type="button" id="cm-audition" class="tbtn sm">试听音效</button>
+            <select id="cm-playback-mode" class="tbtn sm" aria-label="播放模式">
+              <option value="oneshot">单次 (oneshot)</option>
+              <option value="loop">循环 (loop)</option>
+              <option value="travel">飞行 (travel)</option>
+            </select>
+            <input id="cm-frames" type="number" class="tbtn sm cm-num-inp" min="1" max="240" step="1" value="20" title="总帧数 (1..240)" aria-label="总帧数" style="width:64px;" />
             <select id="cm-fps" class="tbtn sm" aria-label="帧率">
               <option value="12">12 fps</option>
               <option value="18">18 fps</option>
               <option value="24" selected>24 fps</option>
               <option value="30">30 fps</option>
+              <option value="60">60 fps</option>
             </select>
           </div>
         </div>

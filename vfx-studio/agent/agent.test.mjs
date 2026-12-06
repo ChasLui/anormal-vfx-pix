@@ -1651,3 +1651,274 @@ test("remixFile sanitizes traversal file.id values and keeps outputs confined to
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("MCP vfx_check_asset, vfx_install_asset, and all 11 registered resources/read work end-to-end", async () => {
+  const manifestSnapshot = snapshotManifest();
+  const id = `mcp_check_body_${Date.now().toString(36)}`;
+  const validCode = BODY_CODE.replace(/__ID__/g, id);
+  try {
+    // 1. vfx_check_asset rejects unsafe code and accepts valid body code
+    const badCheck = await handleRequest({
+      jsonrpc: "2.0",
+      id: "mcp-chk-bad",
+      method: "tools/call",
+      params: {
+        name: "vfx_check_asset",
+        arguments: { kind: "body", code: "export default { id: 'bad_x', name: 'bad', draw() { return Math.random(); } };" }
+      }
+    });
+    assert.equal(badCheck.result.structuredContent.ok, false);
+    assert.equal(badCheck.result.structuredContent.stage, "static");
+
+    const goodCheck = await handleRequest({
+      jsonrpc: "2.0",
+      id: "mcp-chk-ok",
+      method: "tools/call",
+      params: {
+        name: "vfx_check_asset",
+        arguments: { kind: "body", code: validCode }
+      }
+    });
+    assert.equal(goodCheck.result.isError, undefined);
+    assert.equal(goodCheck.result.structuredContent.ok, true);
+    assert.equal(goodCheck.result.structuredContent.meta.id, id);
+
+    // 2. vfx_install_asset installs verified asset and cleans up via finally
+    const installed = await handleRequest({
+      jsonrpc: "2.0",
+      id: "mcp-inst-ok",
+      method: "tools/call",
+      params: {
+        name: "vfx_install_asset",
+        arguments: { kind: "body", id, code: validCode }
+      }
+    });
+    assert.equal(installed.result.isError, undefined, JSON.stringify(installed.result));
+    assert.equal(installed.result.structuredContent.ok, true);
+    assert.ok(fs.readFileSync(path.join(api.getPaths().generated, "body", `${id}.js`), "utf8").includes(id));
+
+    // 3. resources/list exposes all 11 resources and resources/read returns valid content for each
+    const expectedUris = [
+      "vfx://skill",
+      "vfx://skill/body-design",
+      "vfx://skill/texture-design",
+      "vfx://skill/trait-design",
+      "vfx://skill/element-design",
+      "vfx://skill/audio-design",
+      "vfx://schema/vfx-file",
+      "vfx://docs/postfx",
+      "vfx://docs/minecraft-bridge",
+      "vfx://agent-api",
+      "vfx://agents"
+    ];
+    const listed = await handleRequest({ jsonrpc: "2.0", id: "res-list", method: "resources/list", params: {} });
+    assert.equal(listed.result.resources.length, 11);
+    const listedUris = listed.result.resources.map(r => r.uri);
+    assert.deepEqual(listedUris, expectedUris);
+
+    for (let i = 0; i < expectedUris.length; i++) {
+      const uri = expectedUris[i];
+      const readRes = await handleRequest({
+        jsonrpc: "2.0",
+        id: `res-read-${i}`,
+        method: "resources/read",
+        params: { uri }
+      });
+      assert.equal(readRes.error, undefined, `resources/read failed for ${uri}`);
+      const content = readRes.result.contents[0];
+      assert.equal(content.uri, uri);
+      assert.ok(typeof content.text === "string" && content.text.trim().length > 50, `empty content for ${uri}`);
+      if (uri === "vfx://schema/vfx-file") {
+        const schemaJson = JSON.parse(content.text);
+        assert.ok(schemaJson.properties && schemaJson.properties.format);
+      }
+    }
+  } finally {
+    deleteGeneratedAsset("body", id);
+    restoreManifest(manifestSnapshot);
+  }
+});
+
+test("Wave 2A agent contracts: vfx_create metadata, vfx_preview structuredContent, installPalette description, exportMc3dFile allowedRoot, vfx_batch anchor/loop/impacts, sandbox audio/palette checks", async () => {
+  const dir = tempDir();
+  const outsideDir = tempDir();
+  const mc3dOut = path.join(dir, "mc3d_out");
+  const batchOut = path.join(dir, "batch_out");
+  const catalogPath = api.getPaths().catalog;
+  let originalCatalog = null;
+  try {
+    originalCatalog = fs.readFileSync(catalogPath, "utf8");
+  } catch (err) {
+    if (err?.code !== "ENOENT") throw err;
+  }
+
+  try {
+    // 1. vfx_create accepts id, category, subtype
+    const created = await handleRequest({
+      jsonrpc: "2.0",
+      id: "w2a-create",
+      method: "tools/call",
+      params: {
+        name: "vfx_create",
+        arguments: {
+          preset: "curve",
+          id: "custom_slash_id",
+          name: "定制斩击",
+          category: "attack",
+          subtype: "slash",
+          playback: { frames: 12, fps: 24, mode: "loop" },
+          anchor: { type: "ground", offset: [16, -32], scale: 1 }
+        }
+      }
+    });
+    assert.equal(created.result.isError, undefined, JSON.stringify(created.result));
+    const createdFile = created.result.structuredContent.file;
+    assert.equal(createdFile.id, "custom_slash_id");
+    assert.equal(createdFile.category, "attack");
+    assert.equal(createdFile.subtype, "slash");
+
+    // 2. vfx_preview returns structuredContent alongside image & text
+    const preview = await handleRequest({
+      jsonrpc: "2.0",
+      id: "w2a-preview",
+      method: "tools/call",
+      params: { name: "vfx_preview", arguments: { file: createdFile, frames: 4, scale: 1 } }
+    });
+    assert.equal(preview.result.isError, undefined);
+    assert.equal(preview.result.content[0].type, "image");
+    assert.ok(preview.result.structuredContent, "vfx_preview must return structuredContent");
+    assert.equal(preview.result.structuredContent.layer, "front");
+    assert.equal(preview.result.structuredContent.frames.length, 4);
+
+    // 3. installPalette preserves description via API and MCP
+    const palColors = ["#0a0610", "#1e1230", "#3a245c", "#624098", "#946cd4", "#c8aef8", "#f6f0ff"];
+    const badDesc = api.installPalette({ id: "bad_desc_pal", name: "Bad Desc", description: 123, colors: palColors });
+    assert.equal(badDesc.ok, false);
+
+    const mcpPal = await handleRequest({
+      jsonrpc: "2.0",
+      id: "w2a-pal",
+      method: "tools/call",
+      params: {
+        name: "vfx_install_palette",
+        arguments: {
+          id: "mcp_desc_pal",
+          name: "描述色板",
+          description: "暗紫星辉七阶色板",
+          colors: palColors
+        }
+      }
+    });
+    assert.equal(mcpPal.result.isError, undefined);
+    assert.equal(mcpPal.result.structuredContent.palette.description, "暗紫星辉七阶色板");
+    const savedPal = api.getCustomPalettes().find(p => p.id === "mcp_desc_pal");
+    assert.equal(savedPal?.description, "暗紫星辉七阶色板");
+
+    // 4. exportMc3dFile enforces allowedRoot
+    const mc3dFile = api.createFile({ preset: "mc3d_slash", name: "AllowedRoot Probe" }).file;
+    assert.throws(
+      () => api.exportMc3dFile(mc3dFile, { outDir: outsideDir, allowedRoot: dir, namespace: "pixtest" }),
+      /escapes allowedRoot/i
+    );
+    const mc3dOk = api.exportMc3dFile(mc3dFile, { outDir: mc3dOut, allowedRoot: dir, namespace: "pixtest" });
+    assert.equal(mc3dOk.ok, true);
+
+    // 5. vfx_batch preserves anchor, loop, and impacts
+    const batched = await handleRequest({
+      jsonrpc: "2.0",
+      id: "w2a-batch",
+      method: "tools/call",
+      params: {
+        name: "vfx_batch",
+        arguments: {
+          file: createdFile,
+          outDir: batchOut,
+          palettes: ["azure"],
+          seeds: [42],
+          gif: true,
+          apng: true,
+          atlas: "aseprite,godot",
+          inspect: true
+        }
+      }
+    });
+    assert.equal(batched.result.isError, undefined, JSON.stringify(batched.result));
+    const bItem = batched.result.structuredContent.items[0];
+    const aseprite = JSON.parse(fs.readFileSync(bItem.files.aseprite, "utf8"));
+    assert.deepEqual(aseprite.meta.anchor, { x: 0.625, y: 0.6 });
+    assert.ok(Array.isArray(aseprite.meta.vfxEvents) && aseprite.meta.vfxEvents.length > 0);
+    const godot = fs.readFileSync(bItem.files.godot, "utf8");
+    assert.match(godot, /"loop": true/);
+    assert.match(godot, /metadata\/vfx_anchor = Vector2\(0\.625, 0\.6\)/);
+
+    // 6. checkAsset (sandbox) rejects invalid audio.material, invalid element.audioKit, and non-monotonic element.palette
+    const badBodyMat = await api.checkAsset({
+      kind: "body",
+      code: BODY_CODE.replace(/__ID__/g, "bad_mat_body").replace('"steel"', '"unobtanium"')
+    });
+    assert.equal(badBodyMat.ok, false);
+    assert.match(String(badBodyMat.error), /Invalid body audio\.material/);
+
+    const badTexMat = await api.checkAsset({
+      kind: "texture",
+      code: `export default {
+        id: "bad_mat_tex",
+        type: "texture",
+        name: "坏材质笔触",
+        audio: { material: "bogus_mat" },
+        timeline() { return { uMin: 0, uMax: 1, alpha: 1, wMul: 1 }; },
+        sample() { return 4; }
+      };`
+    });
+    assert.equal(badTexMat.ok, false);
+    assert.match(String(badTexMat.error), /Invalid texture audio\.material/);
+
+    const badElemKit = await api.checkAsset({
+      kind: "element",
+      code: `export default {
+        id: "bad_kit_el",
+        type: "element",
+        name: "坏声纹元素",
+        audioKit: "nonexistent_kit",
+        palette: ["#080810", "#181828", "#303050", "#545484", "#8282bc", "#b8b8ec", "#f4f4ff"],
+        decorate(surf, pts) { for (const p of pts) surf.put(p.x, p.y, 4); }
+      };`
+    });
+    assert.equal(badElemKit.ok, false);
+    assert.match(String(badElemKit.error), /Invalid element audioKit/);
+
+    const nonMonoElem = await api.checkAsset({
+      kind: "element",
+      code: `export default {
+        id: "non_mono_el",
+        type: "element",
+        name: "非单调元素",
+        audioKit: "fire",
+        palette: ["#ffffff", "#d0d0d0", "#a0a0a0", "#707070", "#404040", "#202020", "#080808"],
+        decorate(surf, pts) { for (const p of pts) surf.put(p.x, p.y, 4); }
+      };`
+    });
+    assert.equal(nonMonoElem.ok, false);
+    assert.match(String(nonMonoElem.error), /luminance-monotonic/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(outsideDir, { recursive: true, force: true });
+    if (originalCatalog === null) fs.rmSync(catalogPath, { force: true });
+    else fs.writeFileSync(catalogPath, originalCatalog, "utf8");
+  }
+});
+
+test("GraphStore.spawnNode auto-promotes pixel project to mc3d when spawning mc_shader", async () => {
+  const { GraphStore } = await import("../app/graph-state.js");
+  const { createVfxFile, validateVfxFile } = await import("../sdk/core/vfx-file.js");
+  const { createRegistry } = await import("../sdk/assets/registry.js");
+  const reg = createRegistry();
+  const store = new GraphStore(createVfxFile("blank"));
+  assert.equal(store.file.pipeline, "pixel");
+  store.spawnNode("mc_shader", "mc_energy_mesh", 120, 120, reg);
+  assert.equal(store.file.pipeline, "mc3d");
+  const res = validateVfxFile(store.file, reg);
+  assert.equal(res.ok, true, `expected auto-promoted mc3d project to validate, got: ${res.errors.join("; ")}`);
+  store.undo();
+  assert.equal(store.file.pipeline, "pixel");
+});

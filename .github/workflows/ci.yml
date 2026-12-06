@@ -69,8 +69,28 @@ jobs:
       - name: Build and verify GitHub Pages bundle
         run: npm run pages:build -- --out=dist-pages --check
 
+      - name: Run test suite in pure-JS single-threaded fallback mode
+        env:
+          VFX_NO_WASM: "1"
+          VFX_WORKERS: "0"
+        run: npm test
+
       - name: Lint git hook with shellcheck
         run: shellcheck .githooks/pre-commit
+
+      - name: Lint GitHub workflow YAML files
+        run: |
+          if command -v yamllint >/dev/null 2>&1; then
+            yamllint .github
+          else
+            python3 - <<'PY'
+          import glob, yaml
+          for p in sorted(glob.glob(".github/**/*.yml", recursive=True)):
+              with open(p, encoding="utf-8") as fh:
+                  yaml.safe_load(fh)
+          print("YAML syntax OK")
+          PY
+          fi
 
   test-matrix:
     name: Test (${{ matrix.os }} · Node ${{ matrix.node }})

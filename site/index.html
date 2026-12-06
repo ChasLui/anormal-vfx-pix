@@ -34,7 +34,7 @@
         <p class="eyebrow">ZERO-DEPENDENCY · PURE ESM · WASM SIMD128 · PIXEL VFX + DSP AUDIO</p>
         <h1>白模四层可组合像素特效引擎</h1>
         <p class="lead">
-          浏览器内直接运行内联 WASM SIMD128 像素渲染内核与 44.1 kHz 程序化 DSP 音效引擎（自动纯 JS 回退，0 像素差异）：自由切换 <span id="hero-tpl-summary">26 套内置模板（22 套 2D 像素 + 4 套 MC 3D 模板）</span>，实时替换 <span id="hero-pal-count">23 套</span> 7 阶色板与色相派生、注入物理元素、一键生成程序化变体、检视 0–6 阶白模质量遥测，并纯浏览器直出 PNG / GIF / APNG / Godot .tres / Aseprite JSON 与 WAV 音效。
+          浏览器内直接运行内联 WASM SIMD128 像素渲染内核与 44.1 kHz 程序化 DSP 音效引擎（自动纯 JS 回退，0 像素差异）：自由切换 <span id="hero-tpl-summary">26 套内置模板（22 套 2D 像素 + 4 套 MC 3D 模板）</span>，实时替换 <span id="hero-pal-count">23 套</span> 7 阶色板与色相派生、注入物理元素、一键生成程序化变体、检视 0–6 阶白模质量遥测，并纯浏览器直出 PNG / GIF / APNG / Godot / Unity / Phaser / Aseprite / CSS 与 WAV 音效。
         </p>
         <div class="hero-actions">
           <a class="btn primary" href="./sdk/preview/viewer.html">打开 SDK 完整验收台</a>
@@ -96,6 +96,9 @@
                 <button type="button" class="btn sm" id="btn-exp-apng">导出 APNG</button>
                 <button type="button" class="btn sm" id="btn-exp-godot">Godot .tres</button>
                 <button type="button" class="btn sm" id="btn-exp-aseprite">Aseprite JSON</button>
+                <button type="button" class="btn sm" id="btn-exp-unity">Unity Atlas</button>
+                <button type="button" class="btn sm" id="btn-exp-phaser">Phaser 3</button>
+                <button type="button" class="btn sm" id="btn-exp-css">CSS 动画</button>
               </div>
             </div>
             <div class="scrubber-row">
@@ -216,7 +219,7 @@
             <div class="speedup-item"><dt>4× 预览图</dt><dd class="mono">15.0×</dd></div>
             <div class="speedup-item"><dt>MC3D 导出</dt><dd class="mono">11.6×</dd></div>
             <div class="speedup-item"><dt>DSP 音效</dt><dd class="mono">10.3×</dd></div>
-            <div class="speedup-item"><dt>15 模板端到端</dt><dd class="mono">7.63×</dd></div>
+            <div class="speedup-item"><dt>15 模板参考基准</dt><dd class="mono">7.63×</dd></div>
           </dl>
         </article>
       </div>

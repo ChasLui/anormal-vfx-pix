@@ -3,6 +3,7 @@ import { IndexSurface } from "./index-surface.js";
 import { buildRibbon, rasterizeRibbon } from "./ribbon.js";
 import { composeSurface } from "./compositor.js";
 
+// @section render_texture_preview | 在标准弧线上光栅化笔触资产的静态预览图
 export function renderTexturePreview(texture, w, h, paletteRgb) {
   const surf = new IndexSurface(w, h);
   const geom = {
