@@ -185,6 +185,9 @@ function ensureCatalog() {
     byId.set(item.id, entry);
     aliasToId.set(item.id.toLowerCase(), item.id);
     aliasToId.set(item.meta.fileName.toLowerCase(), item.id);
+    if (item.meta.dataId && !aliasToId.has(item.meta.dataId.toLowerCase())) {
+      aliasToId.set(item.meta.dataId.toLowerCase(), item.id);
+    }
   }
 
   let pixel = 0;

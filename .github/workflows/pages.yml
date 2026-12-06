@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - "site/**"
+      - "vfx-studio/app/**"
       - "vfx-studio/sdk/**"
       - "docs/assets/**"
       - "scripts/build-pages.mjs"

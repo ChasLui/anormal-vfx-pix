@@ -277,22 +277,31 @@ function scheduleIdleCapsProbe() {
   }, 1500);
 }
 
-// @section register_service_worker | 在页面加载空闲后安全注册离线缓存 Service Worker
+// @section register_service_worker | 以无 HTTP 缓存检查策略注册离线 Service Worker 并在升级接管时自动刷新
 function registerServiceWorker() {
   try {
     if (!("serviceWorker" in navigator) || !/^https?:/.test(location.protocol)) return;
+    const sw = navigator.serviceWorker;
+    const hadController = Boolean(sw.controller);
+    let reloaded = false;
+    sw.addEventListener("controllerchange", () => {
+      if (!hadController || reloaded) return;
+      reloaded = true;
+      window.location.reload();
+    });
     const doRegister = () => {
       try {
-        navigator.serviceWorker.register("./sw.js").catch(() => {});
+        sw.register("./sw.js", { updateViaCache: "none" })
+          .then(reg => reg?.update?.().catch(() => {}))
+          .catch(() => {});
       } catch {
         // 忽略受限环境或离线注册异常
       }
     };
-    const queue = () => scheduleIdleTask(doRegister, 2500);
     if (document.readyState === "complete") {
-      queue();
+      doRegister();
     } else {
-      window.addEventListener("load", queue, { once: true });
+      window.addEventListener("load", doRegister, { once: true });
     }
   } catch {
     // 隐私模式或受限环境跳过 Service Worker

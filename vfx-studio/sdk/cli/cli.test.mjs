@@ -378,6 +378,20 @@ test("build-pages produces a CSP-clean subpath-safe bundle and check-repo catche
     const bundle = JSON.parse(fs.readFileSync(path.join(outDir, "sdk", "templates", "bundle.json"), "utf8"));
     assert.equal(Object.keys(bundle.templates).length, 26, "bundle.json must stay lightweight at curated 26 files");
 
+    // Service Worker & Pages deployment anti-stale guarantees
+    const swOut = fs.readFileSync(path.join(outDir, "sw.js"), "utf8");
+    assert.match(swOut, /CACHE_VERSION="vfx-pages-[0-9a-f]{12}"/, "Built sw.js must stamp deterministic CACHE_VERSION");
+    assert.match(swOut, /cache:"reload"/, "Built sw.js precacheShell must bypass browser HTTP cache");
+    assert.match(swOut, /cache:"no-cache"/, "Built sw.js must revalidate HTML and mutable code assets");
+    const siteJsSrc = fs.readFileSync(path.join(REPO_ROOT, "site", "site.js"), "utf8");
+    const studioMainSrc = fs.readFileSync(path.join(REPO_ROOT, "vfx-studio", "app", "main.js"), "utf8");
+    assert.match(siteJsSrc, /updateViaCache:\s*"none"/, "site.js must register sw.js with updateViaCache: none");
+    assert.match(siteJsSrc, /controllerchange/, "site.js must handle controllerchange to refresh upgraded deploys");
+    assert.match(studioMainSrc, /updateViaCache:\s*"none"/, "studio main.js must register sw.js with updateViaCache: none");
+    assert.match(studioMainSrc, /controllerchange/, "studio main.js must handle controllerchange to refresh upgraded deploys");
+    const pagesYml = fs.readFileSync(path.join(REPO_ROOT, ".github", "workflows", "pages.yml"), "utf8");
+    assert.match(pagesYml, /vfx-studio\/app\/\*\*/, "pages.yml must redeploy when vfx-studio/app/** changes");
+
     const repoCheck = checkRepoFiles(REPO_ROOT);
     assert.equal(repoCheck.ok, true, JSON.stringify(repoCheck.issues));
 

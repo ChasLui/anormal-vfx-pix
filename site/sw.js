@@ -1,8 +1,9 @@
 /**
  * Subpath-safe versioned Service Worker for Anormal VFX Pix GitHub Pages.
  * - Scope-safe for /anormal-vfx-pix/ (uses self.registration.scope + relative URLs)
- * - Cache-first + background fill for immutable static assets
- * - Stale-while-revalidate for navigation / HTML requests so deploys update cleanly
+ * - Cache-busting precache (`cache: "reload"`) so GitHub Pages max-age HTTP cache never poisons new deploys
+ * - Network-first (`cache: "no-cache"`) with offline cache fallback for HTML and unhashed JS/CSS/JSON so new deploys take effect immediately with zero version skew
+ * - Cache-first with background fill for binary media/WASM assets
  * - Never intercepts non-GET, cross-origin, Range, /api/, or sw.js requests
  */
 
@@ -15,7 +16,8 @@ const PRECACHE_PATHS = [
   "./site.js",
   "./sdk/templates/bundle.json"
 ];
-const IMMUTABLE_EXT_RX = /\.(?:m?js|css|json|png|gif|jpe?g|webp|svg|wasm)$/i;
+const MUTABLE_CODE_EXT_RX = /\.(?:m?js|css|json)$/i;
+const BINARY_ASSET_EXT_RX = /\.(?:png|gif|jpe?g|webp|svg|wasm)$/i;
 
 // @section get_scope_href | 解析当前 Service Worker 注册作用域的规范基址
 function getScopeHref() {
@@ -50,12 +52,17 @@ function isNavigationOrHtml(request, url) {
   return url.pathname.endsWith("/") || /\.html?$/i.test(url.pathname);
 }
 
-// @section is_static_asset | 判断请求路径是否命中不可变静态资源扩展名
-function isStaticAsset(url) {
-  return IMMUTABLE_EXT_RX.test(url.pathname);
+// @section is_mutable_code_asset | 判断请求路径是否命中未带内容哈希的脚本样式与清单资源
+function isMutableCodeAsset(url) {
+  return MUTABLE_CODE_EXT_RX.test(url.pathname);
 }
 
-// @section precache_shell | 安装时按当前作用域静默预热核心壳层资源
+// @section is_binary_asset | 判断请求路径是否命中图片或二进制静态资源
+function isBinaryAsset(url) {
+  return BINARY_ASSET_EXT_RX.test(url.pathname);
+}
+
+// @section precache_shell | 安装时绕过浏览器 HTTP 缓存预热最新核心壳层资源
 async function precacheShell() {
   const scopeHref = getScopeHref();
   const cache = await caches.open(CACHE_VERSION);
@@ -63,10 +70,11 @@ async function precacheShell() {
     PRECACHE_PATHS.map(async relPath => {
       const target = new URL(relPath, scopeHref);
       if (!isSafeSameOriginUrl(target, scopeHref)) return;
-      const req = new Request(target.href, { method: "GET", credentials: "same-origin" });
-      const res = await fetch(req);
+      const cacheKey = new Request(target.href, { method: "GET", credentials: "same-origin" });
+      const fetchReq = new Request(target.href, { method: "GET", credentials: "same-origin", cache: "reload" });
+      const res = await fetch(fetchReq);
       if (isCacheableResponse(res)) {
-        await cache.put(req, res.clone());
+        await cache.put(cacheKey, res.clone());
       }
     })
   );
@@ -82,43 +90,63 @@ async function cleanupOldCaches() {
   );
 }
 
-// @section handle_static_asset | 静态资源走缓存优先并后台写入缓存
-async function handleStaticAsset(request, event) {
+// @section handle_mutable_code_asset | 未带哈希的 JS CSS JSON 走网络优先校验 ETag 并保留离线缓存兜底
+async function handleMutableCodeAsset(url, event) {
   const cache = await caches.open(CACHE_VERSION);
-  const cached = await cache.match(request);
+  const cacheKey = new Request(url.href, { method: "GET", credentials: "same-origin" });
+  const networkReq = new Request(url.href, { method: "GET", credentials: "same-origin", cache: "no-cache" });
+
+  try {
+    const response = await fetch(networkReq);
+    if (isCacheableResponse(response)) {
+      const copy = response.clone();
+      event.waitUntil(cache.put(cacheKey, copy).catch(() => {}));
+    }
+    return response;
+  } catch {
+    const cached = await cache.match(cacheKey);
+    if (cached) return cached;
+    return new Response("Offline", { status: 503, statusText: "Service Unavailable" });
+  }
+}
+
+// @section handle_binary_asset | 媒体与二进制静态资源走缓存优先并绕过过期 HTTP 缓存补填
+async function handleBinaryAsset(url, event) {
+  const cache = await caches.open(CACHE_VERSION);
+  const cacheKey = new Request(url.href, { method: "GET", credentials: "same-origin" });
+  const cached = await cache.match(cacheKey);
   if (cached) return cached;
 
-  const response = await fetch(request);
+  const networkReq = new Request(url.href, { method: "GET", credentials: "same-origin", cache: "no-cache" });
+  const response = await fetch(networkReq);
   if (isCacheableResponse(response)) {
     const copy = response.clone();
-    event.waitUntil(cache.put(request, copy).catch(() => {}));
+    event.waitUntil(cache.put(cacheKey, copy).catch(() => {}));
   }
   return response;
 }
 
-// @section handle_navigation_or_html | 导航与 HTML 文档采用先返缓存并后台更新策略
+// @section handle_navigation_or_html | 导航与 HTML 文档采用网络优先校验 ETag 并在离线时回退缓存
 async function handleNavigationOrHtml(request, url, event) {
   const cache = await caches.open(CACHE_VERSION);
-  const cacheKey = new Request(url.origin + url.pathname, { method: "GET" });
-  const cached = await cache.match(cacheKey);
-
-  const networkPromise = fetch(request).then(async response => {
-    if (isCacheableResponse(response)) {
-      await cache.put(cacheKey, response.clone());
-    }
-    return response;
-  });
-
-  if (cached) {
-    event.waitUntil(networkPromise.catch(() => {}));
-    return cached;
-  }
+  const cacheKey = new Request(url.origin + url.pathname, { method: "GET", credentials: "same-origin" });
+  const networkReq = new Request(url.href, { method: "GET", credentials: "same-origin", cache: "no-cache" });
 
   try {
-    return await networkPromise;
+    const response = await fetch(networkReq);
+    if (isCacheableResponse(response)) {
+      const copy = response.clone();
+      event.waitUntil(cache.put(cacheKey, copy).catch(() => {}));
+    }
+    return response;
   } catch {
+    const cached = await cache.match(cacheKey);
+    if (cached) return cached;
     if (request.mode === "navigate") {
-      const fallback = await cache.match(new URL("./index.html", getScopeHref()).href);
+      const scopeHref = getScopeHref();
+      const fallbackPath = url.pathname.includes("/studio") ? "./studio/index.html" : "./index.html";
+      const fallback = await cache.match(new URL(fallbackPath, scopeHref).href)
+        || await cache.match(new URL("./index.html", scopeHref).href);
       if (fallback) return fallback;
     }
     return new Response("Offline", { status: 503, statusText: "Service Unavailable" });
@@ -150,7 +178,11 @@ self.addEventListener("fetch", event => {
     event.respondWith(handleNavigationOrHtml(request, url, event));
     return;
   }
-  if (isStaticAsset(url)) {
-    event.respondWith(handleStaticAsset(request, event));
+  if (isMutableCodeAsset(url)) {
+    event.respondWith(handleMutableCodeAsset(url, event));
+    return;
+  }
+  if (isBinaryAsset(url)) {
+    event.respondWith(handleBinaryAsset(url, event));
   }
 });

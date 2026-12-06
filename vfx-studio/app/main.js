@@ -2419,7 +2419,7 @@ function pickInitialSamplePath(entries) {
   return findFirstFile(entries);
 }
 
-// @section register_studio_sw | 仅在静态浏览器托管模式空闲阶段注册离线缓存服务线程
+// @section register_studio_sw | 静态浏览器托管模式以无 HTTP 缓存检查注册 SW 并在无未保存修改时自动刷新升级
 function registerStudioServiceWorker() {
   try {
     if (!fsClient.isBrowserMode) return;
@@ -2427,22 +2427,30 @@ function registerStudioServiceWorker() {
     const metaVal = String(modeMeta?.getAttribute?.("content") || "").trim().toLowerCase();
     if (metaVal !== "browser") return;
     if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return;
+    const sw = navigator.serviceWorker;
+    const hadController = Boolean(sw.controller);
+    let reloaded = false;
+    sw.addEventListener("controllerchange", () => {
+      if (!hadController || reloaded) return;
+      const hasDirty = Array.isArray(tabs?.tabs) && tabs.tabs.some(t => t?.dirty);
+      if (hasDirty) {
+        showToast("检测到新版本已就绪，保存后刷新页面即可生效");
+        return;
+      }
+      reloaded = true;
+      window.location.reload();
+    });
     const doRegister = () => {
       try {
-        navigator.serviceWorker.register("../sw.js").catch(() => {});
+        sw.register("../sw.js", { updateViaCache: "none" })
+          .then(reg => reg?.update?.().catch(() => {}))
+          .catch(() => {});
       } catch {}
     };
-    const scheduleIdle = () => {
-      if (typeof window.requestIdleCallback === "function") {
-        window.requestIdleCallback(doRegister, { timeout: 3000 });
-      } else {
-        setTimeout(doRegister, 1200);
-      }
-    };
     if (document.readyState === "complete") {
-      scheduleIdle();
+      doRegister();
     } else {
-      window.addEventListener("load", scheduleIdle, { once: true });
+      window.addEventListener("load", doRegister, { once: true });
     }
   } catch {}
 }
