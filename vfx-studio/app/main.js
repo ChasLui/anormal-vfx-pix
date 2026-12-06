@@ -998,6 +998,34 @@ async function loadSketchShapeModal() {
 
 let _curveModal = null;
 let _curveModalPromise = null;
+
+let _templateModal = null;
+let _templateModalPromise = null;
+// @section load_template_browser_modal | 按需惰性加载并实例化 2600+ 内置特效模板浏览器弹窗
+async function loadTemplateBrowserModal() {
+  if (_templateModal) return _templateModal;
+  if (!_templateModalPromise) {
+    _templateModalPromise = import("./template-browser-modal.js").then(({ TemplateBrowserModal }) => {
+      _templateModal = new TemplateBrowserModal({
+        fsClient,
+        getRegistry: () => registry,
+        onCreateFromTemplate: (folderPath, tpl) => sidebar.callbacks.onCreateFromTemplate(folderPath, tpl),
+        onReplaceActiveTab: async tpl => {
+          const targetId = tpl?.id || tpl?.fileName || tpl?.dataId;
+          if (!targetId) return;
+          await loadTemplateByFile(targetId, { target: "active_tab", autoplay: true });
+          showToast(`已替换当前标签页为模板「${tpl.name || targetId}」`);
+        },
+        onToast: showToast
+      });
+      return _templateModal;
+    }).catch(err => {
+      _templateModalPromise = null;
+      throw err;
+    });
+  }
+  return _templateModalPromise;
+}
 // @section load_curve_editor_modal | 按需惰性加载并实例化贝塞尔曲线精细编辑弹窗
 async function loadCurveEditorModal() {
   if (_curveModal) return _curveModal;
@@ -1168,12 +1196,29 @@ const sidebar = new SidebarController({
         showToast(`创建失败：${err.message}`);
       }
     },
+    async onOpenTemplateBrowser(folderPath = "") {
+      try {
+        const modal = await loadTemplateBrowserModal();
+        await modal.open(folderPath);
+      } catch (err) {
+        showToast(`打开模板库失败：${err?.message || err}`);
+      }
+    },
     async onCreateFromTemplate(folderPath, tpl) {
       const name = window.prompt(`从模板「${tpl.name}」新建特效：`, tpl.name);
       if (!name || !name.trim()) return;
       const safe = name.trim().replace(/[\\/:*?"<>|]/g, "_");
       const relPath = joinRel(folderPath, `${safe}.vfx.json`);
-      const obj = structuredClone(tpl.data);
+      let rawData = tpl?.data || null;
+      if (!rawData) {
+        const loaded = await fsClient.fetchTemplate(tpl.id || tpl.fileName || tpl.dataId).catch(() => null);
+        rawData = loaded?.data || null;
+      }
+      if (!rawData) {
+        showToast(`创建失败：未能加载模板「${tpl.name || tpl.id}」`);
+        return;
+      }
+      const obj = structuredClone(rawData);
       obj.id = makeFileId();
       obj.name = name.trim();
       obj.meta = { ...(obj.meta || {}), source: "user", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
@@ -2009,6 +2054,9 @@ document.getElementById("btn-new-file")?.addEventListener("click", e => {
   const rect = e.currentTarget.getBoundingClientRect();
   sidebar.showNewEffectMenu(rect.left, rect.bottom + 4, "");
 });
+document.getElementById("btn-open-templates")?.addEventListener("click", () => {
+  sidebar.callbacks.onOpenTemplateBrowser?.("");
+});
 
 // Floating bottom Text-to-VFX pill opens GenPopover centered on canvas
 const tgInput = document.getElementById("tg-input");
@@ -2230,7 +2278,7 @@ window.addEventListener("keydown", e => {
     closeShortcutsModal();
     return;
   }
-  if (_sketchModal?.isOpen || _aiConfigModal?.isOpen || _paletteModal?.isOpen || _genPopover?.isOpen || _remixModal?.isOpen) return;
+  if (_sketchModal?.isOpen || _aiConfigModal?.isOpen || _paletteModal?.isOpen || _genPopover?.isOpen || _remixModal?.isOpen || _templateModal?.isOpen) return;
   const activeEl = document.activeElement;
   const tag = activeEl?.tagName;
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || activeEl?.isContentEditable) return;
@@ -2338,7 +2386,7 @@ function findFirstFile(entries) {
   return null;
 }
 
-// @section resolve_template_param | 按地址栏模板标识或文件名匹配内置模板对象
+// @section resolve_template_param | 按地址栏模板标识历史 dataId 或文件名匹配内置模板对象
 function resolveTemplateParam(rawParam, templates = []) {
   const raw = String(rawParam || "").trim();
   if (!raw || !Array.isArray(templates) || !templates.length) return null;
@@ -2349,11 +2397,13 @@ function resolveTemplateParam(rawParam, templates = []) {
     if (!t) return false;
     const tFile = String(t.fileName || t.file || "");
     const tStem = tFile.replace(/\.vfx\.json$/i, "");
+    const tDataId = String(t.dataId || t.data?.id || "");
     return t.id === raw
       || t.id === stem
       || tFile === raw
       || tStem === stem
-      || t.data?.id === raw
+      || tDataId === raw
+      || tDataId.toLowerCase() === lower
       || String(t.id || "").toLowerCase() === lowerStem
       || tFile.toLowerCase() === lower
       || tStem.toLowerCase() === lowerStem;
@@ -2408,43 +2458,58 @@ async function boot() {
     syncStudioModeUi(fsClient.mode);
     registerStudioServiceWorker();
     await migrateLegacyLocalStorage();
-    const [entries, templates, catalog, shapes, genList, aiCfg] = await Promise.all([
+    const [entries, curatedPage, catalog, shapes, genList, aiCfg] = await Promise.all([
       fsClient.fetchTree(),
-      fsClient.fetchTemplates(),
+      fsClient.queryTemplates({ curatedOnly: true, limit: 26 }),
       fsClient.fetchCatalog().catch(() => ({ hidden: [], customPalettes: [] })),
       fsClient.fetchShapes().catch(() => []),
       fsClient.fetchGeneratedManifest().catch(() => []),
       fsClient.fetchAiConfig().catch(() => null)
     ]);
+    const templates = Array.isArray(curatedPage?.templates) ? curatedPage.templates : [];
+    const templateTotal = Number.isInteger(curatedPage?.total) && curatedPage.total > 0
+      ? curatedPage.total
+      : templates.length;
+    const tplBtn = document.getElementById("btn-open-templates");
+    if (tplBtn && templateTotal > 0) {
+      tplBtn.textContent = `模板库 (${templateTotal})`;
+    }
     updateAiTopbarBadge(aiCfg);
     customPalettes = catalog.customPalettes || [];
     customShapes = shapes || [];
     generatedManifest = genList || [];
     loadedGenAssets = (await Promise.all(generatedManifest.map(hotLoadGeneratedEntry))).filter(Boolean);
     rebuildRegistry();
-    sidebar.setData({ entries, templates, hiddenNodes: catalog.hidden || [], customShapes, registry });
+    sidebar.setData({ entries, templates, templateTotal, hiddenNodes: catalog.hidden || [], customShapes, registry });
 
-    // Support URL deep-linking via ?template=<id> or ?tpl=<id>
+    // Support URL deep-linking via ?template=<id|dataId|fileName> or ?tpl=<id>
     let openedPath = null;
     try {
       const params = new URLSearchParams(window.location?.search || "");
       const tplParam = (params.get("template") || params.get("tpl") || "").trim();
       if (tplParam) {
-        const matchedTpl = resolveTemplateParam(tplParam, templates);
+        const matchedTpl = await fsClient.fetchTemplate(tplParam).catch(() => null);
         if (matchedTpl?.data) {
           const tplId = safeFileBase(
             matchedTpl.id || String(matchedTpl.fileName || matchedTpl.file || "").replace(/\.vfx\.json$/i, "") || matchedTpl.name
           );
           const targetPath = `samples/${tplId}.vfx.json`;
           const treePaths = collectTreePaths(entries);
-          if (!treePaths.has(targetPath)) {
-            const copy = structuredClone(matchedTpl.data);
-            copy.meta = { ...(copy.meta || {}), source: "template", updatedAt: new Date().toISOString() };
-            await fsClient.writeFile(targetPath, copy);
-            await refreshTree();
+          const copy = structuredClone(matchedTpl.data);
+          copy.meta = { ...(copy.meta || {}), source: "template", updatedAt: new Date().toISOString() };
+          let openedData = null;
+          try {
+            if (!treePaths.has(targetPath)) {
+              await fsClient.writeFile(targetPath, copy);
+              await refreshTree();
+            }
+            openedData = await fsClient.readFile(targetPath);
+          } catch (persistErr) {
+            // If storage is read-only / locked across tabs, still open the requested template in-memory
+            openedData = copy;
+            showToast(`存储写入受限，已以只读临时副本打开「${copy.name || tplId}」`);
           }
-          const data = await fsClient.readFile(targetPath);
-          tabs.openTab(targetPath, data);
+          tabs.openTab(targetPath, openedData);
           openedPath = targetPath;
         }
       }
@@ -2572,10 +2637,15 @@ async function openFileByPath(relPath) {
   return tabs.openTab(relPath, data);
 }
 
-// @section load_template_by_file | 按模板标识加载内置模板至新建或当前标签页并预览
+// @section load_template_by_file | 按模板标识懒加载内置模板至新建或当前标签页并预览
 async function loadTemplateByFile(fileNameOrId, { target = "new_tab", name = null, autoplay = true } = {}) {
-  const templates = sidebar.templates?.length ? sidebar.templates : await fsClient.fetchTemplates();
-  const matched = resolveTemplateParam(fileNameOrId, templates);
+  let matched = await fsClient.fetchTemplate(fileNameOrId).catch(() => null);
+  if (!matched?.data) {
+    const fallbackList = sidebar.templates?.length ? sidebar.templates : await fsClient.fetchTemplates();
+    const metaHit = resolveTemplateParam(fileNameOrId, fallbackList);
+    if (metaHit?.data) matched = metaHit;
+    else if (metaHit?.id) matched = await fsClient.fetchTemplate(metaHit.id).catch(() => null);
+  }
   if (!matched?.data) {
     throw new Error(`Template not found: ${fileNameOrId}`);
   }

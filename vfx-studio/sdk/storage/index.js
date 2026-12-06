@@ -239,6 +239,7 @@ export class OpfsWorkspaceStore {
 
     // 2. OPFS Sync via Dedicated Worker + FileSystemSyncAccessHandle (fastest real-browser tier)
     const allowSync = !this.forceMemory && (pref === "auto" || pref === "opfs" || pref === "opfs-sync");
+    let syncLockConflict = false;
     if (allowSync && (this._workerFactory || cap.syncWorkerSupported)) {
       const client = new OpfsSyncWorkerClient({
         dirName: this.opfsDirName,
@@ -262,12 +263,16 @@ export class OpfsWorkspaceStore {
       } catch (err) {
         await client.close().catch(() => {});
         if (pref === "opfs-sync") throw err;
-        // Fall through cleanly to opfs-async (e.g. multi-tab LOCKED or unsupported Worker OPFS)
+        syncLockConflict = isOpfsLockError(err);
+        if (syncLockConflict && pref === "opfs") throw err;
+        // If another tab holds an exclusive SyncAccessHandle lock on the WAL, skip opfs-async
+        // on that same locked file (browsers reject createWritable with NoModificationAllowedError)
+        // and fall through cleanly to IndexedDB / memory.
       }
     }
 
-    // 3. OPFS Async fallback (shares identical WAL binary format)
-    const allowAsync = !this.forceMemory && (pref === "auto" || pref === "opfs" || pref === "opfs-async");
+    // 3. OPFS Async fallback (shares identical WAL binary format; skip when WAL is locked by another tab)
+    const allowAsync = !this.forceMemory && !syncLockConflict && (pref === "auto" || pref === "opfs" || pref === "opfs-async");
     if (allowAsync && cap.asyncSupported) {
       const asyncDriver = new OpfsAsyncDriver({
         dirName: this.opfsDirName,

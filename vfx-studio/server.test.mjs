@@ -1697,12 +1697,76 @@ test("HTTP routes cover fs tree/move/delete/put validation, templates, generated
         assert.equal(JSON.parse(delOk.body).deleted, movedRel);
         assert.equal((await request(port, `/api/fs/file?path=${encodeURIComponent(movedRel)}`)).status, 404);
 
-        // 4. GET /api/templates and GET /api/generated/manifest
+        // 4. GET /api/templates (paginated/metadata-first), /api/templates/item, /api/templates/stats, /sdk/templates/<procedural>.vfx.json
         const tplRes = await request(port, "/api/templates");
         assert.equal(tplRes.status, 200);
         const tplJson = JSON.parse(tplRes.body);
         assert.equal(tplJson.ok, true);
-        assert.ok(Array.isArray(tplJson.templates) && tplJson.templates.length >= 26);
+        assert.ok(Array.isArray(tplJson.templates) && tplJson.templates.length >= 2600);
+        assert.equal(tplJson.total, tplJson.templates.length);
+        assert.equal(tplJson.templates[0].data, undefined, "Default /api/templates must omit heavy .data payload");
+
+        const filteredTplRes = await request(port, "/api/templates?pipeline=mc3d&limit=10&offset=0");
+        assert.equal(filteredTplRes.status, 200);
+        const filteredTplJson = JSON.parse(filteredTplRes.body);
+        assert.equal(filteredTplJson.ok, true);
+        assert.equal(filteredTplJson.templates.length, 10);
+        assert.ok(filteredTplJson.filtered >= 400);
+        assert.ok(filteredTplJson.templates.every(t => t.pipeline === "mc3d"));
+
+        const zeroLimitRes = await request(port, "/api/templates?limit=0");
+        assert.equal(zeroLimitRes.status, 200);
+        const zeroLimitJson = JSON.parse(zeroLimitRes.body);
+        assert.equal(zeroLimitJson.ok, true);
+        assert.equal(zeroLimitJson.limit, 0);
+        assert.equal(zeroLimitJson.templates.length, 0);
+        assert.ok(zeroLimitJson.total >= 2600);
+
+        const negLimitJson = JSON.parse((await request(port, "/api/templates?limit=-1")).body);
+        assert.equal(negLimitJson.ok, true);
+        assert.equal(negLimitJson.limit, 0);
+        assert.equal(negLimitJson.templates.length, 0);
+
+        const nanLimitJson = JSON.parse((await request(port, "/api/templates?limit=NaN")).body);
+        assert.equal(nanLimitJson.ok, true);
+        assert.ok(nanLimitJson.templates.length <= 50, "Invalid non-numeric limit must stay bounded");
+
+        const badPipeJson = JSON.parse((await request(port, "/api/templates?pipeline=__proto__")).body);
+        assert.equal(badPipeJson.ok, true);
+        assert.equal(badPipeJson.filtered, 0);
+        assert.deepEqual(badPipeJson.facets.pipelines, {});
+        assert.deepEqual(badPipeJson.facets.categories, {});
+
+        // Root / and /app 302 redirects preserve ?template=... query string
+        const rootRedir = await request(port, "/?template=tpl_attack_flame");
+        assert.equal(rootRedir.status, 302);
+        assert.equal(rootRedir.headers.location, "/app/?template=tpl_attack_flame");
+        const appRedir = await request(port, "/app?template=tpl_attack_flame");
+        assert.equal(appRedir.status, 302);
+        assert.equal(appRedir.headers.location, "/app/?template=tpl_attack_flame");
+
+        const statsRes = await request(port, "/api/templates/stats");
+        assert.equal(statsRes.status, 200);
+        const statsJson = JSON.parse(statsRes.body);
+        assert.equal(statsJson.ok, true);
+        assert.ok(statsJson.total >= 2600 && statsJson.pixel >= 2200 && statsJson.mc3d >= 400);
+
+        const procMeta = tplJson.templates.find(t => !t.curated);
+        assert.ok(procMeta, "Expected procedural templates in /api/templates");
+        const itemRes = await request(port, `/api/templates/item?id=${encodeURIComponent(procMeta.id)}`);
+        assert.equal(itemRes.status, 200);
+        const itemJson = JSON.parse(itemRes.body);
+        assert.equal(itemJson.ok, true);
+        assert.equal(itemJson.template.id, procMeta.id);
+        assert.equal(itemJson.template.data?.format, "vfx-file/1");
+
+        const missingItem = await request(port, "/api/templates/item?id=nonexistent_tpl_xyz");
+        assert.equal(missingItem.status, 404);
+
+        // Dynamic /sdk/templates/<procedural>.vfx.json fallback works identically to disk files
+        const dynStaticRes = await request(port, `/sdk/templates/${encodeURIComponent(procMeta.fileName)}`);
+        assert.equal(dynStaticRes.status, 200);
+        assert.equal(JSON.parse(dynStaticRes.body).format, "vfx-file/1");
 
         const manRes = await request(port, "/api/generated/manifest");
         assert.equal(manRes.status, 200);

@@ -1934,3 +1934,60 @@ test("GraphStore.spawnNode auto-promotes pixel project to mc3d when spawning mc_
   store.undo();
   assert.equal(store.file.pipeline, "pixel");
 });
+
+test("Agent API & MCP expose 2,600+ paginated/filterable templates, getTemplate, template:<id> inputs, and vfx_create({ template })", async () => {
+  const catAll = api.getCatalog("all");
+  assert.ok(catAll.templateCount >= 2600, `Expected templateCount >= 2600, got ${catAll.templateCount}`);
+  assert.ok(catAll.templates.length <= 50 && catAll.templates.length >= 26, "Default catalog should cap template page size to protect LLM context");
+  assert.equal(catAll.templatePagination.hasMore, true);
+
+  const mcPage = api.searchTemplates({ pipeline: "mc3d", limit: 20, offset: 0 });
+  assert.ok(mcPage.filtered >= 400);
+  assert.equal(mcPage.templates.length, 20);
+  assert.ok(mcPage.templates.every(t => t.pipeline === "mc3d"));
+
+  const zeroPage = api.searchTemplates({ limit: 0 });
+  assert.equal(zeroPage.limit, 0);
+  assert.equal(zeroPage.templates.length, 0);
+  assert.ok(zeroPage.total >= 2600);
+
+  const blankTplCreate = api.createFile({ template: "   " });
+  assert.equal(blankTplCreate.ok, false);
+  assert.equal(blankTplCreate.file, null);
+  assert.ok(blankTplCreate.errors.length > 0);
+
+  const procMeta = api.searchTemplates({ pipeline: "pixel", offset: 30, limit: 1 }).templates[0];
+  assert.ok(procMeta && !procMeta.curated);
+  const fetched = api.getTemplate(procMeta.id);
+  assert.equal(fetched.ok, true);
+  assert.equal(fetched.file.format, "vfx-file/1");
+
+  const valRef = api.validateFile(`template:${procMeta.id}`);
+  assert.equal(valRef.ok, true, JSON.stringify(valRef.errors));
+
+  const created = api.createFile({ template: procMeta.id, name: "代理克隆模板" });
+  assert.equal(created.ok, true, JSON.stringify(created.errors));
+  assert.equal(created.file.name, "代理克隆模板");
+
+  // MCP vfx_catalog filter/pagination & vfx_create({ template })
+  const mcpCat = await handleRequest({
+    jsonrpc: "2.0",
+    id: "tpl-cat-1",
+    method: "tools/call",
+    params: { name: "vfx_catalog", arguments: { type: "template", pipeline: "mc3d", limit: 15, offset: 0 } }
+  });
+  const scCat = mcpCat.result.structuredContent;
+  assert.ok(scCat.templateCount >= 2600);
+  assert.equal(scCat.templates.length, 15);
+  assert.ok(scCat.templates.every(t => t.pipeline === "mc3d"));
+
+  const mcpCreate = await handleRequest({
+    jsonrpc: "2.0",
+    id: "tpl-create-1",
+    method: "tools/call",
+    params: { name: "vfx_create", arguments: { template: procMeta.id, name: "MCP 模板克隆" } }
+  });
+  const scCreate = mcpCreate.result.structuredContent;
+  assert.equal(scCreate.ok, true);
+  assert.equal(scCreate.file.name, "MCP 模板克隆");
+});

@@ -33,6 +33,13 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRegistry } from "../assets/registry.js";
+import {
+  CURATED_TEMPLATE_FILES,
+  getTemplateById,
+  getTemplateStats,
+  iterateAllTemplates,
+  listTemplateMeta
+} from "../templates/index.js";
 import { PIXEL_NODE_TYPES } from "../core/categories.js";
 import { createVfxFile, validateVfxFile } from "../core/vfx-file.js";
 import { inspectVfxRender } from "../core/inspector.js";
@@ -65,10 +72,10 @@ const USAGE = [
   "  setup [--install-cli=claude|codex|gemini] [--port=<p>] [--json]",
   "  list",
   "  validate [file.vfx.json | --all] [--json]",
-  "  create <preset> <out.vfx.json> [--name=<name>]",
-  "  render <file.vfx.json|proj.json> <outDir> [--prefix=<p>] [--gif] [--apng] [--atlas=<fmt>] [--trim] [--fps=<1..120>] [--scale=<1..4>]",
-  "  inspect <file.vfx.json> [--audio] [--no-audio] [--per-frame]",
-  "  remix <file.vfx.json> [outDir] [--count=<1..24>] [--seed=<int>] [--palettes=a,b] [--elements=a,b] [--traits=a,b] [--no-vary-seed] [--no-vary-palette] [--vary-element] [--vary-trait] [--vary-symmetry] [--vary-timing] [--hue-shift=<-180..180>] [--prefix=<p>] [--stdout]",
+  "  create <preset> <out.vfx.json> [--name=<name>] | create --template=<id> <out.vfx.json> [--name=<name>]",
+  "  render <file.vfx.json|proj.json|template:id> <outDir> [--prefix=<p>] [--gif] [--apng] [--atlas=<fmt>] [--trim] [--fps=<1..120>] [--scale=<1..4>]",
+  "  inspect <file.vfx.json|template:id> [--audio] [--no-audio] [--per-frame]",
+  "  remix <file.vfx.json|template:id> [outDir] [--count=<1..24>] [--seed=<int>] [--palettes=a,b] [--elements=a,b] [--traits=a,b] [--no-vary-seed] [--no-vary-palette] [--vary-element] [--vary-trait] [--vary-symmetry] [--vary-timing] [--hue-shift=<-180..180>] [--prefix=<p>] [--stdout]",
   "  batch <file|dir> <outDir> [--palettes=...] [--elements=...] [--seeds=...] [--prefix=<p>] [--gif] [--apng] [--atlas=<fmt>] [--trim] [--fps=<n>] [--scale=<1..4>] [--inspect] [--no-contact] [--max=<1..64>]",
   "  mc <file.vfx.json|dir> <outDir> [--pack=<RP>] [--ns=<ns>] [--name=<n>] [--frame=<8..128>] [--size=<num>] [--fps=<num>] [--material=<m>] [--anchor=auto|head|centroid|none] [--max-frame=count|index] [--split]",
   "  mc3d <file.vfx.json|dir> <outDir> [--ns=<ns>] [--no-manifest]",
@@ -111,9 +118,12 @@ const COMMAND_HELP = {
   ].join("\n"),
   create: [
     "VFX Studio SDK CLI — create",
-    "Usage: vfx create <preset> <out.vfx.json> [--name=<name>]",
+    "Usage:",
+    "  vfx create <preset> <out.vfx.json> [--name=<name>]",
+    "  vfx create --template=<id> <out.vfx.json> [--name=<name>]",
     `Presets: ${PRESETS.join(" | ")}`,
     "Options:",
+    "  --template=<id>              Instantiate any of the 2,600 built-in templates by id, dataId, or filename",
     "  --name=<name>                Display name for the generated vfx-file/1 graph"
   ].join("\n"),
   render: [
@@ -244,7 +254,7 @@ const COMMAND_FLAGS = {
   setup: new Set(["fix", "json", "install-cli", "port", "install", "y"]),
   list: new Set(),
   validate: new Set(["all", "json"]),
-  create: new Set(["name"]),
+  create: new Set(["name", "template"]),
   render: new Set(["prefix", "gif", "apng", "atlas", "trim", "fps", "scale"]),
   inspect: new Set(["audio", "no-audio", "per-frame"]),
   remix: new Set(["count", "seed", "palettes", "elements", "traits", "no-vary-seed", "no-vary-palette", "vary-element", "vary-trait", "hue-shift", "vary-symmetry", "vary-timing", "prefix", "stdout"]),
@@ -259,7 +269,7 @@ const COMMAND_FLAGS = {
   help: new Set()
 };
 const VALUE_FLAGS = new Set([
-  "name", "description", "colors", "prefix", "mode", "out", "sketch", "edit-kind", "edit-id", "install-cli", "port",
+  "name", "template", "description", "colors", "prefix", "mode", "out", "sketch", "edit-kind", "edit-id", "install-cli", "port",
   "pack", "ns", "frame", "size", "fps", "material", "anchor", "max-frame",
   "atlas", "scale", "count", "seed", "palettes", "elements", "traits", "hue-shift", "seeds", "max",
   "id", "hue", "sat", "temp", "contrast", "light-shift", "preset"
@@ -324,6 +334,39 @@ export function validateFlags(cmd, flags, unknownShort = []) {
     if (typeof value === "string" && BOOLEAN_FLAGS.has(name)) return `Option --${name} does not take a value`;
   }
   return "";
+}
+
+// @section deep_equal_json | 递归比较两个纯 JSON 值是否结构等价
+function deepEqualJson(a, b) {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a)) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!deepEqualJson(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i++) {
+    const k = keysA[i];
+    if (!Object.prototype.hasOwnProperty.call(b, k) || !deepEqualJson(a[k], b[k])) return false;
+  }
+  return true;
+}
+
+// @section load_cli_vfx_input | 解析 CLI 文件路径或 template:<id> 内置模板引用
+function loadCliVfxInput(rawArg) {
+  if (typeof rawArg === "string" && rawArg.startsWith("template:")) {
+    const tplId = rawArg.slice("template:".length).trim();
+    const tpl = getTemplateById(tplId);
+    if (!tpl) throw new Error(`Unknown built-in template "${tplId}"`);
+    return tpl;
+  }
+  return JSON.parse(fs.readFileSync(path.resolve(rawArg), "utf8"));
 }
 
 // @section collect_vfx_files | 递归收集目录下所有非隐藏的 vfx.json 工程文件
@@ -961,7 +1004,8 @@ async function runCli(argv) {
   } else if (cmd === "list") {
     const extraAssets = await loadOptionalGeneratedAssets();
     const reg = createRegistry(loadCatalogPalettes(sdkRoot), extraAssets);
-    const templatesDir = path.join(sdkRoot, "templates");
+    const tplStats = getTemplateStats();
+    const tplList = listTemplateMeta().templates.map(t => t.file);
     console.log(JSON.stringify({
       nodeTypes: [...PIXEL_NODE_TYPES],
       textures: reg.list("texture").map(x => ({ id: x.id, name: x.name, material: x.audio?.material, ...(x.aiGenerated ? { aiGenerated: true } : {}) })),
@@ -971,9 +1015,9 @@ async function runCli(argv) {
       palettes: reg.list("palette").map(x => ({ id: x.id, name: x.name, custom: Boolean(x.custom) })),
       mcShaders: (reg.list?.("mc_shader") || []).map(x => ({ id: x.id, name: x.name, shaderKind: x.shaderKind, blendMode: x.blendMode })),
       mcPostFx: (reg.list?.("mc_postfx") || []).map(x => ({ id: x.id, name: x.name, stage: x.stage })),
-      templates: fs.existsSync(templatesDir)
-        ? fs.readdirSync(templatesDir).filter(f => f.endsWith(".vfx.json")).sort()
-        : []
+      templateCount: tplStats.total,
+      templateStats: tplStats,
+      templates: tplList
     }, null, 2));
   } else if (cmd === "validate") {
     const customPalettes = loadCatalogPalettes(sdkRoot);
@@ -1040,9 +1084,13 @@ async function runCli(argv) {
     }
 
     let checkedFiles = 0;
+    let checkedTemplates = 0;
+    let checkedPixelTemplates = 0;
+    let checkedMc3dTemplates = 0;
     if (flags.all) {
+      const templatesDir = path.join(sdkRoot, "templates");
       const targets = [
-        ...collectVfxFiles(path.join(sdkRoot, "templates")),
+        ...collectVfxFiles(templatesDir),
         ...collectVfxFiles(path.resolve(sdkRoot, "..", "projects"))
       ];
       for (const fp of targets) {
@@ -1055,18 +1103,73 @@ async function runCli(argv) {
           issues.push(`${fp}: JSON parse error (${e.message})`);
         }
       }
+      for (const fileName of CURATED_TEMPLATE_FILES) {
+        const diskPath = path.join(templatesDir, fileName);
+        if (!fs.existsSync(diskPath)) {
+          issues.push(`Missing curated template file on disk: ${fileName}`);
+          continue;
+        }
+        try {
+          const diskObj = JSON.parse(fs.readFileSync(diskPath, "utf8"));
+          const catObj = getTemplateById(fileName);
+          if (!catObj || !deepEqualJson(diskObj, catObj)) {
+            issues.push(`Curated template parity mismatch between disk and catalog: ${fileName}`);
+          }
+        } catch (e) {
+          issues.push(`Curated template parity read error (${fileName}): ${e.message}`);
+        }
+      }
+      const seenIds = new Set();
+      const seenDataIds = new Set();
+      const seenFiles = new Set();
+      const seenNames = new Set();
+      for (const { meta, data } of iterateAllTemplates()) {
+        checkedTemplates++;
+        if (meta.pipeline === "mc3d") checkedMc3dTemplates++;
+        else checkedPixelTemplates++;
+        if (seenIds.has(meta.id)) issues.push(`Duplicate template id: ${meta.id}`);
+        seenIds.add(meta.id);
+        if (seenDataIds.has(meta.dataId)) issues.push(`Duplicate template dataId: ${meta.dataId}`);
+        seenDataIds.add(meta.dataId);
+        if (seenFiles.has(meta.fileName)) issues.push(`Duplicate template fileName: ${meta.fileName}`);
+        seenFiles.add(meta.fileName);
+        if (seenNames.has(meta.name)) issues.push(`Duplicate template name: ${meta.name}`);
+        seenNames.add(meta.name);
+        const res = validateVfxFile(data, fileReg);
+        if (!res.ok) issues.push(`template:${meta.id}: ${res.errors.join("; ")}`);
+      }
+      if (checkedTemplates < 2600) {
+        issues.push(`Expected at least 2600 built-in templates, found ${checkedTemplates}`);
+      }
+      if (checkedPixelTemplates < 2200) {
+        issues.push(`Expected at least 2200 built-in 2D pixel templates, found ${checkedPixelTemplates}`);
+      }
+      if (checkedMc3dTemplates < 400) {
+        issues.push(`Expected at least 400 built-in MC3D templates, found ${checkedMc3dTemplates}`);
+      }
     } else if (target) {
       checkedFiles = 1;
-      const targetPath = path.resolve(target);
-      if (!fs.existsSync(targetPath)) {
-        issues.push(`${target}: file not found`);
-      } else {
-        try {
-          const obj = JSON.parse(fs.readFileSync(targetPath, "utf8"));
+      if (target.startsWith("template:")) {
+        const tplId = target.slice("template:".length).trim();
+        const obj = getTemplateById(tplId);
+        if (!obj) {
+          issues.push(`${target}: template not found`);
+        } else {
           const res = validateVfxFile(obj, fileReg);
           if (!res.ok) issues.push(`${target}: ${res.errors.join("; ")}`);
-        } catch (e) {
-          issues.push(`${target}: JSON parse error (${e.message})`);
+        }
+      } else {
+        const targetPath = path.resolve(target);
+        if (!fs.existsSync(targetPath)) {
+          issues.push(`${target}: file not found`);
+        } else {
+          try {
+            const obj = JSON.parse(fs.readFileSync(targetPath, "utf8"));
+            const res = validateVfxFile(obj, fileReg);
+            if (!res.ok) issues.push(`${target}: ${res.errors.join("; ")}`);
+          } catch (e) {
+            issues.push(`${target}: JSON parse error (${e.message})`);
+          }
         }
       }
     }
@@ -1078,15 +1181,19 @@ async function runCli(argv) {
       checkedTraits: reg.list("trait").length,
       checkedElements: reg.list("element").length,
       checkedPalettes: reg.list("palette").length,
+      checkedTemplates,
+      checkedPixelTemplates,
+      checkedMc3dTemplates,
       checkedVfxFiles: checkedFiles,
       audioParityChecked: true,
       issues
     }, null, 2));
     if (issues.length) process.exitCode = 1;
   } else if (cmd === "create") {
-    const preset = rest[1];
-    const outFile = rest[2];
-    if (!preset || !outFile) {
+    const templateFlag = typeof flags.template === "string" ? flags.template.trim() : "";
+    const preset = templateFlag ? "" : rest[1];
+    const outFile = templateFlag ? (rest[1] || rest[2]) : rest[2];
+    if ((!templateFlag && !preset) || !outFile) {
       console.error(COMMAND_HELP.create);
       process.exitCode = 1;
       return;
@@ -1096,13 +1203,25 @@ async function runCli(argv) {
       failJson(outErr);
       return;
     }
-    if (!PRESETS.includes(preset)) {
-      failJson(`Invalid preset "${preset}". Expected one of: ${PRESETS.join(", ")}`);
-      return;
-    }
     const extraAssets = await loadOptionalGeneratedAssets();
     const reg = createRegistry(loadCatalogPalettes(sdkRoot), extraAssets);
-    const file = createVfxFile(preset, { preset, name: typeof flags.name === "string" ? flags.name : "新建特效", source: "agent" });
+    let file;
+    if (templateFlag) {
+      const base = getTemplateById(templateFlag);
+      if (!base) {
+        failJson(`Unknown built-in template "${templateFlag}"`);
+        return;
+      }
+      file = structuredClone(base);
+      if (typeof flags.name === "string" && flags.name.trim()) file.name = flags.name.trim();
+      file.meta = { ...(file.meta || {}), source: "agent", updatedAt: new Date().toISOString() };
+    } else {
+      if (!PRESETS.includes(preset)) {
+        failJson(`Invalid preset "${preset}". Expected one of: ${PRESETS.join(", ")}`);
+        return;
+      }
+      file = createVfxFile(preset, { preset, name: typeof flags.name === "string" ? flags.name : "新建特效", source: "agent" });
+    }
     const check = validateVfxFile(file, reg);
     if (!check.ok) {
       console.error(JSON.stringify({ ok: false, errors: check.errors }, null, 2));
@@ -1111,7 +1230,13 @@ async function runCli(argv) {
     }
     try {
       const out = writeFileAtomic(path.resolve(outFile), JSON.stringify(file, null, 2) + "\n", "utf8");
-      console.log(JSON.stringify({ ok: true, path: out, name: file.name, preset, nodes: file.graph.nodes.length }, null, 2));
+      console.log(JSON.stringify({
+        ok: true,
+        path: out,
+        name: file.name,
+        ...(templateFlag ? { template: templateFlag } : { preset }),
+        nodes: file.graph.nodes.length
+      }, null, 2));
     } catch (err) {
       failJson(`Failed to write ${outFile}: ${err.message}`);
     }
@@ -1144,7 +1269,8 @@ async function runCli(argv) {
       const scale = flags.scale !== undefined ? parseCliIntRange(flags.scale, "scale", 1, 4) : 1;
       const atlas = typeof flags.atlas === "string" ? flags.atlas : "";
       if (atlas) parseAtlasFormats(atlas);
-      const result = renderToDir(rest[1], rest[2], {
+      const renderSrc = rest[1].startsWith("template:") ? loadCliVfxInput(rest[1]) : rest[1];
+      const result = renderToDir(renderSrc, rest[2], {
         prefix,
         gif: Boolean(flags.gif),
         apng: Boolean(flags.apng),
@@ -1172,7 +1298,7 @@ async function runCli(argv) {
       return;
     }
     try {
-      const raw = JSON.parse(fs.readFileSync(path.resolve(srcArg), "utf8"));
+      const raw = loadCliVfxInput(srcArg);
       const { project, registry } = prepareProject(raw, {
         customPalettes: loadCatalogPalettes(sdkRoot),
         extraAssets: await loadOptionalGeneratedAssets()
@@ -1226,7 +1352,7 @@ async function runCli(argv) {
       const palettes = flags.palettes !== undefined ? parseCliCsv(flags.palettes, "palettes") : null;
       const elements = flags.elements !== undefined ? parseCliCsv(flags.elements, "elements") : null;
       const traits = flags.traits !== undefined ? parseCliCsv(flags.traits, "traits") : null;
-      const raw = JSON.parse(fs.readFileSync(path.resolve(srcArg), "utf8"));
+      const raw = loadCliVfxInput(srcArg);
       const customPalettes = loadCatalogPalettes(sdkRoot);
       const extraAssets = await loadOptionalGeneratedAssets();
       const reg = createRegistry(
@@ -1332,8 +1458,9 @@ async function runCli(argv) {
       const maxItems = flags.max !== undefined ? parseCliIntRange(flags.max, "max", 1, 64) : 64;
       const atlas = typeof flags.atlas === "string" ? flags.atlas : "";
       if (atlas) parseAtlasFormats(atlas);
+      const batchInputs = srcArg.startsWith("template:") ? loadCliVfxInput(srcArg) : srcArg;
       const result = batchRenderMatrix({
-        inputs: srcArg,
+        inputs: batchInputs,
         palettes,
         elements,
         seeds,

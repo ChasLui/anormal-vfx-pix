@@ -9,10 +9,15 @@ import {
   derivePaletteColors,
   PALETTE_DERIVE_PRESETS
 } from "../core/palette-derive.js";
+import {
+  getTemplateById,
+  getTemplateStats,
+  listTemplateMeta
+} from "../templates/index.js";
 import { formatToolResult } from "./runtime.js";
 
 const CATALOG_TYPE_ENUM = [
-  "all", "node", "texture", "body", "trait", "element", "palette", "mc_shader", "mc_postfx", "preset"
+  "all", "node", "texture", "body", "trait", "element", "palette", "mc_shader", "mc_postfx", "preset", "template"
 ];
 
 const PRESET_ENUM = [
@@ -152,12 +157,24 @@ export function createCoreWebMcpTools({
   const catalogTool = {
     name: "vfx_catalog",
     title: "VFX Asset Catalog",
-    description: "List built-in and custom pixel VFX assets (textures, bodies, traits, elements, palettes, presets, MC3D shaders/postfx). Call before creating or editing a vfx-file/1 project to look up valid asset IDs.",
+    description: "List built-in and custom pixel VFX assets (textures, bodies, traits, elements, palettes, presets, MC3D shaders/postfx, and 2,600 built-in templates with filter/pagination). Call before creating or editing a vfx-file/1 project to look up valid asset or template IDs.",
     inputSchema: {
       type: "object",
       properties: {
         type: { type: "string", enum: CATALOG_TYPE_ENUM },
-        compact: { type: "boolean" }
+        compact: { type: "boolean" },
+        q: { type: "string" },
+        pipeline: { type: "string", enum: ["pixel", "mc3d"] },
+        category: { type: "string" },
+        element: { type: "string" },
+        palette: { type: "string" },
+        trait: { type: "string" },
+        shapeKind: { type: "string" },
+        playbackMode: { type: "string" },
+        curatedOnly: { type: "boolean" },
+        featuredOnly: { type: "boolean" },
+        offset: { type: "integer", minimum: 0 },
+        limit: { type: "integer", minimum: 0, maximum: 200 }
       },
       additionalProperties: false
     },
@@ -181,8 +198,110 @@ export function createCoreWebMcpTools({
     execute: input => {
       const type = input.type || "all";
       const compact = input.compact !== undefined ? Boolean(input.compact) : true;
+      const buildTemplateSlice = () => {
+        const offset = Number.isInteger(input.offset) && input.offset >= 0 ? input.offset : 0;
+        const limit = Number.isInteger(input.limit) && input.limit >= 0 ? Math.min(input.limit, 200) : 50;
+        const queryOpts = {
+          ...(typeof input.q === "string" && input.q.trim() ? { q: input.q.trim() } : {}),
+          ...(typeof input.pipeline === "string" && input.pipeline ? { pipeline: input.pipeline } : {}),
+          ...(typeof input.category === "string" && input.category.trim() ? { category: input.category.trim() } : {}),
+          ...(typeof input.element === "string" && input.element.trim() ? { element: input.element.trim() } : {}),
+          ...(typeof input.palette === "string" && input.palette.trim() ? { palette: input.palette.trim() } : {}),
+          ...(typeof input.trait === "string" && input.trait.trim() ? { trait: input.trait.trim() } : {}),
+          ...(typeof input.shapeKind === "string" && input.shapeKind.trim() ? { shapeKind: input.shapeKind.trim() } : {}),
+          ...(typeof input.playbackMode === "string" && input.playbackMode.trim() ? { playbackMode: input.playbackMode.trim() } : {}),
+          ...(input.curatedOnly ? { curatedOnly: true } : {}),
+          ...(input.featuredOnly ? { featuredOnly: true } : {}),
+          offset,
+          limit
+        };
+        return { queryOpts, queryKey: JSON.stringify(queryOpts) };
+      };
+      const materializeTemplatePayload = queryOpts => {
+        const stats = getTemplateStats();
+        const page = listTemplateMeta(queryOpts);
+        const templates = compact
+          ? page.templates.map(t => ({
+            id: t.id,
+            dataId: t.dataId,
+            fileName: t.fileName,
+            name: t.name,
+            pipeline: t.pipeline,
+            category: t.category,
+            elements: t.elements,
+            paletteId: t.paletteId,
+            curated: t.curated
+          }))
+          : page.templates;
+        return {
+          templateCount: stats.total,
+          templateStats: stats,
+          templatePagination: {
+            total: page.total,
+            filtered: page.filtered,
+            offset: page.offset,
+            limit: page.limit,
+            hasMore: page.hasMore
+          },
+          total: page.total,
+          filtered: page.filtered,
+          offset: page.offset,
+          limit: page.limit,
+          hasMore: page.hasMore,
+          templates
+        };
+      };
+
+      if (type === "template") {
+        const { queryOpts, queryKey } = buildTemplateSlice();
+        const cacheKey = `tpl|${compact ? 1 : 0}|${queryKey}`;
+        const hitEnv = _catalogEnvelopeCache.get(cacheKey);
+        if (hitEnv) return hitEnv;
+        const catalogData = materializeTemplatePayload(queryOpts);
+        const text = JSON.stringify(catalogData);
+        const env = formatToolResult(
+          { ok: true, type: "template", compact, cached: false, catalog: catalogData },
+          { text }
+        );
+        const cachedEnv = Object.freeze({
+          content: Object.freeze([Object.freeze({ type: "text", text })]),
+          structuredContent: Object.freeze({ ok: true, type: "template", compact, cached: true, catalog: catalogData })
+        });
+        if (_catalogEnvelopeCache.size > 64) _catalogEnvelopeCache.clear();
+        _catalogEnvelopeCache.set(cacheKey, cachedEnv);
+        return env;
+      }
+
       const { customPalettes, extraAssets } = resolveContext();
       const snap = accelerator.getCatalogSnapshot(type, { compact, customPalettes, extraAssets });
+      if (type === "all") {
+        const { queryOpts, queryKey } = buildTemplateSlice();
+        const cacheKey = `all|${compact ? 1 : 0}|${snap.json}|${queryKey}`;
+        if (snap.cached) {
+          const hitEnv = _catalogEnvelopeCache.get(cacheKey);
+          if (hitEnv) return hitEnv;
+        }
+        const tplSlice = materializeTemplatePayload(queryOpts);
+        const mergedData = {
+          ...snap.data,
+          templateCount: tplSlice.templateCount,
+          templateStats: tplSlice.templateStats,
+          templatePagination: tplSlice.templatePagination,
+          templates: tplSlice.templates
+        };
+        const text = JSON.stringify(mergedData);
+        const cachedEnv = Object.freeze({
+          content: Object.freeze([Object.freeze({ type: "text", text })]),
+          structuredContent: Object.freeze({ ok: true, type, compact, cached: true, catalog: mergedData })
+        });
+        if (_catalogEnvelopeCache.size > 64) _catalogEnvelopeCache.clear();
+        _catalogEnvelopeCache.set(cacheKey, cachedEnv);
+        if (snap.cached) return cachedEnv;
+        return formatToolResult(
+          { ok: true, type, compact, cached: false, catalog: mergedData },
+          { text }
+        );
+      }
       if (snap.cached) {
         let hitEnv = _catalogEnvelopeCache.get(snap.json);
         if (!hitEnv) {
@@ -288,8 +407,14 @@ export function createCoreWebMcpTools({
     },
     execute: async input => {
       let file;
-      if (input.template && typeof getTemplateByFile === "function") {
-        const loaded = await getTemplateByFile(input.template);
+      if (input.template) {
+        let loaded = null;
+        if (typeof getTemplateByFile === "function") {
+          loaded = await getTemplateByFile(input.template);
+        }
+        if (!loaded || typeof loaded !== "object") {
+          loaded = getTemplateById(input.template);
+        }
         if (!loaded || typeof loaded !== "object") {
           return formatToolResult(
             { ok: false, error: `Template "${input.template}" not found` },

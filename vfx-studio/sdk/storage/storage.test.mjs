@@ -89,6 +89,11 @@ function createMockOpfsEnv() {
         };
       },
       async createWritable({ keepExistingData = false } = {}) {
+        if (fileObj.locked) {
+          const err = new Error("Modifications are not allowed while a SyncAccessHandle lock is active");
+          err.name = "NoModificationAllowedError";
+          throw err;
+        }
         let staging = keepExistingData ? fileObj.buf.slice(0, fileObj.size) : new Uint8Array(0);
         let cursor = 0;
         let closed = false;
@@ -405,7 +410,7 @@ test("OpfsSyncAccessEngine: synchronous WAL persistence, tail repair on reopen, 
   engine2.close();
 });
 
-test("OpfsWorkspaceStore: opfs-sync persistence, multi-tab LOCKED fallback to opfs-async, and format interoperability", async () => {
+test("OpfsWorkspaceStore: opfs-sync persistence, multi-tab LOCKED fallback to indexeddb, and opfs-async format interoperability", async () => {
   const env = createMockOpfsEnv();
   const cap = detectOpfsSupport({ storageManager: env.storageManager, hasWorker: true });
   assert.equal(cap.supported, true);
@@ -430,24 +435,45 @@ test("OpfsWorkspaceStore: opfs-sync persistence, multi-tab LOCKED fallback to op
   await tabA.putMeta("catalog", { hidden: ["body:a"], customPalettes: [] });
   await tabA.flush();
 
-  // Tab B opens same workspace while Tab A holds exclusive lock -> degrades seamlessly to opfs-async
-  const tabB = new OpfsWorkspaceStore({
+  // Tab B opens same workspace while Tab A holds exclusive lock -> skips locked opfs-async and degrades cleanly to indexeddb
+  const mockIdb = createMockIndexedDb();
+  const prevIdb = globalThis.indexedDB;
+  globalThis.indexedDB = mockIdb.indexedDB;
+  try {
+    const tabB = new OpfsWorkspaceStore({
+      opfsDirName: "shared-ws",
+      storageManager: env.storageManager,
+      workerFactory: env.workerFactory,
+      migrateFromIndexedDb: false
+    });
+    assert.equal(await tabB.init(), "indexeddb");
+    // Writes succeed cleanly without throwing NoModificationAllowedError
+    await tabB.putFile({ kind: "file", path: "samples/tab_b_idb.vfx.json", data: { name: "TabB双标签写入" }, updatedAt: "2026-12-06T00:01:00.000Z" });
+    await tabB.flush();
+    assert.equal((await tabB.getFile("samples/tab_b_idb.vfx.json")).data.name, "TabB双标签写入");
+    await tabB.close();
+  } finally {
+    if (prevIdb === undefined) delete globalThis.indexedDB;
+    else globalThis.indexedDB = prevIdb;
+  }
+
+  // Close Tab A, then open opfs-async to prove 100% WAL binary format interoperability with opfs-sync
+  await tabA.close();
+
+  const asyncStore = new OpfsWorkspaceStore({
     opfsDirName: "shared-ws",
+    preferredBackend: "opfs-async",
     storageManager: env.storageManager,
     workerFactory: env.workerFactory,
     migrateFromIndexedDb: false
   });
-  assert.equal(await tabB.init(), "opfs-async");
-  const readByB = await tabB.getFile("samples/slash.vfx.json");
-  assert.equal(readByB.data.name, "TabA斩击");
+  assert.equal(await asyncStore.init(), "opfs-async");
+  const readByAsync = await asyncStore.getFile("samples/slash.vfx.json");
+  assert.equal(readByAsync.data.name, "TabA斩击");
 
-  // Tab B appends a new file via opfs-async
-  await tabB.putFile({ kind: "file", path: "samples/from_b.vfx.json", data: { name: "TabB异步写入" }, updatedAt: "2026-12-06T00:01:00.000Z" });
-  await tabB.flush();
-
-  // Close Tab A & B, then Tab C reopens with opfs-sync and sees BOTH files (100% WAL format parity)
-  await tabA.close();
-  await tabB.close();
+  await asyncStore.putFile({ kind: "file", path: "samples/from_b.vfx.json", data: { name: "TabB异步写入" }, updatedAt: "2026-12-06T00:01:00.000Z" });
+  await asyncStore.flush();
+  await asyncStore.close();
 
   const tabC = new OpfsWorkspaceStore({
     opfsDirName: "shared-ws",

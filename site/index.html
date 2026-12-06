@@ -35,7 +35,7 @@
         <p class="eyebrow">ZERO-INSTALL BROWSER STUDIO · PURE ESM · WASM SIMD128 · 2D PIXEL + 3D MC + DSP AUDIO</p>
         <h1>白模四层可组合像素特效引擎</h1>
         <p class="lead">
-          完整 <strong>VFX Studio 现已 100% 在浏览器内零安装运行</strong>（IndexedDB 本地持久化、2D 像素 + 3D WebGL 实时舞台、节点图编排、多曲线分镜画板、离线与 BYOK AI 生成）。下方亦可直接演练内联 WASM SIMD128 像素与 44.1 kHz DSP 音效引擎（自动纯 JS 回退，0 像素差）：自由切换 <span id="hero-tpl-summary">26 套内置模板（22 套 2D 像素 + 4 套 MC 3D 模板）</span>，实时替换 <span id="hero-pal-count">23 套</span> 7 阶色板与色相派生、注入物理元素、一键生成变体，并纯浏览器直出 PNG / GIF / APNG / WebM / Godot / Unity / Phaser / Aseprite / CSS / MC 3D ZIP 与 WAV 音效。
+          完整 <strong>VFX Studio 现已 100% 在浏览器内零安装运行</strong>（IndexedDB 本地持久化、2D 像素 + 3D WebGL 实时舞台、节点图编排、多曲线分镜画板、离线与 BYOK AI 生成）。下方亦可直接演练内联 WASM SIMD128 像素与 44.1 kHz DSP 音效引擎（自动纯 JS 回退，0 像素差）：自由切换 <span id="hero-tpl-summary">2,600 套内置模板（2,200 套 2D 像素 + 400 套 MC 3D 模板）</span>，实时替换 <span id="hero-pal-count">23 套</span> 7 阶色板与色相派生、注入物理元素、一键生成变体，并纯浏览器直出 PNG / GIF / APNG / WebM / Godot / Unity / Phaser / Aseprite / CSS / MC 3D ZIP 与 WAV 音效。
         </p>
         <div class="hero-actions">
           <a class="btn primary studio-cta" href="./studio/">启动在线 VFX Studio →</a>
@@ -136,7 +136,28 @@
               <span class="sec-title">1. 内置特效模板</span>
               <span class="mono muted" id="tpl-count">0 套</span>
             </div>
+            <div class="tpl-controls">
+              <div class="tpl-scope-row">
+                <div class="seg" id="tpl-scope-seg" role="group" aria-label="模板范围筛选">
+                  <button type="button" class="seg-btn active" data-scope="curated">精选 26</button>
+                  <button type="button" class="seg-btn" data-scope="all">全部</button>
+                  <button type="button" class="seg-btn" data-scope="pixel">2D</button>
+                  <button type="button" class="seg-btn" data-scope="mc3d">MC 3D</button>
+                </div>
+                <select id="tpl-cat-sel" class="tpl-cat-sel" aria-label="按分类筛选模板">
+                  <option value="">全部分类</option>
+                </select>
+              </div>
+              <input id="tpl-search" class="tpl-search" type="text" placeholder="搜索 2,600+ 模板（名称、元素、修饰、分类）…" aria-label="搜索内置特效模板" />
+            </div>
             <div class="tpl-list" id="tpl-list"></div>
+            <div class="tpl-pager hidden" id="tpl-pager">
+              <span class="mono muted" id="tpl-page-info">—</span>
+              <div class="btn-group">
+                <button type="button" class="btn xs" id="tpl-page-prev" disabled>上一页</button>
+                <button type="button" class="btn xs" id="tpl-page-next" disabled>下一页</button>
+              </div>
+            </div>
           </div>
 
           <div class="mixer-sec">
@@ -250,7 +271,7 @@
         <div class="bench-head">
           <div class="bench-copy">
             <h3>浏览器端实时基准测试</h3>
-            <p class="muted" id="bench-tpl-desc">在当前浏览器内顺序执行全部内置 2D 像素模板的编译、全帧渲染与 44.1 kHz DSP 音效烘焙（不含网络耗时）。</p>
+            <p class="muted" id="bench-tpl-desc">在当前浏览器内顺序执行 22 套标准参考 2D 像素模板的编译、全帧渲染与 44.1 kHz DSP 音效烘焙（不含网络耗时）。</p>
           </div>
           <div class="bench-actions">
             <button type="button" class="btn primary" id="btn-run-bench" disabled>在当前浏览器实测 2D 模板</button>
@@ -437,7 +458,7 @@
           <span class="step-num">方式 1 · 推荐 · ZERO INSTALL</span>
           <h3>方式 1：浏览器零安装即用（推荐）</h3>
           <p class="muted">
-            无需下载代码或安装 Node.js：直接在现代浏览器中打开完整三栏 VFX Studio，内置 IndexedDB 本地项目文件系统、全部 26 套内置模板、2D 像素与 3D MC WebGL1 实时舞台、多曲线分镜画板、离线与 BYOK AI 生成，以及 GIF / APNG / WebM / 五引擎图集 / MC 3D (RP+BP) ZIP 纯端直出。
+            无需下载代码或安装 Node.js：直接在现代浏览器中打开完整三栏 VFX Studio，内置 IndexedDB 本地项目文件系统、<span id="qs-tpl-count">全部 2,600 套内置模板</span>、2D 像素与 3D MC WebGL1 实时舞台、多曲线分镜画板、离线与 BYOK AI 生成，以及 GIF / APNG / WebM / 五引擎图集 / MC 3D (RP+BP) ZIP 纯端直出。
           </p>
         </div>
         <div class="qs-featured-actions">

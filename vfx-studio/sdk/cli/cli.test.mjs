@@ -359,7 +359,8 @@ test("build-pages produces a CSP-clean subpath-safe bundle and check-repo catche
   try {
     const built = buildPages({ repoRoot: REPO_ROOT, outDir, check: true });
     assert.equal(built.ok, true, JSON.stringify(built.issues));
-    assert.ok(built.templates >= 14);
+    assert.ok(built.templates >= 2600, `Expected >= 2600 templates in buildPages, got ${built.templates}`);
+    assert.equal(built.curatedTemplates, 26);
     assert.ok(fs.existsSync(path.join(outDir, ".nojekyll")));
     assert.ok(fs.existsSync(path.join(outDir, "index.html")));
     assert.ok(fs.existsSync(path.join(outDir, "site.js")));
@@ -368,6 +369,11 @@ test("build-pages produces a CSP-clean subpath-safe bundle and check-repo catche
     assert.ok(!fs.existsSync(path.join(outDir, "sdk", "core", "core.test.mjs")));
     const manifest = JSON.parse(fs.readFileSync(path.join(outDir, "sdk", "templates", "index.json"), "utf8"));
     assert.equal(manifest.templates.length, built.templates);
+    assert.equal(manifest.counts.templates, built.templates);
+    assert.ok(manifest.counts.pixelTemplates >= 2200);
+    assert.ok(manifest.counts.mc3dTemplates >= 400);
+    const bundle = JSON.parse(fs.readFileSync(path.join(outDir, "sdk", "templates", "bundle.json"), "utf8"));
+    assert.equal(Object.keys(bundle.templates).length, 26, "bundle.json must stay lightweight at curated 26 files");
 
     const repoCheck = checkRepoFiles(REPO_ROOT);
     assert.equal(repoCheck.ok, true, JSON.stringify(repoCheck.issues));
@@ -754,7 +760,7 @@ test("CLI Wave 2A flags, doctor V9 checks, valid texture check, and batch anchor
     assert.equal(badListFlag.status, 1);
     assert.equal(JSON.parse(badListFlag.stderr).ok, false);
 
-    // 5. doctor --json reports wasm_simd, worker_pool, sdk_export, templates
+    // 5. doctor --json reports wasm_simd, worker_pool, sdk_export, templates (OK with >= 2600 templates)
     const docJsonRes = run(["doctor", "--json"]);
     assert.equal(docJsonRes.status, 0, docJsonRes.stderr);
     const docReport = JSON.parse(docJsonRes.stdout);
@@ -762,6 +768,30 @@ test("CLI Wave 2A flags, doctor V9 checks, valid texture check, and batch anchor
     for (const reqId of ["wasm_simd", "worker_pool", "sdk_export", "templates"]) {
       assert.ok(checkIds.has(reqId), `doctor --json missing check id: ${reqId}`);
     }
+    const tplCheck = docReport.checks.find(c => c.id === "templates");
+    assert.equal(tplCheck.status, "OK", JSON.stringify(tplCheck));
+    assert.match(tplCheck.detail, /2600/);
+
+    // 5b. vfx create --template=<id> & vfx validate template:<id> work for procedural templates
+    const listRes = run(["list"]);
+    assert.equal(listRes.status, 0, listRes.stderr);
+    const listed = JSON.parse(listRes.stdout);
+    assert.ok(listed.templateCount >= 2600 && listed.templates.length >= 2600);
+    const procTplFile = listed.templates.find(f => f.startsWith("tpl_")) || listed.templates[30];
+    const procTplId = procTplFile.replace(/\.vfx\.json$/, "");
+    const tplOut = path.join(dir, "from_tpl.vfx.json");
+    const createTplRes = run(["create", `--template=${procTplId}`, tplOut, "--name=CLI 模板派生"]);
+    assert.equal(createTplRes.status, 0, createTplRes.stderr);
+    assert.equal(JSON.parse(createTplRes.stdout).ok, true);
+    assert.equal(JSON.parse(fs.readFileSync(tplOut, "utf8")).name, "CLI 模板派生");
+    const valTplRef = run(["validate", `template:${procTplId}`]);
+    assert.equal(valTplRef.status, 0, valTplRef.stderr);
+    assert.equal(JSON.parse(valTplRef.stdout).ok, true);
+
+    const tplBatchDir = path.join(dir, "batch_tpl_ref");
+    const batchTplRef = run(["batch", `template:${procTplId}`, tplBatchDir, "--seeds=1", "--no-contact"]);
+    assert.equal(batchTplRef.status, 0, batchTplRef.stderr);
+    assert.equal(JSON.parse(batchTplRef.stdout).ok, true);
 
     // 6. doctor --install-cli=bogus exits 1
     const badInstallCli = run(["doctor", "--json", "--install-cli=bogus"]);

@@ -21,7 +21,7 @@
   - **纯浏览器视频导出与离线/BYOK 声明式 AI**：浏览器独立版支持基于 `MediaRecorder` + WebAudio 混音的 **原生 WebM/MP4 视频直出**（不支持时自动回退无损 APNG）、**GIF / APNG / 五大引擎 Atlas** 直出，以及 `vfx-studio/app/browser-ai.js` 提供的零 API Key **离线智能合成引擎** 与 **BYOK OpenAI / Anthropic 直连**（仅输出安全声明式 JSON，零 `eval`/`new Function`）。
   - **CodeQL 安全加固与浏览器后端单元测试**：全仓消除多项式 ReDoS、白名单化音频元素动态派发、剥离 HTTP 响应堆栈泄露、原子化 `O_NOFOLLOW` 文件打开消除 TOCTOU 竞态、加固 `bake-worker.js` 来源校验与安全临时目录，并新增 `vfx-studio/browser-studio.test.mjs` 单元测试套件（`npm test` 增至 **141 项测试** 全部通过）。
 - **四层白模资产扩军、管线倍增器、多引擎导出 SDK、质量遥测与变体矩阵**：
-  - **内置资产与模板全面扩容**：内置 **23 套 7 阶色板**（含程序化色相/饱和度/色温/对比度/反相派生引擎 `sdk/core/palette-derive.js`）、**11 种元素粒子**（新增风 / 水 / 土 / 血 / 奥术及完整三件套 DSP 声纹）、**13 种动态修饰**（新增色差分离 / 速度线 / 引力拉扯 / 像素抖动 / 热浪折射 / 符文环与 DSP 声纹）、**9 种预设笔触**（新增疾风漩涡 / 水波浪纹 / 荆棘藤蔓 / 符文光带）、**14 种白模爆发主体**（新增陨星坠击 / 寒冰碎裂 / 魔法阵 / 龙卷漩涡 / 圣光柱）与 **26 套内置模板**（22 套 2D 像素 + 4 套 MC 3D）。
+  - **内置资产与模板全面扩容**：内置 **23 套 7 阶色板**（含程序化色相/饱和度/色温/对比度/反相派生引擎 `sdk/core/palette-derive.js`）、**11 种元素粒子**（新增风 / 水 / 土 / 血 / 奥术及完整三件套 DSP 声纹）、**13 种动态修饰**（新增色差分离 / 速度线 / 引力拉扯 / 像素抖动 / 热浪折射 / 符文环与 DSP 声纹）、**9 种预设笔触**（新增疾风漩涡 / 水波浪纹 / 荆棘藤蔓 / 符文光带）、**14 种白模爆发主体**（新增陨星坠击 / 寒冰碎裂 / 魔法阵 / 龙卷漩涡 / 圣光柱）与 **2,600 套内置模板**（2,200 套 2D 像素 + 400 套 MC 3D，含 26 套核心磁盘模板与统一浏览器安全目录引擎 `sdk/templates/index.js`）。
   - **核心管线组合倍增器（`sdk/core/pipeline.js` & `vfx-file/1`）**：图层原生支持 **空间对称**（`mirrorX` / `mirrorY` / `radialSymmetry 2..16`）、**5 种融合模式与透明度**（`over / max / add / subtract / mask` + `opacity`）、**时间重映射与无缝双相循环**（`timeOffset` / `timeScale` / `seamlessLoop`）以及 **节点级色板派生**（`palette.data.derive` / `layer.paletteTransform`）。
   - **零依赖浏览器安全多格式导出 SDK（`vfx-studio/sdk/export/`）**：新增纯 ESM 浏览器+Node 通用导出模块，内置无损 **GIF89a** 动图编码、全透明 **APNG** 动图编码、透明裁切雪碧图打包器（`packSpriteSheet`）及 **Aseprite JSON / Godot 4 `.tres` / Phaser 3 Atlas / Unity Atlas / CSS `@keyframes`** 五大引擎清单直出。
   - **质量遥测与确定性变体引擎（`sdk/core/{inspector,remix}.js`）**：新增 `inspectVfxRender`（综合 S..D 评级、覆盖率、峰值帧、白模 `0..6` 分布、循环接缝连续度、音画同步与告警诊断码）与 `remixVfxFile`（基于 `mulberry32` 的确定性批量程序化变体生成）。
@@ -38,7 +38,7 @@
   - 文生特效弹窗与多曲线画板支持随时展开 **「详情 ▾」** 实时查看思考过程、生成代码与阶段日志；思考阶段可随时点击 **「立即出代码」** 跳过剩余思考直出代码；中断或失败后自动保留可微调的思考方案并支持 **「基于已思考继续生成」**；自动识别 `~/.claude/settings.json` 中的第三方 Anthropic 兼容端点走流式直连。
 - **Minecraft 2D/3D 桥接与 5-Pass 深度后处理管线（Upstream PR #1 · Contributed by [@Moki-fit](https://github.com/Moki-fit)）**：
   - 新增 `vfx.mjs mc`（2D 翻转书粒子条带图集 + `particle.json` + WAV + `sound_definitions` 增量合并）与 `vfx.mjs mc3d`（参数化 `poly_mesh` + ES100/ES300 GLSL + 5-Pass 深度后处理 + Python 2.7 ModSDK 运行时 + 静态校验器）。
-  - VFX Studio 右侧舞台默认保持 **2D 像素** 预览，支持一键切换（打开 `mc3d` 模板自动切换）至 **3D MC** WebGL1 实时体素场景，内置 6 种 MC 3D 着色器节点、6 种深度后处理节点与 4 套 MC 3D 模板（共 26 套内置模板），并在无 WebGL1 环境下自动回退 2D。
+  - VFX Studio 右侧舞台默认保持 **2D 像素** 预览，支持一键切换（打开 `mc3d` 模板自动切换）至 **3D MC** WebGL1 实时体素场景，内置 6 种 MC 3D 着色器节点、6 种深度后处理节点与 400 套 MC 3D 模板（共 2,600 套内置模板），并在无 WebGL1 环境下自动回退 2D。
 - **Agent 工程化、性能/安全加固与在线演练台**：
   - 提供零依赖 MCP stdio server、Code Mode API 与 CLI 三层 Agent 入口，以及独立受限 Node 子进程 5 帧沙箱门禁、跨平台端口顺延、CI/CodeQL 安全扫描与纯 ESM GitHub Pages 在线演练台。
 - **统一 AI 通道配置与跨平台一键适配**：
@@ -120,7 +120,7 @@
 无需克隆仓库或安装 Node.js，直接打开 GitHub Pages 即可使用完整 **VFX Studio**：
 
 - **[在线 VFX Studio](https://chaslui.github.io/anormal-vfx-pix/studio/)**：基于 **Dual-Mode `ProjectFS`** 自动运行于 **浏览器独立版**，工程与自定义色板/形态优先持久化至本机浏览器 **OPFS 高速二进制 WAL 存储**（Dedicated Worker `SyncAccessHandle` → 异步 OPFS → IndexedDB → 内存回退，支持老用户 IndexedDB 无损自动迁移与 **BakePool L2 持久化二进制像素/音频缓存**）；开箱即享完整三栏节点编排、2D 像素 + 3D MC WebGL1 实时舞台、多曲线画板、变体矩阵、浏览器原生 **WebM/MP4 / GIF / APNG / 五大引擎 Atlas / MC 3D (RP+BP) `.zip`** 直出，以及零 API Key **离线智能合成** 与 **BYOK（OpenAI / Anthropic）** 声明式 AI 生成；支持 `?template=<id>` 深链、拖拽导入 `.vfx.json` 与工作区 `.zip` 备份。
-- **[交互演练台](https://chaslui.github.io/anormal-vfx-pix/)** 与 **[SDK 完整音画验收台](https://chaslui.github.io/anormal-vfx-pix/sdk/preview/viewer.html)**：快速浏览 26 套内置模板、体验 WASM SIMD128 实时基准与一键跳转 Studio 编辑。
+- **[交互演练台](https://chaslui.github.io/anormal-vfx-pix/)** 与 **[SDK 完整音画验收台](https://chaslui.github.io/anormal-vfx-pix/sdk/preview/viewer.html)**：快速浏览 2,600 套内置模板（支持分类/元素/搜索筛选）、体验 WASM SIMD128 实时基准与一键跳转 Studio 编辑。
 
 ### 方式 2：本地 Node 服务模式（完整磁盘工程 + 本机 AI CLI + ffmpeg MP4）
 
@@ -165,7 +165,7 @@ http://127.0.0.1:4180/app/
 
 ### 快速上手流程
 
-1. **体验内置模板**：在左侧「工程文件」中打开任意 `.vfx.json`（22 套 2D + 4 套 MC 3D，共 26 套内置模板），右侧舞台即刻播放像素动画与同步音效；支持洋葱皮 (`O`)、0.25×–2× 变速、Ping-Pong 往返、逐帧步进与实时质量遥测 HUD；打开 `mc3d` 模板自动切至 `3D MC` 视图。
+1. **体验内置模板**：在左侧「工程文件」中打开任意 `.vfx.json` 或点击「模板库」检索全部 **2,600 套内置模板**（2,200 套 2D + 400 套 MC 3D），右侧舞台即刻播放像素动画与同步音效；支持洋葱皮 (`O`)、0.25×–2× 变速、Ping-Pong 往返、逐帧步进与实时质量遥测 HUD；打开 `mc3d` 模板自动切至 `3D MC` 视图。
 2. **自由组合与程序化变体**：切换到左侧「节点库」，将任意「形态对象 / 动态修饰 / 元素粒子 / 色板 / MC 着色器 / MC 后处理」拖入画布并连线，展开节点内「高级管线 / 程序化派生」折叠区精调对称、融合、时间或色相，或点击顶栏 **「变体矩阵」** 一键探索 6 组确定性变体并应用/另存。
 3. **右键文生特效**：在画布空白处点击 **鼠标右键**（或点击底部输入框），选择生成类型并输入描述（如 `紫黑空间裂隙爆发`），可在「详情 ▾」实时查看思考与代码、按需点击「立即出代码」，自动通过沙箱验收后直接热加载上画布。
 4. **多曲线分镜生成主体**：在节点库点击 `+ 自定义形态（打开多曲线画板）`，绘制方向轨迹与椭圆范围、拖动底部时间轴编排先后帧、填写每条备注（如 `无数飞剑沿着这个方向汇聚`），点击 **AI 生成特效主体** 即可在画板内实时预览与试听。
@@ -180,7 +180,7 @@ http://127.0.0.1:4180/app/
 # 校验全套资产、音画一致性与模板
 node vfx-studio/sdk/cli/vfx.mjs validate --all
 
-# 一键执行完整工程门禁（skill:sync → skill:check → lint:syntax → validate:all → test [141 tests] → pages:build --check）
+# 一键执行完整工程门禁（skill:sync → skill:check → lint:syntax → validate:all → test [175 tests] → pages:build --check）
 npm run check
 ```
 
@@ -325,7 +325,7 @@ shutdownWorkerPool();
 │   │   ├── assets/                 # 23 色板 / 11 元素 / 13 特性 / 9 笔触 / 14 主体与 6+6 MC 着色器/后处理
 │   │   ├── audio/                  # 遥测驱动三层程序化 DSP 音频合成引擎与 wasm-audio SIMD128 核
 │   │   ├── mc3d/                   # Minecraft 3D 参数化网格、ES100/ES300 GLSL、Python 运行时、浏览器安全 pack-builder 与校验器
-│   │   ├── templates/              # 26 套内置特效工程模板（22 套 2D + 4 套 MC 3D）
+│   │   ├── templates/              # 2,600 套内置特效工程模板（2,200 套 2D + 400 套 MC 3D：26 套核心 .vfx.json + 确定性目录引擎）
 │   │   ├── webmcp/                 # 零依赖浏览器安全 W3C WebMCP 核心运行时、10 项工具与 LRU/并发加速器
 │   │   ├── cli/                    # CLI 批量校验、渲染、体检、变体、批处理、色板派生、doctor 与 MC 2D/3D 导出
 │   │   └── node/                   # Node 渲染、PNG/WAV/GIF/APNG/Atlas 编码与 worker_threads 多核并行后端（parallel.mjs）

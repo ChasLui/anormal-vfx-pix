@@ -13,6 +13,7 @@ import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createRegistry } from "../assets/registry.js";
+import { CURATED_TEMPLATE_FILES, getTemplateStats } from "../templates/index.js";
 import { isWasmPixelReady } from "../core/wasm-pixel.js";
 import { getWasmNoisePng } from "../core/wasm-noise.js";
 import { HAS_WASM_AUDIO } from "../audio/wasm-audio.js";
@@ -450,11 +451,18 @@ export async function runDoctor(argv = []) {
   // 4b. V9 Runtime Checks: Templates, Export SDK, WASM SIMD128, Worker Pool, Git Hooks
   try {
     const tplDir = path.join(sdkRoot, "templates");
-    const tplCount = fs.readdirSync(tplDir).filter(f => f.endsWith(".vfx.json")).length;
-    if (tplCount >= 26) {
-      add("templates", "内置特效模板", "OK", `${tplCount} 套内置模板就绪 (2D + MC3D)`);
+    const diskCount = fs.readdirSync(tplDir).filter(f => f.endsWith(".vfx.json")).length;
+    const stats = getTemplateStats();
+    if (stats.total >= 2600 && diskCount >= CURATED_TEMPLATE_FILES.length) {
+      add("templates", "内置特效模板", "OK", `${stats.total} 套内置模板就绪 (${stats.pixel} 2D + ${stats.mc3d} MC3D · 含 ${diskCount} 套核心磁盘模板)`);
     } else {
-      add("templates", "内置特效模板", "WARN", `检测到 ${tplCount} 套模板（预期 >= 26 套）`, "请确认 vfx-studio/sdk/templates/ 目录完整");
+      add(
+        "templates",
+        "内置特效模板",
+        "WARN",
+        `检测到 ${stats.total} 套目录模板 / ${diskCount} 套核心磁盘模板（预期 >= 2600 套目录模板与 >= ${CURATED_TEMPLATE_FILES.length} 套磁盘模板）`,
+        "请确认 vfx-studio/sdk/templates/ 目录与目录索引模块完整"
+      );
     }
   } catch (err) {
     add("templates", "内置特效模板", "FAIL", `读取模板目录失败: ${err.message}`);

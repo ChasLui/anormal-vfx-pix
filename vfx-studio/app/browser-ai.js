@@ -428,6 +428,23 @@ export async function testBrowserAiConnection(draft = {}, { signal = null } = {}
   return { ok: false, provider, latencyMs: 0, error: `不支持的浏览器 AI 通道: ${provider}` };
 }
 
+const ELEMENT_ASSET_TO_SCHEMA_TAG = Object.freeze({
+  thunder: "lightning",
+  venom: "poison",
+  void: "dark"
+});
+
+const VALID_SCHEMA_ELEMENTS = new Set([
+  "fire", "ice", "lightning", "poison", "dark", "holy",
+  "wind", "water", "earth", "blood", "arcane", "physical"
+]);
+
+// @section map_element_asset_to_schema_tag | 将元素资产标识映射为 vfx-file/1 规范允许的元素标签
+function mapElementAssetToSchemaTag(elementId) {
+  const id = String(elementId || "").trim();
+  return ELEMENT_ASSET_TO_SCHEMA_TAG[id] || id;
+}
+
 // @section analyze_prompt_intent | 确定性解析中英文特效描述的语义元素色板与形态意图
 export function analyzePromptIntent(prompt = "", sketchContext = null) {
   const raw = String(prompt || "").trim();
@@ -475,8 +492,9 @@ export function analyzePromptIntent(prompt = "", sketchContext = null) {
     if (score > 0) matchedArchetypes.push({ id: rule.id, score });
   }
   matchedArchetypes.sort((a, b) => b.score - a.score);
-  const archetype = matchedArchetypes[0]?.id || "slash";
   const wants3d = matchedArchetypes.some(a => a.id === "mc3d");
+  const primaryArchetypes = matchedArchetypes.filter(a => a.id !== "mc3d");
+  const archetype = primaryArchetypes[0]?.id || "slash";
 
   const fastHit = /极速|快|瞬|高速|疾|fast|rapid|swift|quick/.test(lower);
   const slowHit = /缓|慢|重|蓄力|厚重|slow|heavy|charge/.test(lower);
@@ -618,9 +636,62 @@ function synthesizeOfflineEmitter(intent) {
   };
 }
 
-// @section pick_best_template | 按提示词语义匹配最接近的内置特效模板
+// @section pick_best_template | 按提示词语义与元数据索引跨 2600+ 模板匹配最接近的基准特效
 function pickBestTemplate(intent, templates = []) {
   if (!Array.isArray(templates) || !templates.length) return null;
+  const targetPipeline = intent.wants3d ? "mc3d" : "pixel";
+  const schemaElem = mapElementAssetToSchemaTag(intent.elementId);
+
+  const mc3dCategoryMap = {
+    beam: ["mc3d_beam", "buff_shield"],
+    shield: ["buff_shield"],
+    orbit: ["mc3d_sigil", "buff_shield"],
+    aura: ["buff_shield", "mc3d_sigil"],
+    projectile: ["mc3d_projectile", "mc3d_beam"],
+    burst: ["mc3d_aoe", "mc3d_ultimate", "mc3d_relief"],
+    dash: ["attack_melee", "mc3d_projectile"],
+    slash: ["attack_melee", "mc3d_ultimate"]
+  };
+  const pixelCategoryMap = {
+    beam: ["beam", "projectile"],
+    shield: ["status", "cast"],
+    orbit: ["cast", "status", "ambient"],
+    dash: ["movement"],
+    aura: ["status", "ambient"],
+    projectile: ["projectile"],
+    burst: ["aoe", "impact", "ultimate"],
+    slash: ["attack", "combo", "ultimate"]
+  };
+
+  const targetCategories = intent.wants3d
+    ? (mc3dCategoryMap[intent.archetype] || mc3dCategoryMap.slash)
+    : (pixelCategoryMap[intent.archetype] || pixelCategoryMap.slash);
+
+  // Score across full 2,600+ metadata index by pipeline, category, element, and palette
+  let best = null;
+  let bestScore = -1;
+  for (let i = 0; i < templates.length; i++) {
+    const t = templates[i];
+    if (!t) continue;
+    const tPipe = t.pipeline || t.data?.pipeline || "pixel";
+    const tCat = t.category || t.data?.category || "";
+    const tElems = Array.isArray(t.elements) ? t.elements : (Array.isArray(t.data?.elements) ? t.data.elements : []);
+    const tPal = t.paletteId || t.palette || "";
+    let score = 0;
+    if (tPipe === targetPipeline) score += 16;
+    const catIdx = targetCategories.indexOf(tCat);
+    if (catIdx === 0) score += 10;
+    else if (catIdx > 0) score += 6;
+    if (tElems.includes(schemaElem) || tElems.includes(intent.elementId)) score += 8;
+    if (tPal === intent.paletteId) score += 3;
+    if (t.curated || t.featured) score += 2;
+    if (score > bestScore) {
+      bestScore = score;
+      best = t;
+    }
+  }
+  if (best && bestScore >= 24) return best;
+
   const preferredIds = [];
   if (intent.wants3d) {
     if (intent.archetype === "shield" || intent.archetype === "beam") preferredIds.push("mc3d_hex_aegis_beam");
@@ -652,11 +723,53 @@ function pickBestTemplate(intent, templates = []) {
     else preferredIds.push("attack_crescent");
   }
 
-  for (const id of preferredIds) {
-    const hit = templates.find(t => t?.id === id || t?.data?.id === id);
-    if (hit?.data) return hit;
+  const byId = new Map();
+  for (let i = 0; i < templates.length; i++) {
+    const t = templates[i];
+    if (!t) continue;
+    if (t.id && !byId.has(t.id)) byId.set(t.id, t);
+    if (t.dataId && !byId.has(t.dataId)) byId.set(t.dataId, t);
+    if (t.data?.id && !byId.has(t.data.id)) byId.set(t.data.id, t);
   }
-  return templates[intent.seed % templates.length] || templates[0];
+  for (const id of preferredIds) {
+    const hit = byId.get(id);
+    if (hit) return hit;
+  }
+  return best || templates[intent.seed % templates.length] || templates[0];
+}
+
+// @section select_byok_template_candidates | 为直连模型精选不超过 24 个最相关模板候选避免上下文膨胀
+function selectByokTemplateCandidates(templates = [], intent = null, maxCount = 24) {
+  if (!Array.isArray(templates) || !templates.length) return [];
+  const picked = [];
+  const seen = new Set();
+  const push = t => {
+    if (!t?.id || seen.has(t.id) || picked.length >= maxCount) return;
+    seen.add(t.id);
+    picked.push(t.id);
+  };
+  if (intent) {
+    const top = pickBestTemplate(intent, templates);
+    if (top) push(top);
+    const targetPipeline = intent.wants3d ? "mc3d" : "pixel";
+    const schemaElem = intent.elementId === "thunder"
+      ? "lightning"
+      : (intent.elementId === "venom" ? "poison" : (intent.elementId === "void" ? "dark" : intent.elementId));
+    for (let i = 0; i < templates.length && picked.length < Math.min(12, maxCount); i++) {
+      const t = templates[i];
+      if ((t.pipeline || "pixel") !== targetPipeline) continue;
+      if (Array.isArray(t.elements) && (t.elements.includes(schemaElem) || t.elements.includes(intent.elementId))) {
+        push(t);
+      }
+    }
+  }
+  for (let i = 0; i < templates.length && picked.length < maxCount; i++) {
+    if (templates[i]?.curated || templates[i]?.featured) push(templates[i]);
+  }
+  for (let i = 0; i < templates.length && picked.length < maxCount; i++) {
+    push(templates[i]);
+  }
+  return picked;
 }
 
 // @section pick_recommended_builtin | 为纯浏览器声明式回退匹配最接近的内置原子资产
@@ -754,7 +867,15 @@ function synthesizeVfxGraph(intent, registry, templates = [], customPalette = nu
   const hashHex = (intent.seed >>> 0).toString(16).padStart(8, "0").slice(0, 6);
   resultFile.id = `vfx_ai_${hashHex}`;
   resultFile.name = makeCleanTitle(intent.prompt, resultFile.name || "智能合成特效");
-  resultFile.elements = intent.elementIds.filter(e => Boolean(effectiveReg.get("element", e)));
+  const mappedElements = [...new Set(
+    (intent.elementIds || [])
+      .filter(e => Boolean(effectiveReg.get("element", e)))
+      .map(mapElementAssetToSchemaTag)
+      .filter(tag => VALID_SCHEMA_ELEMENTS.has(tag))
+  )];
+  resultFile.elements = mappedElements.length
+    ? mappedElements
+    : (Array.isArray(baseFile.elements) ? baseFile.elements.slice() : []);
   resultFile.meta = {
     ...(resultFile.meta || {}),
     source: "text",
@@ -903,11 +1024,11 @@ async function callByokLlmJson(cfg, systemPrompt, userPrompt, { signal = null } 
 }
 
 // @section build_byok_prompts | 构造仅输出安全声明式 JSON 的浏览器直连提示词
-function buildByokPrompts(targetKind, prompt, registry, templates = []) {
+function buildByokPrompts(targetKind, prompt, registry, templates = [], intent = null) {
   const paletteIds = registry.list("palette").map(p => p.id).slice(0, 23).join(", ");
   const elementIds = registry.list("element").map(e => e.id).join(", ");
   const traitIds = registry.list("trait").map(t => t.id).join(", ");
-  const templateIds = templates.map(t => t.id).slice(0, 26).join(", ");
+  const templateIds = selectByokTemplateCandidates(templates, intent, 24).join(", ");
 
   if (targetKind === "palette") {
     return {
@@ -1009,7 +1130,7 @@ export async function generateBrowserAsset(
   if (useCloud) {
     checkAborted(signal);
     const tLlm = Date.now();
-    const prompts = buildByokPrompts(targetKind, prompt || sketchContext?.name || "像素特效", registry, tplList);
+    const prompts = buildByokPrompts(targetKind, prompt || sketchContext?.name || "像素特效", registry, tplList, intent);
     emit({ stage: "llm_wait", attempt: 1, text: `等待 ${cfg.provider} 模型返回声明式 JSON...` });
     const llmRes = await callByokLlmJson(cfg, prompts.system, prompts.user, { signal });
     llmMs = Math.max(1, Date.now() - tLlm);
@@ -1117,6 +1238,7 @@ export async function generateBrowserAsset(
   let effectiveIntent = intent;
   let filteredTemplates = tplList;
 
+  let preferredTplMeta = null;
   if (llmJson && typeof llmJson === "object") {
     if (Array.isArray(llmJson.customColors) && llmJson.customColors.length === 7 && llmJson.customColors.every(c => typeof c === "string" && HEX_COLOR_RX.test(c.trim()))) {
       derivedPalette = {
@@ -1132,10 +1254,19 @@ export async function generateBrowserAsset(
       effectiveIntent = { ...effectiveIntent, paletteId: llmJson.paletteId };
     }
     if (typeof llmJson.templateId === "string") {
-      const exactTpl = tplList.find(t => t.id === llmJson.templateId);
-      if (exactTpl) filteredTemplates = [exactTpl, ...tplList.filter(t => t.id !== exactTpl.id)];
+      const exactTpl = tplList.find(t => t.id === llmJson.templateId || t.dataId === llmJson.templateId);
+      if (exactTpl) preferredTplMeta = exactTpl;
     }
   }
+
+  // Resolve and lazily hydrate ONLY the single matched base template payload
+  const winnerMeta = preferredTplMeta || pickBestTemplate(effectiveIntent, filteredTemplates);
+  let hydratedWinner = winnerMeta;
+  if (winnerMeta && !winnerMeta.data && browserFs && typeof browserFs.fetchTemplate === "function") {
+    const fullTpl = await browserFs.fetchTemplate(winnerMeta.id || winnerMeta.fileName || winnerMeta.dataId).catch(() => null);
+    if (fullTpl?.data) hydratedWinner = fullTpl;
+  }
+  const singleTemplatePool = hydratedWinner ? [hydratedWinner] : filteredTemplates;
 
   // Sketch-driven custom shape path
   if (targetKind === "body" && sketchContext?.curves?.length) {
@@ -1145,7 +1276,7 @@ export async function generateBrowserAsset(
       const res = await browserFs.saveShape(rawShape).catch(() => null);
       if (res?.shape) savedShape = res.shape;
     }
-    const { file: vfxFile, matchedTemplateId } = synthesizeVfxGraph(effectiveIntent, registry, filteredTemplates, derivedPalette);
+    const { file: vfxFile, matchedTemplateId } = synthesizeVfxGraph(effectiveIntent, registry, singleTemplatePool, derivedPalette);
     emit({
       stage: "sandbox",
       attempt: 1,
@@ -1180,7 +1311,7 @@ export async function generateBrowserAsset(
     };
   }
 
-  const { file: vfxFile, matchedTemplateId } = synthesizeVfxGraph(effectiveIntent, registry, filteredTemplates, derivedPalette);
+  const { file: vfxFile, matchedTemplateId } = synthesizeVfxGraph(effectiveIntent, registry, singleTemplatePool, derivedPalette);
   if (targetKind === "vfx" || targetKind === "graph") {
     emit({
       stage: "sandbox",
