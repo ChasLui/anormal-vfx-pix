@@ -5,6 +5,13 @@
  * Wire ANY Palette, Element, or Trait onto them for instant real-time rendering & DSP audio!
  */
 import { clamp, easeOutCubic, fbm2, lerp, smoothstep } from "../../core/math.js";
+import {
+  wasmBlackHoleAccretion,
+  wasmDimensionalRift,
+  wasmFbmRing,
+  wasmNuclearMachRing,
+  wasmNuclearPlumeBody
+} from "../../core/wasm-pixel.js";
 import { FLAGSHIP_BODIES, CELESTIAL_SWORD_BLUEPRINT, heavenlyThunderDragon, celestialSwordArray, dragonFlameCleave, dragonFlameCleavePro, singularityEclipse } from "./flagships.js";
 
 const outExpo = t => (t >= 1 ? 1 : 1 - Math.pow(2, -10 * clamp(t)));
@@ -28,6 +35,7 @@ let _bhRS = null, _bhRD = null, _bhU = null, _bhV = null, _bhTh = null, _bhRPow 
 let _bhCosRd = null, _bhSinRd = null;
 let _bhFlowX = null, _bhFlowY = null;
 let _bhSteadyEnv = null, _bhSteadyInner = null, _bhSteadyLens = null, _bhSteadyDop = null;
+let _bhGeomObj = null;
 let _bhGrid = new Float64Array(2048);
 const _BH_HS3 = Math.imul((5 + 51) | 0, 982451653);
 
@@ -107,6 +115,11 @@ function ensureBhGeom(w, h) {
       }
     }
   }
+  _bhGeomObj = {
+    rS: _bhRS, rD: _bhRD, u: _bhU, v: _bhV, th: _bhTh, rPow: _bhRPow, polar: _bhPolar,
+    cosRd: _bhCosRd, sinRd: _bhSinRd, flowX: _bhFlowX, flowY: _bhFlowY,
+    stEnv: _bhSteadyEnv, stInner: _bhSteadyInner, stLens: _bhSteadyLens, stDop: _bhSteadyDop
+  };
 }
 
 // Precomputed 8 radial spike unit vectors for hit_burst
@@ -236,40 +249,42 @@ export const dimensionalSlash = {
       const maxHalfW = lerp(12, 0.6, closeU) * openU;
       const ca = Math.cos(-0.26), sa = Math.sin(-0.26);
       if (maxHalfW >= 0.7) {
-        const pad = Math.ceil(halfLen + 8);
-        const y0 = Math.max(3, Math.floor(CY - pad)), y1 = Math.min(surf.h - 4, Math.ceil(CY + pad));
-        const x0 = Math.max(3, Math.floor(CX - pad)), x1 = Math.min(surf.w - 4, Math.ceil(CX + pad));
-        const invHalfLen = 1 / Math.max(1, halfLen);
-        const age25 = age * 2.5;
-        const { w, level, tint, zone, flowX, flowY, activeTint, activeZone } = surf;
-        surf._wroteFlow = true;
-        for (let y = y0; y <= y1; y++) {
-          const dy = y - CY;
-          const dyCa = dy * ca, dySa = dy * sa;
-          const row = y * w;
-          for (let x = x0; x <= x1; x++) {
-            const dx = x - CX;
-            const u = dx * ca + dySa;
-            const au = u < 0 ? -u : u;
-            if (au > halfLen) continue;
-            const v = -dx * sa + dyCa;
-            const av = v < 0 ? -v : v;
-            const uf = au * invHalfLen;
-            const baseLw = maxHalfW * Math.pow(1 - uf * uf, 0.78);
-            // Upper bound on jag is (1 - 0.48) * 5.8 = 3.016; reject before fbm2
-            if (av > baseLw + 5.216) continue;
-            const jag = (fbm2(u * 0.16 + 4.2, (v >= 0 ? 1.7 : 9.3) + age25, 9) - 0.48) * 5.8;
-            const lw = baseLw + jag > 0 ? baseLw + jag : 0;
-            if (av > lw + 2.2) continue;
-            const sgn = v >= 0 ? 1 : -1;
-            const lv = av < lw * 0.54 && closeU < 0.7 ? 1 : (av < lw * 0.78 ? 6 : (av < lw + 0.8 ? 4 : 2));
-            const idx = row + x;
-            if (lv > level[idx]) {
-              level[idx] = lv;
-              tint[idx] = activeTint;
-              zone[idx] = activeZone;
-              flowX[idx] = -sa * sgn;
-              flowY[idx] = ca * sgn;
+        if (!wasmDimensionalRift(surf, CX, CY, halfLen, maxHalfW, closeU, ca, sa, age * 2.5)) {
+          const pad = Math.ceil(halfLen + 8);
+          const y0 = Math.max(3, Math.floor(CY - pad)), y1 = Math.min(surf.h - 4, Math.ceil(CY + pad));
+          const x0 = Math.max(3, Math.floor(CX - pad)), x1 = Math.min(surf.w - 4, Math.ceil(CX + pad));
+          const invHalfLen = 1 / Math.max(1, halfLen);
+          const age25 = age * 2.5;
+          const { w, level, tint, zone, flowX, flowY, activeTint, activeZone } = surf;
+          surf._wroteFlow = true;
+          for (let y = y0; y <= y1; y++) {
+            const dy = y - CY;
+            const dyCa = dy * ca, dySa = dy * sa;
+            const row = y * w;
+            for (let x = x0; x <= x1; x++) {
+              const dx = x - CX;
+              const u = dx * ca + dySa;
+              const au = u < 0 ? -u : u;
+              if (au > halfLen) continue;
+              const v = -dx * sa + dyCa;
+              const av = v < 0 ? -v : v;
+              const uf = au * invHalfLen;
+              const baseLw = maxHalfW * Math.pow(1 - uf * uf, 0.78);
+              // Upper bound on jag is (1 - 0.48) * 5.8 = 3.016; reject before fbm2
+              if (av > baseLw + 5.216) continue;
+              const jag = (fbm2(u * 0.16 + 4.2, (v >= 0 ? 1.7 : 9.3) + age25, 9) - 0.48) * 5.8;
+              const lw = baseLw + jag > 0 ? baseLw + jag : 0;
+              if (av > lw + 2.2) continue;
+              const sgn = v >= 0 ? 1 : -1;
+              const lv = av < lw * 0.54 && closeU < 0.7 ? 1 : (av < lw * 0.78 ? 6 : (av < lw + 0.8 ? 4 : 2));
+              const idx = row + x;
+              if (lv > level[idx]) {
+                level[idx] = lv;
+                tint[idx] = activeTint;
+                zone[idx] = activeZone;
+                flowX[idx] = -sa * sgn;
+                flowY[idx] = ca * sgn;
+              }
             }
           }
         }
@@ -313,6 +328,7 @@ export const blackHole = {
     if (t < 1.24 && horizonR > 0.5) {
       const { w, h, level, tint, zone, flowX, flowY, activeTint, activeZone } = surf;
       ensureBhGeom(w, h);
+      if (!wasmBlackHoleAccretion(surf, t, horizonR, diskScale, diskPower, BH_ELL_A, BH_ELL_B2, BH_INV_A, BH_SQUASH, BH_INV_Q2, _bhGeomObj)) {
       const isSteady = horizonR === 15.5 && diskScale === 1.0 && diskPower === 1.0;
       const outerR = 46 * diskScale, innerR = Math.max(horizonR * 1.04, 3.5), lensOuter = horizonR * 1.65 + 2 * diskScale;
       const outerR2 = outerR * outerR;
@@ -544,18 +560,20 @@ export const blackHole = {
           }
         }
       }
+      }
       surf.addLight(CX - 16 * diskScale, CY + 5 * diskScale, 20 * diskScale, 0.65 * diskPower);
     // @section draw:collapse_ring | 绘制终末奇点坍缩爆裂冲击环
     } else if (t >= 1.24 && t < 1.56) {
       const age = t - 1.24, u = age / 0.32;
       const rad = lerp(4, 50, easeOutCubic(u)), halfT = Math.max(0.8, lerp(2.8, 0.7, u));
+      const lvRing = u < 0.28 ? 6 : (u < 0.6 ? 5 : 4);
+      const u2 = u * 2, thU = (u - 0.32) * 1.25;
+      const needFbm = u > 0.32;
+      if (!wasmFbmRing(surf, CX, CY, rad, halfT, lvRing, 0.15, u2, thU, 7, needFbm)) {
       const rMin = rad - halfT - 0.5, rMin2 = rMin > 0 ? rMin * rMin : 0;
       const rMax = rad + halfT + 0.5, rMax2 = rMax * rMax;
       const y0 = Math.max(3, Math.floor(CY - rMax)), y1 = Math.min(surf.h - 4, Math.ceil(CY + rMax));
       const xMinClamp = Math.max(3, Math.floor(CX - rMax)), xMaxClamp = Math.min(surf.w - 4, Math.ceil(CX + rMax));
-      const lvRing = u < 0.28 ? 6 : (u < 0.6 ? 5 : 4);
-      const u2 = u * 2, thU = (u - 0.32) * 1.25;
-      const needFbm = u > 0.32;
       const { w, level, tint, zone, flowX, flowY, activeTint, activeZone } = surf;
       surf._wroteFlow = true;
       for (let y = y0; y <= y1; y++) {
@@ -589,6 +607,7 @@ export const blackHole = {
             }
           }
         }
+      }
       }
       if (age < 0.20) drawGlint(surf, CX, CY, 22 * (1 - age / 0.2), 22 * (1 - age / 0.2));
     }
@@ -626,13 +645,14 @@ export const nuclearPlume = {
       const { w, level, tint, zone, flowX, flowY, activeTint, activeZone } = surf;
       if (age < 0.48) {
         const ru = age / 0.48, rx = lerp(10, 56, easeOutCubic(ru)), ry = rx * 0.24, th = lerp(4.2, 1.0, ru);
+        const lvMach = ru < 0.25 ? 6 : (ru < 0.55 ? 5 : 3);
+        const ru3 = ru * 3, thRu = (ru - 0.35) * 1.3;
+        const needFbm = ru > 0.35;
+        if (!wasmNuclearMachRing(surf, CX, GND, rx, ry, th, lvMach, ru3, thRu, needFbm)) {
         const thNorm = th / rx;
         const dMin = 1 - thNorm - 1e-6, dMin2 = dMin > 0 ? dMin * dMin : 0;
         const dMax = 1 + thNorm + 1e-6, dMax2 = dMax * dMax;
         const invRx = 1 / rx, invRy = 1 / ry;
-        const lvMach = ru < 0.25 ? 6 : (ru < 0.55 ? 5 : 3);
-        const ru3 = ru * 3, thRu = (ru - 0.35) * 1.3;
-        const needFbm = ru > 0.35;
         const y0 = Math.max(3, Math.floor(GND - ry - th)), y1 = Math.min(surf.h - 4, Math.ceil(GND + ry + th));
         const xMinClamp = Math.max(3, Math.floor(CX - rx - th)), xMaxClamp = Math.min(w - 4, Math.ceil(CX + rx + th));
         surf._wroteFlow = true;
@@ -668,6 +688,7 @@ export const nuclearPlume = {
             }
           }
         }
+        }
       }
       const riseU = easeOutCubic(clamp(age / 0.65));
       const fadeU = age > 0.96 ? smoothstep((age - 0.96) / 0.46) : 0;
@@ -675,6 +696,7 @@ export const nuclearPlume = {
       const capY = lerp(GND - 10, 38, riseU);
       const capW = lerp(14, 36, outExpo(clamp(age / 0.42))) * (1 - fadeU * 0.2);
       const stemW = lerp(15, 8.5, riseU) * (1 - fadeU * 0.35);
+      if (!wasmNuclearPlumeBody(surf, CX, GND, t, riseU, fadeU, cool, capY, capW, stemW)) {
       // Unrolled 7 metaball lobes (symmetric pairs around CX)
       const lx0 = CX, ly0 = capY - 6, lr0 = capW * 0.54, k0 = lr0 * lr0 * 1.15;
       const off1 = capW * 0.52, ly1 = capY + 2, lr1 = capW * 0.44, k1 = lr1 * lr1;
@@ -926,6 +948,7 @@ export const nuclearPlume = {
           }
         }
       }
+      }
       surf.addLight(CX, capY + 4, 34 * (1 - cool * 0.5), (0.95 - cool * 0.6) * (1 - fadeU));
       if (age < 0.2) drawGlint(surf, CX, GND - 8, 36 * (1 - age / 0.2), 22 * (1 - age / 0.2));
     }
@@ -955,13 +978,14 @@ export const hitBurst = {
     // @section draw:ring | 绘制扩张碎裂冲击环（圆环跨度裁剪与直写）
     const rad = lerp(4, 34, easeU);
     const th = Math.max(0.7, lerp(3.4, 0.7, u));
+    const lvRing = u < 0.25 ? 6 : (u < 0.55 ? 5 : 3);
+    const u4 = u * 4, thU = (u - 0.18) * 1.45;
+    const needFbm = u > 0.2;
+    if (!wasmFbmRing(surf, CX, CY, rad, th, lvRing, 0.2, u4, thU, 29, needFbm)) {
     const rMin = rad - th - 0.5, rMin2 = rMin > 0 ? rMin * rMin : 0;
     const rMax = rad + th + 0.5, rMax2 = rMax * rMax;
     const y0 = Math.max(3, Math.floor(CY - rMax)), y1 = Math.min(surf.h - 4, Math.ceil(CY + rMax));
     const xMinClamp = Math.max(3, Math.floor(CX - rMax)), xMaxClamp = Math.min(surf.w - 4, Math.ceil(CX + rMax));
-    const lvRing = u < 0.25 ? 6 : (u < 0.55 ? 5 : 3);
-    const u4 = u * 4, thU = (u - 0.18) * 1.45;
-    const needFbm = u > 0.2;
     const { w, level, tint, zone, flowX, flowY, activeTint, activeZone } = surf;
     surf._wroteFlow = true;
     for (let y = y0; y <= y1; y++) {
@@ -995,6 +1019,7 @@ export const hitBurst = {
           }
         }
       }
+    }
     }
     // @section draw:spikes | 绘制八向放射受击尖刺与核心闪耀
     const r0 = lerp(2, 16, easeU);

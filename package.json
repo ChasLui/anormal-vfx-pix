@@ -38,6 +38,7 @@
     "mcp": "node vfx-studio/agent/mcp.mjs",
     "test": "node --test vfx-studio/agent/agent.test.mjs vfx-studio/server.test.mjs vfx-studio/sdk/cli/cli.test.mjs vfx-studio/sdk/core/core.test.mjs",
     "lint:syntax": "node scripts/check-repo.mjs",
+    "wasm:build": "node scripts/build-wasm.mjs",
     "skill:sync": "node vfx-studio/sdk/cli/sync-skill.mjs",
     "skill:check": "node vfx-studio/sdk/cli/sync-skill.mjs --check",
     "pages:build": "node scripts/build-pages.mjs",

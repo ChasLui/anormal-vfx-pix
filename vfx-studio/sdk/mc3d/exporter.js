@@ -13,12 +13,18 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { createRegistry } from "../assets/registry.js";
+import { BUILTIN, createRegistry } from "../assets/registry.js";
 import { compileVfxFile } from "../core/vfx-file.js";
 import { renderClip } from "../core/pipeline.js";
 import { bakeClipAudio } from "../audio/clip-audio.js";
 import { bakeSeamlessNoiseRgba, bakeSeamlessCurlFlowmapRgba } from "../core/noise-baker.js";
 import { encodePngRgba, encodePngRgbaCompositeSheet, encodeWavPcm16 } from "../node/media-encode.mjs";
+import {
+  BATCH_KIND,
+  dispatchBatchSync,
+  extractAllBuiltinPalettes,
+  resolveWorkerCount
+} from "../node/worker-pool.mjs";
 import { compileMc3dScene } from "./compiler.js";
 import { serializeBedrockPolyMeshGeo } from "./mesh-builder.js";
 import {
@@ -45,11 +51,33 @@ const PNG_CACHE_LIMIT = 16;
 const _noisePngCache = new Map();
 const _flowPngCache = new Map();
 let _defaultRegistry = null;
+const BUILTIN_MAP = {};
+for (const [type, list] of Object.entries(BUILTIN)) {
+  const m = new Map();
+  for (let i = 0; i < list.length; i++) m.set(list[i].id, list[i]);
+  BUILTIN_MAP[type] = m;
+}
 
 // @section get_default_registry | 惰性获取内置资产默认注册表单例
 function getDefaultRegistry() {
   if (!_defaultRegistry) _defaultRegistry = createRegistry();
   return _defaultRegistry;
+}
+
+// @section cache_noise_png_entry | 写入并按上限维护无缝噪声缓存条目
+function putCachedNoisePng(seed, png) {
+  const safeSeed = Number.isFinite(seed) ? (seed | 0) : 1337;
+  if (_noisePngCache.has(safeSeed)) _noisePngCache.delete(safeSeed);
+  else if (_noisePngCache.size >= PNG_CACHE_LIMIT) _noisePngCache.delete(_noisePngCache.keys().next().value);
+  _noisePngCache.set(safeSeed, png);
+}
+
+// @section cache_flow_png_entry | 写入并按上限维护旋度流场缓存条目
+function putCachedFlowPng(seed, png) {
+  const safeSeed = Number.isFinite(seed) ? (seed | 0) : 2048;
+  if (_flowPngCache.has(safeSeed)) _flowPngCache.delete(safeSeed);
+  else if (_flowPngCache.size >= PNG_CACHE_LIMIT) _flowPngCache.delete(_flowPngCache.keys().next().value);
+  _flowPngCache.set(safeSeed, png);
 }
 
 // @section get_cached_noise_png | 读取或烘焙并缓存 256x256 无缝噪声 32 位 PNG
@@ -283,16 +311,18 @@ function loadJsonIncremental(realRoot, filePath, defaultObj, verifiedDirs = null
   return structuredClone(defaultObj);
 }
 
-// @section build_clip_registry | 合并基础注册表与工程自定义色板而不丢失扩展资产
+// @section build_clip_registry | 合并基础注册表与工程自定义色板
 function buildClipRegistry(baseReg, customPalettes) {
   if (!Array.isArray(customPalettes) || customPalettes.length === 0) return baseReg;
   const extra = [];
   for (const type of ["texture", "body", "trait", "element", "mc_shader", "mc_postfx"]) {
+    const biMap = BUILTIN_MAP[type];
     for (const a of baseReg.list(type)) {
-      if (a.aiGenerated || a.custom) extra.push(a);
+      if (!a || biMap.get(a.id) !== a) extra.push(a);
     }
   }
-  const existingCustomPals = baseReg.list("palette").filter(p => p.custom);
+  const biPalMap = BUILTIN_MAP.palette;
+  const existingCustomPals = baseReg.list("palette").filter(p => p && biPalMap.get(p.id) !== p);
   return createRegistry([...existingCustomPals, ...customPalettes], extra);
 }
 
@@ -454,9 +484,7 @@ export function exportVfxToMc3d(fileObjs, registry, options = {}) {
   if (!soundDefsJson.sound_definitions || typeof soundDefsJson.sound_definitions !== "object") soundDefsJson.sound_definitions = {};
 
   const usedSlugs = new Set();
-  const effects = [];
-  const pyEntries = [];
-
+  const slugs = new Array(fileObjs.length);
   for (let idx = 0; idx < fileObjs.length; idx++) {
     const fileObj = fileObjs[idx];
     const baseSlug = sanitizeId(fileObj.id || fileObj.name || `effect_${idx + 1}`, `effect_${idx + 1}`);
@@ -466,15 +494,40 @@ export function exportVfxToMc3d(fileObjs, registry, options = {}) {
       slug = `${baseSlug}_${dup++}`;
     }
     usedSlugs.add(slug);
+    slugs[idx] = slug;
+  }
 
-    const clipReg = buildClipRegistry(reg, fileObj.customPalettes);
-    const clipProj = compileClipForAudioAndRelief(fileObj, clipReg);
-    const renderRes = clipProj.layers.length ? renderClip(clipProj, clipReg) : null;
-    const scene = compileMc3dScene(fileObj, clipReg, renderRes);
+  let parallelPrepared = null;
+  if (fileObjs.length > 1 && resolveWorkerCount() > 0) {
+    const basePals = extractAllBuiltinPalettes(reg);
+    if (basePals !== null) {
+      const batchItems = new Array(fileObjs.length);
+      for (let idx = 0; idx < fileObjs.length; idx++) {
+        const fileObj = fileObjs[idx];
+        const filePals = Array.isArray(fileObj.customPalettes) ? fileObj.customPalettes : [];
+        batchItems[idx] = {
+          fileObj,
+          slug: slugs[idx],
+          ns,
+          idx,
+          customPalettes: basePals.length && filePals.length
+            ? [...basePals, ...filePals]
+            : (filePals.length ? filePals : basePals)
+        };
+      }
+      parallelPrepared = dispatchBatchSync(BATCH_KIND.MC3D_TEMPLATE, batchItems, {
+        cachedNoiseSeeds: [..._noisePngCache.keys()],
+        cachedFlowSeeds: [..._flowPngCache.keys()]
+      });
+    }
+  }
 
-    const primaryLayer = scene.layers[0];
-    const primaryShaderKind = primaryLayer?.mcShader?.shaderKind || "mc_energy_mesh";
-    const isDualInk = primaryShaderKind === "mc_ink_gold";
+  const effects = [];
+  const pyEntries = [];
+
+  for (let idx = 0; idx < fileObjs.length; idx++) {
+    const fileObj = fileObjs[idx];
+    const slug = slugs[idx];
 
     const geometryId = `geometry.${ns}_${slug}`;
     const entityId = `${ns}:${slug}`;
@@ -487,29 +540,115 @@ export function exportVfxToMc3d(fileObjs, registry, options = {}) {
     const postName = `${ns}_${slug}_pp`;
     const soundName = `${ns}.${slug}`;
 
+    let primaryShaderKind;
+    let meshMode;
+    let scaleBlocks;
+    let glowWeight;
+    let elevation;
+    let sceneName;
+    let durationSec;
+    let peakTimes;
+    let pf;
+    let geoJson;
+    let noisePng;
+    let flowPng;
+    let framesPng;
+    let hasFrames;
+    let vertCode;
+    let fragCode;
+    let ppShaders;
+    let wavBuf;
+
+    if (parallelPrepared) {
+      const { meta, bin } = parallelPrepared[idx];
+      let off = 0;
+      const workerNoise = meta.noiseLen > 0 ? Buffer.from(bin.subarray(off, off + meta.noiseLen)) : null;
+      off += meta.noiseLen;
+      const workerFlow = meta.flowLen > 0 ? Buffer.from(bin.subarray(off, off + meta.flowLen)) : null;
+      off += meta.flowLen;
+      const workerFrames = meta.framesLen > 0 ? Buffer.from(bin.subarray(off, off + meta.framesLen)) : null;
+      off += meta.framesLen;
+      wavBuf = Buffer.from(bin.subarray(off, off + meta.wavLen));
+
+      if (workerNoise) {
+        putCachedNoisePng(meta.noiseSeed, workerNoise);
+        noisePng = workerNoise;
+      } else {
+        noisePng = getCachedNoisePng(meta.noiseSeed);
+      }
+      if (workerFlow) {
+        putCachedFlowPng(meta.noiseSeed + 77, workerFlow);
+        flowPng = workerFlow;
+      } else {
+        flowPng = getCachedFlowPng(meta.noiseSeed + 77);
+      }
+      hasFrames = meta.hasFrames;
+      framesPng = workerFrames;
+      primaryShaderKind = meta.primaryShaderKind;
+      meshMode = meta.meshMode;
+      scaleBlocks = meta.scaleBlocks;
+      glowWeight = meta.glowWeight;
+      elevation = meta.elevation;
+      sceneName = meta.sceneName;
+      durationSec = meta.durationSec;
+      peakTimes = meta.peakTimes;
+      pf = meta.postfx || {};
+      geoJson = meta.geoJson;
+      vertCode = meta.vertex;
+      fragCode = meta.fragment;
+      ppShaders = meta.ppShaders;
+    } else {
+      const clipReg = buildClipRegistry(reg, fileObj.customPalettes);
+      const clipProj = compileClipForAudioAndRelief(fileObj, clipReg);
+      const renderRes = clipProj.layers.length ? renderClip(clipProj, clipReg) : null;
+      const scene = compileMc3dScene(fileObj, clipReg, renderRes);
+
+      const primaryLayer = scene.layers[0];
+      primaryShaderKind = primaryLayer?.mcShader?.shaderKind || "mc_energy_mesh";
+      meshMode = primaryLayer?.meshMode || "ribbon3d";
+      scaleBlocks = primaryLayer?.mcShader?.params?.scaleBlocks ?? 3.2;
+      glowWeight = primaryLayer?.mcShader?.params?.glowWeight ?? 0.85;
+      elevation = primaryLayer?.mcShader?.params?.elevation ?? 1.0;
+      sceneName = scene.name;
+      durationSec = scene.durationSec;
+      peakTimes = scene.peakTimes || [];
+      pf = scene.postfx || {};
+      geoJson = serializeBedrockPolyMeshGeo(geometryId, scene.boundsBlocks);
+
+      const noiseSeed = (primaryLayer?.seed || 1337) + idx * 31;
+      noisePng = getCachedNoisePng(noiseSeed);
+      flowPng = getCachedFlowPng(noiseSeed + 77);
+      hasFrames = Boolean(renderRes?.frames?.length);
+      framesPng = hasFrames
+        ? encodePngRgbaCompositeSheet(renderRes.frames, renderRes.width, renderRes.height)
+        : null;
+
+      vertCode = generateEntityVertex(ns, slug, scene);
+      fragCode = generateEntityFragment(ns, slug, scene);
+      ppShaders = generatePostProcessShaders(ns, slug, scene);
+
+      const audio = renderRes
+        ? bakeClipAudio(renderRes, clipProj, clipReg)
+        : { wetL: new Float32Array(4410), wetR: new Float32Array(4410) };
+      wavBuf = encodeWavPcm16(audio.wetL, audio.wetR);
+    }
+
+    const isDualInk = primaryShaderKind === "mc_ink_gold";
+
     // 1. Bedrock parametric curved 3D voxel-volume poly_mesh .geo.json (pre-serialized static poly_mesh)
     const geoPath = path.join(rpDir, "models", "entity", `${ns}_${slug}.geo.json`);
-    writeSafeFile(realOutDir, geoPath, serializeBedrockPolyMeshGeo(geometryId, scene.boundsBlocks), "utf8", verifiedDirs);
+    writeSafeFile(realOutDir, geoPath, geoJson, "utf8", verifiedDirs);
 
     // 2. Seamless 3-channel noise PNG (A=255, slot 1) + 2D Curl Flowmap PNG (A=255, slot 2) + Crisp pixel-art flipbook strip PNG (slot 0)
     const noisePath = path.join(rpDir, "textures", ns, `${slug}_noise.png`);
-    const noiseSeed = (primaryLayer?.seed || 1337) + idx * 31;
-    const noisePng = getCachedNoisePng(noiseSeed);
     writeSafeFile(realOutDir, noisePath, noisePng, undefined, verifiedDirs);
 
     const flowPath = path.join(rpDir, "textures", ns, `${slug}_flow.png`);
-    const flowPng = getCachedFlowPng(noiseSeed + 77);
     writeSafeFile(realOutDir, flowPath, flowPng, undefined, verifiedDirs);
 
     const framesPath = path.join(rpDir, "textures", ns, `${slug}_frames.png`);
-    if (renderRes?.frames?.length) {
-      writeSafeFile(
-        realOutDir,
-        framesPath,
-        encodePngRgbaCompositeSheet(renderRes.frames, renderRes.width, renderRes.height),
-        undefined,
-        verifiedDirs
-      );
+    if (hasFrames && framesPng) {
+      writeSafeFile(realOutDir, framesPath, framesPng, undefined, verifiedDirs);
     } else {
       writeSafeFile(realOutDir, framesPath, noisePng, undefined, verifiedDirs);
     }
@@ -520,10 +659,9 @@ export function exportVfxToMc3d(fileObjs, registry, options = {}) {
     // 3. GLSL Shaders (entity vertex/fragment + 5 post-process fragment passes)
     const vertPath = path.join(rpDir, "shaders", "glsl", `${ns}_${slug}.vertex`);
     const fragPath = path.join(rpDir, "shaders", "glsl", `${ns}_${slug}.fragment`);
-    writeSafeFile(realOutDir, vertPath, generateEntityVertex(ns, slug, scene), "utf8", verifiedDirs);
-    writeSafeFile(realOutDir, fragPath, generateEntityFragment(ns, slug, scene), "utf8", verifiedDirs);
+    writeSafeFile(realOutDir, vertPath, vertCode, "utf8", verifiedDirs);
+    writeSafeFile(realOutDir, fragPath, fragCode, "utf8", verifiedDirs);
 
-    const ppShaders = generatePostProcessShaders(ns, slug, scene);
     const ppMainPath = path.join(rpDir, "shaders", "glsl", `${ns}_${slug}_pp_main.fragment`);
     const ppExtractPath = path.join(rpDir, "shaders", "glsl", `${ns}_${slug}_pp_extract.fragment`);
     const ppBlurHPath = path.join(rpDir, "shaders", "glsl", `${ns}_${slug}_pp_blur_h.fragment`);
@@ -650,14 +788,12 @@ export function exportVfxToMc3d(fileObjs, registry, options = {}) {
 
     // 7. DSP WAV audio + incremental sound_definitions.json
     const wavPath = path.join(rpDir, "sounds", ns, `${slug}.wav`);
-    const audio = renderRes ? bakeClipAudio(renderRes, clipProj, clipReg) : { wetL: new Float32Array(4410), wetR: new Float32Array(4410) };
-    writeSafeFile(realOutDir, wavPath, encodeWavPcm16(audio.wetL, audio.wetR), undefined, verifiedDirs);
+    writeSafeFile(realOutDir, wavPath, wavBuf, undefined, verifiedDirs);
     soundDefsJson.sound_definitions[soundName] = {
       category: "neutral",
       sounds: [{ name: `sounds/${ns}/${slug}`, volume: 1.0, pitch: 1.0 }]
     };
 
-    const pf = scene.postfx || {};
     const hasPostFx = Boolean(
       pf.bloom?.enabled ||
       pf.depthLight?.enabled ||
@@ -669,19 +805,19 @@ export function exportVfxToMc3d(fileObjs, registry, options = {}) {
 
     const effectRecord = {
       slug,
-      name: scene.name,
+      name: sceneName,
       entityId,
       geometryId,
       materialKey,
       bodyMaterialKey,
       isDualInk,
       shaderKind: primaryShaderKind,
-      meshMode: primaryLayer?.meshMode || "ribbon3d",
+      meshMode,
       postName,
       postPassMaterials: passNames,
       hasPostFx,
       soundName,
-      durationSec: scene.durationSec,
+      durationSec,
       files: {
         geo: geoPath,
         entity: entityPath,
@@ -708,13 +844,13 @@ export function exportVfxToMc3d(fileObjs, registry, options = {}) {
       postPassMaterials: passNames,
       hasPostFx,
       soundName,
-      durationSec: scene.durationSec,
-      scaleBlocks: primaryLayer?.mcShader?.params?.scaleBlocks ?? 3.2,
+      durationSec,
+      scaleBlocks,
       shaderModeId: SHADER_MODE_IDS[primaryShaderKind] ?? 0,
-      meshModeId: MESH_MODE_IDS[primaryLayer?.meshMode || "ribbon3d"] ?? 0,
-      glowWeight: primaryLayer?.mcShader?.params?.glowWeight ?? 0.85,
-      elevation: primaryLayer?.mcShader?.params?.elevation ?? 1.0,
-      peakTimes: scene.peakTimes || []
+      meshModeId: MESH_MODE_IDS[meshMode] ?? 0,
+      glowWeight,
+      elevation,
+      peakTimes
     });
   }
 

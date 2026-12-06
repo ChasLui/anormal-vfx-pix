@@ -931,3 +931,116 @@ test("mc3d exporter and validator pass end-to-end on all 3 mc3d templates and re
     fs.rmSync(outsideRoot, { recursive: true, force: true });
   }
 });
+
+test("WASM SIMD128 kernels and worker_threads parallel backend match single-threaded output bit-exactly", async () => {
+  const {
+    registerNodeParallelBackend,
+    unregisterNodeParallelBackend,
+    renderClipsParallel,
+    renderPipelineBatchParallel,
+    bakeClipsAudioParallel,
+    renderPreviewsParallel,
+    shutdownWorkerPool,
+    getWorkerPoolInfo
+  } = await import("../node/parallel.mjs");
+  const { isWasmPixelReady } = await import("./wasm-pixel.js");
+  const { getWasmNoisePng } = await import("./wasm-noise.js");
+  const { HAS_WASM_AUDIO } = await import("../audio/wasm-audio.js");
+
+  assert.equal(isWasmPixelReady(), true, "pixel WASM SIMD128 module should initialize on Node >= 20");
+  assert.ok(getWasmNoisePng(), "noise/png WASM SIMD128 module should initialize on Node >= 20");
+  assert.equal(HAS_WASM_AUDIO, true, "audio WASM SIMD128 module should initialize on Node >= 20");
+
+  const registry = createRegistry();
+  const tplNames = [
+    "aoe_nuclear.vfx.json",
+    "attack_flame_slash.vfx.json",
+    "movement_dash.vfx.json",
+    "status_burn_aura.vfx.json"
+  ];
+  const tplDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../templates");
+  const raws = tplNames.map(name => JSON.parse(fs.readFileSync(path.join(tplDir, name), "utf8")));
+  const projs = raws.map(raw => compileVfxFile(raw, registry));
+
+  // Sequential reference
+  unregisterNodeParallelBackend();
+  const seqClips = projs.map(p => renderClip(p, registry));
+  const seqAudios = seqClips.map((r, i) => bakeClipAudio(r, projs[i], registry));
+  const seqPreviews = raws.map(raw => renderPreview(raw, { frameLimit: 8, scale: 4 }));
+
+  // Parallel sync + batch
+  registerNodeParallelBackend();
+  try {
+    for (let i = 0; i < projs.length; i++) {
+      const par = renderClip(projs[i], registry);
+      assert.equal(par.frameCount, seqClips[i].frameCount);
+      for (let f = 0; f < par.frameCount; f++) {
+        assert.deepEqual(par.frames[f].front, seqClips[i].frames[f].front, `sync parallel front mismatch ${tplNames[i]} f=${f}`);
+        assert.deepEqual(par.frames[f].back, seqClips[i].frames[f].back, `sync parallel back mismatch ${tplNames[i]} f=${f}`);
+      }
+      assert.deepEqual(par.telemetry, seqClips[i].telemetry, `sync parallel telemetry mismatch ${tplNames[i]}`);
+    }
+
+    const batchClips = renderClipsParallel(projs, registry);
+    assert.equal(batchClips.length, projs.length);
+    for (let i = 0; i < projs.length; i++) {
+      for (let f = 0; f < batchClips[i].frameCount; f++) {
+        assert.deepEqual(batchClips[i].frames[f].front, seqClips[i].frames[f].front, `batch clip front mismatch ${tplNames[i]} f=${f}`);
+        assert.deepEqual(batchClips[i].frames[f].back, seqClips[i].frames[f].back, `batch clip back mismatch ${tplNames[i]} f=${f}`);
+      }
+    }
+
+    const batchAudios = bakeClipsAudioParallel(
+      seqClips.map((render, i) => ({ render, project: projs[i] })),
+      registry
+    );
+    assert.equal(batchAudios.length, seqAudios.length);
+    for (let i = 0; i < seqAudios.length; i++) {
+      assert.equal(batchAudios[i].wetL.length, seqAudios[i].wetL.length);
+      assert.deepEqual(batchAudios[i].wetL, seqAudios[i].wetL, `batch audio wetL mismatch ${tplNames[i]}`);
+      assert.deepEqual(batchAudios[i].wetR, seqAudios[i].wetR, `batch audio wetR mismatch ${tplNames[i]}`);
+    }
+
+    const batchPreviews = renderPreviewsParallel(raws, { frameLimit: 8, scale: 4 });
+    assert.equal(batchPreviews.length, seqPreviews.length);
+    for (let i = 0; i < seqPreviews.length; i++) {
+      assert.deepEqual(
+        decodePng(Buffer.from(batchPreviews[i].png, "base64")).rgba,
+        decodePng(Buffer.from(seqPreviews[i].png, "base64")).rgba,
+        `batch preview mismatch ${tplNames[i]}`
+      );
+    }
+
+    const batchFull = renderPipelineBatchParallel(raws);
+    assert.equal(batchFull.length, raws.length);
+    for (let i = 0; i < raws.length; i++) {
+      assert.equal(batchFull[i].width, seqClips[i].width);
+      assert.equal(batchFull[i].frameCount, seqClips[i].frameCount);
+      assert.ok(batchFull[i].frontPng.length > 0 && batchFull[i].wav.length > 44);
+    }
+
+    // Custom non-built-in plugin must safely fall back to sequential execution without throwing
+    let customCalled = 0;
+    const customReg = createRegistry([], [
+      {
+        type: "texture",
+        id: "custom_test_brush",
+        name: "Custom Test Brush",
+        timeline: registry.get("texture", "flame_ribbon").timeline,
+        sample() { customCalled++; return 4; }
+      }
+    ]);
+    const customProj = structuredClone(projs[1]);
+    customProj.layers[0].textureId = "custom_test_brush";
+    const customRes = renderClip(customProj, customReg);
+    assert.ok(customCalled > 0, "custom plugin should execute via safe main-thread fallback");
+    assert.equal(customRes.frameCount, customProj.clip.frameCount);
+
+    // Shutdown and verify clean state
+    shutdownWorkerPool();
+    assert.equal(getWorkerPoolInfo().active, false);
+  } finally {
+    unregisterNodeParallelBackend();
+    shutdownWorkerPool();
+  }
+});

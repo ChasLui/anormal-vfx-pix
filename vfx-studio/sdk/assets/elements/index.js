@@ -3,6 +3,7 @@
  * crisp pixel micro-physics `decorate()` + immutable audioKit ID.
  */
 import { fbm2 } from "../../core/math.js";
+import { wasmFireMantle } from "../../core/wasm-pixel.js";
 
 const INV_2_32 = 1 / 4294967296;
 const pick = (pts, rng) => pts[(rng() * pts.length) | 0];
@@ -75,7 +76,7 @@ export const fire = {
     const tShiftX = -streamX * f * 0.52;
     const tShiftY = -streamY * f * 0.52;
     const maxBand = 10;
-    if (surf._wroteEdgeDist) {
+    if (surf._wroteEdgeDist && !wasmFireMantle(surf, streamX, streamY, f, seed)) {
       const b = surf.scanBounds();
       if (b.minX <= b.maxX) {
         const y0 = Math.max(1, b.minY - maxBand, surf._edY0);

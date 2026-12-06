@@ -28,6 +28,16 @@ import {
   mixStamp,
   mulberry32
 } from "./dsp_core.js";
+import {
+  HAS_WASM_AUDIO,
+  wasmAddEnvelopeFollowedBed,
+  wasmColorFire,
+  wasmColorHoly,
+  wasmColorIce,
+  wasmColorThunder,
+  wasmColorVenom,
+  wasmColorVoid
+} from "./wasm-audio.js";
 
 const TWO_PI = Math.PI * 2;
 const kitCache = new Map();
@@ -153,6 +163,9 @@ const KIT_BUILDERS = {
         const mix = clamp(intensity * 0.85) * outBlend;
         const dryKeep = 1 - mix;
         const wetScale = 0.82 * mix;
+        if (HAS_WASM_AUDIO && (s1 - s0) >= 64 && wasmColorFire(L, R, dstL, dstR, s0, s1, b0, b1, b2, a1, a2, drive, bias, biasTanh, dryKeep, wetScale)) {
+          return { L: dstL, R: dstR };
+        }
         let zL1 = 0, zL2 = 0, zR1 = 0, zR2 = 0;
 
         for (let i = s0; i < s1; i++) {
@@ -296,6 +309,9 @@ const KIT_BUILDERS = {
 
         computeBiquadCoeffs("highshelf", 3400, 0.8, 7.5 * intensity, SR, _bqC);
         const b0 = _bqC[0], b1 = _bqC[1], b2 = _bqC[2], a1 = _bqC[3], a2 = _bqC[4];
+        if (HAS_WASM_AUDIO && (s1 - s0) >= 64 && wasmColorIce(L, R, dstL, dstR, s0, s1, fb1, w1, dry1, d1L, d1R, fb2, w2, dry2, d2L, d2R, b0, b1, b2, a1, a2, outBlend)) {
+          return { L: dstL, R: dstR };
+        }
         let zL1 = 0, zL2 = 0, zR1 = 0, zR2 = 0;
         const obDry = 1 - outBlend;
 
@@ -453,6 +469,9 @@ const KIT_BUILDERS = {
         const mix = clamp(intensity * 0.82) * outBlend;
         const oneMinusMix = 1 - mix;
         const amDepth = 0.36 * intensity;
+        if (HAS_WASM_AUDIO && (s1 - s0) >= 64 && wasmColorThunder(L, R, dstL, dstR, s0, s1, b0, b1, b2, a1, a2, drv, mix, oneMinusMix, amDepth, SR)) {
+          return { L: dstL, R: dstR };
+        }
         const invSr = 1 / SR;
         const w72Lut = (TWO_PI * 72 * invSr) * SIN_LUT_SCALE;
         const noiseScale = 5 * SIN_LUT_SCALE;
@@ -589,6 +608,9 @@ const KIT_BUILDERS = {
         const mix = clamp(intensity * 0.85) * outBlend;
         const dryKeep = 1 - mix + 0.32 * mix;
         const wetBp = 1.35 * mix;
+        if (HAS_WASM_AUDIO && (s1 - s0) >= 64 && wasmColorVenom(L, R, dstL, dstR, s0, s1, dryKeep, wetBp, SR)) {
+          return { L: dstL, R: dstR };
+        }
         const piOverSr = Math.PI / SR;
         const wLfo = (TWO_PI * 7.5) / SR;
         const wLfo16 = wLfo * 16;
@@ -701,6 +723,9 @@ const KIT_BUILDERS = {
         const dryBase = oneMinusMix + 0.45 * mix;
         const rmScale = 0.65 * mix;
         const downScale = 0.45 * mix;
+        if (HAS_WASM_AUDIO && (s1 - s0) >= 64 && wasmColorVoid(srcL, srcR, dstL, dstR, s0, s1, b0, b1, b2, a1, a2, dryBase, rmScale, downScale, outBlend, SR)) {
+          return { L: dstL, R: dstR };
+        }
         const obDry = 1 - outBlend;
         const lutStepBase = (TWO_PI / SR) * SIN_LUT_SCALE;
         const wLfo = (TWO_PI * 2.1) / SR;
@@ -890,6 +915,9 @@ const KIT_BUILDERS = {
 
         const g5 = 0.30 * intensity;
         const g8 = 0.24 * intensity;
+        if (HAS_WASM_AUDIO && n >= 64 && wasmColorHoly(srcL, srcR, dstL, dstR, n, fb, wMix, dry, dL, dR, b0, b1, b2, a1, a2, g5, g8, outBlend)) {
+          return { L: dstL, R: dstR };
+        }
         const obDry = 1 - outBlend;
         let i8 = 0;
         if (outBlend === 1) {
@@ -1008,6 +1036,9 @@ export function addEnvelopeFollowedBed(dstL, dstR, kit, envObj, gain = 0.35, pha
   const hop = envObj.hop;
   const rawOff = Number.isFinite(phaseOffsetSec) ? Math.floor(phaseOffsetSec * SR) : 0;
   let li = ((rawOff % loopLen) + loopLen) % loopLen;
+  if (HAS_WASM_AUDIO && n >= 64 && wasmAddEnvelopeFollowedBed(dstL, dstR, n, loopL, loopR, loopLen, envData, envLen, hop, gain, li)) {
+    return;
+  }
 
   for (let f = 0; f < envLen; f++) {
     const s0 = f * hop;

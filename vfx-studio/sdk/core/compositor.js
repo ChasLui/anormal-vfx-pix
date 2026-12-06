@@ -5,6 +5,7 @@
  * and direct-blend compositing (`composeSurfaceOver`) for multi-layer clips.
  */
 import { BAYER4 } from "./math.js";
+import { wasmComposeCore } from "./wasm-pixel.js";
 
 const IS_LE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 const INV_255 = 1 / 255;
@@ -72,6 +73,10 @@ function composeCore(surf, palettes, front, back, glow, blendOverMode) {
   const w4 = _level32 ? (w >> 2) : 0;
   const singlePal = palettes.length === 1;
   const use32 = IS_LE && front && (front.byteOffset & 3) === 0 && (!back || (back.byteOffset & 3) === 0);
+  if (use32) {
+    const wasmWroteBack = wasmComposeCore(surf, palettes, front, back, glow, blendOverMode);
+    if (wasmWroteBack !== null) return wasmWroteBack;
+  }
   let wroteBack = false;
 
   // @section compose_core:fast_single_pal | 单色板 32 位打包直写与 4 像素空块跳过快路径
@@ -140,7 +145,7 @@ function composeCore(surf, palettes, front, back, glow, blendOverMode) {
               const clv = lv > 6 ? 6 : lv;
               const li = light[i];
               if (zone[i] === 0) {
-                if (clv < 2 || li <= 0.4) {
+                if (clv < 2 || !(li > 0.4)) {
                   front32[i] = pF[clv];
                 } else {
                   const lBoost = Math.min(0.22, (li - 0.4) * 0.18);
@@ -153,7 +158,7 @@ function composeCore(surf, palettes, front, back, glow, blendOverMode) {
                 }
               } else if (back32) {
                 wroteBack = true;
-                if (clv < 2 || li <= 0.4) {
+                if (clv < 2 || !(li > 0.4)) {
                   back32[i] = pB[clv];
                 } else {
                   const lBoost = Math.min(0.22, (li - 0.4) * 0.18);
@@ -207,7 +212,7 @@ function composeCore(surf, palettes, front, back, glow, blendOverMode) {
               const clv = lv > 6 ? 6 : lv;
               const li = light[i];
               if (zone[i] === 0) {
-                if (clv < 2 || li <= 0.4) {
+                if (clv < 2 || !(li > 0.4)) {
                   front32[i] = pF[clv];
                 } else {
                   const lBoost = Math.min(0.22, (li - 0.4) * 0.18);
@@ -220,7 +225,7 @@ function composeCore(surf, palettes, front, back, glow, blendOverMode) {
                 }
               } else if (back32) {
                 wroteBack = true;
-                if (clv < 2 || li <= 0.4) {
+                if (clv < 2 || !(li > 0.4)) {
                   back32[i] = pB[clv];
                 } else {
                   const lBoost = Math.min(0.22, (li - 0.4) * 0.18);

@@ -33,6 +33,20 @@ const isCubicPoints = pts => Array.isArray(pts) && pts.length === 4 && pts.every
 const _surfPool = new Map();
 let _poolInUse = false;
 
+// Browser-safe optional parallel render hooks (registered by Node worker backend)
+let _parallelClipRenderer = null;
+let _parallelFramesRenderer = null;
+
+// @section set_parallel_clip_renderer | 注册或清除全片同步并行渲染钩子
+export function setParallelClipRenderer(fn) {
+  _parallelClipRenderer = typeof fn === "function" ? fn : null;
+}
+
+// @section set_parallel_frames_renderer | 注册或清除稀疏帧子集并行渲染钩子
+export function setParallelFramesRenderer(fn) {
+  _parallelFramesRenderer = typeof fn === "function" ? fn : null;
+}
+
 // @section acquire_surfaces | 获取或创建复用的索引画布对
 function acquireSurfaces(W, H) {
   if (_poolInUse) return { surf: new IndexSurface(W, H), tmpSurf: new IndexSurface(W, H), pooled: false };
@@ -136,7 +150,7 @@ function blendOver(dst, src) {
 }
 
 // @section prepare_layer | 预解析图层资产、色板槽、曲线几何与场依赖标记
-function prepareLayer(layer, registry) {
+export function prepareLayer(layer, registry) {
   const basePal = resolveLayerPalette(layer, registry);
   const baseElement = layer.elementId ? registry.get("element", layer.elementId) : null;
   const baseElementPal = layer.elementPaletteId ? (registry.get("palette", layer.elementPaletteId)?.rgb || null) : null;
@@ -270,7 +284,7 @@ function applyMotionEasing(u, easing) {
 }
 
 // @section compute_layer_start | 计算图层的起始活跃帧号
-function computeLayerStart(prep) {
+export function computeLayerStart(prep) {
   const { layer, kind } = prep;
   if (kind === "custom_shape") {
     const curves = layer.curves || layer.customShape?.curves || [];
@@ -326,7 +340,7 @@ function isLayerFrameActive(prep, f, registry) {
 }
 
 // @section compute_warmup_start | 计算单帧渲染所需的精确热身起始帧
-function computeWarmupStart(prep, fTarget, registry) {
+export function computeWarmupStart(prep, fTarget, registry) {
   const layerStart = computeLayerStart(prep);
   if (prep.warmupFromStart) return layerStart;
   if (prep.afterimageOnlyWarmup) {
@@ -345,7 +359,7 @@ function computeWarmupStart(prep, fTarget, registry) {
 }
 
 // @section render_base_shape | 渲染图层基础形体到画布并返回遥测与生命进度
-function renderBaseShape(prep, f, project, surf, tmpSurf, registry) {
+export function renderBaseShape(prep, f, project, surf, tmpSurf, registry) {
   const { layer, kind, isBody, body, tex, ribbon, motionObj, motionCurve } = prep;
   const { width: W, height: H } = project.stage;
   const fps = project.clip.fps || 24;
@@ -500,7 +514,7 @@ function renderBaseShape(prep, f, project, surf, tmpSurf, registry) {
 }
 
 // @section advance_shock_rings_state | 推进冲击波纹状态机（热身期免像素光栅化）
-function advanceShockRingsState(traits, layerStates, impact, headX, headY, surf) {
+export function advanceShockRingsState(traits, layerStates, impact, headX, headY, surf) {
   for (let ti = 0; ti < traits.length; ti++) {
     const t = traits[ti];
     if (t.def.id !== "shock_rings") continue;
@@ -526,7 +540,7 @@ function advanceShockRingsState(traits, layerStates, impact, headX, headY, surf)
 }
 
 // @section warmup_layer_frame | 有状态特性精确热身捷径（跳过无关像素与合成）
-function warmupLayerFrame(prep, f, project, surf, tmpSurf, layerStates, registry) {
+export function warmupLayerFrame(prep, f, project, surf, tmpSurf, layerStates, registry) {
   const { layer, kind, isBody, body, tex, ribbon, motionObj, motionCurve, baseElement, baseNeedsDist, baseFieldsMask, baseElTint, traits } = prep;
 
   // @section warmup_layer_frame:shock_rings | 仅推进冲击波状态机与触发点坐标
@@ -671,8 +685,94 @@ function warmupLayerFrame(prep, f, project, surf, tmpSurf, layerStates, registry
   renderPreparedLayerFrame(prep, f, project, surf, tmpSurf, layerStates, null, null, registry, false);
 }
 
+// @section render_prepared_layer_prefix | 渲染预解析图层基础形体与前序特性阶段
+export function renderPreparedLayerPrefix(prep, f, project, surf, tmpSurf, layerStates, registry, stopTraitIdx) {
+  const { layer, baseElTint, baseElement, baseNeedsDist, baseFieldsMask, traits } = prep;
+  const base = renderBaseShape(prep, f, project, surf, tmpSurf, registry);
+  if (!base) return null;
+  const { tele, impact, life } = base;
+  const seed = layer.seed || 101;
+  const stage = project.stage;
+  let fieldsDirty = true;
+  let distValid = false;
+
+  if (baseElement) {
+    surf.computeFields(10, baseNeedsDist, baseFieldsMask);
+    fieldsDirty = false;
+    distValid = baseNeedsDist;
+    surf.activeTint = baseElTint;
+    baseElement.decorate(surf, surf.edgePoints, {
+      frame: f, life, impact, seed, tele, stage,
+      rng: mulberry32((layer.seed || 7) * 31 + f * 977)
+    });
+    fieldsDirty = true;
+    distValid = false;
+  }
+
+  for (let ti = 0; ti < stopTraitIdx; ti++) {
+    const t = traits[ti];
+    if (t.needsFields && (fieldsDirty || (t.needsDist && !distValid))) {
+      surf.computeFields(10, t.needsDist, t.fieldsMask);
+      fieldsDirty = false;
+      distValid = t.needsDist;
+    }
+    const element = t.bound || baseElement;
+    const tintSlot = t.tintSlot;
+    surf.activeTint = tintSlot;
+    surf.activeZone = 0;
+    t.def.apply(surf, {
+      frame: f, life, impact, seed, tele, stage,
+      element,
+      state: layerStates[t.slot.instanceId] || (layerStates[t.slot.instanceId] = {}),
+      rng: mulberry32((layer.seed || 7) * 131 + f * 7919 + tintSlot * 17)
+    }, t.params);
+    fieldsDirty = true;
+    distValid = false;
+  }
+
+  return { tele, impact, life, fieldsDirty, distValid };
+}
+
+// @section render_prepared_layer_suffix | 续接执行后序特性阶段并按需合成帧缓冲
+export function renderPreparedLayerSuffix(prep, f, project, surf, prefixRes, layerStates, outFront, outBack, blendOverMode, startTraitIdx) {
+  const { layer, palettes, baseElement, traits } = prep;
+  const { tele, impact, life } = prefixRes;
+  let { fieldsDirty, distValid } = prefixRes;
+  const seed = layer.seed || 101;
+  const stage = project.stage;
+
+  for (let ti = startTraitIdx; ti < traits.length; ti++) {
+    const t = traits[ti];
+    if (t.needsFields && (fieldsDirty || (t.needsDist && !distValid))) {
+      surf.computeFields(10, t.needsDist, t.fieldsMask);
+      fieldsDirty = false;
+      distValid = t.needsDist;
+    }
+    const element = t.bound || baseElement;
+    const tintSlot = t.tintSlot;
+    surf.activeTint = tintSlot;
+    surf.activeZone = 0;
+    t.def.apply(surf, {
+      frame: f, life, impact, seed, tele, stage,
+      element,
+      state: layerStates[t.slot.instanceId] || (layerStates[t.slot.instanceId] = {}),
+      rng: mulberry32((layer.seed || 7) * 131 + f * 7919 + tintSlot * 17)
+    }, t.params);
+    fieldsDirty = true;
+    distValid = false;
+  }
+
+  let wroteBack = false;
+  if (outFront) {
+    wroteBack = blendOverMode
+      ? composeSurfaceOver(surf, palettes, outFront, outBack, 0.85)
+      : composeSurface(surf, palettes, outFront, outBack, 0.85);
+  }
+  return { tele: { layerId: layer.id, frame: f, impact, ...tele }, wroteBack };
+}
+
 // @section render_prepared_layer_frame | 渲染预解析图层的单帧并按需合成
-function renderPreparedLayerFrame(prep, f, project, surf, tmpSurf, layerStates, outFront, outBack, registry, blendOverMode = false) {
+export function renderPreparedLayerFrame(prep, f, project, surf, tmpSurf, layerStates, outFront, outBack, registry, blendOverMode = false) {
   const { layer, palettes, baseElTint, baseElement, baseNeedsDist, baseFieldsMask, traits } = prep;
   const base = renderBaseShape(prep, f, project, surf, tmpSurf, registry);
   if (!base) return null;
@@ -738,7 +838,7 @@ function layerCacheKey(layer, W, H, N, fps, registry) {
 }
 
 // @section validate_render_dims | 校验舞台尺寸与帧数合法性
-function validateRenderDims(project) {
+export function validateRenderDims(project) {
   const W = project?.stage?.width;
   const H = project?.stage?.height;
   const N = project?.clip?.frameCount;
@@ -761,6 +861,11 @@ export function renderClip(project, registry, layerCache = null) {
   const rawFps = project.clip.fps;
   const fps = Number.isFinite(rawFps) && rawFps > 0 ? rawFps : 24;
   const layers = (project.layers || []).filter(l => !l.hidden);
+
+  if (!layerCache && _parallelClipRenderer && layers.length > 0 && N >= 2) {
+    const parRes = _parallelClipRenderer(project, registry, layers, W, H, N, fps);
+    if (parRes) return parRes;
+  }
 
   const pair = acquireSurfaces(W, H);
   const { surf, tmpSurf } = pair;
@@ -884,6 +989,11 @@ export function renderClipFrames(project, registry, frameIndices) {
   const normalized = rawList.map(idx => clamp(Math.floor(Number.isFinite(idx) ? idx : 0), 0, N - 1));
   const uniqueSorted = [...new Set(normalized)].sort((a, b) => a - b);
   const layers = (project.layers || []).filter(l => !l.hidden);
+
+  if (_parallelFramesRenderer && layers.length > 0 && uniqueSorted.length >= 2) {
+    const parRes = _parallelFramesRenderer(project, registry, layers, W, H, N, fps, normalized, uniqueSorted);
+    if (parRes) return parRes;
+  }
 
   const pair = acquireSurfaces(W, H);
   const { surf, tmpSurf } = pair;

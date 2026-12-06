@@ -6,6 +6,14 @@
  * Color is only resolved by the compositor, so any asset can be recolored live.
  */
 import { lerp } from "./math.js";
+import {
+  allocSurfaceBacking,
+  wasmAddDarkRim,
+  wasmAddLight,
+  wasmComputeFields,
+  wasmDisk,
+  wasmScanBounds
+} from "./wasm-pixel.js";
 
 export const MAX_LEVEL = 6;
 
@@ -18,21 +26,41 @@ export class IndexSurface {
     this.w = w;
     this.h = h;
     const n = w * h;
-    this.level = new Uint8Array(n);
-    this.tint = new Uint8Array(n);
-    this.zone = new Uint8Array(n);
-    this.flowX = new Float32Array(n);
-    this.flowY = new Float32Array(n);
-    this.light = new Float32Array(n);
-    this.lightTint = new Uint8Array(n);
-    this.edgeDist = new Uint8Array(n);
-    this.ucoord = new Float32Array(n);
-    this._dist16 = new Uint16Array(n);
+    const backing = allocSurfaceBacking(this, w, h);
+    if (backing) {
+      this._wasm = backing.meta;
+      this.level = backing.level;
+      this.tint = backing.tint;
+      this.zone = backing.zone;
+      this.flowX = backing.flowX;
+      this.flowY = backing.flowY;
+      this.light = backing.light;
+      this.lightTint = backing.lightTint;
+      this.edgeDist = backing.edgeDist;
+      this.ucoord = backing.ucoord;
+      this._dist16 = backing._dist16;
+      this._rimSrc = backing._rimSrc;
+      this._level32 = backing._level32;
+      this._rimSrc32 = backing._rimSrc32;
+      this._light32 = backing._light32;
+    } else {
+      this._wasm = null;
+      this.level = new Uint8Array(n);
+      this.tint = new Uint8Array(n);
+      this.zone = new Uint8Array(n);
+      this.flowX = new Float32Array(n);
+      this.flowY = new Float32Array(n);
+      this.light = new Float32Array(n);
+      this.lightTint = new Uint8Array(n);
+      this.edgeDist = new Uint8Array(n);
+      this.ucoord = new Float32Array(n);
+      this._dist16 = new Uint16Array(n);
+      this._rimSrc = new Uint8Array(n);
+      this._level32 = (w & 3) === 0 ? new Uint32Array(this.level.buffer, this.level.byteOffset, n >> 2) : null;
+      this._rimSrc32 = (w & 3) === 0 ? new Uint32Array(this._rimSrc.buffer, this._rimSrc.byteOffset, n >> 2) : null;
+      this._light32 = new Uint32Array(this.light.buffer, this.light.byteOffset, n);
+    }
     this._dist = null;
-    this._rimSrc = new Uint8Array(n);
-    this._level32 = (w & 3) === 0 ? new Uint32Array(this.level.buffer) : null;
-    this._rimSrc32 = (w & 3) === 0 ? new Uint32Array(this._rimSrc.buffer) : null;
-    this._light32 = new Uint32Array(this.light.buffer);
     this._xs = [];
     this._wroteFlow = true;
     this._fMinY = 0;
@@ -105,6 +133,7 @@ export class IndexSurface {
 
   // @section scan_bounds | 扫描非零像素紧密包围盒（双端行定界与外缘剪枝扫描）
   scanBounds() {
+    if (wasmScanBounds(this, this._bounds)) return this._bounds;
     const { w, h, level, _level32 } = this;
     let minX = w, maxX = -1, minY = h, maxY = -1;
     if (_level32) {
@@ -274,6 +303,7 @@ export class IndexSurface {
   // @section add_light | 叠加局部径向光晕场（收紧行跨度去内循环分支）
   addLight(x, y, r, amount, tint = this.activeTint) {
     if (!(r > 0) || !(amount > 0) || !Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(r) || !Number.isFinite(amount)) return;
+    if (wasmAddLight(this, x, y, r, amount, tint)) return;
     const r2 = r * r;
     const invR2 = 1 / r2;
     const { w, h, light, lightTint } = this;
@@ -311,12 +341,13 @@ export class IndexSurface {
   disk(cx, cy, r, lv, fx = 0, fy = 0, zone = this.activeZone) {
     if (!(lv > 0) || !(r >= 0) || !Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(r)) return;
     const ilv = lv > MAX_LEVEL ? MAX_LEVEL : (lv | 0);
+    const hasFlow = Boolean(fx || fy);
+    if (wasmDisk(this, cx, cy, r, ilv, fx, fy, hasFlow, zone)) return;
     const r2 = r * r;
     const { w, h, level, tint, zone: zn, flowX, flowY, activeTint } = this;
     const y0 = Math.max(1, Math.floor(cy - r)), y1 = Math.min(h - 2, Math.ceil(cy + r));
     if (y0 > y1) return;
     const wm2 = w - 2;
-    const hasFlow = Boolean(fx || fy);
     if (hasFlow) {
       if (y0 < this._fMinY) this._fMinY = y0;
       if (y1 > this._fMaxY) this._fMaxY = y1;
@@ -565,6 +596,7 @@ export class IndexSurface {
   // @section add_dark_rim | 在形体外缘生成 1px 暗影收边（紧密包围盒与 4 像素空块跳过）
   /** Crisp 1px dark silhouette anchor (lv=1) around outer boundary of bright pixels (optional polish pass) */
   addDarkRim(minNeighborLv = 2) {
+    if (wasmAddDarkRim(this, minNeighborLv)) return;
     const { w, h, level, tint, zone } = this;
     const b = this.scanBounds();
     if (b.minX > b.maxX) return;
@@ -635,6 +667,7 @@ export class IndexSurface {
   // @section compute_fields | 计算距离场、轮廓点、核心点与质心（融合定点倒角与掩码裁剪）
   /** Distance-to-shape field, boundary points, hot points and centroid. */
   computeFields(maxBand = 10, needDist = true, mask = 3) {
+    if (wasmComputeFields(this, maxBand, needDist, mask)) return;
     const { w, h, level } = this;
     const b = this.scanBounds();
     if (b.minX > b.maxX) {
