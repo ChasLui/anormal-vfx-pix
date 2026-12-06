@@ -162,7 +162,7 @@ export function sortedTraitSlots(layer, registry) {
 // @section trait_params | 合并特性默认参数与实例覆盖参数
 export function traitParams(def, slot) {
   const out = {};
-  for (const [k, spec] of Object.entries(def.params)) out[k] = slot.params?.[k] ?? spec.value;
+  for (const [k, spec] of Object.entries(def?.params || {})) out[k] = slot?.params?.[k] ?? spec?.value;
   return out;
 }
 
@@ -235,7 +235,7 @@ export function prepareLayer(layer, registry) {
     }
     const isFbmErosion = def.id === "fbm_erosion" && !def.aiGenerated;
     const isCrossFlare = def.id === "cross_flare" && !def.aiGenerated;
-    let needsFields = NEEDS_FIELDS_TRAITS.has(def.id) || Boolean(def.aiGenerated);
+    let needsFields = NEEDS_FIELDS_TRAITS.has(def.id) || Boolean(def.needsFields) || Boolean(def.aiGenerated);
     let needsDist = true;
     let fieldsMask = 3;
     if (isFbmErosion) {
@@ -291,6 +291,7 @@ export function prepareLayer(layer, registry) {
     : null;
 
   let hasAiTrait = false;
+  let hasCustomStateful = false;
   let hasAfterimage = false;
   let hasShockRings = false;
   let warmupFrames = 0;
@@ -299,6 +300,9 @@ export function prepareLayer(layer, registry) {
   for (let i = 0; i < traits.length; i++) {
     const t = traits[i];
     if (t.def.aiGenerated) hasAiTrait = true;
+    if (t.def.stateful === true && t.def.id !== "afterimage" && t.def.id !== "shock_rings") {
+      hasCustomStateful = true;
+    }
     if (t.def.id === "afterimage") {
       hasAfterimage = true;
       afterimageIdx = i;
@@ -315,10 +319,10 @@ export function prepareLayer(layer, registry) {
       if (traits[i].needsFields) { shockRingsNeedsFields = true; break; }
     }
   }
-  const warmupFromStart = hasShockRings || hasAiTrait;
-  const hasStateful = warmupFromStart || warmupFrames > 0 || traits.some(t => STATEFUL_TRAITS.has(t.def.id));
-  const shockRingsOnlyWarmup = !hasAiTrait && !hasAfterimage && hasShockRings;
-  const afterimageOnlyWarmup = !hasAiTrait && !hasShockRings && hasAfterimage;
+  const warmupFromStart = hasShockRings || hasAiTrait || hasCustomStateful;
+  const hasStateful = warmupFromStart || warmupFrames > 0 || traits.some(t => STATEFUL_TRAITS.has(t.def.id) || t.def.stateful === true);
+  const shockRingsOnlyWarmup = !hasAiTrait && !hasCustomStateful && !hasAfterimage && hasShockRings;
+  const afterimageOnlyWarmup = !hasAiTrait && !hasCustomStateful && !hasShockRings && hasAfterimage;
 
   const transform = normalizeLayerTransform(layer.transform);
   const blend = (layer.blend === "max" || layer.blend === "add" || layer.blend === "subtract" || layer.blend === "mask")

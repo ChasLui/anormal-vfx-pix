@@ -46,6 +46,9 @@ import { inspectVfxRender } from "../core/inspector.js";
 import { remixVfxFile } from "../core/remix.js";
 import { buildDerivedPalette, PALETTE_DERIVE_PRESETS } from "../core/palette-derive.js";
 import { renderClip } from "../core/pipeline.js";
+import { IndexSurface } from "../core/index-surface.js";
+import { mulberry32 } from "../core/math.js";
+import { biquadStereo } from "../audio/dsp_core.js";
 import { bakeClipAudio, MATERIALS } from "../audio/clip-audio.js";
 import { TRAIT_AUDIO_FX } from "../audio/trait_fx.js";
 import { getElementKit } from "../audio/element_kits.js";
@@ -976,6 +979,300 @@ function printHelp(cmd) {
   }
 }
 
+// @section validate_builtin_assets | 执行内置资产命名、颜色解耦、白模契约、隔离性与声纹全量校验
+export function validateBuiltInAssets(reg, sdkRoot) {
+  const issues = [];
+  const SNAKE_ID_RE = /^[a-z][a-z0-9_]*$/;
+  const HEX_LITERAL_RE = /#[0-9a-f]{6}\b/i;
+  const COLOR_FUNC_RE = /\b(?:rgb|rgba|hsl|hsla)\s*\(|["'`]#[0-9a-f]{3}\b["'`]/i;
+  const VALID_ARCHETYPES = new Set(["detached", "impact"]);
+  const VALID_STAGES = new Set(["trail", "surface", "deform", "overlay"]);
+  const VALID_TRAIT_AUDIO_KINDS = new Set(["insert", "send"]);
+
+  // 1. Snake-case IDs & uniqueness across built-in asset categories
+  for (const type of ["texture", "body", "trait", "element", "palette", "mc_shader", "mc_postfx"]) {
+    const seen = new Set();
+    for (const item of reg.list(type)) {
+      if (item.custom || item.aiGenerated) continue;
+      if (typeof item.id !== "string" || !SNAKE_ID_RE.test(item.id)) {
+        issues.push(`Built-in ${type} asset id "${item.id}" must be lowercase snake_case`);
+      }
+      if (seen.has(item.id)) {
+        issues.push(`Duplicate built-in ${type} asset id "${item.id}"`);
+      }
+      seen.add(item.id);
+    }
+  }
+
+  // 2. Source-level decoupling & hardcoded color bans
+  const bodyIds = reg.list("body").map(b => b.id);
+  const texIds = reg.list("texture").map(t => t.id);
+  const elementIds = reg.list("element").map(e => e.id);
+  const traitDir = path.join(sdkRoot, "assets", "traits");
+  for (const file of fs.readdirSync(traitDir).filter(f => f.endsWith(".js"))) {
+    const src = fs.readFileSync(path.join(traitDir, file), "utf8");
+    for (const bid of [...bodyIds, ...texIds, ...elementIds]) {
+      if (src.includes(`"${bid}"`) || src.includes(`'${bid}'`)) issues.push(`Trait ${file} references asset ID ${bid}`);
+    }
+    if (src.includes("Math.random")) issues.push(`Trait ${file} uses non-deterministic Math.random`);
+  }
+  const traitFxPath = path.join(sdkRoot, "audio", "trait_fx.js");
+  if (fs.existsSync(traitFxPath)) {
+    const tfxSrc = fs.readFileSync(traitFxPath, "utf8");
+    for (const bid of [...bodyIds, ...texIds]) {
+      if (tfxSrc.includes(`"${bid}"`) || tfxSrc.includes(`'${bid}'`)) {
+        issues.push(`Audio trait_fx.js references body/texture asset ID ${bid}`);
+      }
+    }
+  }
+  for (const sub of ["bodies", "textures", "traits"]) {
+    const subDir = path.join(sdkRoot, "assets", sub);
+    for (const file of fs.readdirSync(subDir).filter(f => f.endsWith(".js"))) {
+      const src = fs.readFileSync(path.join(subDir, file), "utf8");
+      if (HEX_LITERAL_RE.test(src) || COLOR_FUNC_RE.test(src)) {
+        issues.push(`Asset ${sub}/${file} contains hardcoded color literal (colors belong in palettes only)`);
+      }
+    }
+  }
+
+  // 3. Palette Rec.709 luminance monotonicity
+  const lum = hex => {
+    const h = hex.replace("#", "");
+    return 0.2126 * parseInt(h.slice(0, 2), 16) + 0.7152 * parseInt(h.slice(2, 4), 16) + 0.0722 * parseInt(h.slice(4, 6), 16);
+  };
+  for (const pal of reg.list("palette")) {
+    const colors = pal.palette || pal.colors || [];
+    if (colors.length !== 7 || !colors.every(c => typeof c === "string" && HEX_COLOR_RE.test(c))) {
+      issues.push(`Palette ${pal.id} must define 7 valid #rrggbb colors`);
+      continue;
+    }
+    const ls = colors.map(lum);
+    for (let i = 1; i < ls.length; i++) {
+      if (ls[i] < ls[i - 1] - 2) issues.push(`Palette ${pal.id} ramp not monotonic at index ${i}`);
+    }
+  }
+
+  // 4. Runtime white-box, determinism, isolation & audio contracts
+  const surf = new IndexSurface(128, 128);
+  const checkSurfaceLv = (label) => {
+    let lit = 0;
+    for (let i = 0; i < surf.level.length; i++) {
+      const v = surf.level[i];
+      if (v > 6) {
+        issues.push(`${label} wrote out-of-range white-box level ${v} (must be 0..6)`);
+        return lit;
+      }
+      if (v > 0) lit++;
+    }
+    return lit;
+  };
+  const isFiniteStereo = (L, R) => {
+    if (!(L instanceof Float32Array) || !(R instanceof Float32Array) || L.length !== R.length || L.length === 0) return false;
+    for (let i = 0; i < L.length; i++) {
+      if (!Number.isFinite(L[i]) || !Number.isFinite(R[i])) return false;
+    }
+    return true;
+  };
+
+  for (const el of reg.list("element")) {
+    const ls = el.palette.map(lum);
+    for (let i = 1; i < ls.length; i++) if (ls[i] < ls[i - 1] - 2) issues.push(`Element ${el.id} ramp not monotonic at index ${i}`);
+    const m = el.motion;
+    if (!m || !Number.isFinite(m.rise) || !Number.isFinite(m.jitter) || !Number.isFinite(m.breakup) || typeof m.hollowCore !== "boolean") {
+      issues.push(`Element ${el.id} motion must define finite { rise, jitter, breakup } and boolean hollowCore`);
+    }
+    const runElem = () => {
+      surf.clear();
+      surf.disk(64, 64, 14, 5, 1, 0);
+      surf.computeFields(10);
+      el.decorate(surf, surf.edgePoints, {
+        frame: 6, life: 0.5, impact: 0.6, seed: 101,
+        tele: { headX: 74, headY: 64 }, stage: { width: 128, height: 128 },
+        rng: mulberry32(101)
+      });
+      return surf.level.slice();
+    };
+    const e1 = runElem();
+    checkSurfaceLv(`Element ${el.id}`);
+    const e2 = runElem();
+    if (!e1.every((v, i) => v === e2[i])) {
+      issues.push(`Element ${el.id} decorate() is non-deterministic`);
+    }
+    const kit = getElementKit(el.audioKit || el.id);
+    if (!kit || typeof kit.colorAudio !== "function" || !kit.loopL?.length || !kit.hits?.length) {
+      issues.push(`Element ${el.id} missing complete acoustic kit in sdk/audio/element_kits.js`);
+      continue;
+    }
+    if (typeof kit.audioTag !== "string" || !kit.audioTag.trim() || !Number.isFinite(kit.pitchDrift)) {
+      issues.push(`Element ${el.id} acoustic kit must define non-empty audioTag and finite pitchDrift`);
+    }
+    if (!isFiniteStereo(kit.loopL, kit.loopR)) {
+      issues.push(`Element ${el.id} acoustic kit loopL/loopR contains non-finite samples`);
+    } else {
+      const sub = biquadStereo(kit.loopL, kit.loopR, "lowpass", 180, 0.7);
+      let eFull = 0, eSub = 0;
+      for (let i = 0; i < kit.loopL.length; i++) {
+        eFull += kit.loopL[i] * kit.loopL[i] + kit.loopR[i] * kit.loopR[i];
+        eSub += sub.L[i] * sub.L[i] + sub.R[i] * sub.R[i];
+      }
+      const subRatio = eSub / Math.max(1e-12, eFull);
+      if (subRatio >= 0.30) {
+        issues.push(`Element ${el.id} acoustic loop exceeds <180Hz sub-bass protection budget (ratio=${subRatio.toFixed(3)}, max 0.30)`);
+      }
+    }
+    if (kit.hits.length < 3) {
+      issues.push(`Element ${el.id} acoustic kit must provide at least 3 transient hits`);
+    } else {
+      for (let hi = 0; hi < kit.hits.length; hi++) {
+        const h = kit.hits[hi];
+        const dur = (h?.L?.length || 0) / 44100;
+        if (!isFiniteStereo(h?.L, h?.R) || dur < 0.20 || dur > 0.45) {
+          issues.push(`Element ${el.id} acoustic hit[${hi}] must be finite stereo audio of 0.20..0.45s (got ${dur.toFixed(2)}s)`);
+        }
+      }
+    }
+    const testInL = new Float32Array(2048);
+    const testInR = new Float32Array(2048);
+    for (let i = 0; i < testInL.length; i++) {
+      testInL[i] = Math.sin(i * 0.08) * 0.25;
+      testInR[i] = Math.cos(i * 0.08) * 0.25;
+    }
+    const colored = kit.colorAudio(testInL, testInR, 0.8);
+    if (!isFiniteStereo(colored?.L, colored?.R)) {
+      issues.push(`Element ${el.id} acoustic kit colorAudio() returned non-finite stereo buffers`);
+    }
+  }
+
+  for (const tr of reg.list("trait")) {
+    if (!VALID_STAGES.has(tr.stage)) {
+      issues.push(`Trait ${tr.id} has invalid stage "${tr.stage}" (expected trail|surface|deform|overlay)`);
+    }
+    const params = Object.fromEntries(Object.entries(tr.params || {}).map(([k, spec]) => [k, spec?.value ?? 1]));
+    const runTrait = (state, seed) => {
+      surf.clear();
+      surf.disk(64, 64, 14, 5, 1, 0);
+      surf.computeFields(10);
+      tr.apply(surf, {
+        frame: 5, life: 0.5, impact: 0.9, seed,
+        tele: { headX: 74, headY: 64 }, stage: { width: 128, height: 128 },
+        element: null, state, rng: mulberry32(seed)
+      }, params);
+      return surf.level.slice();
+    };
+    const t1 = runTrait({}, 101);
+    checkSurfaceLv(`Trait ${tr.id}`);
+    runTrait({}, 999); // interleaved second instance with different seed
+    const t2 = runTrait({}, 101);
+    if (!t1.every((v, i) => v === t2[i])) {
+      issues.push(`Trait ${tr.id} leaked mutable state across instances or is non-deterministic (store state in ctx.state)`);
+    }
+
+    const fx = TRAIT_AUDIO_FX[tr.id];
+    if (!fx || typeof fx.apply !== "function") {
+      issues.push(`Trait ${tr.id} missing DSP processor in sdk/audio/trait_fx.js`);
+      continue;
+    }
+    if (!VALID_TRAIT_AUDIO_KINDS.has(fx.kind) || typeof fx.audioTag !== "string" || !fx.audioTag.trim()) {
+      issues.push(`Trait ${tr.id} DSP processor must declare kind ("insert"|"send") and non-empty audioTag`);
+    }
+    const nAud = 4410;
+    const midL = new Float32Array(nAud), midR = new Float32Array(nAud);
+    const coreL = new Float32Array(nAud), coreR = new Float32Array(nAud);
+    const subL = new Float32Array(nAud), subR = new Float32Array(nAud);
+    const env = new Float32Array(20).fill(0.6);
+    for (let i = 0; i < nAud; i++) {
+      const s = Math.sin(i * 0.05) * 0.2;
+      midL[i] = coreL[i] = s;
+      midR[i] = coreR[i] = s;
+      subL[i] = subR[i] = s * 0.25;
+    }
+    const midLBefore = midL.slice();
+    const midRBefore = midR.slice();
+    const res = fx.apply({
+      midL, midR, coreL, coreR, subL, subR,
+      meta: { env, impacts: [{ t: 0.04, strength: 0.9, pan: 0 }], peakSec: 0.04, durationSec: 0.1, seed: 101 },
+      elemKit: null, params, act0: 0, act1: nAud
+    });
+    if (fx.kind === "send") {
+      if (!res || !isFiniteStereo(res.L, res.R) || !Number.isFinite(res.gain)) {
+        issues.push(`Trait ${tr.id} send DSP processor must return finite { L, R, gain }`);
+      }
+      for (let i = 0; i < nAud; i++) {
+        if (midL[i] !== midLBefore[i] || midR[i] !== midRBefore[i]) {
+          issues.push(`Trait ${tr.id} send DSP processor must not mutate shared input midL/midR buffers`);
+          break;
+        }
+      }
+    } else if (!isFiniteStereo(coreL, coreR) || !isFiniteStereo(subL, subR)) {
+      issues.push(`Trait ${tr.id} insert DSP processor produced non-finite samples in coreL/coreR/subL/subR`);
+    }
+  }
+
+  for (const tex of reg.list("texture")) {
+    const mat = tex.audio?.material;
+    if (!mat || !MATERIALS[mat]) issues.push(`Texture ${tex.id} references unknown audio material "${mat}"`);
+    const tl = tex.timeline?.(0.45, 0.5);
+    if (!tl || typeof tl !== "object" || !Number.isFinite(tl.head) || !Number.isFinite(tl.tail) || !Number.isFinite(tl.erode)) {
+      issues.push(`Texture ${tex.id} timeline() must return finite { head, tail, erode }`);
+    }
+    let lit = 0;
+    for (let si = 0; si <= 10; si++) {
+      for (let vi = 0; vi <= 10; vi++) {
+        const arg = { s: si / 10, v: vi / 10, rel: si / 10, cross: vi / 10, life: 0.45, erode: 0.1, reveal: 1, seed: 7 };
+        const lv1 = tex.sample(arg);
+        const lv2 = tex.sample(arg);
+        if (!Number.isFinite(lv1) || lv1 < 0 || lv1 > 6) {
+          issues.push(`Texture ${tex.id} sample() returned out-of-range level ${lv1} (must be 0..6)`);
+          si = 11;
+          break;
+        }
+        if (lv1 !== lv2) {
+          issues.push(`Texture ${tex.id} sample() is non-deterministic`);
+          si = 11;
+          break;
+        }
+        if (lv1 > 0) lit++;
+      }
+    }
+    if (lit === 0) issues.push(`Texture ${tex.id} sample() produced 0 lit samples`);
+  }
+
+  for (const bd of reg.list("body")) {
+    const mat = bd.audio?.material;
+    if (!mat || !MATERIALS[mat]) issues.push(`Body ${bd.id} references unknown audio material "${mat}"`);
+    if (!VALID_ARCHETYPES.has(bd.archetype)) {
+      issues.push(`Body ${bd.id} has invalid archetype "${bd.archetype}" (expected detached|impact)`);
+    }
+    if (!Number.isFinite(bd.durationSec) || bd.durationSec <= 0) {
+      issues.push(`Body ${bd.id} must define positive finite durationSec`);
+      continue;
+    }
+    surf.clear();
+    const tele1 = bd.draw(surf, bd.durationSec * 0.45);
+    const midLit = checkSurfaceLv(`Body ${bd.id}`);
+    const snap1 = surf.level.slice();
+    surf.clear();
+    bd.draw(surf, bd.durationSec * 0.45);
+    if (!snap1.every((v, i) => v === surf.level[i])) {
+      issues.push(`Body ${bd.id} draw() is non-deterministic`);
+    }
+    if (midLit === 0) {
+      issues.push(`Body ${bd.id} draw() rendered 0 pixels at mid-life`);
+    }
+    if (!tele1 || !Number.isFinite(tele1.impact) || !Number.isFinite(tele1.energy) || !Number.isFinite(tele1.headX) || !Number.isFinite(tele1.headY)) {
+      issues.push(`Body ${bd.id} draw() must return finite telemetry { impact, energy, headX, headY }`);
+    }
+    surf.clear();
+    bd.draw(surf, bd.durationSec + 0.05);
+    const endLit = checkSurfaceLv(`Body ${bd.id} (post-end)`);
+    if (endLit > 0) {
+      issues.push(`Body ${bd.id} draw() left ${endLit} lingering pixels past durationSec (${bd.durationSec}s)`);
+    }
+  }
+
+  return issues;
+}
+
 // @section run_cli | 执行主命令行路由与异常处理
 async function runCli(argv) {
   const { flags, rest, unknownShort } = parseArgs(argv);
@@ -1025,63 +1322,7 @@ async function runCli(argv) {
     const extraAssets = await loadOptionalGeneratedAssets();
     const fileReg = extraAssets.length ? createRegistry(customPalettes, extraAssets) : reg;
     const target = rest[1];
-    const issues = [];
-    const bodyIds = reg.list("body").map(b => b.id);
-    const texIds = reg.list("texture").map(t => t.id);
-    const elementIds = reg.list("element").map(e => e.id);
-    const traitDir = path.join(sdkRoot, "assets", "traits");
-    for (const file of fs.readdirSync(traitDir).filter(f => f.endsWith(".js"))) {
-      const src = fs.readFileSync(path.join(traitDir, file), "utf8");
-      for (const bid of [...bodyIds, ...texIds, ...elementIds]) {
-        if (src.includes(`"${bid}"`) || src.includes(`'${bid}'`)) issues.push(`Trait ${file} references asset ID ${bid}`);
-      }
-      if (src.includes("Math.random")) issues.push(`Trait ${file} uses non-deterministic Math.random`);
-    }
-    const HEX_LITERAL_RE = /#[0-9a-f]{6}\b/i;
-    for (const sub of ["bodies", "textures", "traits"]) {
-      const subDir = path.join(sdkRoot, "assets", sub);
-      for (const file of fs.readdirSync(subDir).filter(f => f.endsWith(".js"))) {
-        const src = fs.readFileSync(path.join(subDir, file), "utf8");
-        if (HEX_LITERAL_RE.test(src)) {
-          issues.push(`Asset ${sub}/${file} contains hardcoded hex color literal (colors belong in palettes only)`);
-        }
-      }
-    }
-    const lum = hex => {
-      const h = hex.replace("#", "");
-      return 0.2126 * parseInt(h.slice(0, 2), 16) + 0.7152 * parseInt(h.slice(2, 4), 16) + 0.0722 * parseInt(h.slice(4, 6), 16);
-    };
-    for (const pal of reg.list("palette")) {
-      const colors = pal.palette || pal.colors || [];
-      if (colors.length !== 7 || !colors.every(c => typeof c === "string" && HEX_COLOR_RE.test(c))) {
-        issues.push(`Palette ${pal.id} must define 7 valid #rrggbb colors`);
-        continue;
-      }
-      const ls = colors.map(lum);
-      for (let i = 1; i < ls.length; i++) {
-        if (ls[i] < ls[i - 1] - 2) issues.push(`Palette ${pal.id} ramp not monotonic at index ${i}`);
-      }
-    }
-    for (const el of reg.list("element")) {
-      const ls = el.palette.map(lum);
-      for (let i = 1; i < ls.length; i++) if (ls[i] < ls[i - 1] - 2) issues.push(`Element ${el.id} ramp not monotonic at index ${i}`);
-      const kit = getElementKit(el.audioKit || el.id);
-      if (!kit || typeof kit.colorAudio !== "function" || !kit.loopL?.length || !kit.hits?.length) {
-        issues.push(`Element ${el.id} missing complete acoustic kit in sdk/audio/element_kits.js`);
-      }
-    }
-    for (const tr of reg.list("trait")) {
-      const fx = TRAIT_AUDIO_FX[tr.id];
-      if (!fx || typeof fx.apply !== "function") issues.push(`Trait ${tr.id} missing DSP processor in sdk/audio/trait_fx.js`);
-    }
-    for (const tex of reg.list("texture")) {
-      const mat = tex.audio?.material;
-      if (!mat || !MATERIALS[mat]) issues.push(`Texture ${tex.id} references unknown audio material "${mat}"`);
-    }
-    for (const bd of reg.list("body")) {
-      const mat = bd.audio?.material;
-      if (!mat || !MATERIALS[mat]) issues.push(`Body ${bd.id} references unknown audio material "${mat}"`);
-    }
+    const issues = validateBuiltInAssets(reg, sdkRoot);
 
     let checkedFiles = 0;
     let checkedTemplates = 0;

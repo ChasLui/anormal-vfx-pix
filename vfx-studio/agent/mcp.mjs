@@ -401,7 +401,7 @@ const TOOL_MAP = new Map(TOOLS.map(t => [t.name, t]));
 
 // @section resource_defs | 枚举可读取的 Skill、Schema 与契约文档资源
 function resourceDefs() {
-  const { skill, repoRoot, schema } = getPaths();
+  const { skill, sdk, repoRoot, schema } = getPaths();
   return [
     { uri: "vfx://skill", name: "craft-pixel-vfx-composable SKILL", description: "Authoritative four-layer VFX forging SOP.", mimeType: "text/markdown", file: path.join(skill, "SKILL.md") },
     { uri: "vfx://skill/body-design", name: "body-design subskill", mimeType: "text/markdown", file: path.join(skill, "subskills", "body-design", "SKILL.md") },
@@ -410,6 +410,7 @@ function resourceDefs() {
     { uri: "vfx://skill/element-design", name: "element-design subskill", mimeType: "text/markdown", file: path.join(skill, "subskills", "element-design", "SKILL.md") },
     { uri: "vfx://skill/audio-design", name: "audio-design subskill", mimeType: "text/markdown", file: path.join(skill, "subskills", "audio-design", "SKILL.md") },
     { uri: "vfx://schema/vfx-file", name: "vfx-file/1 JSON Schema", mimeType: "application/json", file: schema },
+    { uri: "vfx://types", name: "SDK TypeScript contracts", mimeType: "text/typescript", file: path.join(sdk, "types.d.ts") },
     { uri: "vfx://docs/postfx", name: "Fullscreen post-FX principles", mimeType: "text/markdown", file: path.join(repoRoot, "vfx-studio", "docs", "fullscreen_postfx_principles.md") },
     { uri: "vfx://docs/minecraft-bridge", name: "Minecraft 2D/3D bridge guide", mimeType: "text/markdown", file: path.join(repoRoot, "vfx-studio", "docs", "minecraft-bridge.md") },
     { uri: "vfx://agent-api", name: "Agent API (code mode)", mimeType: "text/markdown", file: path.join(repoRoot, "vfx-studio", "agent", "README.md") },
@@ -870,14 +871,14 @@ async function callTool(name, args = {}, signal = null, onProgress = null) {
 }
 
 const SERVER_INSTRUCTIONS = [
-  "VFX Studio agent surface (16 tools). Read resource vfx://skill before authoring effects.",
+  "VFX Studio agent surface (16 tools). Read vfx://types and vfx://schema/vfx-file for exact contracts.",
   "Compose: vfx_create -> vfx_validate -> vfx_inspect (telemetry/score) -> vfx_preview (visual check) -> vfx_render (PNG/WAV/GIF/APNG/Atlas).",
   "Variants & Batch: vfx_remix (procedural variants) -> vfx_batch (multi-core matrix render + peak contact sheet).",
   "Palettes: vfx_derive_palette (deterministic 7-step derivation) or vfx_install_palette, then reference palette id in palette nodes.",
-  "Minecraft 3D export: read vfx://docs/minecraft-bridge -> vfx_export_mc3d.",
-  "Author assets: read the matching subskill -> vfx_check_asset -> vfx_install_asset.",
+  "Minecraft 3D export: vfx_export_mc3d (validates ES100/ES300 GLSL, materials, and Python 2.7 ModSDK output).",
+  "Author assets: follow vfx://types -> vfx_check_asset -> vfx_install_asset.",
   "Long generations: vfx_generate {background:true} (supports resumeThinking/resumeCode drafts), then poll, handoff thinking early ({handoff:true}), or cancel ({cancel:true}) with vfx_job.",
-  "Hard rules: white-box levels 1..6 only, color comes from palettes, deterministic PRNG, // @section anchors."
+  "Hard rules (enforced by check-repo/validate): white-box levels 1..6 only, palette-only colors, deterministic PRNG, // @section anchors."
 ].join("\n");
 
 // @section is_valid_id | 校验 JSON-RPC 2.0 标量请求 ID

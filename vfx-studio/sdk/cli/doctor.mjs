@@ -560,11 +560,15 @@ export async function runDoctor(argv = []) {
 
   const subskillsDir = path.join(repoRoot, ".agents", "skills", "craft-pixel-vfx-composable", "subskills");
   const requiredSkills = ["body-design", "texture-design", "trait-design", "element-design", "audio-design"];
-  const missingSkills = requiredSkills.filter(s => !fs.existsSync(path.join(subskillsDir, s, "SKILL.md")));
-  if (!missingSkills.length) {
-    add("subskills", "AI Sub-Skills 规范", "OK", `全部 ${requiredSkills.length} 套子规范完整`);
+  if (!fs.existsSync(subskillsDir)) {
+    add("subskills", "AI Sub-Skills 规范", "OK", "可选子规范未启用（由可执行 lint/validate/types 兜底）");
   } else {
-    add("subskills", "AI Sub-Skills 规范", "WARN", `缺少子规范: ${missingSkills.join(", ")}`, "请确认仓库已完整克隆 (.agents/skills/)");
+    const missingSkills = requiredSkills.filter(s => !fs.existsSync(path.join(subskillsDir, s, "SKILL.md")));
+    if (!missingSkills.length) {
+      add("subskills", "AI Sub-Skills 规范", "OK", `全部 ${requiredSkills.length} 套子规范完整`);
+    } else {
+      add("subskills", "AI Sub-Skills 规范", "WARN", `缺少子规范: ${missingSkills.join(", ")}`, "请确认仓库已完整克隆 (.agents/skills/)");
+    }
   }
 
   const skillSdk = skillSyncState({ includeClaude: true });

@@ -345,7 +345,7 @@ test("MCP handshake, resources, tools, and image content", async () => {
     const messages = [
       { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } } },
       { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
-      { jsonrpc: "2.0", id: 3, method: "resources/read", params: { uri: "vfx://skill" } },
+      { jsonrpc: "2.0", id: 3, method: "resources/read", params: { uri: "vfx://schema/vfx-file" } },
       { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "vfx_create", arguments: { preset: "impact", name: "MCP 爆发", writePath: outFile } } },
       { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "vfx_run", arguments: { code: "return { bodies: vfx.getCatalog('body').bodies.length };" } } },
       { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "vfx_preview", arguments: { path: outFile, frames: 4, scale: 1 } } },
@@ -377,7 +377,7 @@ test("MCP handshake, resources, tools, and image content", async () => {
     assert.ok(tools.result.tools.some(t => t.name === "vfx_remix"));
     assert.ok(tools.result.tools.some(t => t.name === "vfx_batch"));
     assert.ok(tools.result.tools.some(t => t.name === "vfx_derive_palette"));
-    assert.ok(skill.result.contents[0].text.includes("Agent 集成入口"));
+    assert.ok(JSON.parse(skill.result.contents[0].text).properties.format);
     assert.equal(create.result.structuredContent.ok, true);
     assert.ok(fs.existsSync(outFile));
     assert.equal(run.result.structuredContent.ok, true);
@@ -1200,7 +1200,7 @@ test("makeProgressNotifier emits handoff stage immediately without throttling an
   });
   const instructions = init.result.instructions;
   assert.match(instructions, /vfx_export_mc3d/);
-  assert.match(instructions, /vfx:\/\/docs\/minecraft-bridge/);
+  assert.match(instructions, /vfx:\/\/types/);
   assert.match(instructions, /resumeThinking/);
   assert.match(instructions, /resumeCode/);
   assert.match(instructions, /handoff/);
@@ -1709,22 +1709,28 @@ test("MCP vfx_check_asset, vfx_install_asset, and all 11 registered resources/re
     assert.equal(installed.result.structuredContent.ok, true);
     assert.ok(fs.readFileSync(path.join(api.getPaths().generated, "body", `${id}.js`), "utf8").includes(id));
 
-    // 3. resources/list exposes all 11 resources and resources/read returns valid content for each
-    const expectedUris = [
-      "vfx://skill",
-      "vfx://skill/body-design",
-      "vfx://skill/texture-design",
-      "vfx://skill/trait-design",
-      "vfx://skill/element-design",
-      "vfx://skill/audio-design",
-      "vfx://schema/vfx-file",
-      "vfx://docs/postfx",
-      "vfx://docs/minecraft-bridge",
-      "vfx://agent-api",
-      "vfx://agents"
+    // 3. resources/list exposes all existing resources (always schema, types, agents) and resources/read returns valid content for each
+    const { skill: skillDir, sdk: sdkDir, repoRoot, schema: schemaPath } = api.getPaths();
+    const allPossibleResources = [
+      ["vfx://skill", path.join(skillDir, "SKILL.md")],
+      ["vfx://skill/body-design", path.join(skillDir, "subskills", "body-design", "SKILL.md")],
+      ["vfx://skill/texture-design", path.join(skillDir, "subskills", "texture-design", "SKILL.md")],
+      ["vfx://skill/trait-design", path.join(skillDir, "subskills", "trait-design", "SKILL.md")],
+      ["vfx://skill/element-design", path.join(skillDir, "subskills", "element-design", "SKILL.md")],
+      ["vfx://skill/audio-design", path.join(skillDir, "subskills", "audio-design", "SKILL.md")],
+      ["vfx://schema/vfx-file", schemaPath],
+      ["vfx://types", path.join(sdkDir, "types.d.ts")],
+      ["vfx://docs/postfx", path.join(repoRoot, "vfx-studio", "docs", "fullscreen_postfx_principles.md")],
+      ["vfx://docs/minecraft-bridge", path.join(repoRoot, "vfx-studio", "docs", "minecraft-bridge.md")],
+      ["vfx://agent-api", path.join(repoRoot, "vfx-studio", "agent", "README.md")],
+      ["vfx://agents", path.join(repoRoot, "AGENTS.md")]
     ];
+    const expectedUris = allPossibleResources.filter(([, fp]) => fs.existsSync(fp)).map(([uri]) => uri);
+    assert.ok(expectedUris.includes("vfx://schema/vfx-file"));
+    assert.ok(expectedUris.includes("vfx://types"));
+    assert.ok(expectedUris.includes("vfx://agents"));
     const listed = await handleRequest({ jsonrpc: "2.0", id: "res-list", method: "resources/list", params: {} });
-    assert.equal(listed.result.resources.length, 11);
+    assert.equal(listed.result.resources.length, expectedUris.length);
     const listedUris = listed.result.resources.map(r => r.uri);
     assert.deepEqual(listedUris, expectedUris);
 

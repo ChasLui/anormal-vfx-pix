@@ -199,7 +199,7 @@ node vfx-studio/sdk/cli/vfx.mjs mc vfx-studio/sdk/templates out/mc --ns pixvfx -
 node vfx-studio/sdk/cli/vfx.mjs mc3d vfx-studio/sdk/templates/mc3d_molten_slash.vfx.json out/mc3d --ns pixvfx
 ```
 
-完整参数（`--pack`、`--anchor`、`--size`、`--fps`、`--material`、`--max-frame`）与 3D 着色器/后处理架构详见 [vfx-studio/docs/minecraft-bridge.md](vfx-studio/docs/minecraft-bridge.md)。
+完整参数（`--pack`、`--anchor`、`--size`、`--fps`、`--material`、`--max-frame`）与 3D 导出选项见 `node vfx-studio/sdk/cli/vfx.mjs mc --help` / `mc3d --help`。
 
 ### Agent 集成（MCP / CLI / Code Mode）
 
@@ -233,7 +233,7 @@ const out = vfx.renderFile(file, { outDir: "out/thunder", gif: true, atlas: ["as
 ```
 
 MCP 工具（16 项）：`vfx_catalog` / `vfx_validate` / `vfx_create` / `vfx_render` / `vfx_export_mc3d` / `vfx_preview` / `vfx_inspect` / `vfx_remix` / `vfx_batch` / `vfx_derive_palette` / `vfx_check_asset` / `vfx_install_asset` / `vfx_install_palette` / `vfx_generate`（支持 `resumeThinking` / `resumeCode` 思考草稿续跑）/ `vfx_job`（支持轮询、取消与 `handoff` 手动接管直出代码）/ `vfx_run`。
-Node 批量离线渲染还可直接导入 `vfx-studio/sdk/node/parallel.mjs` 调用多核并行管线。Agent 契约见 [AGENTS.md](AGENTS.md)，API 参考见 [vfx-studio/agent/README.md](vfx-studio/agent/README.md)。修改 `vfx-studio/sdk` 后运行 `npm run skill:sync` 同步 Skill 副本，或直接执行 `npm run check` 运行全量门禁。
+Node 批量离线渲染还可直接导入 `vfx-studio/sdk/node/parallel.mjs` 调用多核并行管线。Agent 契约见 [AGENTS.md](AGENTS.md)，权威类型定义见 [vfx-studio/sdk/types.d.ts](vfx-studio/sdk/types.d.ts)。修改 `vfx-studio/sdk` 后运行 `npm run skill:sync` 同步 Skill 副本，或直接执行 `npm run check` 运行全量门禁。
 
 #### 浏览器原生 W3C WebMCP 集成（在线 Studio & 演练台）
 
