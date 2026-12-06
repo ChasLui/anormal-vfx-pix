@@ -40,12 +40,14 @@ const MAX_BATCH_ITEMS_HARD = 64;
 
 // @section sanitize_slug | 清洗目录与文件名前缀为安全标识符
 function sanitizeSlug(raw, fallback = "vfx") {
-  const cleaned = String(raw || fallback)
+  const replaced = String(raw || fallback)
     .trim()
-    .replace(/[\x00-\x1f\\/:*?"<>|\s]+/g, "_")
-    .replace(/[^a-zA-Z0-9_-]+/g, "_")
-    .replace(/^_+|_+$/g, "");
-  return cleaned.slice(0, 64) || fallback;
+    .replace(/[^a-zA-Z0-9_-]+/g, "_");
+  let start = 0;
+  let end = replaced.length;
+  while (start < end && replaced.charCodeAt(start) === 95) start++;
+  while (end > start && replaced.charCodeAt(end - 1) === 95) end--;
+  return replaced.slice(start, end).slice(0, 64) || fallback;
 }
 
 // @section alloc_unique_id | 在现有节点或连线标识集合外确定性分配新标识

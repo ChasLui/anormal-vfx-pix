@@ -76,7 +76,8 @@ function rebuildRegistry(fileObj = null) {
 
 // @section hot_load_generated_entry | 动态热加载单条已生成的 ESM 资产插件
 async function hotLoadGeneratedEntry(entry) {
-  if (!entry?.url) return null;
+  if (!entry || typeof entry.url !== "string" || !entry.url.trim()) return null;
+  if (typeof fsClient !== "undefined" && fsClient.isBrowserMode) return null;
   try {
     const mod = await import(entry.url);
     if (mod?.default?.id) {
@@ -135,8 +136,9 @@ window.addEventListener("pagehide", () => {
 });
 
 // @section play_stereo_buffer | 播放指定双声道浮点音频缓冲并同步当前倍速
-function playStereoBuffer(L, R) {
+function playStereoBuffer(L, R, { userGesture = false } = {}) {
   if (muted || !L?.length || !R?.length) return;
+  if (!userGesture && (!audioCtx || audioCtx.state !== "running")) return;
   try {
     const resumePromise = ensureAudioUnlocked();
     if (!audioCtx) return;
@@ -173,10 +175,12 @@ const toastEl = document.getElementById("toast");
 let toastTimer = null;
 // @section show_toast | 显示短暂浮动状态提示条并自动隐藏
 function showToast(msg) {
-  toastEl.textContent = msg;
+  const text = String(msg || "");
+  toastEl.textContent = text;
   toastEl.classList.remove("hidden");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => toastEl.classList.add("hidden"), 2200);
+  const duration = text.length > 36 ? 3400 : 2200;
+  toastTimer = setTimeout(() => toastEl.classList.add("hidden"), duration);
 }
 
 // Web Worker for background baking
@@ -301,7 +305,7 @@ function bakeRuntimeKey(key, compiled, opts = {}) {
         project: compiled,
         renderProject,
         customPalettes: effectivePalettes,
-        generatedModules: generatedManifest,
+        generatedModules: generatedManifest.filter(g => typeof g?.url === "string" && g.url.trim()),
         bakeAudio
       });
     } catch {
@@ -353,6 +357,7 @@ function syncSaveBadge(tab) {
     saveBadgeEl.title = "已就绪";
     return;
   }
+  const savedLabel = fsClient.isBrowserMode ? "已保存到浏览器" : "已保存到磁盘";
   if (tab.saving) {
     saveBadgeEl.className = "save-dot saving";
     saveBadgeEl.title = "保存中...";
@@ -364,8 +369,52 @@ function syncSaveBadge(tab) {
     saveBadgeEl.title = "未保存";
   } else {
     saveBadgeEl.className = "save-dot saved";
-    saveBadgeEl.title = "已保存到磁盘";
+    saveBadgeEl.title = savedLabel;
   }
+}
+
+// @section sync_studio_mode_ui | 根据浏览器独立模式或本地服务模式同步顶栏徽章与导出文案
+function syncStudioModeUi(mode) {
+  const isBrowser = mode === "browser";
+  const badgeEl = document.getElementById("studio-mode-badge");
+  if (badgeEl) {
+    badgeEl.classList.remove("hidden", "browser", "server");
+    badgeEl.classList.add(isBrowser ? "browser" : "server");
+    badgeEl.textContent = isBrowser ? "浏览器独立版" : "本地服务";
+    badgeEl.title = isBrowser
+      ? "数据持久保存在本机浏览器 IndexedDB，支持完整 2D/3D 编排与导出"
+      : "已连接本地 Node VFX Studio 服务，工程实时持久化到磁盘";
+  }
+  const backSiteEl = document.getElementById("btn-back-site");
+  if (backSiteEl) {
+    const showBack = isBrowser && String(window.location?.pathname || "").includes("/studio");
+    backSiteEl.classList.toggle("hidden", !showBack);
+  }
+  const resetWsBtn = document.getElementById("btn-reset-ws");
+  if (resetWsBtn) {
+    resetWsBtn.classList.toggle("hidden", !isBrowser);
+  }
+  const saveNowBtn = document.getElementById("btn-save-now");
+  if (saveNowBtn) {
+    saveNowBtn.title = isBrowser
+      ? "立即保存到浏览器 IndexedDB (Cmd/Ctrl+S)"
+      : "保存到磁盘 (Cmd/Ctrl+S)";
+  }
+  const mp4Btn = document.getElementById("sp-btn-mp4");
+  if (mp4Btn && !mp4Btn.disabled) {
+    mp4Btn.textContent = isBrowser ? "导出视频" : "导出 MP4";
+    mp4Btn.title = isBrowser
+      ? "导出视频 (WebM/MP4 · 浏览器原生录制含音效)"
+      : "通过本地服务编码 1024×1024 透明高清 MP4";
+  }
+  const mc3dBtn = document.getElementById("sp-btn-mc3d");
+  if (mc3dBtn && !mc3dBtn.disabled) {
+    mc3dBtn.textContent = isBrowser ? "导出 MC 3D (.zip)" : "导出 MC 3D (RP+BP)";
+    mc3dBtn.title = isBrowser
+      ? "纯浏览器打包并下载网易 MC 3D 资源包 ZIP (RP+BP)"
+      : "导出网易 MC 3D 资源包与行为包到本地目录";
+  }
+  syncSaveBadge(typeof tabs !== "undefined" ? tabs.activeTab : null);
 }
 
 const fsClient = new ProjectFS({
@@ -373,11 +422,15 @@ const fsClient = new ProjectFS({
     tabs.setSaveState(relPath, status, errMsg);
     if (tabs.activePath === relPath) {
       saveBadgeEl.className = `save-dot ${status}`;
-      saveBadgeEl.title = status === "saving" ? "保存中..." : (status === "saved" ? "已保存到磁盘" : `保存失败: ${errMsg}`);
+      const savedLabel = fsClient.isBrowserMode ? "已保存到浏览器" : "已保存到磁盘";
+      saveBadgeEl.title = status === "saving" ? "保存中..." : (status === "saved" ? savedLabel : `保存失败: ${errMsg}`);
     }
   },
   onError(msg) {
     showToast(`保存失败：${msg}`);
+  },
+  onModeChange(mode) {
+    syncStudioModeUi(mode);
   }
 });
 
@@ -502,8 +555,39 @@ const canvas = new GraphCanvas({
   onToast: showToast
 });
 
+// @section collect_tree_paths | 递归收集项目目录树中的全部已有文件路径集合
+function collectTreePaths(items, out = new Set()) {
+  for (const item of items || []) {
+    if (item?.type === "folder") collectTreePaths(item.children, out);
+    else if (item?.path) out.add(item.path);
+  }
+  return out;
+}
+
 // @section apply_generated_result | 应用文生特效结果并热加载节点至当前画布
 async function applyGeneratedResult(res, worldPos = null) {
+  if (res?.customPalette?.id && Array.isArray(res.customPalette.colors) && res.customPalette.colors.length === 7) {
+    const pal = res.customPalette;
+    customPalettes = [pal, ...customPalettes.filter(p => p.id !== pal.id)];
+    rebuildRegistry();
+    sidebar.setData({ registry });
+  }
+
+  // Full VFX graph synthesis in browser mode (targetKind: "vfx" | "graph")
+  if (res?.isJson && (res.targetKind === "vfx" || res.targetKind === "graph") && res.file) {
+    const existing = collectTreePaths(await fsClient.fetchTree());
+    const base = safeFileBase(res.file.name || "ai_vfx");
+    let relPath = `ai/${base}.vfx.json`;
+    for (let n = 2; existing.has(relPath); n++) relPath = `ai/${base}_${n}.vfx.json`;
+    await fsClient.writeFile(relPath, res.file);
+    await refreshTree();
+    tabs.openTab(relPath, res.file);
+    playing = true;
+    stagePanel.syncMeta();
+    showToast(res.summary || `已合成特效工程「${res.file.name}」并打开`);
+    return;
+  }
+
   const tab = tabs.activeTab || await ensureActiveTab();
   const x = Math.round((worldPos?.x ?? (180 + ((tab?.store.nodes.length || 0) % 4) * 52)) - 40);
   const y = Math.round((worldPos?.y ?? (120 + Math.floor((tab?.store.nodes.length || 0) / 4) * 64)) - 20);
@@ -537,6 +621,29 @@ async function applyGeneratedResult(res, worldPos = null) {
         tab.store.emit("graph");
       }
       showToast(`已生成循环状态「${d.name || "AI 循环"}」`);
+      return;
+    }
+    // Browser declarative multi-curve custom shape from SketchShapeModal
+    if (res.browserDeclarative && res.shape) {
+      customShapes = await fsClient.fetchShapes().catch(() => [res.shape, ...customShapes.filter(s => s.id !== res.shape.id)]);
+      sidebar.setData({ customShapes, registry });
+      if (tab && !res.edited) {
+        tab.store.spawnNode("custom_shape", res.shape, x, y, registry, customShapes);
+      }
+      canvas.rebuildNodes();
+      rebakeActiveFile(false);
+      showToast(res.summary || `已合成自定义形态「${res.shape.name}」并加入画布`);
+      return;
+    }
+    // Browser declarative body / texture / trait / element recommendation + derived palette
+    if (res.browserDeclarative && res.recommendedAsset) {
+      if (tab && !res.edited) {
+        const spawnKind = res.recommendedAsset.type === "texture" ? "ribbon" : res.recommendedAsset.type;
+        tab.store.spawnNode(spawnKind, res.recommendedAsset.id, x, y, registry, customShapes);
+      }
+      canvas.rebuildNodes();
+      rebakeActiveFile(false);
+      showToast(res.summary || `已合成「${res.entry?.name || res.recommendedAsset.name}」并加入画布`);
       return;
     }
     return;
@@ -674,27 +781,40 @@ const sketchModal = new SketchShapeModal({
   fsClient,
   onOpenAiSettings: () => aiConfigModal.open(),
   onGeneratedBody: async res => applyGeneratedResult(res, null),
-  onAuditionBody(bodyId, frameCount = 24, fps = 24) {
+  onAuditionBody(assetOrId, frameCount = 24, fps = 24) {
     try {
+      const isCustom = typeof assetOrId === "object" && assetOrId?.kind === "custom_shape";
+      const bodyId = typeof assetOrId === "string" ? assetOrId : assetOrId?.id;
+      const layer = isCustom
+        ? {
+            id: "sk_custom_shape",
+            kind: "custom_shape",
+            hidden: false,
+            seed: 501,
+            paletteId: assetOrId.paletteId || "mono",
+            curves: assetOrId.shape?.curves || [],
+            traits: []
+          }
+        : {
+            id: "sk_body",
+            kind: "body",
+            bodyId,
+            hidden: false,
+            seed: 501,
+            paletteId: "mono",
+            traits: []
+          };
       const proj = {
         id: "sk_audition",
-        name: bodyId,
+        name: (typeof assetOrId === "object" ? assetOrId?.name : bodyId) || "audition",
         stage: { width: 128, height: 128 },
         clip: { frameCount, fps },
-        layers: [{
-          id: "sk_body",
-          kind: "body",
-          bodyId,
-          hidden: false,
-          seed: 501,
-          paletteId: "mono",
-          traits: []
-        }]
+        layers: [layer]
       };
       const render = renderClip(proj, registry);
       const baked = bakeClipAudio(render, proj, registry);
       if (baked?.wetL?.length) {
-        playStereoBuffer(baked.wetL, baked.wetR);
+        playStereoBuffer(baked.wetL, baked.wetR, { userGesture: true });
       } else {
         showToast("当前主体无音频数据");
       }
@@ -745,7 +865,11 @@ const sketchModal = new SketchShapeModal({
         )
       ].join("\n");
       navigator.clipboard?.writeText(summary).catch(() => {});
-      showToast(`已导出 Skill 任务包至 ${res.relPath}（提示词已复制）`);
+      showToast(
+        res.downloaded && res.filename
+          ? `已下载多曲线任务包 ${res.filename}（提示词已复制）`
+          : `已导出 Skill 任务包至 ${res.relPath}（提示词已复制）`
+      );
     } catch (err) {
       showToast(`导出任务包失败：${err.message}`);
     }
@@ -878,6 +1002,7 @@ const sidebar = new SidebarController({
   libListEl: document.getElementById("lib-list"),
   ctxMenuEl: document.getElementById("ft-ctx-menu"),
   registry,
+  isBrowserMode: () => fsClient.isBrowserMode,
   callbacks: {
     async onOpenFile(relPath) {
       const reqId = ++openFileSeq;
@@ -985,7 +1110,8 @@ const sidebar = new SidebarController({
       }
     },
     async onDeleteEntry(item) {
-      if (!window.confirm(`确定删除「${item.name}」吗？磁盘文件将被永久移除。`)) return;
+      const scope = fsClient.isBrowserMode ? "浏览器工作区中的该条目" : "磁盘文件";
+      if (!window.confirm(`确定删除「${item.name}」吗？${scope}将被永久移除。`)) return;
       try {
         await fsClient.remove(item.path);
         if (item.type === "file") tabs.closeTab(item.path, true);
@@ -1028,8 +1154,20 @@ const sidebar = new SidebarController({
         showToast(`移动失败：${err.message}`);
       }
     },
+    async onExportFileJson(item) {
+      if (!item?.path) return;
+      try {
+        const openTab = tabs.getTab(item.path);
+        const data = openTab ? openTab.store.file : await fsClient.readFile(item.path);
+        const filename = `${safeFileBase(data?.name || item.name)}.vfx.json`;
+        downloadBlob(new Blob([JSON.stringify(data, null, 2)], { type: "application/json;charset=utf-8" }), filename);
+        showToast(`已导出 ${filename}`);
+      } catch (err) {
+        showToast(`导出 JSON 失败：${err.message}`);
+      }
+    },
     onCopyPath(relPath) {
-      const full = `vfx-studio/projects/${relPath}`;
+      const full = fsClient.isBrowserMode ? relPath : `vfx-studio/projects/${relPath}`;
       navigator.clipboard?.writeText(full).catch(() => {});
       showToast(`已复制路径：${full}`);
     },
@@ -1154,7 +1292,7 @@ function auditionCurrentFile() {
   const tab = tabs.activeTab;
   if (!tab) return;
   const rt = getRuntime("__file_stage__");
-  if (rt?.baked) playStereoBuffer(rt.baked.wetL, rt.baked.wetR);
+  if (rt?.baked) playStereoBuffer(rt.baked.wetL, rt.baked.wetR, { userGesture: true });
 }
 
 // @section download_blob | 触发浏览器本地文件下载并延迟回收对象 URL
@@ -1213,14 +1351,222 @@ function blobToBase64(blob) {
   });
 }
 
-// @section export_current_mp4 | 通过本地服务编码导出透明背景高清 MP4 视频
+// @section pick_supported_video_mime | 协商浏览器 MediaRecorder 支持的最优视频编码格式
+function pickSupportedVideoMime(preferAudio = false) {
+  if (typeof MediaRecorder !== "function" || typeof MediaRecorder.isTypeSupported !== "function") {
+    return null;
+  }
+  const candidates = preferAudio
+    ? [
+        "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
+        "video/mp4;codecs=avc1",
+        "video/mp4",
+        "video/webm;codecs=vp9,opus",
+        "video/webm;codecs=vp9",
+        "video/webm;codecs=vp8,opus",
+        "video/webm;codecs=vp8",
+        "video/webm"
+      ]
+    : [
+        "video/mp4;codecs=avc1",
+        "video/mp4",
+        "video/webm;codecs=vp9",
+        "video/webm;codecs=vp8",
+        "video/webm"
+      ];
+  for (const mime of candidates) {
+    try {
+      if (MediaRecorder.isTypeSupported(mime)) return mime;
+    } catch {}
+  }
+  return "";
+}
+
+// @section export_current_video_browser | 纯浏览器原生录制含音效视频并支持无损 APNG 回退
+async function exportCurrentVideoBrowser() {
+  const tab = tabs.activeTab;
+  const rt = getRuntime("__file_stage__");
+  if (!tab || !rt?.render?.frames?.length) {
+    showToast("当前没有可导出的特效帧");
+    return;
+  }
+  const btn = document.getElementById("sp-btn-mp4");
+  const base = safeFileBase(tab.store.file.name);
+  const { width: W, height: H, frameCount: N, fps } = rt.render;
+  const isLoop = tab.store.file.playback?.mode === "loop";
+
+  const fallbackToApng = (reason) => {
+    const rgbaFrames = composeRenderFramesRgba(rt.render);
+    const bytes = encodeApngRgbaFrames(rgbaFrames, W, H, { fps, scale: 4, loop: isLoop ? 0 : 1 });
+    downloadBlob(new Blob([bytes], { type: "image/png" }), `${base}_anim.png`);
+    showToast(`${reason}，已自动回退导出无损动图 ${base}_anim.png（${W * 4}×${H * 4} · ${N} 帧）`);
+  };
+
+  if (btn) { btn.disabled = true; btn.textContent = "录制中..."; }
+  let recAudioCtx = null;
+  let audioSrcNode = null;
+  let videoStream = null;
+  try {
+    const outCanvas = document.createElement("canvas");
+    const outSize = 512;
+    outCanvas.width = outSize;
+    outCanvas.height = outSize;
+    const outCtx = outCanvas.getContext("2d");
+    outCtx.imageSmoothingEnabled = false;
+
+    const canCapture = typeof MediaRecorder === "function" && typeof outCanvas.captureStream === "function";
+    const hasAudioData = Boolean(rt.baked?.wetL?.length && rt.baked?.wetR?.length);
+    const mimeType = canCapture ? pickSupportedVideoMime(hasAudioData) : null;
+    if (!canCapture || mimeType === null) {
+      fallbackToApng("当前浏览器不支持 MediaRecorder 视频录制");
+      return;
+    }
+
+    const use3dStage = stagePanel.viewMode === "3d" && Boolean(stagePanel.stage3d?.ok);
+    const drawFrameAt = (f) => {
+      outCtx.clearRect(0, 0, outSize, outSize);
+      outCtx.imageSmoothingEnabled = false;
+      if (use3dStage) {
+        stagePanel.stage3d.render(f, f / Math.max(1, fps), rt.render);
+        outCtx.fillStyle = "#08090d";
+        outCtx.fillRect(0, 0, outSize, outSize);
+        outCtx.drawImage(stagePanel.canvas3d, 0, 0, outSize, outSize);
+      } else {
+        const ok = stagePanel.renderFrameToCanvas(outCtx, outSize, outSize, f, f / Math.max(1, fps), { skipOnion: true });
+        if (!ok) {
+          outCtx.fillStyle = "#08090d";
+          outCtx.fillRect(0, 0, outSize, outSize);
+        }
+      }
+    };
+
+    // Paint initial frame before stream capture starts
+    drawFrameAt(0);
+    videoStream = outCanvas.captureStream(fps);
+    const combinedTracks = [...videoStream.getVideoTracks()];
+    let attachedAudio = false;
+
+    if (hasAudioData) {
+      const AudioCtor = window.AudioContext || window.webkitAudioContext;
+      if (typeof AudioCtor === "function") {
+        try {
+          recAudioCtx = new AudioCtor({ sampleRate: SR });
+          if (recAudioCtx.state === "suspended") {
+            await recAudioCtx.resume().catch(() => {});
+          }
+          if (recAudioCtx.state === "running" && typeof recAudioCtx.createMediaStreamDestination === "function") {
+            const dest = recAudioCtx.createMediaStreamDestination();
+            const ab = recAudioCtx.createBuffer(2, rt.baked.wetL.length, SR);
+            ab.getChannelData(0).set(rt.baked.wetL);
+            ab.getChannelData(1).set(rt.baked.wetR);
+            audioSrcNode = recAudioCtx.createBufferSource();
+            audioSrcNode.buffer = ab;
+            audioSrcNode.connect(dest);
+            const aTracks = dest.stream.getAudioTracks();
+            if (aTracks.length) {
+              combinedTracks.push(aTracks[0]);
+              attachedAudio = true;
+            }
+          }
+        } catch {
+          attachedAudio = false;
+        }
+      }
+    }
+
+    let recorder = null;
+    const recOpts = mimeType ? { mimeType, videoBitsPerSecond: 4_000_000 } : { videoBitsPerSecond: 4_000_000 };
+    try {
+      recorder = new MediaRecorder(new MediaStream(combinedTracks), recOpts);
+    } catch {
+      // Retry cleanly with video-only stream if browser rejects combined audio track or codec string
+      attachedAudio = false;
+      const fallbackMime = pickSupportedVideoMime(false);
+      recorder = new MediaRecorder(
+        new MediaStream(videoStream.getVideoTracks()),
+        fallbackMime ? { mimeType: fallbackMime, videoBitsPerSecond: 4_000_000 } : undefined
+      );
+    }
+
+    const chunks = [];
+    const stoppedPromise = new Promise((resolve, reject) => {
+      recorder.ondataavailable = ev => {
+        if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+      };
+      recorder.onerror = ev => reject(ev?.error || new Error("视频录制器异常"));
+      recorder.onstop = () => resolve();
+    });
+
+    showToast(`正在浏览器录制 ${outSize}×${outSize} 视频（${N} 帧 @ ${fps} fps）...`);
+    recorder.start(100);
+    if (attachedAudio && audioSrcNode) {
+      try { audioSrcNode.start(); } catch {}
+    }
+
+    const frameMs = 1000 / Math.max(1, fps);
+    const t0 = performance.now();
+    for (let f = 0; f < N; f++) {
+      drawFrameAt(f);
+      const targetAt = t0 + (f + 1) * frameMs;
+      const waitMs = targetAt - performance.now();
+      if (waitMs > 1) {
+        await new Promise(resolve => setTimeout(resolve, waitMs));
+      }
+    }
+    // Brief tail pad so the final frame & audio tail flush cleanly
+    await new Promise(resolve => setTimeout(resolve, 120));
+    if (recorder.state !== "inactive") recorder.stop();
+    await stoppedPromise;
+
+    const finalMime = recorder.mimeType || mimeType || "video/webm";
+    const blob = new Blob(chunks, { type: finalMime });
+    if (!blob.size) {
+      fallbackToApng("浏览器视频录制输出为空");
+      return;
+    }
+    const ext = finalMime.toLowerCase().includes("mp4") ? "mp4" : "webm";
+    const fileName = `${base}_${outSize}.${ext}`;
+    downloadBlob(blob, fileName);
+    const kb = Math.max(1, Math.round(blob.size / 1024));
+    showToast(`已导出 ${fileName}（${outSize}×${outSize} · ${N} 帧 · ${kb} KB${attachedAudio ? " · 含音效" : ""}）`);
+  } catch (err) {
+    try {
+      fallbackToApng(`视频录制受限（${err?.message || "编解码器不可用"}）`);
+    } catch (fbErr) {
+      showToast(`导出视频失败：${fbErr?.message || err?.message || err}`);
+    }
+  } finally {
+    if (audioSrcNode) {
+      try { audioSrcNode.stop(); } catch {}
+      try { audioSrcNode.disconnect(); } catch {}
+    }
+    if (recAudioCtx && recAudioCtx.state !== "closed") {
+      recAudioCtx.close().catch(() => {});
+    }
+    if (videoStream) {
+      for (const tr of videoStream.getTracks()) {
+        try { tr.stop(); } catch {}
+      }
+    }
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = fsClient.isBrowserMode ? "导出视频" : "导出 MP4";
+    }
+  }
+}
+
+// @section export_current_mp4 | 服务端编码高清 MP4 或在浏览器模式原生录制视频
 async function exportCurrentMp4() {
+  if (fsClient.isBrowserMode) {
+    return exportCurrentVideoBrowser();
+  }
   const tab = tabs.activeTab;
   const rt = getRuntime("__file_stage__");
   if (!tab || !rt?.render) return;
   const btn = document.getElementById("sp-btn-mp4");
   if (btn) { btn.disabled = true; btn.textContent = "编码中..."; }
   showToast("正在编码 1024×1024 透明背景高清 MP4...");
+  let fallbackBrowser = false;
   try {
     const { width: W, height: H, frameCount: N, fps, frames: rendered } = rt.render;
     // Send native 128x128 lossless RGBA PNGs; server ffmpeg upscales exact 8x (1024x1024) with flags=neighbor
@@ -1258,13 +1604,17 @@ async function exportCurrentMp4() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ fps, frames, wavBase64, transparent: true, outSize: 1024 })
     });
+    if (res.status === 404 || res.status === 501) {
+      fallbackBrowser = true;
+      return;
+    }
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       throw new Error(err.error || `HTTP ${res.status}`);
     }
     const mp4Blob = await res.blob();
     const alphaFallback = res.headers.get("X-Vfx-Alpha-Fallback") === "1";
-    const base = (tab.store.file.name || "vfx").replace(/[\\/:*?"<>|\s]+/g, "_");
+    const base = safeFileBase(tab.store.file.name);
     const fileName = alphaFallback ? `${base}_1024.mp4` : `${base}_1024_alpha.mp4`;
     downloadBlob(mp4Blob, fileName);
     showToast(
@@ -1273,9 +1623,19 @@ async function exportCurrentMp4() {
         : `已导出 1024×1024 透明高清 ${fileName}（${N} 帧 · 含音效）`
     );
   } catch (err) {
-    showToast(`导出 MP4 失败：${err.message}`);
+    if (err?.name === "TypeError") {
+      fallbackBrowser = true;
+    } else {
+      showToast(`导出 MP4 失败：${err.message}`);
+    }
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = "导出 MP4"; }
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = fsClient.isBrowserMode ? "导出视频" : "导出 MP4";
+    }
+  }
+  if (fallbackBrowser) {
+    return exportCurrentVideoBrowser();
   }
 }
 
@@ -1391,34 +1751,51 @@ function exportCurrentFormat(fmt) {
 }
 
 let mc3dExportAbortCtrl = null;
-// @section export_current_mc3d | 导出当前特效为三维资源包并提示结果
+// @section export_current_mc3d | 导出当前特效为三维资源包并在浏览器模式直出 ZIP
 async function exportCurrentMc3d() {
   const tab = tabs.activeTab;
   if (!tab || mc3dExportAbortCtrl) return;
   const btn = document.getElementById("sp-btn-mc3d");
-  if (btn) { btn.disabled = true; btn.textContent = "导出 MC 3D 中..."; }
+  if (btn) { btn.disabled = true; btn.textContent = fsClient.isBrowserMode ? "打包 ZIP 中..." : "导出 MC 3D 中..."; }
   const ctrl = new AbortController();
   mc3dExportAbortCtrl = ctrl;
   try {
     const res = await fsClient.exportMc3d(tab.store.file, { namespace: "pixvfx", signal: ctrl.signal });
     const chk = res.validation?.checks || {};
+    const glslChecked = chk.glslFilesChecked ?? res.validation?.stats?.glslCount ?? 0;
     const valErrors = Array.isArray(res.validation?.errors)
       ? res.validation.errors.map(e => String(e ?? "").trim()).filter(Boolean)
       : [];
     const passed = Boolean(res.ok && res.validation?.ok !== false && valErrors.length === 0);
+    if (res.mode === "browser") {
+      const sizeKb = Math.max(1, Math.round((Number(res.totalBytes) || 0) / 1024));
+      const fCount = Number(res.fileCount) || 0;
+      const fname = res.filename || "mc3d_pack.zip";
+      if (passed) {
+        showToast(`已打包下载 ${fname}（${fCount} 文件 · ${sizeKb} KB · 校验通过 · ${glslChecked} 着色器）`);
+      } else {
+        const warnCount = valErrors.length;
+        const preview = warnCount ? `：${valErrors[0].slice(0, 64)}` : "";
+        showToast(`已打包下载 ${fname}（${fCount} 文件 · ${sizeKb} KB · 校验警告 ${warnCount} 项${preview}）`);
+      }
+      return;
+    }
     const outLabel = res.relOutDir || res.outDir || "导出目录";
     if (passed) {
-      showToast(`已导出 MC 3D RP+BP → ${outLabel}（校验通过 · ${chk.glslFilesChecked || 0} 着色器）`);
+      showToast(`已导出 MC 3D RP+BP → ${outLabel}（校验通过 · ${glslChecked} 着色器）`);
     } else {
       const warnCount = valErrors.length;
       const preview = warnCount ? `：${valErrors[0].slice(0, 80)}` : "";
-      showToast(`已导出 MC 3D RP+BP → ${outLabel}（校验警告 ${warnCount} 项${preview} · ${chk.glslFilesChecked || 0} 着色器）`);
+      showToast(`已导出 MC 3D RP+BP → ${outLabel}（校验警告 ${warnCount} 项${preview} · ${glslChecked} 着色器）`);
     }
   } catch (err) {
     if (!err?.cancelled) showToast(`导出 MC 3D 失败：${err.message}`);
   } finally {
     if (mc3dExportAbortCtrl === ctrl) mc3dExportAbortCtrl = null;
-    if (btn) { btn.disabled = false; btn.textContent = "导出 MC 3D (RP+BP)"; }
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = fsClient.isBrowserMode ? "导出 MC 3D (.zip)" : "导出 MC 3D (RP+BP)";
+    }
   }
 }
 
@@ -1497,43 +1874,205 @@ document.querySelectorAll(".sb-sw-btn").forEach(btn => {
   });
 });
 
+// @section export_active_vfx_json | 直接下载当前激活标签页的 .vfx.json 工程文件
+function exportActiveVfxJson() {
+  const tab = tabs.activeTab;
+  if (!tab) {
+    showToast("当前没有打开的特效工程");
+    return;
+  }
+  const filename = `${safeFileBase(tab.store.file?.name || "vfx")}.vfx.json`;
+  const json = JSON.stringify(tab.store.file, null, 2);
+  downloadBlob(new Blob([json], { type: "application/json;charset=utf-8" }), filename);
+  showToast(`已导出 ${filename}`);
+}
+
+// @section export_workspace_backup_zip | 打包导出工作区全部工程与自定义资产为 ZIP
+async function exportWorkspaceBackupZip() {
+  const btn = document.getElementById("btn-export-ws-zip");
+  if (btn?.disabled) return;
+  if (btn) { btn.disabled = true; btn.textContent = "打包中..."; }
+  try {
+    const res = await fsClient.exportWorkspaceZip();
+    const kb = Math.max(1, Math.round((Number(res.totalBytes) || 0) / 1024));
+    showToast(`已打包下载 ${res.filename}（${res.fileCount} 文件 · ${kb} KB）`);
+  } catch (err) {
+    showToast(`导出工作区备份失败：${err.message}`);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "备份 ZIP"; }
+  }
+}
+
+// @section reset_browser_workspace_ui | 重置浏览器虚拟工作区为默认精选示例并重新打开
+async function resetBrowserWorkspaceUi() {
+  if (!fsClient.isBrowserMode) return;
+  if (!window.confirm("确定重置浏览器工作区并恢复默认精选示例吗？当前未导出的自定义工程将会丢失。")) return;
+  const btn = document.getElementById("btn-reset-ws");
+  if (btn) { btn.disabled = true; btn.textContent = "重置中..."; }
+  try {
+    for (const t of [...tabs.tabs]) {
+      tabs.closeTab(t.path, true);
+    }
+    const res = await fsClient.resetBrowserWorkspace();
+    const entries = res?.entries || await fsClient.fetchTree();
+    sidebar.setData({ entries });
+    const target = pickInitialSamplePath(entries);
+    if (target) {
+      const data = await fsClient.readFile(target);
+      tabs.openTab(target, data);
+      playing = true;
+      stagePanel.syncMeta();
+    }
+    showToast("已恢复浏览器默认精选示例工作区");
+  } catch (err) {
+    showToast(`重置示例失败：${err.message}`);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "重置示例"; }
+  }
+}
+
+// @section import_vfx_json_files | 统一解析并导入外部或拖入的一个或多个 .vfx.json 工程
+async function importVfxJsonFiles(fileList) {
+  const files = [...(fileList || [])].filter(f => f && /\.json$/i.test(f.name || ""));
+  if (!files.length) {
+    showToast("请拖入或选择 .vfx.json / .json 特效工程文件");
+    return;
+  }
+  const existing = collectTreePaths(await fsClient.fetchTree());
+  let importedCount = 0;
+  let lastOpened = null;
+  const errs = [];
+  for (const f of files) {
+    try {
+      const raw = JSON.parse(await f.text());
+      const vfxObj = raw?.format === "vfx-file/1" ? raw : migrateFromVfxGraph(raw);
+      const fallbackName = String(f.name || "导入特效").replace(/\.vfx\.json$/i, "").replace(/\.json$/i, "");
+      const base = ((vfxObj.name || fallbackName || "导入特效").replace(/[\\/:*?"<>|]/g, "_").replace(/\.vfx\.json$/i, "").trim() || "导入特效").slice(0, 80);
+      let relPath = `${base}.vfx.json`;
+      for (let n = 2; existing.has(relPath); n++) relPath = `${base}_${n}.vfx.json`;
+      existing.add(relPath);
+      vfxObj.name = base;
+      const res = await fsClient.importProjectFile(relPath, vfxObj);
+      importedCount++;
+      lastOpened = { path: res.path || relPath, data: res.data || vfxObj };
+    } catch (err) {
+      errs.push(`${f.name}: ${err.message}`);
+    }
+  }
+  if (importedCount > 0) {
+    await refreshTree();
+    if (lastOpened) {
+      tabs.openTab(lastOpened.path, lastOpened.data);
+      playing = true;
+      stagePanel.syncMeta();
+    }
+    showToast(
+      importedCount === 1
+        ? `已导入并打开 ${lastOpened.path}`
+        : `已成功导入 ${importedCount} 个特效工程并打开 ${lastOpened.path}`
+    );
+  }
+  if (errs.length) {
+    showToast(`部分导入失败：${errs[0]}`);
+  }
+}
+
+// Workspace footer bindings
+document.getElementById("btn-export-vfx-json")?.addEventListener("click", exportActiveVfxJson);
+document.getElementById("btn-export-ws-zip")?.addEventListener("click", exportWorkspaceBackupZip);
+document.getElementById("btn-reset-ws")?.addEventListener("click", resetBrowserWorkspaceUi);
+
 const fileImp = document.getElementById("file-import-proj");
 document.getElementById("btn-import-legacy").addEventListener("click", () => fileImp.click());
 fileImp.addEventListener("change", async () => {
-  const f = fileImp.files?.[0];
-  if (!f) return;
-  try {
-    const raw = JSON.parse(await f.text());
-    const vfxObj = raw.format === "vfx-file/1" ? raw : migrateFromVfxGraph(raw);
-    const base = ((vfxObj.name || "导入特效").replace(/[\\/:*?"<>|]/g, "_").replace(/\.vfx\.json$/i, "").trim() || "导入特效").slice(0, 80);
-    const existing = new Set();
-    const collectPaths = items => {
-      for (const item of items || []) {
-        if (item?.type === "folder") collectPaths(item.children);
-        else if (item?.path) existing.add(item.path);
-      }
-    };
-    collectPaths(await fsClient.fetchTree());
-    let relPath = `${base}.vfx.json`;
-    for (let n = 2; existing.has(relPath); n++) relPath = `${base}_${n}.vfx.json`;
-    vfxObj.name = base;
-    await fsClient.writeFile(relPath, vfxObj);
-    await refreshTree();
-    tabs.openTab(relPath, vfxObj);
-    showToast(`已导入至 ${relPath}`);
-  } catch (err) {
-    showToast(`导入失败：${err.message}`);
+  if (fileImp.files?.length) {
+    await importVfxJsonFiles(fileImp.files);
   }
   fileImp.value = "";
 });
 
+// Global Drag-and-Drop .vfx.json onto .ide-shell
+const ideShellEl = document.querySelector(".ide-shell");
+const globalDropOverlay = document.getElementById("global-drop-overlay");
+let globalDragDepth = 0;
+
+// @section has_external_files | 判断拖拽载荷是否来自操作系统外部文件而非内部节点
+function hasExternalFiles(dt) {
+  if (!dt?.types) return false;
+  const types = [...dt.types];
+  if (types.includes("application/vfx-asset") || types.includes("text/vfx-path")) return false;
+  return types.includes("Files");
+}
+
+ideShellEl?.addEventListener("dragenter", e => {
+  if (!hasExternalFiles(e.dataTransfer)) return;
+  e.preventDefault();
+  globalDragDepth++;
+  globalDropOverlay?.classList.remove("hidden");
+});
+ideShellEl?.addEventListener("dragover", e => {
+  if (!hasExternalFiles(e.dataTransfer)) return;
+  e.preventDefault();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+  globalDropOverlay?.classList.remove("hidden");
+});
+ideShellEl?.addEventListener("dragleave", e => {
+  if (!hasExternalFiles(e.dataTransfer)) return;
+  globalDragDepth = Math.max(0, globalDragDepth - 1);
+  if (globalDragDepth === 0) {
+    globalDropOverlay?.classList.add("hidden");
+  }
+});
+ideShellEl?.addEventListener("drop", async e => {
+  globalDragDepth = 0;
+  globalDropOverlay?.classList.add("hidden");
+  if (!hasExternalFiles(e.dataTransfer)) return;
+  e.preventDefault();
+  if (e.dataTransfer?.files?.length) {
+    await importVfxJsonFiles(e.dataTransfer.files);
+  }
+});
+
+// Keyboard Shortcuts Help Modal
+const shortcutsModalEl = document.getElementById("shortcuts-modal");
+// @section shortcuts_modal_helpers | 打开关闭快捷键速查弹窗并同步可见状态
+function isShortcutsModalOpen() {
+  return Boolean(shortcutsModalEl && !shortcutsModalEl.classList.contains("hidden"));
+}
+function openShortcutsModal() {
+  shortcutsModalEl?.classList.remove("hidden");
+}
+function closeShortcutsModal() {
+  shortcutsModalEl?.classList.add("hidden");
+}
+document.getElementById("btn-shortcuts")?.addEventListener("click", () => {
+  if (isShortcutsModalOpen()) closeShortcutsModal();
+  else openShortcutsModal();
+});
+document.getElementById("sc-close")?.addEventListener("click", closeShortcutsModal);
+shortcutsModalEl?.addEventListener("click", e => {
+  if (e.target === shortcutsModalEl) closeShortcutsModal();
+});
+
 // Keyboard shortcuts
 window.addEventListener("keydown", e => {
+  if (e.key === "Escape" && isShortcutsModalOpen()) {
+    e.preventDefault();
+    closeShortcutsModal();
+    return;
+  }
   if (sketchModal.isOpen || aiConfigModal.isOpen || paletteModal.isOpen || genPopover.isOpen || remixModal.isOpen) return;
   const activeEl = document.activeElement;
   const tag = activeEl?.tagName;
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || activeEl?.isContentEditable) return;
   const mod = e.metaKey || e.ctrlKey;
+  if (!mod && !e.altKey && (e.key === "?" || (e.shiftKey && e.key === "/"))) {
+    e.preventDefault();
+    if (isShortcutsModalOpen()) closeShortcutsModal();
+    else openShortcutsModal();
+    return;
+  }
+  if (isShortcutsModalOpen()) return;
   if (mod && e.key.toLowerCase() === "s") {
     e.preventDefault();
     const t = tabs.activeTab;
@@ -1630,9 +2169,42 @@ function findFirstFile(entries) {
   return null;
 }
 
-// @section boot_studio | 初始化工作室目录模板自定义资产并打开首个工程
+// @section resolve_template_param | 按地址栏模板标识或文件名匹配内置模板对象
+function resolveTemplateParam(rawParam, templates = []) {
+  const raw = String(rawParam || "").trim();
+  if (!raw || !Array.isArray(templates) || !templates.length) return null;
+  const stem = raw.replace(/\.vfx\.json$/i, "");
+  const lower = raw.toLowerCase();
+  const lowerStem = stem.toLowerCase();
+  return templates.find(t => {
+    if (!t) return false;
+    const tFile = String(t.fileName || t.file || "");
+    const tStem = tFile.replace(/\.vfx\.json$/i, "");
+    return t.id === raw
+      || t.id === stem
+      || tFile === raw
+      || tStem === stem
+      || t.data?.id === raw
+      || String(t.id || "").toLowerCase() === lowerStem
+      || tFile.toLowerCase() === lower
+      || tStem.toLowerCase() === lowerStem;
+  }) || null;
+}
+
+// @section pick_initial_sample_path | 优先挑选默认月牙斩击示例否则回退至目录树首个文件
+function pickInitialSamplePath(entries) {
+  const paths = collectTreePaths(entries);
+  if (paths.has("samples/attack_crescent.vfx.json")) {
+    return "samples/attack_crescent.vfx.json";
+  }
+  return findFirstFile(entries);
+}
+
+// @section boot_studio | 双模式初始化工作室模板资产深链接与首屏实时动画预览
 async function boot() {
   try {
+    await fsClient.init();
+    syncStudioModeUi(fsClient.mode);
     await migrateLegacyLocalStorage();
     const [entries, templates, catalog, shapes, genList, aiCfg] = await Promise.all([
       fsClient.fetchTree(),
@@ -1649,15 +2221,52 @@ async function boot() {
     loadedGenAssets = (await Promise.all(generatedManifest.map(hotLoadGeneratedEntry))).filter(Boolean);
     rebuildRegistry();
     sidebar.setData({ entries, templates, hiddenNodes: catalog.hidden || [], customShapes, registry });
-    const first = findFirstFile(entries);
-    if (first) {
-      const data = await fsClient.readFile(first);
-      tabs.openTab(first, data);
-    } else {
-      document.getElementById("graph-empty").classList.remove("hidden");
+
+    // Support URL deep-linking via ?template=<id> or ?tpl=<id>
+    let openedPath = null;
+    try {
+      const params = new URLSearchParams(window.location?.search || "");
+      const tplParam = (params.get("template") || params.get("tpl") || "").trim();
+      if (tplParam) {
+        const matchedTpl = resolveTemplateParam(tplParam, templates);
+        if (matchedTpl?.data) {
+          const tplId = safeFileBase(
+            matchedTpl.id || String(matchedTpl.fileName || matchedTpl.file || "").replace(/\.vfx\.json$/i, "") || matchedTpl.name
+          );
+          const targetPath = `samples/${tplId}.vfx.json`;
+          const treePaths = collectTreePaths(entries);
+          if (!treePaths.has(targetPath)) {
+            const copy = structuredClone(matchedTpl.data);
+            copy.meta = { ...(copy.meta || {}), source: "template", updatedAt: new Date().toISOString() };
+            await fsClient.writeFile(targetPath, copy);
+            await refreshTree();
+          }
+          const data = await fsClient.readFile(targetPath);
+          tabs.openTab(targetPath, data);
+          openedPath = targetPath;
+        }
+      }
+    } catch (deepErr) {
+      showToast(`打开指定模板失败：${deepErr?.message || deepErr}`);
+    }
+
+    if (!openedPath) {
+      const initial = pickInitialSamplePath(entries);
+      if (initial) {
+        const data = await fsClient.readFile(initial);
+        tabs.openTab(initial, data);
+        openedPath = initial;
+      } else {
+        document.getElementById("graph-empty").classList.remove("hidden");
+      }
+    }
+
+    if (openedPath) {
+      playing = true;
+      stagePanel.syncMeta();
     }
   } catch (err) {
-    showToast(err?.message || "无法连接本地 VFX Studio 服务");
+    showToast(err?.message || "初始化 VFX Studio 失败");
     document.getElementById("graph-empty").classList.remove("hidden");
   }
 }

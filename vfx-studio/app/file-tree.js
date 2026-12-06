@@ -73,6 +73,7 @@ export class SidebarController {
     this.ctxMenuEl = opts.ctxMenuEl;
     this.registry = opts.registry;
     this.callbacks = opts.callbacks;
+    this.isBrowserMode = opts.isBrowserMode || (() => false);
 
     this.entries = [];
     this.templates = [];
@@ -379,10 +380,11 @@ export class SidebarController {
       addBtn("重命名", () => this.callbacks.onRenameEntry(item));
       if (isFile) {
         addBtn("复制副本", () => this.callbacks.onDuplicateFile(item));
+        addBtn("导出 .vfx.json", () => this.callbacks.onExportFileJson?.(item));
       }
       addBtn("删除", () => this.callbacks.onDeleteEntry(item), true);
       addSep();
-      addBtn("复制磁盘路径", () => this.callbacks.onCopyPath(item.path));
+      addBtn(this.isBrowserMode() ? "复制虚拟路径" : "复制磁盘路径", () => this.callbacks.onCopyPath(item.path));
     }
 
     this._positionMenu(x, y);

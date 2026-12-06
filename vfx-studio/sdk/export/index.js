@@ -3,6 +3,7 @@
  * - GIF89a animated encoder + render frame compositor
  * - APNG animated & PNG single-frame RGBA encoder
  * - Sprite sheet packer + 5-engine atlas manifest exporters
+ * - Zero-dependency ZIP (STORE) archiver & reader
  */
 // @section export_gif | 统一导出 GIF89a 动图编码与前后景帧合成函数
 export { encodeGifRgbaFrames, composeRenderFramesRgba } from "./gif.js";
@@ -19,3 +20,5 @@ export {
   formatCssKeyframes,
   buildEngineExports
 } from "./atlas.js";
+// @section export_zip | 统一导出零依赖浏览器安全 ZIP 打包与解析函数
+export { encodeZip, decodeZipEntries } from "./zip.js";

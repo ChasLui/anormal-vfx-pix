@@ -198,13 +198,22 @@ export function derivePaletteColors(colors, opts = {}) {
   return rgbs.map(rgb => rgbToHex(rgb).toLowerCase());
 }
 
+// @section trim_underscores | 以线性复杂度裁剪字符串首尾下划线
+function trimUnderscores(str) {
+  let start = 0;
+  let end = str.length;
+  while (start < end && str.charCodeAt(start) === 95) start++;
+  while (end > start && str.charCodeAt(end - 1) === 95) end--;
+  return str.slice(start, end);
+}
+
 // @section build_derived_palette | 构造带确定性标识与七阶 RGB 的派生色板资产
 export function buildDerivedPalette(basePalette, opts = {}, meta = {}) {
   const isArr = Array.isArray(basePalette);
   const rawBaseId = !isArr && typeof basePalette?.id === "string" && basePalette.id.trim()
     ? basePalette.id.trim()
     : "custom";
-  const safeBaseId = rawBaseId.toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "") || "pal";
+  const safeBaseId = trimUnderscores(rawBaseId.toLowerCase().replace(/[^a-z0-9_]+/g, "_")) || "pal";
   const baseName = !isArr && typeof basePalette?.name === "string" && basePalette.name.trim()
     ? basePalette.name.trim()
     : rawBaseId;

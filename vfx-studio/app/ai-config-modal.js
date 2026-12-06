@@ -10,9 +10,9 @@
 import { esc } from "./html.js";
 
 const OPENAI_PRESETS = [
-  { id: "openai", label: "OpenAI", baseUrl: "https://api.openai.com/v1", model: "gpt-4o-mini" },
+  { id: "openrouter", label: "OpenRouter (推荐 CORS)", baseUrl: "https://openrouter.ai/api/v1", model: "openai/gpt-4o-mini" },
   { id: "deepseek", label: "DeepSeek", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat" },
-  { id: "openrouter", label: "OpenRouter", baseUrl: "https://openrouter.ai/api/v1", model: "anthropic/claude-sonnet-4" },
+  { id: "openai", label: "OpenAI", baseUrl: "https://api.openai.com/v1", model: "gpt-4o-mini" },
   { id: "siliconflow", label: "硅基流动", baseUrl: "https://api.siliconflow.cn/v1", model: "Qwen/Qwen3-Coder-480B-A35B-Instruct" }
 ];
 
@@ -35,6 +35,13 @@ const SVG_REFRESH = `<svg viewBox="0 0 16 16" width="12" height="12"><path d="M1
 // @section format_ai_button_badge | 格式化顶栏 AI 通道按钮状态徽标与悬浮提示
 export function formatAiButtonBadge(cfg) {
   if (!cfg) return { ready: false, text: "AI 配置", title: "点击配置 AI 通道" };
+  if (cfg.provider === "offline") {
+    return {
+      ready: true,
+      text: "离线合成",
+      title: "零配置离线智能合成引擎就绪（浏览器本地确定性合成，无需 API Key）"
+    };
+  }
   const clis = Array.isArray(cfg.detectedClis) ? cfg.detectedClis : [];
   if (cfg.provider === "cli") {
     const activeCli = clis.find(c => c.id === cfg.cliTool);
@@ -54,18 +61,24 @@ export function formatAiButtonBadge(cfg) {
   if (cfg.provider === "anthropic") {
     const ready = Boolean(cfg.hasAnthropicApiKey);
     const shortModel = (cfg.anthropicModel || "Anthropic").split("/").pop().slice(0, 18);
+    const suffix = cfg.browserMode ? "直连" : "兼容";
     return {
       ready,
-      text: ready ? `AI · Anthropic` : "AI · 未填 Key",
-      title: ready ? `Anthropic 兼容: ${shortModel} (${cfg.anthropicBaseUrl})` : "请点击填写 Anthropic 兼容 API Key"
+      text: ready ? "AI · Anthropic" : "AI · 未填 Key",
+      title: ready
+        ? `Anthropic ${suffix}: ${shortModel} (${cfg.anthropicBaseUrl})`
+        : "请点击填写 Anthropic 兼容 API Key"
     };
   }
   const ready = Boolean(cfg.hasApiKey);
   const shortModel = (cfg.model || "OpenAI").split("/").pop().slice(0, 18);
+  const suffix = cfg.browserMode ? "直连" : "兼容";
   return {
     ready,
-    text: ready ? `AI · OpenAI` : "AI · 未填 Key",
-    title: ready ? `OpenAI 兼容: ${shortModel} (${cfg.baseUrl})` : "请点击填写 OpenAI 兼容 API Key"
+    text: ready ? "AI · OpenAI" : "AI · 未填 Key",
+    title: ready
+      ? `OpenAI ${suffix}: ${shortModel} (${cfg.baseUrl})`
+      : "请点击填写 OpenAI 兼容 API Key"
   };
 }
 
@@ -77,6 +90,7 @@ export class AiConfigModal {
     this.onToast = onToast || (() => {});
 
     this.provider = "cli";
+    this.browserMode = false;
     this.cliTool = "claude";
     this.config = null;
     this.testing = false;
@@ -108,12 +122,29 @@ export class AiConfigModal {
         </div>
 
         <div class="aic-tabs" id="aic-provider-tabs">
+          <button type="button" class="aic-tab hidden" data-prov="offline">离线智能合成</button>
           <button type="button" class="aic-tab" data-prov="cli">本机 CLI</button>
           <button type="button" class="aic-tab" data-prov="openai">OpenAI 兼容</button>
           <button type="button" class="aic-tab" data-prov="anthropic">Anthropic 兼容</button>
         </div>
 
         <div class="aic-body">
+          <!-- Pane 0: Browser Zero-Config Offline Smart Synthesizer -->
+          <section class="aic-pane hidden" id="aic-pane-offline">
+            <div class="aic-offline-card">
+              <div class="aic-offline-head">
+                <span class="aic-offline-title">离线智能合成引擎（零配置 · 默认启用）</span>
+                <span class="aic-offline-badge">0 API Key</span>
+              </div>
+              <ul class="aic-offline-list">
+                <li>纯浏览器本地确定性语义解析：直接将中英文描述合成为完整 2D/3D 特效工程、7 阶 Rec.709 色板、投射物、循环发射器与多曲线形态。</li>
+                <li>无需填写任何密钥、零网络延迟、零费用，支持在 GitHub Pages 与离线环境下开箱即用。</li>
+                <li>如需接入云端大模型，可切换至「OpenAI 兼容直连」或「Anthropic 兼容直连」（BYOK，密钥仅驻留当前页面内存，不落盘 localStorage）。</li>
+              </ul>
+            </div>
+            <div class="aic-cli-browser-note">提示：本机 CLI（claude / codex / gemini）仅在本地 Node 服务模式（npm start）下可用。</div>
+          </section>
+
           <!-- Pane 1: Local CLI -->
           <section class="aic-pane" id="aic-pane-cli">
             <div class="aic-sec-head">
@@ -162,7 +193,10 @@ export class AiConfigModal {
               <label class="aic-lbl" for="aic-oai-model">Model</label>
               <input id="aic-oai-model" class="aic-inp" type="text" placeholder="gpt-4o-mini / deepseek-chat / gemini-2.5-pro" autocomplete="off" />
             </div>
-            <div class="aic-note">支持任意 OpenAI 兼容接口（自动补全 /chat/completions、SSE 流式保活与截断自动续写）。</div>
+            <div class="aic-browser-tip hidden" id="aic-oai-browser-tip">
+              浏览器直连模式 (BYOK)：API Key 仅保存在当前标签页内存中（不落盘 localStorage，关闭页面即销毁），绝不经过第三方服务器。直连需目标端点支持浏览器 CORS（推荐 OpenRouter 或支持 CORS 的中转/DeepSeek）。
+            </div>
+            <div class="aic-note" id="aic-oai-note">支持任意 OpenAI 兼容接口（自动补全 /chat/completions、SSE 流式保活与截断自动续写）。</div>
           </section>
 
           <!-- Pane 3: Anthropic Compatible API -->
@@ -194,7 +228,10 @@ export class AiConfigModal {
                 <input id="aic-ant-ver" class="aic-inp" type="text" value="2023-06-01" autocomplete="off" />
               </div>
             </div>
-            <div class="aic-note">支持官方 Anthropic 与兼容 Messages 协议的中转/国产端点（自动补全 /v1/messages 与 SSE 流式续写）。</div>
+            <div class="aic-browser-tip hidden" id="aic-ant-browser-tip">
+              浏览器直连模式 (BYOK)：API Key 仅保存在当前标签页内存中（不落盘 localStorage，关闭页面即销毁），请求会自动附带 anthropic-dangerous-direct-browser-access 头。如遇 CORS 限制，可改用「离线智能合成」或本地运行 npm start。
+            </div>
+            <div class="aic-note" id="aic-ant-note">支持官方 Anthropic 与兼容 Messages 协议的中转/国产端点（自动补全 /v1/messages 与 SSE 流式续写）。</div>
           </section>
 
           <!-- Connectivity Probe Result Banner -->
@@ -296,10 +333,13 @@ export class AiConfigModal {
   }
 
   _setProviderTab(prov) {
-    this.provider = ["cli", "openai", "anthropic"].includes(prov) ? prov : "openai";
+    const allowed = this.browserMode ? ["offline", "openai", "anthropic"] : ["cli", "openai", "anthropic"];
+    const fallback = this.browserMode ? "offline" : "openai";
+    this.provider = allowed.includes(prov) ? prov : fallback;
     this.el.querySelectorAll("#aic-provider-tabs .aic-tab").forEach(b => {
       b.classList.toggle("active", b.dataset.prov === this.provider);
     });
+    this.el.querySelector("#aic-pane-offline")?.classList.toggle("hidden", this.provider !== "offline");
     this.el.querySelector("#aic-pane-cli").classList.toggle("hidden", this.provider !== "cli");
     this.el.querySelector("#aic-pane-openai").classList.toggle("hidden", this.provider !== "openai");
     this.el.querySelector("#aic-pane-anthropic").classList.toggle("hidden", this.provider !== "anthropic");
@@ -366,17 +406,32 @@ export class AiConfigModal {
 
   _applyConfigToForm(cfg) {
     this.config = cfg;
+    this.browserMode = Boolean(cfg?.browserMode);
     const clis = Array.isArray(cfg.detectedClis) ? cfg.detectedClis : [];
     this.cliTool = cfg.cliTool || clis[0]?.id || "claude";
-    this._setProviderTab(cfg.provider || (clis.length ? "cli" : "openai"));
-    this._renderCliCards(clis);
+
+    // Sync browser vs server provider tabs & BYOK guidance
+    const offTab = this.el.querySelector('#aic-provider-tabs .aic-tab[data-prov="offline"]');
+    const cliTab = this.el.querySelector('#aic-provider-tabs .aic-tab[data-prov="cli"]');
+    const oaiTab = this.el.querySelector('#aic-provider-tabs .aic-tab[data-prov="openai"]');
+    const antTab = this.el.querySelector('#aic-provider-tabs .aic-tab[data-prov="anthropic"]');
+    offTab?.classList.toggle("hidden", !this.browserMode);
+    cliTab?.classList.toggle("hidden", this.browserMode);
+    if (oaiTab) oaiTab.textContent = this.browserMode ? "OpenAI 直连 (BYOK)" : "OpenAI 兼容";
+    if (antTab) antTab.textContent = this.browserMode ? "Anthropic 直连 (BYOK)" : "Anthropic 兼容";
+    this.el.querySelector("#aic-oai-browser-tip")?.classList.toggle("hidden", !this.browserMode);
+    this.el.querySelector("#aic-ant-browser-tip")?.classList.toggle("hidden", !this.browserMode);
+
+    const defaultProv = this.browserMode ? "offline" : (clis.length ? "cli" : "openai");
+    this._setProviderTab(cfg.provider || defaultProv);
+    if (!this.browserMode) this._renderCliCards(clis);
 
     this.el.querySelector("#aic-cli-model").value = cfg.cliModel || "sonnet";
     this.el.querySelector("#aic-codex-http-provider").value = cfg.codexHttpProvider || "";
-    this.el.querySelector("#aic-oai-url").value = cfg.baseUrl || "https://api.openai.com/v1";
+    this.el.querySelector("#aic-oai-url").value = cfg.baseUrl || (this.browserMode ? "https://openrouter.ai/api/v1" : "https://api.openai.com/v1");
     this.el.querySelector("#aic-oai-key").value = "";
     this.el.querySelector("#aic-oai-key").placeholder = cfg.hasApiKey ? "已保存密钥（留空保持不变）" : "sk-...";
-    this.el.querySelector("#aic-oai-model").value = cfg.model || "gpt-4o-mini";
+    this.el.querySelector("#aic-oai-model").value = cfg.model || (this.browserMode ? "openai/gpt-4o-mini" : "gpt-4o-mini");
 
     this.el.querySelector("#aic-ant-url").value = cfg.anthropicBaseUrl || "https://api.anthropic.com";
     this.el.querySelector("#aic-ant-key").value = "";
@@ -490,9 +545,11 @@ export class AiConfigModal {
     testBtn.textContent = "测试中...";
 
     const draft = this._collectDraftPayload();
-    const provLabel = draft.provider === "cli"
-      ? `本机 CLI (${draft.cliTool})`
-      : (draft.provider === "anthropic" ? `Anthropic 兼容 (${draft.anthropicModel || "未填模型"})` : `OpenAI 兼容 (${draft.model || "未填模型"})`);
+    const provLabel = draft.provider === "offline"
+      ? "离线智能合成引擎"
+      : (draft.provider === "cli"
+        ? `本机 CLI (${draft.cliTool})`
+        : (draft.provider === "anthropic" ? `Anthropic 兼容 (${draft.anthropicModel || "未填模型"})` : `OpenAI 兼容 (${draft.model || "未填模型"})`));
 
     this._setProbeState({
       loading: true,

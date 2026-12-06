@@ -116,8 +116,11 @@ async function processJob(payload) {
   }
 }
 
-self.onmessage = e => {
-  const payload = e.data || {};
+// @section worker_onmessage | 校验消息来源与载荷结构并入队执行烘焙任务
+self.onmessage = event => {
+  if (event.origin && self.location?.origin && event.origin !== self.location.origin) return;
+  if (!event.data || typeof event.data !== "object" || Array.isArray(event.data)) return;
+  const payload = event.data;
   if (payload.nodeId != null) {
     latestJobByNode.set(payload.nodeId, payload.jobId);
   }

@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="description" content="零依赖纯 ES Module 与 WASM SIMD128 四层白模程序化像素特效引擎、同步 DSP 音效合成器、MC 3D 导出管线与可视化 VFX Studio" />
-  <title>Anormal VFX Pix — 四层白模像素特效引擎与在线演练台</title>
+  <meta name="description" content="零依赖纯 ES Module 与 WASM SIMD128 四层白模程序化像素特效引擎、100% 浏览器在线 VFX Studio、同步 DSP 音效与 MC 3D ZIP 导出管线" />
+  <title>Anormal VFX Pix — 四层白模像素特效引擎与在线 VFX Studio</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%23ffffff'/%3E%3Cstop offset='0.55' stop-color='%235e9eff'/%3E%3Cstop offset='1' stop-color='%231c3a75'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='24' height='24' rx='6' fill='url(%23g)'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="./site.css" />
 </head>
@@ -22,8 +22,9 @@
         <a href="#performance">性能基准</a>
         <a href="#showcase">工作室画廊</a>
         <a href="#quickstart">快速开始</a>
+        <a class="nav-pill primary studio-cta" href="./studio/">启动在线 VFX Studio</a>
         <a class="nav-pill" href="./sdk/preview/viewer.html">SDK 验收台</a>
-        <a class="nav-pill primary" href="https://github.com/ChasLui/anormal-vfx-pix" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a class="nav-pill" href="https://github.com/ChasLui/anormal-vfx-pix" target="_blank" rel="noopener noreferrer">GitHub</a>
       </nav>
     </div>
   </header>
@@ -31,16 +32,35 @@
   <main class="container">
     <section class="hero" id="playground">
       <div class="hero-copy">
-        <p class="eyebrow">ZERO-DEPENDENCY · PURE ESM · WASM SIMD128 · PIXEL VFX + DSP AUDIO</p>
+        <p class="eyebrow">ZERO-INSTALL BROWSER STUDIO · PURE ESM · WASM SIMD128 · 2D PIXEL + 3D MC + DSP AUDIO</p>
         <h1>白模四层可组合像素特效引擎</h1>
         <p class="lead">
-          浏览器内直接运行内联 WASM SIMD128 像素渲染内核与 44.1 kHz 程序化 DSP 音效引擎（自动纯 JS 回退，0 像素差异）：自由切换 <span id="hero-tpl-summary">26 套内置模板（22 套 2D 像素 + 4 套 MC 3D 模板）</span>，实时替换 <span id="hero-pal-count">23 套</span> 7 阶色板与色相派生、注入物理元素、一键生成程序化变体、检视 0–6 阶白模质量遥测，并纯浏览器直出 PNG / GIF / APNG / Godot / Unity / Phaser / Aseprite / CSS 与 WAV 音效。
+          完整 <strong>VFX Studio 现已 100% 在浏览器内零安装运行</strong>（IndexedDB 本地持久化、2D 像素 + 3D WebGL 实时舞台、节点图编排、多曲线分镜画板、离线与 BYOK AI 生成）。下方亦可直接演练内联 WASM SIMD128 像素与 44.1 kHz DSP 音效引擎（自动纯 JS 回退，0 像素差）：自由切换 <span id="hero-tpl-summary">26 套内置模板（22 套 2D 像素 + 4 套 MC 3D 模板）</span>，实时替换 <span id="hero-pal-count">23 套</span> 7 阶色板与色相派生、注入物理元素、一键生成变体，并纯浏览器直出 PNG / GIF / APNG / WebM / Godot / Unity / Phaser / Aseprite / CSS / MC 3D ZIP 与 WAV 音效。
         </p>
         <div class="hero-actions">
-          <a class="btn primary" href="./sdk/preview/viewer.html">打开 SDK 完整验收台</a>
+          <a class="btn primary studio-cta" href="./studio/">启动在线 VFX Studio →</a>
+          <a class="btn" href="./sdk/preview/viewer.html">打开 SDK 完整验收台</a>
           <a class="btn" href="#performance">查看 WASM 性能实测</a>
-          <a class="btn" href="#quickstart">本地启动 VFX Studio</a>
+          <a class="btn" href="#quickstart">本地部署 / CLI</a>
           <span class="pill mono" id="status-pill" role="status" aria-live="polite">正在初始化 WASM SIMD128 / ESM 引擎…</span>
+        </div>
+        <div class="hero-highlights" aria-label="在线 Studio 核心能力">
+          <div class="highlight-item">
+            <strong class="highlight-title">零安装即用 · IndexedDB 持久化</strong>
+            <span class="highlight-desc">完整三栏节点工作台，本地项目树与自定义色板自动保存</span>
+          </div>
+          <div class="highlight-item">
+            <strong class="highlight-title">2D 像素 + 3D WebGL 实时舞台</strong>
+            <span class="highlight-desc">内联 WASM SIMD128 渲染与 DSP 音频核，5-Pass 深度后处理</span>
+          </div>
+          <div class="highlight-item">
+            <strong class="highlight-title">全格式纯端直出</strong>
+            <span class="highlight-desc">GIF / APNG / WebM / 五引擎图集与 MC 3D (RP+BP) ZIP</span>
+          </div>
+          <div class="highlight-item">
+            <strong class="highlight-title">离线 + BYOK 文生特效</strong>
+            <span class="highlight-desc">零配置离线生成或自带 OpenAI / Anthropic 密钥直连创作</span>
+          </div>
         </div>
       </div>
 
@@ -52,6 +72,7 @@
               <span class="mono muted" id="tpl-meta">128×128 · 24 fps</span>
             </div>
             <div class="head-controls">
+              <a class="btn sm studio-edit-btn" id="btn-open-in-studio" href="./studio/?template=tpl_attack_crescent">在 VFX Studio 中编辑 →</a>
               <div class="seg" id="scale-seg" role="group" aria-label="画布缩放">
                 <button type="button" class="seg-btn" data-scale="2">2×</button>
                 <button type="button" class="seg-btn active" data-scale="3">3×</button>
@@ -99,6 +120,7 @@
                 <button type="button" class="btn sm" id="btn-exp-unity">Unity Atlas</button>
                 <button type="button" class="btn sm" id="btn-exp-phaser">Phaser 3</button>
                 <button type="button" class="btn sm" id="btn-exp-css">CSS 动画</button>
+                <button type="button" class="btn sm mc3d-btn hidden" id="btn-exp-mc3d" title="纯浏览器导出 Minecraft Bedrock 3D 资源包 + 行为包 ZIP">导出 MC 3D ZIP</button>
               </div>
             </div>
             <div class="scrubber-row">
@@ -284,15 +306,24 @@
         <div class="gallery-grid">
           <figure class="card gallery-item">
             <img src="./assets/celestial_sword_array.gif" alt="太虚万剑归宗旗舰 2D 像素特效" loading="lazy" />
-            <figcaption><strong>太虚万剑归宗</strong><span class="muted">Celestial Sword Array</span></figcaption>
+            <figcaption>
+              <div class="gal-meta"><strong>太虚万剑归宗</strong><span class="muted">Celestial Sword Array</span></div>
+              <a class="gallery-link" href="./studio/?template=tpl_attack_crescent">在 Studio 中编辑 →</a>
+            </figcaption>
           </figure>
           <figure class="card gallery-item">
             <img src="./assets/heavenly_thunder_dragon.gif" alt="九霄雷龙降世旗舰 2D 像素特效" loading="lazy" />
-            <figcaption><strong>九霄雷龙降世</strong><span class="muted">Heavenly Thunder Dragon</span></figcaption>
+            <figcaption>
+              <div class="gal-meta"><strong>九霄雷龙降世</strong><span class="muted">Heavenly Thunder Dragon</span></div>
+              <a class="gallery-link" href="./studio/?template=tpl_impact_thunder">在 Studio 中编辑 →</a>
+            </figcaption>
           </figure>
           <figure class="card gallery-item">
             <img src="./assets/singularity_eclipse.gif" alt="终焉奇点·天蚀崩界旗舰 2D 像素特效" loading="lazy" />
-            <figcaption><strong>终焉奇点·天蚀崩界</strong><span class="muted">Singularity Eclipse</span></figcaption>
+            <figcaption>
+              <div class="gal-meta"><strong>终焉奇点·天蚀崩界</strong><span class="muted">Singularity Eclipse</span></div>
+              <a class="gallery-link" href="./studio/?template=tpl_aoe_gravity">在 Studio 中编辑 →</a>
+            </figcaption>
           </figure>
         </div>
       </div>
@@ -305,15 +336,24 @@
         <div class="gallery-grid">
           <figure class="card gallery-item">
             <img src="./assets/mc3d_molten_slash.gif" alt="3D 炽焰斩击 MC 3D WebGL1 样例" loading="lazy" />
-            <figcaption><strong>3D 炽焰斩击</strong><span class="muted">MC 3D Molten Slash</span></figcaption>
+            <figcaption>
+              <div class="gal-meta"><strong>3D 炽焰斩击</strong><span class="muted">MC 3D Molten Slash</span></div>
+              <a class="gallery-link" href="./studio/?template=mc3d_molten_slash">在 Studio 中编辑 →</a>
+            </figcaption>
           </figure>
           <figure class="card gallery-item">
             <img src="./assets/mc3d_ink_gold_crescent.gif" alt="3D 水墨流金双遍斩 MC 3D WebGL1 样例" loading="lazy" />
-            <figcaption><strong>3D 水墨流金双遍斩</strong><span class="muted">MC 3D Ink &amp; Gold Crescent</span></figcaption>
+            <figcaption>
+              <div class="gal-meta"><strong>3D 水墨流金双遍斩</strong><span class="muted">MC 3D Ink &amp; Gold Crescent</span></div>
+              <a class="gallery-link" href="./studio/?template=mc3d_ink_gold_crescent">在 Studio 中编辑 →</a>
+            </figcaption>
           </figure>
           <figure class="card gallery-item">
             <img src="./assets/mc3d_hex_aegis_beam.gif" alt="3D 晶盾法阵与奥术光柱 MC 3D WebGL1 样例" loading="lazy" />
-            <figcaption><strong>3D 晶盾法阵与奥术光柱</strong><span class="muted">MC 3D Hex Aegis &amp; Beam</span></figcaption>
+            <figcaption>
+              <div class="gal-meta"><strong>3D 晶盾法阵与奥术光柱</strong><span class="muted">MC 3D Hex Aegis &amp; Beam</span></div>
+              <a class="gallery-link" href="./studio/?template=mc3d_hex_aegis_beam">在 Studio 中编辑 →</a>
+            </figcaption>
           </figure>
         </div>
       </div>
@@ -326,15 +366,24 @@
         <div class="gallery-grid">
           <figure class="card gallery-item">
             <img src="./assets/dimensional_slash.gif" alt="次元斩击像素特效样例" loading="lazy" />
-            <figcaption><strong>次元斩击</strong><span class="muted">Dimensional Slash</span></figcaption>
+            <figcaption>
+              <div class="gal-meta"><strong>次元斩击</strong><span class="muted">Dimensional Slash</span></div>
+              <a class="gallery-link" href="./studio/?template=tpl_attack_flame">在 Studio 中编辑 →</a>
+            </figcaption>
           </figure>
           <figure class="card gallery-item">
             <img src="./assets/black_hole.gif" alt="虚空黑洞像素特效样例" loading="lazy" />
-            <figcaption><strong>虚空黑洞</strong><span class="muted">Void Black Hole</span></figcaption>
+            <figcaption>
+              <div class="gal-meta"><strong>虚空黑洞</strong><span class="muted">Void Black Hole</span></div>
+              <a class="gallery-link" href="./studio/?template=tpl_aoe_gravity">在 Studio 中编辑 →</a>
+            </figcaption>
           </figure>
           <figure class="card gallery-item">
             <img src="./assets/xianxia_sword_array.gif" alt="仙侠万剑阵像素特效样例" loading="lazy" />
-            <figcaption><strong>仙侠万剑阵</strong><span class="muted">Xianxia Sword Array</span></figcaption>
+            <figcaption>
+              <div class="gal-meta"><strong>仙侠万剑阵</strong><span class="muted">Xianxia Sword Array</span></div>
+              <a class="gallery-link" href="./studio/?template=tpl_cast_magic_sigil">在 Studio 中编辑 →</a>
+            </figcaption>
           </figure>
         </div>
       </div>
@@ -342,24 +391,36 @@
       <div class="gallery-group">
         <div class="gallery-subhead">
           <h3>VFX Studio 可视化工作室</h3>
-          <span class="mono muted">NODE GRAPH · 3D MC STAGE · SKETCH STUDIO · AI SANDBOX</span>
+          <span class="mono muted">NODE GRAPH · 3D MC STAGE · SKETCH STUDIO · BROWSER &amp; NODE DUAL-MODE</span>
         </div>
         <div class="gallery-grid cols-2">
           <figure class="card gallery-item wide">
             <img src="./assets/studio_mc3d_preview.png" alt="VFX Studio 3D MC WebGL1 实时舞台预览" loading="lazy" />
-            <figcaption><strong>3D MC WebGL1 实时舞台</strong><span class="muted">2D 像素 / 3D MC 一键切换，内置着色器与深度后处理节点</span></figcaption>
+            <figcaption>
+              <div class="gal-meta"><strong>3D MC WebGL1 实时舞台</strong><span class="muted">2D 像素 / 3D MC 一键切换，内置着色器、深度后处理与 ZIP 直出</span></div>
+              <a class="gallery-link" href="./studio/?template=mc3d_molten_slash">打开 3D 舞台 →</a>
+            </figcaption>
           </figure>
           <figure class="card gallery-item wide">
             <img src="./assets/studio_canvas.png" alt="VFX Studio 三栏节点编排画布" loading="lazy" />
-            <figcaption><strong>VFX Studio 节点编排</strong><span class="muted">三栏实时舞台预览与透明 MP4/PNG/WAV 导出</span></figcaption>
+            <figcaption>
+              <div class="gal-meta"><strong>VFX Studio 节点编排</strong><span class="muted">三栏实时舞台预览、IndexedDB 持久化与 GIF/APNG/WebM/Atlas 直出</span></div>
+              <a class="gallery-link" href="./studio/?template=tpl_attack_crescent">进入节点工作室 →</a>
+            </figcaption>
           </figure>
           <figure class="card gallery-item wide">
             <img src="./assets/sketch_studio.png" alt="多曲线与可旋转椭圆分镜画板" loading="lazy" />
-            <figcaption><strong>多曲线 &amp; 椭圆分镜画板</strong><span class="muted">自由手绘样条纠偏 + 文生特效 / 预设笔触双模式</span></figcaption>
+            <figcaption>
+              <div class="gal-meta"><strong>多曲线 &amp; 椭圆分镜画板</strong><span class="muted">自由手绘样条纠偏 + 文生特效 / 预设笔触双模式</span></div>
+              <a class="gallery-link" href="./studio/?template=tpl_attack_flame">打开曲线画板 →</a>
+            </figcaption>
           </figure>
           <figure class="card gallery-item wide">
             <img src="./assets/text_to_vfx.png" alt="右键文生特效与沙箱热加载弹窗" loading="lazy" />
-            <figcaption><strong>文生特效与双门禁热加载</strong><span class="muted">静态扫描 + 受限子进程 5 帧沙箱 + SEARCH/REPLACE 局改</span></figcaption>
+            <figcaption>
+              <div class="gal-meta"><strong>文生特效与离线 / BYOK AI</strong><span class="muted">浏览器支持离线确定性生成 + 自带密钥直连；本地模式支持双门禁沙箱</span></div>
+              <a class="gallery-link" href="./studio/">启动在线 Studio →</a>
+            </figcaption>
           </figure>
         </div>
       </div>
@@ -368,11 +429,26 @@
     <section class="section" id="quickstart">
       <div class="section-head">
         <h2>零依赖快速开始与 Agent 入口</h2>
-        <p class="muted">仅需 Node.js &gt;= 20，无需 <code>npm install</code>；支持浏览器 Studio、CLI、Minecraft 2D/3D 导出、多核并行池与 MCP / Code Mode。</p>
+        <p class="muted">打开浏览器即可直接进入完整 VFX Studio；本地部署仅需 Node.js &gt;= 20，无需 <code>npm install</code>，同时支持 CLI、Minecraft 2D/3D 导出、多核并行池与 MCP / Code Mode。</p>
       </div>
+
+      <article class="card quickstart-featured">
+        <div class="qs-featured-copy">
+          <span class="step-num">方式 1 · 推荐 · ZERO INSTALL</span>
+          <h3>方式 1：浏览器零安装即用（推荐）</h3>
+          <p class="muted">
+            无需下载代码或安装 Node.js：直接在现代浏览器中打开完整三栏 VFX Studio，内置 IndexedDB 本地项目文件系统、全部 26 套内置模板、2D 像素与 3D MC WebGL1 实时舞台、多曲线分镜画板、离线与 BYOK AI 生成，以及 GIF / APNG / WebM / 五引擎图集 / MC 3D (RP+BP) ZIP 纯端直出。
+          </p>
+        </div>
+        <div class="qs-featured-actions">
+          <a class="btn primary studio-cta" href="./studio/">立即启动在线 VFX Studio →</a>
+          <a class="btn" href="./sdk/preview/viewer.html">打开 SDK 完整验收台</a>
+        </div>
+      </article>
+
       <div class="code-grid cols-2">
         <article class="card code-card">
-          <h3>本地启动与全套质量门禁</h3>
+          <h3>方式 2：本地 Node Studio 与全套质量门禁</h3>
           <pre><code>git clone https://github.com/ChasLui/anormal-vfx-pix.git
 cd anormal-vfx-pix
 npm run doctor
@@ -381,7 +457,7 @@ npm start
 # 打开 http://127.0.0.1:4180/app/</code></pre>
         </article>
         <article class="card code-card">
-          <h3>CLI 离线渲染与 MC 2D / 3D 导出</h3>
+          <h3>方式 3：CLI 离线渲染与 MC 2D / 3D 导出</h3>
           <pre><code>node vfx-studio/sdk/cli/vfx.mjs render \
   vfx-studio/sdk/templates/attack_crescent.vfx.json out/crescent
 node vfx-studio/sdk/cli/vfx.mjs mc \
@@ -390,7 +466,7 @@ node vfx-studio/sdk/cli/vfx.mjs mc3d \
   vfx-studio/sdk/templates/mc3d_molten_slash.vfx.json out/mc3d --ns=pixvfx</code></pre>
         </article>
         <article class="card code-card">
-          <h3>Node.js 多核并行加速后端</h3>
+          <h3>方式 4：Node.js 多核并行加速后端</h3>
           <pre><code># 通过环境变量控制工作线程数（设为 0 可回退单核）
 VFX_WORKERS=8 node your-batch-render.mjs
 
@@ -399,7 +475,7 @@ import { registerNodeParallelBackend } from "./vfx-studio/sdk/node/parallel.mjs"
 const { workerCount } = registerNodeParallelBackend();</code></pre>
         </article>
         <article class="card code-card">
-          <h3>MCP Server &amp; Code Mode</h3>
+          <h3>方式 5：MCP Server &amp; Code Mode</h3>
           <pre><code># MCP stdio 服务（仓库根 .mcp.json 已注册）
 npm run mcp
 
@@ -414,8 +490,9 @@ const preview = vfx.renderPreviewFile(file);</code></pre>
 
   <footer class="footer">
     <div class="footer-inner">
-      <span>Anormal VFX Pix · MIT License · Zero External Dependencies · WASM SIMD128</span>
+      <span>Anormal VFX Pix · MIT License · Zero External Dependencies · WASM SIMD128 · Browser VFX Studio</span>
       <div class="footer-links">
+        <a href="./studio/">在线 VFX Studio</a>
         <a href="./sdk/preview/viewer.html">SDK 验收台</a>
         <a href="https://github.com/ChasLui/anormal-vfx-pix" target="_blank" rel="noopener noreferrer">Repository</a>
         <a href="https://github.com/ChasLui/anormal-vfx-pix/actions" target="_blank" rel="noopener noreferrer">CI Status</a>

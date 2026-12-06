@@ -7,6 +7,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createStudioServer, buildPortCandidates, listenWithFallback } from "./server.mjs";
 import { createVfxFile } from "./sdk/core/vfx-file.js";
+import { getElementKit } from "./sdk/audio/element_kits.js";
+import { readFileIfExists } from "./sdk/node/fs-safe.mjs";
 import {
   staticSafetyCheck,
   sanitizeErrorText,
@@ -34,7 +36,7 @@ import {
 } from "./ai/code-indexer.mjs";
 
 const DIR = path.dirname(fileURLToPath(import.meta.url));
-const SHARED_AI_LOCK = path.join(os.tmpdir(), "vfx-anormal-agent-test.lock");
+const SHARED_AI_LOCK = path.join(DIR, "projects", ".vfx-test-ai.lock");
 const HAS_PERMISSION_MODEL = process.allowedNodeEnvironmentFlags?.has("--permission")
   || process.allowedNodeEnvironmentFlags?.has("--experimental-permission");
 
@@ -67,25 +69,36 @@ async function withServer(fn) {
 }
 
 async function withSharedAiConfigLock(fn) {
+  fs.mkdirSync(path.dirname(SHARED_AI_LOCK), { recursive: true });
   let fd = null;
   const started = Date.now();
   while (fd === null) {
     try {
-      fd = fs.openSync(SHARED_AI_LOCK, "wx");
+      fd = fs.openSync(SHARED_AI_LOCK, "wx", 0o600);
     } catch (err) {
       if (err?.code !== "EEXIST") throw err;
+      let stFd = -1;
       try {
-        if (Date.now() - fs.statSync(SHARED_AI_LOCK).mtimeMs > 5 * 60 * 1000) {
-          fs.rmSync(SHARED_AI_LOCK, { force: true });
+        stFd = fs.openSync(SHARED_AI_LOCK, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+        if (Date.now() - fs.fstatSync(stFd).mtimeMs > 5 * 60 * 1000) {
+          fs.closeSync(stFd);
+          stFd = -1;
+          const staleTmp = `${SHARED_AI_LOCK}.reclaim.${process.pid}.${Date.now()}`;
+          fs.renameSync(SHARED_AI_LOCK, staleTmp);
+          fs.rmSync(staleTmp, { force: true });
           continue;
         }
-      } catch {}
+      } catch {} finally {
+        if (stFd >= 0) {
+          try { fs.closeSync(stFd); } catch {}
+        }
+      }
       if (Date.now() - started > 30000) throw new Error("Timed out waiting for shared AI config lock");
       await new Promise(resolve => setTimeout(resolve, 30));
     }
   }
   const configPath = path.join(DIR, "projects", ".ai-config.json");
-  const original = fs.existsSync(configPath) ? fs.readFileSync(configPath, "utf8") : null;
+  const original = readFileIfExists(configPath, "utf8");
   try {
     return await fn(configPath);
   } finally {
@@ -455,7 +468,7 @@ test("generated module endpoint includes security headers", async () => {
   const id = `srv_hdr_${Date.now().toString(36)}`;
   const code = VALID_BODY_CODE.replace(/__ID__/g, id);
   const manifestPath = path.join(DIR, "projects", ".generated", "manifest.json");
-  const prevManifest = fs.existsSync(manifestPath) ? fs.readFileSync(manifestPath, "utf8") : null;
+  const prevManifest = readFileIfExists(manifestPath, "utf8");
   try {
     persistGeneratedAsset({ kind: "body", id, code, name: "测试" });
     await withServer(async port => {
@@ -504,6 +517,12 @@ test("sanitizeErrorText redacts secrets, bearer tokens, and URL credentials", ()
   assert.ok(!cleaned.includes("user:pass"));
   assert.ok(!cleaned.includes("abcdef123456"));
   assert.ok(!cleaned.includes(fakeAntKey));
+  const withStack = sanitizeErrorText("Boom\n    at secretFn (/internal/path.mjs:42:9)\n    at main (/app.mjs:1:1)");
+  assert.equal(withStack, "Boom");
+  assert.equal(getElementKit("toString"), null);
+  assert.equal(getElementKit("constructor"), null);
+  assert.equal(getElementKit("__proto__"), null);
+  assert.ok(getElementKit("fire"));
 });
 
 test("OpenAI and Anthropic SSE readers handle chunk boundaries and trailing events without final newline", async () => {
@@ -678,8 +697,9 @@ test("symbolic links cannot escape static or project roots", { skip: process.pla
   fs.symlinkSync("/etc/hosts", staticLink);
   fs.symlinkSync("/etc/hosts", projectLink);
   const danglingLink = path.join(DIR, "projects", "dangling-probe");
+  const danglingBase = fs.mkdtempSync(path.join(os.tmpdir(), "vfx-dangling-"));
   fs.rmSync(danglingLink, { force: true });
-  fs.symlinkSync(path.join(os.tmpdir(), `vfx-dangling-${Date.now()}`), danglingLink);
+  fs.symlinkSync(path.join(danglingBase, "nonexistent"), danglingLink);
   try {
     await withServer(async port => {
       assert.equal((await request(port, "/app/symlink-probe.js")).status, 404);
@@ -710,6 +730,7 @@ test("symbolic links cannot escape static or project roots", { skip: process.pla
     fs.rmSync(staticLink, { force: true });
     fs.rmSync(projectLink, { force: true });
     fs.rmSync(danglingLink, { force: true });
+    fs.rmSync(danglingBase, { recursive: true, force: true });
   }
 });
 

@@ -44,7 +44,7 @@
     "validate": "node vfx-studio/sdk/cli/vfx.mjs validate",
     "validate:all": "node vfx-studio/sdk/cli/vfx.mjs validate --all",
     "mcp": "node vfx-studio/agent/mcp.mjs",
-    "test": "node --test vfx-studio/agent/agent.test.mjs vfx-studio/server.test.mjs vfx-studio/sdk/cli/cli.test.mjs vfx-studio/sdk/core/core.test.mjs vfx-studio/sdk/export/export.test.mjs",
+    "test": "node --test vfx-studio/agent/agent.test.mjs vfx-studio/server.test.mjs vfx-studio/browser-studio.test.mjs vfx-studio/sdk/cli/cli.test.mjs vfx-studio/sdk/core/core.test.mjs vfx-studio/sdk/export/export.test.mjs",
     "lint:syntax": "node scripts/check-repo.mjs",
     "wasm:build": "node scripts/build-wasm.mjs",
     "skill:sync": "node vfx-studio/sdk/cli/sync-skill.mjs",

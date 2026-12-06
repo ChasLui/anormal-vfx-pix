@@ -24,8 +24,12 @@ function padFrameIndex(index) {
 
 // @section sanitize_ident | 清理名称中的非法字符生成安全标识符
 function sanitizeIdent(raw, fallback = "vfx") {
-  const s = String(raw || fallback).trim().replace(/[^a-zA-Z0-9_-]+/g, "_").replace(/^_+|_+$/g, "");
-  return s || fallback;
+  const replaced = String(raw || fallback).trim().replace(/[^a-zA-Z0-9_-]+/g, "_");
+  let start = 0;
+  let end = replaced.length;
+  while (start < end && replaced.charCodeAt(start) === 95) start++;
+  while (end > start && replaced.charCodeAt(end - 1) === 95) end--;
+  return replaced.slice(start, end) || fallback;
 }
 
 // @section escape_string_lit | 转义字符串中的反斜杠与双引号用于文本清单

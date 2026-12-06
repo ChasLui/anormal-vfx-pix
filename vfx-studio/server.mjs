@@ -59,6 +59,40 @@ const JOB_ID_RX = /^gen_[a-z0-9_-]{4,64}$/i;
 const WIN_RESERVED_NAME_RX = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
 const LOCAL_HOST_HEADER_RX = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$/i;
 
+// @section trim_char_helpers | 以线性复杂度裁剪字符串首尾指定字符
+function trimLeadingChar(str, code) {
+  let start = 0;
+  while (start < str.length && str.charCodeAt(start) === code) start++;
+  return start === 0 ? str : str.slice(start);
+}
+
+function trimTrailingChar(str, code) {
+  let end = str.length;
+  while (end > 0 && str.charCodeAt(end - 1) === code) end--;
+  return end === str.length ? str : str.slice(0, end);
+}
+
+function trimChar(str, code) {
+  let start = 0;
+  let end = str.length;
+  while (start < end && str.charCodeAt(start) === code) start++;
+  while (end > start && str.charCodeAt(end - 1) === code) end--;
+  return (start === 0 && end === str.length) ? str : str.slice(start, end);
+}
+
+// @section sanitize_http_error | 剥离内部堆栈并截断对外返回的 HTTP 错误摘要
+function sanitizeHttpErrorMessage(raw, fallback = "Internal server error") {
+  if (typeof raw !== "string") return fallback;
+  const lines = raw.split(/\r?\n/);
+  const kept = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (i > 0 && /^\s+at\s+/.test(lines[i])) break;
+    kept.push(lines[i]);
+  }
+  const cleaned = kept.join("\n").trim();
+  return cleaned ? cleaned.slice(0, 2000) : fallback;
+}
+
 // @section paths_equal | 兼容 Windows 大小写不敏感的路径等价比较
 function pathsEqual(a, b) {
   return IS_WIN ? a.toLowerCase() === b.toLowerCase() : a === b;
@@ -123,19 +157,25 @@ function hasSymlinkAncestor(fullPath) {
     current = parent;
   }
   // Verify deepest existing ancestor stays inside real PROJECTS_DIR
-  if (fs.existsSync(PROJECTS_DIR)) {
-    const realRoot = fs.realpathSync(PROJECTS_DIR);
-    let probe = fullPath;
-    while (!pathsEqual(probe, PROJECTS_DIR)) {
-      if (fs.existsSync(probe)) {
-        const realProbe = fs.realpathSync(probe);
-        if (!pathsEqual(realProbe, realRoot) && !isSubPath(realRoot, realProbe)) return true;
-        break;
-      }
-      const parent = path.dirname(probe);
-      if (pathsEqual(parent, probe)) break;
-      probe = parent;
+  let realRoot;
+  try {
+    realRoot = fs.realpathSync(PROJECTS_DIR);
+  } catch (err) {
+    if (err?.code === "ENOENT") return false;
+    throw err;
+  }
+  let probe = fullPath;
+  while (!pathsEqual(probe, PROJECTS_DIR)) {
+    try {
+      const realProbe = fs.realpathSync(probe);
+      if (!pathsEqual(realProbe, realRoot) && !isSubPath(realRoot, realProbe)) return true;
+      break;
+    } catch (err) {
+      if (err?.code !== "ENOENT") throw err;
     }
+    const parent = path.dirname(probe);
+    if (pathsEqual(parent, probe)) break;
+    probe = parent;
   }
   return false;
 }
@@ -280,11 +320,13 @@ function resolveMc3dExportTarget(body, fileObj) {
     if (typeof rawNs !== "string" || /[\x00-\x1f/\\]/.test(rawNs) || rawNs.includes("..")) {
       throw Object.assign(new Error("非法的导出命名空间"), { status: 400 });
     }
-    const cleanNs = rawNs
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9_]+/g, "_")
-      .replace(/_+$/g, "");
+    const cleanNs = trimTrailingChar(
+      rawNs
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_]+/g, "_"),
+      95
+    );
     if (!cleanNs || cleanNs.length > 64 || !/^[a-z][a-z0-9_]*$/.test(cleanNs)) {
       throw Object.assign(new Error("导出命名空间须以小写字母开头，仅含小写字母/数字/下划线且不超过 64 字符"), { status: 400 });
     }
@@ -314,11 +356,12 @@ function resolveMc3dExportTarget(body, fileObj) {
   const slugSource = (typeof rawSubdir === "string" && rawSubdir.trim())
     ? rawSubdir.trim()
     : String(fileObj.id || fileObj.name || "mc3d_vfx");
-  const slug = slugSource
-    .toLowerCase()
-    .replace(/[^a-z0-9_]+/g, "_")
-    .replace(/^_+|_+$/g, "")
-    .slice(0, 64) || "mc3d_vfx";
+  const slug = trimChar(
+    slugSource
+      .toLowerCase()
+      .replace(/[^a-z0-9_]+/g, "_"),
+    95
+  ).slice(0, 64) || "mc3d_vfx";
   if (WIN_RESERVED_NAME_RX.test(slug) || slug.startsWith(".")) {
     throw Object.assign(new Error("导出目录名不能使用系统保留名称"), { status: 403 });
   }
@@ -575,7 +618,7 @@ function resolveProjectPath(relInput, { requireVfxExt = false } = {}) {
   if (/[\x00-\x1f]/.test(relInput) || /^[a-zA-Z]:/.test(relInput) || path.isAbsolute(relInput) || relInput.startsWith("/") || relInput.startsWith("\\")) {
     throw Object.assign(new Error("Forbidden path"), { status: 403 });
   }
-  const normalized = relInput.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  const normalized = trimChar(relInput.replace(/\\/g, "/"), 47);
   const segments = normalized.split("/").filter(Boolean);
   if (
     !segments.length
@@ -598,7 +641,7 @@ function resolveProjectPath(relInput, { requireVfxExt = false } = {}) {
 
 // @section scan_tree | 递归扫描项目目录树并提取 vfx.json 摘要元数据
 function scanTree(dirPath, relPrefix = "", depth = 0) {
-  if (depth > MAX_TREE_DEPTH || !fs.existsSync(dirPath)) return [];
+  if (depth > MAX_TREE_DEPTH) return [];
   let entries;
   try {
     entries = fs.readdirSync(dirPath, { withFileTypes: true });
@@ -607,6 +650,7 @@ function scanTree(dirPath, relPrefix = "", depth = 0) {
   }
   const folders = [];
   const files = [];
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
   for (const ent of entries) {
     if (ent.name.startsWith(".") || ent.isSymbolicLink()) continue;
     const childFull = path.join(dirPath, ent.name);
@@ -619,16 +663,24 @@ function scanTree(dirPath, relPrefix = "", depth = 0) {
         children: scanTree(childFull, childRel, depth + 1)
       });
     } else if (ent.isFile() && ent.name.endsWith(".vfx.json")) {
+      let fd = -1;
       let st;
+      let raw;
       try {
-        st = fs.lstatSync(childFull);
-        if (!st.isFile() || st.isSymbolicLink()) continue;
+        fd = fs.openSync(childFull, openFlags);
+        st = fs.fstatSync(fd);
+        if (!st.isFile()) continue;
+        raw = fs.readFileSync(fd, "utf8");
       } catch {
         continue;
+      } finally {
+        if (fd >= 0) {
+          try { fs.closeSync(fd); } catch {}
+        }
       }
       let meta = { name: ent.name.replace(/\.vfx\.json$/, ""), elements: [], subtype: "" };
       try {
-        const parsed = JSON.parse(fs.readFileSync(childFull, "utf8"));
+        const parsed = JSON.parse(raw);
         meta = {
           id: parsed.id || "",
           name: parsed.name || meta.name,
@@ -654,9 +706,15 @@ function scanTree(dirPath, relPrefix = "", depth = 0) {
 
 // @section list_templates | 枚举内置特效模板并按中文名称排序返回
 function listTemplates() {
-  if (!fs.existsSync(TEMPLATES_DIR)) return [];
+  let names;
+  try {
+    names = fs.readdirSync(TEMPLATES_DIR);
+  } catch (err) {
+    if (err?.code === "ENOENT") return [];
+    throw err;
+  }
   const out = [];
-  for (const fname of fs.readdirSync(TEMPLATES_DIR)) {
+  for (const fname of names) {
     if (!fname.endsWith(".vfx.json")) continue;
     try {
       const data = JSON.parse(fs.readFileSync(path.join(TEMPLATES_DIR, fname), "utf8"));
@@ -747,13 +805,14 @@ async function handleApi(req, res, urlObj) {
     if (pathname === "/api/fs/mkdir" && method === "POST") {
       const body = await readJsonBody(req, MAX_BODY_BYTES, { requireObject: true });
       const { full, rel: cleanRel } = resolveProjectPath(body?.path || "");
-      if (fs.existsSync(full)) {
-        const st = fs.lstatSync(full);
-        if (!st.isDirectory()) {
+      try {
+        fs.mkdirSync(full, { recursive: true });
+      } catch (err) {
+        if (err?.code === "EEXIST" || err?.code === "ENOTDIR") {
           return sendJson(res, 409, { ok: false, error: "A file already exists at this path" });
         }
+        throw err;
       }
-      fs.mkdirSync(full, { recursive: true });
       return sendJson(res, 200, { ok: true, path: cleanRel });
     }
 
@@ -833,9 +892,10 @@ async function handleApi(req, res, urlObj) {
       const catPath = path.join(PROJECTS_DIR, ".catalog.json");
       const next = withFileLock(`${catPath}.lock`, () => {
         let prev = { hidden: [], customPalettes: [] };
-        if (fs.existsSync(catPath)) {
+        const raw = readFileIfExists(catPath, "utf8");
+        if (raw !== null) {
           try {
-            const parsed = JSON.parse(fs.readFileSync(catPath, "utf8"));
+            const parsed = JSON.parse(raw);
             if (Array.isArray(parsed?.hidden)) prev.hidden = parsed.hidden;
             if (Array.isArray(parsed?.customPalettes)) prev.customPalettes = parsed.customPalettes;
           } catch {}
@@ -858,9 +918,10 @@ async function handleApi(req, res, urlObj) {
     if (pathname === "/api/shapes" && method === "GET") {
       const shapesPath = path.join(PROJECTS_DIR, ".custom-shapes.json");
       let shapes = [];
-      if (fs.existsSync(shapesPath)) {
+      const raw = readFileIfExists(shapesPath, "utf8");
+      if (raw !== null) {
         try {
-          const parsed = JSON.parse(fs.readFileSync(shapesPath, "utf8"));
+          const parsed = JSON.parse(raw);
           if (Array.isArray(parsed?.shapes)) shapes = parsed.shapes;
         } catch {}
       }
@@ -891,9 +952,10 @@ async function handleApi(req, res, urlObj) {
       };
       const shapes = withFileLock(`${shapesPath}.lock`, () => {
         let current = [];
-        if (fs.existsSync(shapesPath)) {
+        const raw = readFileIfExists(shapesPath, "utf8");
+        if (raw !== null) {
           try {
-            const parsed = JSON.parse(fs.readFileSync(shapesPath, "utf8"));
+            const parsed = JSON.parse(raw);
             if (Array.isArray(parsed?.shapes)) current = parsed.shapes;
           } catch {}
         }
@@ -914,9 +976,10 @@ async function handleApi(req, res, urlObj) {
       const shapesPath = path.join(PROJECTS_DIR, ".custom-shapes.json");
       const shapes = withFileLock(`${shapesPath}.lock`, () => {
         let current = [];
-        if (fs.existsSync(shapesPath)) {
+        const raw = readFileIfExists(shapesPath, "utf8");
+        if (raw !== null) {
           try {
-            const parsed = JSON.parse(fs.readFileSync(shapesPath, "utf8"));
+            const parsed = JSON.parse(raw);
             if (Array.isArray(parsed?.shapes)) current = parsed.shapes;
           } catch {}
         }
@@ -937,11 +1000,10 @@ async function handleApi(req, res, urlObj) {
       }
       const reqDir = path.join(PROJECTS_DIR, ".sketch-requests");
       fs.mkdirSync(reqDir, { recursive: true });
-      const safe = name
-        .replace(/[\x00-\x1f\\/:*?"<>|\s]+/g, "_")
-        .replace(/^\.+|\.+$/g, "")
-        .replace(/^_+|_+$/g, "")
-        .slice(0, 64) || "sketch";
+      const safe = trimChar(
+        trimChar(name.replace(/[\x00-\x1f\\/:*?"<>|\s]+/g, "_"), 46),
+        95
+      ).slice(0, 64) || "sketch";
       const fname = `${safe}_${Date.now().toString(36)}_${randomUUID().slice(0, 6)}.json`;
       const fullPath = path.resolve(reqDir, fname);
       if (!isSubPath(reqDir, fullPath)) {
@@ -1005,7 +1067,10 @@ async function handleApi(req, res, urlObj) {
       });
       const result = await testAiConnection(body || {}, { signal: reqAbort.signal });
       if (!res.writableEnded && !res.destroyed) {
-        return sendJson(res, 200, result);
+        const safeResult = result && typeof result === "object"
+          ? (result.ok ? result : { ...result, error: sanitizeHttpErrorMessage(result.error, "连接测试失败") })
+          : { ok: false, error: "连接测试失败" };
+        return sendJson(res, 200, safeResult);
       }
       return;
     }
@@ -1297,21 +1362,54 @@ async function handleApi(req, res, urlObj) {
           onProgress: wantsNdjson ? ev => writeNdjson({ type: "progress", ...ev }) : null
         });
         if (!res.writableEnded && !res.destroyed) {
+          let safeResult;
+          if (result && typeof result === "object" && result.ok) {
+            safeResult = {
+              ok: true,
+              isJson: Boolean(result.isJson),
+              edited: Boolean(result.edited),
+              ...(result.surgical !== undefined ? { surgical: Boolean(result.surgical) } : {}),
+              ...(Array.isArray(result.locatedSections) ? { locatedSections: result.locatedSections } : {}),
+              ...(result.appliedPatches !== undefined ? { appliedPatches: result.appliedPatches } : {}),
+              ...(result.hasBackup !== undefined ? { hasBackup: Boolean(result.hasBackup) } : {}),
+              ...(result.mode !== undefined ? { mode: result.mode } : {}),
+              ...(result.targetKind !== undefined ? { targetKind: result.targetKind } : {}),
+              ...(result.entry !== undefined ? { entry: result.entry } : {}),
+              ...(result.meta !== undefined ? { meta: result.meta } : {}),
+              ...(result.data !== undefined ? { data: result.data } : {}),
+              ...(result.attempts !== undefined ? { attempts: result.attempts } : {}),
+              ...(result.timing !== undefined ? { timing: result.timing } : {})
+            };
+          } else if (result && typeof result === "object") {
+            safeResult = {
+              ok: false,
+              error: sanitizeHttpErrorMessage(result.error, "生成失败"),
+              ...(result.cancelled ? { cancelled: true } : {}),
+              ...(result.resumeDraft ? { resumeDraft: result.resumeDraft } : {})
+            };
+          } else {
+            safeResult = { ok: false, error: "生成失败" };
+          }
           if (wantsNdjson) {
-            writeNdjson({ type: "result", data: result });
+            writeNdjson({ type: "result", data: safeResult });
             res.end();
           } else {
-            res.end(JSON.stringify(result));
+            res.end(JSON.stringify(safeResult));
           }
         }
       } catch (genErr) {
+        const errCode = typeof genErr?.code === "string" ? genErr.code.replace(/[^\w.-]/g, "") : "ERR_GENERATE";
+        console.error("[VFX Studio /api/generate error] code=%s", errCode);
         if (!res.writableEnded && !res.destroyed) {
           let secrets = [];
           try {
             const cfg = cfgSnapshot || readAiConfig();
             secrets = [cfg?.apiKey, cfg?.anthropicApiKey].filter(Boolean);
           } catch {}
-          const errObj = { ok: false, error: sanitizeErrorText(genErr?.message || "生成服务内部错误", secrets) };
+          const rawMsg = typeof genErr?.message === "string" && genErr.message.trim()
+            ? sanitizeErrorText(genErr.message, secrets)
+            : "生成服务内部错误";
+          const errObj = { ok: false, error: sanitizeHttpErrorMessage(rawMsg, "生成服务内部错误") };
           if (wantsNdjson) {
             writeNdjson({ type: "result", data: errObj });
             res.end();
@@ -1329,14 +1427,21 @@ async function handleApi(req, res, urlObj) {
     return sendJson(res, 404, { ok: false, error: "API route not found" });
   } catch (err) {
     if (res.destroyed || res.writableEnded) return;
+    const status = Number.isInteger(err?.status) && err.status >= 400 && err.status < 600 ? err.status : 500;
+    const clientError = status < 500
+      ? sanitizeHttpErrorMessage(err?.message, "Bad request")
+      : "Internal server error";
+    if (status >= 500) {
+      console.error("[VFX Studio API error] status=%d", status);
+    }
     if (res.headersSent) {
-      res.end(JSON.stringify({ ok: false, error: err?.message || "Internal server error" }));
+      res.end(JSON.stringify({ ok: false, error: clientError }));
       return;
     }
     return sendJson(
       res,
-      err?.status || 500,
-      { ok: false, error: err?.message || "Internal server error" },
+      status,
+      { ok: false, error: clientError },
       { close: Boolean(err?.closeConnection) }
     );
   }
@@ -1410,7 +1515,7 @@ export function createStudioServer() {
     }
 
     const prefix = staticRoot === APP_DIR ? "/app/" : "/sdk/";
-    let rel = reqPath.slice(prefix.length).replace(/^\/+/, "");
+    let rel = trimLeadingChar(reqPath.slice(prefix.length), 47);
     if (!rel || rel.endsWith("/")) rel += "index.html";
     const segments = rel.split("/");
     if (segments.some(segment => !segment || segment === "." || segment === ".." || segment.startsWith("."))) {
@@ -1433,9 +1538,24 @@ export function createStudioServer() {
       sendPlain(res, 404, "Not found");
       return;
     }
+    if (!isSubPath(realRoot, realFile)) {
+      sendPlain(res, 404, "Not found");
+      return;
+    }
+    let fd = -1;
     let stat = null;
-    try { stat = fs.statSync(realFile); } catch {}
-    if (!isSubPath(realRoot, realFile) || !stat?.isFile()) {
+    try {
+      fd = fs.openSync(realFile, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+      stat = fs.fstatSync(fd);
+    } catch {
+      if (fd >= 0) {
+        try { fs.closeSync(fd); } catch {}
+      }
+      sendPlain(res, 404, "Not found");
+      return;
+    }
+    if (!stat.isFile()) {
+      try { fs.closeSync(fd); } catch {}
       sendPlain(res, 404, "Not found");
       return;
     }
@@ -1448,10 +1568,11 @@ export function createStudioServer() {
       ...SECURITY_HEADERS
     });
     if (method === "HEAD") {
+      try { fs.closeSync(fd); } catch {}
       res.end();
       return;
     }
-    const stream = fs.createReadStream(realFile);
+    const stream = fs.createReadStream("", { fd, autoClose: true });
     res.on("close", () => {
       if (!stream.destroyed) stream.destroy();
     });
@@ -1500,7 +1621,7 @@ export function listenWithFallback(server, preferredPort = PORT, host = "127.0.0
       const port = candidates[idx];
       const onError = err => {
         server.off("listening", onListening);
-        if (!firstErr) firstErr = { port, code: err?.code || "ERR", message: err?.message || String(err) };
+        if (!firstErr) firstErr = { port, code: err?.code || "ERR", message: typeof err?.message === "string" ? err.message : "Listen failed" };
         const retryable = !isEphemeral && (err?.code === "EACCES" || err?.code === "EADDRINUSE");
         if (retryable && idx + 1 < candidates.length) {
           idx += 1;

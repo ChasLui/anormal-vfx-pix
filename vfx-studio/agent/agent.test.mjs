@@ -11,33 +11,45 @@ import * as api from "./api.mjs";
 import { handleRequest, makeProgressNotifier, startMcpServer } from "./mcp.mjs";
 import { deleteGeneratedAsset } from "../ai/generator.mjs";
 import { withFileLock } from "../sdk/node/catalog-lock.mjs";
+import { readFileIfExists } from "../sdk/node/fs-safe.mjs";
 
 const AGENT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(AGENT_DIR, "../..");
 const MCP_PATH = path.join(AGENT_DIR, "mcp.mjs");
 const CLI_PATH = path.join(REPO_ROOT, "vfx-studio/sdk/cli/vfx.mjs");
 
-const TEST_LOCK = path.join(os.tmpdir(), "vfx-anormal-agent-test.lock");
+const TEST_LOCK = path.join(REPO_ROOT, "vfx-studio", "projects", ".vfx-test-ai.lock");
 let testLockFd = null;
 
 async function acquireTestLock() {
+  fs.mkdirSync(path.dirname(TEST_LOCK), { recursive: true });
   const started = Date.now();
   while (testLockFd === null) {
     try {
-      testLockFd = fs.openSync(TEST_LOCK, "wx");
+      testLockFd = fs.openSync(TEST_LOCK, "wx", 0o600);
     } catch (err) {
       if (err?.code !== "EEXIST") throw err;
+      let stFd = -1;
       try {
-        if (Date.now() - fs.statSync(TEST_LOCK).mtimeMs > 5 * 60 * 1000) {
-          fs.rmSync(TEST_LOCK, { force: true });
+        stFd = fs.openSync(TEST_LOCK, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+        if (Date.now() - fs.fstatSync(stFd).mtimeMs > 5 * 60 * 1000) {
+          fs.closeSync(stFd);
+          stFd = -1;
+          const staleTmp = `${TEST_LOCK}.reclaim.${process.pid}.${Date.now()}`;
+          fs.renameSync(TEST_LOCK, staleTmp);
+          fs.rmSync(staleTmp, { force: true });
           continue;
         }
-      } catch {}
+      } catch {} finally {
+        if (stFd >= 0) {
+          try { fs.closeSync(stFd); } catch {}
+        }
+      }
       if (Date.now() - started > 30000) throw new Error("Timed out waiting for agent test lock");
       await new Promise(resolve => setTimeout(resolve, 50));
     }
   }
-  fs.writeFileSync(TEST_LOCK, String(process.pid), "utf8");
+  fs.writeFileSync(testLockFd, String(process.pid), "utf8");
 }
 
 before(acquireTestLock);
@@ -79,7 +91,7 @@ function snapshotManifest() {
   const manifestPath = path.join(api.getPaths().generated, "manifest.json");
   return {
     path: manifestPath,
-    content: fs.existsSync(manifestPath) ? fs.readFileSync(manifestPath, "utf8") : null
+    content: readFileIfExists(manifestPath, "utf8")
   };
 }
 
@@ -187,7 +199,7 @@ test("catalog exposes built-in assets, templates, and backward-compatible MC3D a
 
 test("custom palettes install and drive validation + preview", () => {
   const catalogPath = api.getPaths().catalog;
-  const original = fs.existsSync(catalogPath) ? fs.readFileSync(catalogPath, "utf8") : null;
+  const original = readFileIfExists(catalogPath, "utf8");
   try {
     const palette = {
       id: "agent_test_palette",
@@ -328,7 +340,7 @@ test("MCP handshake, resources, tools, and image content", async () => {
   const outFile = path.join(dir, "mcp.vfx.json");
   const badPath = path.join(dir, "bad.txt");
   const catalogPath = api.getPaths().catalog;
-  const originalCatalog = fs.existsSync(catalogPath) ? fs.readFileSync(catalogPath, "utf8") : null;
+  const originalCatalog = readFileIfExists(catalogPath, "utf8");
   try {
     const messages = [
       { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } } },
@@ -427,7 +439,7 @@ test("progress notifier throttles and forces milestones", () => {
 
 test("vfx_generate runs through an OpenAI-compatible channel with progress", async () => {
   const configPath = path.join(REPO_ROOT, "vfx-studio/projects/.ai-config.json");
-  const originalConfig = fs.existsSync(configPath) ? fs.readFileSync(configPath, "utf8") : null;
+  const originalConfig = readFileIfExists(configPath, "utf8");
   const manifestSnapshot = snapshotManifest();
   const id = `fake_body_${Date.now().toString(36)}`;
   const code = BODY_CODE.replace(/__ID__/g, id);
@@ -467,7 +479,7 @@ test("vfx_generate runs through an OpenAI-compatible channel with progress", asy
 
 test("vfx_generate background job polls to completion", async () => {
   const configPath = path.join(REPO_ROOT, "vfx-studio/projects/.ai-config.json");
-  const originalConfig = fs.existsSync(configPath) ? fs.readFileSync(configPath, "utf8") : null;
+  const originalConfig = readFileIfExists(configPath, "utf8");
   const manifestSnapshot = snapshotManifest();
   const id = `bg_body_${Date.now().toString(36)}`;
   const code = BODY_CODE.replace(/__ID__/g, id);
@@ -530,7 +542,7 @@ test("catalog lock releases and reclaims stale locks", () => {
 
 test("vfx_job cancels a running background generation", async () => {
   const configPath = path.join(REPO_ROOT, "vfx-studio/projects/.ai-config.json");
-  const originalConfig = fs.existsSync(configPath) ? fs.readFileSync(configPath, "utf8") : null;
+  const originalConfig = readFileIfExists(configPath, "utf8");
   const server = http.createServer((req, res) => {
     req.resume();
   });
@@ -587,7 +599,7 @@ test("vfx_job cancels a running background generation", async () => {
 
 test("vfx_job reports failed background generation", async () => {
   const configPath = path.join(REPO_ROOT, "vfx-studio/projects/.ai-config.json");
-  const originalConfig = fs.existsSync(configPath) ? fs.readFileSync(configPath, "utf8") : null;
+  const originalConfig = readFileIfExists(configPath, "utf8");
   const fake = await startFakeOpenAi("export default {}");
   try {
     fs.mkdirSync(path.dirname(configPath), { recursive: true });
@@ -644,7 +656,7 @@ test("rejects non-scalar JSON-RPC ids", async () => {
 
 test("vfx_generate rejects more than four running background jobs", async () => {
   const configPath = path.join(REPO_ROOT, "vfx-studio/projects/.ai-config.json");
-  const originalConfig = fs.existsSync(configPath) ? fs.readFileSync(configPath, "utf8") : null;
+  const originalConfig = readFileIfExists(configPath, "utf8");
   const server = http.createServer((req, res) => {
     req.resume();
   });
@@ -703,7 +715,7 @@ test("vfx_generate rejects more than four running background jobs", async () => 
 
 test("notifications/cancelled aborts an in-flight generation", async () => {
   const configPath = path.join(REPO_ROOT, "vfx-studio/projects/.ai-config.json");
-  const originalConfig = fs.existsSync(configPath) ? fs.readFileSync(configPath, "utf8") : null;
+  const originalConfig = readFileIfExists(configPath, "utf8");
   const server = http.createServer((req, res) => {
     req.resume();
   });

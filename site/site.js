@@ -24,6 +24,7 @@ import {
 import { isWasmPixelReady } from "./sdk/core/wasm-pixel.js";
 import { getWasmNoisePng } from "./sdk/core/wasm-noise.js";
 import { HAS_WASM_AUDIO } from "./sdk/audio/wasm-audio.js";
+import { exportMc3dPackZip } from "./sdk/mc3d/pack-builder.js";
 
 const registry = createRegistry([]);
 
@@ -60,6 +61,8 @@ const telWarnsEl = document.getElementById("tel-warns");
 const hueShiftRange = document.getElementById("hue-shift-range");
 const hueShiftVal = document.getElementById("hue-shift-val");
 const hueSwatchStrip = document.getElementById("hue-swatch-strip");
+const btnOpenInStudio = document.getElementById("btn-open-in-studio");
+const btnExpMc3d = document.getElementById("btn-exp-mc3d");
 
 const state = {
   templates: [],
@@ -461,6 +464,26 @@ async function fetchTemplateJson(file) {
   return obj;
 }
 
+// @section update_studio_link | 同步在线 Studio 深链参数与 MC3D 导出按钮状态
+function updateStudioLink(meta, fileObj) {
+  const tplId = meta?.id || fileObj?.id || "";
+  const isMc3d = (fileObj?.pipeline || meta?.pipeline || "pixel") === "mc3d";
+  if (btnOpenInStudio) {
+    btnOpenInStudio.href = tplId
+      ? `./studio/?template=${encodeURIComponent(tplId)}`
+      : "./studio/";
+    btnOpenInStudio.textContent = isMc3d
+      ? "在 Studio 3D 舞台编辑 →"
+      : "在 VFX Studio 中编辑 →";
+    btnOpenInStudio.title = isMc3d
+      ? "在在线 VFX Studio 中打开此 MC 3D 模板并体验 3D WebGL1 实时舞台与 5-Pass 后处理"
+      : "在在线 VFX Studio 中打开此模板进行节点图、曲线画板与全格式导出编辑";
+  }
+  if (btnExpMc3d) {
+    btnExpMc3d.classList.toggle("hidden", !isMc3d);
+  }
+}
+
 // @section select_template | 异步加载指定模板文件并触发实时渲染
 async function selectTemplate(file, autoPlay = false) {
   if (state.benchmarkRunning) return;
@@ -488,6 +511,7 @@ async function selectTemplate(file, autoPlay = false) {
     state.baseFileObj = obj;
     state.activeFileObj = obj;
     state.remixActive = false;
+    updateStudioLink(meta, obj);
     bakeCurrent(autoPlay);
   } catch (err) {
     if (token !== loadSeq || state.benchmarkRunning) {
@@ -801,6 +825,21 @@ function exportCssKeyframes() {
   }));
 }
 
+// @section export_mc3d_zip | 纯浏览器直出 MC 3D 资源包与行为包 ZIP
+function exportMc3dZip() {
+  if (!state.activeFileObj || (state.activeFileObj.pipeline || "pixel") !== "mc3d") return;
+  try {
+    setStatus("正在打包 MC 3D 资源包 + 行为包 ZIP…");
+    const res = exportMc3dPackZip(state.activeFileObj, { registry });
+    downloadBlob(new Blob([res.bytes], { type: "application/zip" }), res.filename);
+    const kb = (res.totalBytes / 1024).toFixed(1);
+    setStatus(`已直出 ${res.filename} (${res.fileCount} 文件 · ${kb} KB)`, "ok");
+  } catch (err) {
+    console.error("[site] MC 3D ZIP export failed:", err);
+    setStatus(`导出 MC 3D ZIP 失败：${err?.message || err}`, "err");
+  }
+}
+
 // @section apply_quick_remix | 确定性递增种子生成单个随机变体并即时上台播放
 function applyQuickRemix() {
   if (state.benchmarkRunning || !state.baseFileObj) return;
@@ -1011,6 +1050,7 @@ function bindUi() {
   document.getElementById("btn-exp-unity")?.addEventListener("click", exportUnityAtlas);
   document.getElementById("btn-exp-phaser")?.addEventListener("click", exportPhaserAtlas);
   document.getElementById("btn-exp-css")?.addEventListener("click", exportCssKeyframes);
+  btnExpMc3d?.addEventListener("click", exportMc3dZip);
 
   hueShiftRange?.addEventListener("input", () => {
     if (state.benchmarkRunning) return;

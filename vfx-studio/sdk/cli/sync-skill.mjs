@@ -57,8 +57,14 @@ function toPosixRel(base, full) {
 
 // @section walk_runtime_files | 递归枚举目录下所有有效运行时文件
 function walk(dir, base = dir, out = []) {
-  if (!fs.existsSync(dir)) return out;
-  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch (err) {
+    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") return out;
+    throw err;
+  }
+  for (const ent of entries) {
     if (isIgnoredName(ent.name) || ent.isSymbolicLink()) continue;
     const full = path.join(dir, ent.name);
     if (ent.isDirectory()) walk(full, base, out);
@@ -74,18 +80,29 @@ export function compareTree(sourceDir, targetDir) {
   const sourceSet = new Set(sourceFiles);
   const missing = [];
   const stale = [];
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
   for (const rel of sourceFiles) {
     const target = path.join(targetDir, rel);
-    if (!fs.existsSync(target)) {
-      missing.push(rel);
-      continue;
-    }
+    let fd = -1;
+    let targetBuf;
     try {
-      if (!fs.statSync(target).isFile()) {
+      fd = fs.openSync(target, openFlags);
+      if (!fs.fstatSync(fd).isFile()) {
         stale.push(rel);
         continue;
       }
-      if (!fs.readFileSync(path.join(sourceDir, rel)).equals(fs.readFileSync(target))) {
+      targetBuf = fs.readFileSync(fd);
+    } catch (err) {
+      if (err?.code === "ENOENT") missing.push(rel);
+      else stale.push(rel);
+      continue;
+    } finally {
+      if (fd >= 0) {
+        try { fs.closeSync(fd); } catch {}
+      }
+    }
+    try {
+      if (!fs.readFileSync(path.join(sourceDir, rel)).equals(targetBuf)) {
         stale.push(rel);
       }
     } catch {
@@ -111,25 +128,36 @@ export function syncDirectoryAtomic(sourceDir, targetDir) {
   const staging = path.join(parent, `.vfx-sync-tmp-${base}-${stamp}`);
   const backup = path.join(parent, `.vfx-sync-bak-${base}-${stamp}`);
   let movedOld = false;
+  let swappedNew = false;
   try {
     fs.cpSync(sourceDir, staging, { recursive: true, filter: isRuntimePath });
-    if (fs.existsSync(targetDir)) {
+    try {
       fs.renameSync(targetDir, backup);
       movedOld = true;
+    } catch (renameErr) {
+      if (renameErr?.code !== "ENOENT") throw renameErr;
     }
     fs.renameSync(staging, targetDir);
+    swappedNew = true;
     if (movedOld) {
       fs.rmSync(backup, { recursive: true, force: true });
     }
   } catch (err) {
-    if (movedOld && !fs.existsSync(targetDir) && fs.existsSync(backup)) {
+    if (movedOld && !swappedNew) {
       try { fs.renameSync(backup, targetDir); } catch {}
     }
     throw err;
   } finally {
-    if (fs.existsSync(staging)) {
-      try { fs.rmSync(staging, { recursive: true, force: true }); } catch {}
-    }
+    try { fs.rmSync(staging, { recursive: true, force: true }); } catch {}
+  }
+}
+
+// @section has_skill_manifest | 校验技能源目录下是否存在主 SKILL.md 文件
+function hasSkillManifest(skillSrc) {
+  try {
+    return fs.statSync(path.join(skillSrc, "SKILL.md")).isFile();
+  } catch {
+    return false;
   }
 }
 
@@ -140,7 +168,7 @@ export function skillSyncState({
   skillSrc = SKILL_SRC,
   claudeSkill = CLAUDE_SKILL
 } = {}) {
-  if (!fs.existsSync(path.join(skillSrc, "SKILL.md"))) {
+  if (!hasSkillManifest(skillSrc)) {
     return { exists: false, ok: false, missing: [], stale: [], extra: [], files: 0 };
   }
   const agentsSdk = path.join(skillSrc, "sdk");
@@ -159,7 +187,7 @@ export function syncSkill({
   skillSrc = SKILL_SRC,
   claudeSkill = CLAUDE_SKILL
 } = {}) {
-  if (!fs.existsSync(path.join(skillSrc, "SKILL.md"))) {
+  if (!hasSkillManifest(skillSrc)) {
     throw new Error(`Skill source not found: ${skillSrc}`);
   }
   const agentsSdk = path.join(skillSrc, "sdk");

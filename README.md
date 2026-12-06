@@ -6,7 +6,7 @@
 [![Node >= 20](https://img.shields.io/badge/node-%3E%3D20-339933)](package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-> **在线演练台 (GitHub Pages)**：[https://chaslui.github.io/anormal-vfx-pix/](https://chaslui.github.io/anormal-vfx-pix/) · [SDK 完整音画验收台](https://chaslui.github.io/anormal-vfx-pix/sdk/preview/viewer.html)（纯浏览器 ESM 实时渲染 + 44.1 kHz DSP 音效）
+> **在线体验 (GitHub Pages)**：[在线 VFX Studio（零安装独立版）](https://chaslui.github.io/anormal-vfx-pix/studio/) · [交互演练台](https://chaslui.github.io/anormal-vfx-pix/) · [SDK 完整音画验收台](https://chaslui.github.io/anormal-vfx-pix/sdk/preview/viewer.html)（纯浏览器 ESM 实时渲染 + 2D/3D WebGL 舞台 + 44.1 kHz DSP 音效）
 
 **零外部依赖、纯 ES Module** 的程序化像素游戏特效（Pixel VFX）与同步程序化音效（DSP SFX）创作系统。  
 采用**「色板 → 元素粒子 → 动态修饰 → 形态对象」**正交四层白模架构，内置可视化节点编排器 **VFX Studio**、多曲线/可旋转椭圆分镜画板、AI 文生特效管道、Agent 工程入口（MCP / Code Mode / CLI）以及 **Minecraft（NetEase / 基岩版）2D/3D 导出与 WebGL1 实时预览管线**。
@@ -15,6 +15,11 @@
 
 ## 最新更新说明 (What's New)
 
+- **纯浏览器独立版 VFX Studio（双模式架构）、浏览器直出 MC 3D ZIP 与 CodeQL 安全加固**：
+  - **完整 VFX Studio 零安装上线 GitHub Pages**（[在线 VFX Studio](https://chaslui.github.io/anormal-vfx-pix/studio/)）：`vfx-studio/app/project-fs.js` 升级为 **自动探测双模式架构**（`浏览器独立版` vs `本地服务`），在静态托管下零 `/api/*` 404 静默切换至 `BrowserProjectFS`（`app/browser-fs.js`，IndexedDB 持久化 + 内存/localStorage 回退），首屏自动预置 6 套精选示例并直开实时舞台；支持 `?template=<id>` 深链、拖拽 `.vfx.json` 导入、工作区 `.zip` 一键备份与重置默认示例。
+  - **零依赖浏览器安全 ZIP 与 MC 3D 打包器**：新增纯 ESM 浏览器安全 **ZIP 归档与校验模块**（`vfx-studio/sdk/export/zip.js`，STORE 模式、UTF-8 文件名、WASM SIMD128 CRC32 加速与路径穿越防卫）及 **浏览器安全 MC 3D 资源包构建器**（`vfx-studio/sdk/mc3d/pack-builder.js`，同步在内存中生成完整 RP + BP、ES100/ES300 GLSL、5-Pass 后处理、噪声/流场/帧条带 PNG、WAV 音频与 Python 2.7 ModSDK 脚本并通过内存静态校验，一键直出 `.zip`）。
+  - **纯浏览器视频导出与离线/BYOK 声明式 AI**：浏览器独立版支持基于 `MediaRecorder` + WebAudio 混音的 **原生 WebM/MP4 视频直出**（不支持时自动回退无损 APNG）、**GIF / APNG / 五大引擎 Atlas** 直出，以及 `vfx-studio/app/browser-ai.js` 提供的零 API Key **离线智能合成引擎** 与 **BYOK OpenAI / Anthropic 直连**（仅输出安全声明式 JSON，零 `eval`/`new Function`）。
+  - **CodeQL 安全加固与浏览器后端单元测试**：全仓消除多项式 ReDoS、白名单化音频元素动态派发、剥离 HTTP 响应堆栈泄露、原子化 `O_NOFOLLOW` 文件打开消除 TOCTOU 竞态、加固 `bake-worker.js` 来源校验与安全临时目录，并新增 `vfx-studio/browser-studio.test.mjs` 单元测试套件（`npm test` 增至 **141 项测试** 全部通过）。
 - **四层白模资产扩军、管线倍增器、多引擎导出 SDK、质量遥测与变体矩阵**：
   - **内置资产与模板全面扩容**：内置 **23 套 7 阶色板**（含程序化色相/饱和度/色温/对比度/反相派生引擎 `sdk/core/palette-derive.js`）、**11 种元素粒子**（新增风 / 水 / 土 / 血 / 奥术及完整三件套 DSP 声纹）、**13 种动态修饰**（新增色差分离 / 速度线 / 引力拉扯 / 像素抖动 / 热浪折射 / 符文环与 DSP 声纹）、**9 种预设笔触**（新增疾风漩涡 / 水波浪纹 / 荆棘藤蔓 / 符文光带）、**14 种白模爆发主体**（新增陨星坠击 / 寒冰碎裂 / 魔法阵 / 龙卷漩涡 / 圣光柱）与 **26 套内置模板**（22 套 2D 像素 + 4 套 MC 3D）。
   - **核心管线组合倍增器（`sdk/core/pipeline.js` & `vfx-file/1`）**：图层原生支持 **空间对称**（`mirrorX` / `mirrorY` / `radialSymmetry 2..16`）、**5 种融合模式与透明度**（`over / max / add / subtract / mask` + `opacity`）、**时间重映射与无缝双相循环**（`timeOffset` / `timeScale` / `seamlessLoop`）以及 **节点级色板派生**（`palette.data.derive` / `layer.paletteTransform`）。
@@ -110,7 +115,18 @@
 
 ## Quick Start
 
-### 环境要求
+### 方式 1：浏览器零安装即用（推荐 · 纯客户端独立版）
+
+无需克隆仓库或安装 Node.js，直接打开 GitHub Pages 即可使用完整 **VFX Studio**：
+
+- **[在线 VFX Studio](https://chaslui.github.io/anormal-vfx-pix/studio/)**：基于 **Dual-Mode `ProjectFS`** 自动运行于 **浏览器独立版**，工程与自定义色板/形态持久化保存在本机浏览器 **IndexedDB**；开箱即享完整三栏节点编排、2D 像素 + 3D MC WebGL1 实时舞台、多曲线画板、变体矩阵、浏览器原生 **WebM/MP4 / GIF / APNG / 五大引擎 Atlas / MC 3D (RP+BP) `.zip`** 直出，以及零 API Key **离线智能合成** 与 **BYOK（OpenAI / Anthropic）** 声明式 AI 生成；支持 `?template=<id>` 深链、拖拽导入 `.vfx.json` 与工作区 `.zip` 备份。
+- **[交互演练台](https://chaslui.github.io/anormal-vfx-pix/)** 与 **[SDK 完整音画验收台](https://chaslui.github.io/anormal-vfx-pix/sdk/preview/viewer.html)**：快速浏览 26 套内置模板、体验 WASM SIMD128 实时基准与一键跳转 Studio 编辑。
+
+### 方式 2：本地 Node 服务模式（完整磁盘工程 + 本机 AI CLI + ffmpeg MP4）
+
+当需要读写本地磁盘工程目录、使用本机 `claude` / `codex` / `gemini` CLI、在受限 Node 沙箱中生成自定义 JS 资产插件或通过 `ffmpeg` 导出 1024×1024 透明高清 MP4 时，可启动本地 Node 服务端（`ProjectFS` 自动探测 `/api/catalog` 并切换至 **本地服务模式**）。
+
+#### 环境要求
 
 - **Node.js >= 20**（项目核心引擎与工作室服务端零 npm 依赖，无需 `npm install`）
 - **ffmpeg**（可选，仅导出 1024×1024 高清 MP4 时需要；PNG 序列帧与 WAV 导出无需 ffmpeg）
@@ -164,7 +180,7 @@ http://127.0.0.1:4180/app/
 # 校验全套资产、音画一致性与模板
 node vfx-studio/sdk/cli/vfx.mjs validate --all
 
-# 一键执行完整工程门禁（skill:sync → skill:check → lint:syntax → validate:all → test [131 tests] → pages:build --check）
+# 一键执行完整工程门禁（skill:sync → skill:check → lint:syntax → validate:all → test [141 tests] → pages:build --check）
 npm run check
 ```
 
@@ -295,13 +311,13 @@ shutdownWorkerPool();
 ├── vfx-studio/                     # VFX Studio 工作室与核心零依赖引擎
 │   ├── server.mjs                  # 本地 HTTP + 文件系统 + AI 生成 + MP4/MC3D 导出服务
 │   ├── ai/                         # AI 文生特效管道、代码区块索引与 5 帧受限沙箱
-│   ├── app/                        # 前端可视化节点画布、多曲线画板、2D/3D MC 舞台（洋葱皮/变速/遥测 HUD/直出/变体矩阵）
+│   ├── app/                        # 双模式前端 Studio（节点画布 / 曲线画板 / 2D·3D 舞台 / browser-fs IndexedDB / browser-ai / 变体矩阵）
 │   ├── sdk/                        # 零依赖纯 ESM 四层像素特效与 DSP 音效 SDK
 │   │   ├── core/                   # IndexSurface、管线倍增器、合成器、色板派生、质量遥测、变体引擎与 WASM SIMD128 核
-│   │   ├── export/                 # 零依赖浏览器安全导出 SDK（GIF89a / APNG / 紧致雪碧图 + 5 引擎清单）
+│   │   ├── export/                 # 零依赖浏览器安全导出 SDK（GIF89a / APNG / ZIP / 紧致雪碧图 + 5 引擎清单）
 │   │   ├── assets/                 # 23 色板 / 11 元素 / 13 特性 / 9 笔触 / 14 主体与 6+6 MC 着色器/后处理
 │   │   ├── audio/                  # 遥测驱动三层程序化 DSP 音频合成引擎与 wasm-audio SIMD128 核
-│   │   ├── mc3d/                   # Minecraft 3D 参数化网格、ES100/ES300 GLSL、Python 运行时与校验器
+│   │   ├── mc3d/                   # Minecraft 3D 参数化网格、ES100/ES300 GLSL、Python 运行时、浏览器安全 pack-builder 与校验器
 │   │   ├── templates/              # 26 套内置特效工程模板（22 套 2D + 4 套 MC 3D）
 │   │   ├── cli/                    # CLI 批量校验、渲染、体检、变体、批处理、色板派生、doctor 与 MC 2D/3D 导出
 │   │   └── node/                   # Node 渲染、PNG/WAV/GIF/APNG/Atlas 编码与 worker_threads 多核并行后端（parallel.mjs）
@@ -310,8 +326,8 @@ shutdownWorkerPool();
 ├── scripts/                        # 仓库工程脚本与 WASM 源码
 │   ├── wasm-src/                   # C 源码（pixel.c / noise_png.c / audio.c），经 npm run wasm:build 编译
 │   ├── build-wasm*.mjs             # zig cc WASM SIMD128 构建与 ESM 封装脚本
-│   ├── check-repo.mjs              # 语法与确定性随机门禁（npm run lint:syntax）
-│   └── build-pages.mjs             # GitHub Pages 静态站点构建与零 node:* 导入校验
+│   ├── check-repo.mjs              # 语法、确定性随机、浏览器边界、Schema、链接与 @section 门禁（npm run lint:syntax）
+│   └── build-pages.mjs             # GitHub Pages 静态站点与 /studio/ 构建及零 node:* 导入校验
 ├── .agents/skills/                 # AI 锻造配套子 Skill（body/texture/trait/element/audio-design）
 ├── .mcp.json                       # Claude Code 项目级 MCP 注册
 ├── AGENTS.md                       # Agent 工程契约（MCP / CLI / Code Mode）
