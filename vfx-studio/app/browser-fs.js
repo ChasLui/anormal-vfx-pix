@@ -8,13 +8,68 @@
  */
 import { createRegistry } from "../sdk/assets/registry.js";
 import { createVfxFile, migrateFromVfxGraph, validateVfxFile } from "../sdk/core/vfx-file.js";
-import { encodeZip } from "../sdk/export/zip.js";
-import {
-  getBrowserAiConfig,
-  saveBrowserAiConfig,
-  testBrowserAiConnection,
-  generateBrowserAsset
-} from "./browser-ai.js";
+
+const BROWSER_AI_STORAGE_KEY = "anormal_vfx_browser_ai_cfg_v1";
+const VALID_BROWSER_PROVIDERS = new Set(["offline", "openai", "anthropic"]);
+let _browserAiMod = null;
+let _browserAiPromise = null;
+
+// @section load_browser_ai | 按需惰性加载浏览器端离线与直连 AI 合成引擎模块
+async function loadBrowserAi() {
+  if (_browserAiMod) return _browserAiMod;
+  if (!_browserAiPromise) {
+    _browserAiPromise = import("./browser-ai.js").then(mod => {
+      _browserAiMod = mod;
+      return mod;
+    }).catch(err => {
+      _browserAiPromise = null;
+      throw err;
+    });
+  }
+  return _browserAiPromise;
+}
+
+// @section read_browser_ai_config_lite | 轻量化读取脱敏 AI 通道元配置避免首屏加载合成引擎
+function readBrowserAiConfigLite() {
+  let saved = {};
+  try {
+    const raw = typeof globalThis.localStorage !== "undefined" && globalThis.localStorage
+      ? globalThis.localStorage.getItem(BROWSER_AI_STORAGE_KEY)
+      : null;
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) saved = parsed;
+    }
+  } catch {}
+  const provider = VALID_BROWSER_PROVIDERS.has(saved.provider) ? saved.provider : "offline";
+  return {
+    browserMode: true,
+    provider,
+    activeProvider: provider,
+    providers: ["offline", "openai", "anthropic"],
+    baseUrl: typeof saved.baseUrl === "string" && saved.baseUrl.trim() ? saved.baseUrl.trim() : "https://openrouter.ai/api/v1",
+    apiKey: "",
+    apiKeyMasked: "",
+    hasApiKey: false,
+    model: typeof saved.model === "string" && saved.model.trim() ? saved.model.trim() : "openai/gpt-4o-mini",
+    anthropicBaseUrl: typeof saved.anthropicBaseUrl === "string" && saved.anthropicBaseUrl.trim()
+      ? saved.anthropicBaseUrl.trim()
+      : "https://api.anthropic.com",
+    anthropicApiKey: "",
+    anthropicApiKeyMasked: "",
+    hasAnthropicApiKey: false,
+    anthropicModel: typeof saved.anthropicModel === "string" && saved.anthropicModel.trim()
+      ? saved.anthropicModel.trim()
+      : "claude-sonnet-4-20250514",
+    anthropicVersion: typeof saved.anthropicVersion === "string" && saved.anthropicVersion.trim()
+      ? saved.anthropicVersion.trim()
+      : "2023-06-01",
+    cliTool: "claude",
+    cliModel: "sonnet",
+    codexHttpProvider: "",
+    detectedClis: []
+  };
+}
 
 export const IDB_NAME = "anormal-vfx-studio-v1";
 export const IDB_VERSION = 1;
@@ -880,17 +935,20 @@ export class BrowserProjectFS {
   // @section ai_channel_delegates | 代理浏览器模式 AI 配置连通性测试与资产生成
   async fetchAiConfig() {
     await this.init();
-    return getBrowserAiConfig();
+    if (_browserAiMod) return _browserAiMod.getBrowserAiConfig();
+    return readBrowserAiConfigLite();
   }
 
   async saveAiConfig(patch) {
     await this.init();
-    return saveBrowserAiConfig(patch);
+    const ai = await loadBrowserAi();
+    return ai.saveBrowserAiConfig(patch);
   }
 
   async testAiConnection(draft = {}, opts = {}) {
     await this.init();
-    return testBrowserAiConnection(draft, opts);
+    const ai = await loadBrowserAi();
+    return ai.testBrowserAiConnection(draft, opts);
   }
 
   async requestGenerateHandoff() {
@@ -899,7 +957,8 @@ export class BrowserProjectFS {
 
   async generateAsset(targetKind, prompt, opts = {}) {
     await this.init();
-    return generateBrowserAsset(targetKind, prompt, {
+    const ai = await loadBrowserAi();
+    return ai.generateBrowserAsset(targetKind, prompt, {
       ...opts,
       browserFs: this
     });
@@ -997,6 +1056,7 @@ export class BrowserProjectFS {
         data: JSON.stringify({ shapes }, null, 2)
       });
     }
+    const { encodeZip } = await import("../sdk/export/zip.js");
     const bytes = encodeZip(entries, { comment: "Anormal VFX Studio Browser Workspace" });
     const filename = `anormal-vfx-workspace-${new Date().toISOString().slice(0, 10)}.zip`;
     const downloaded = triggerBrowserDownload(bytes, filename, "application/zip");

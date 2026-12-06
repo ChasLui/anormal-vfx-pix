@@ -1607,14 +1607,17 @@ export class GraphCanvas {
       if (!force && !this._isNodeVisible(node)) continue;
       const { width: W, height: H, frameCount: N } = rt.render;
       const f = clamp(rt.frame, 0, N - 1);
-      const frame = rt.render.frames?.[f];
+      const effF = rt.render.frames?.[f]
+        ? f
+        : (rt.render.isPartial ? clamp(rt.render.previewFrame ?? 0, 0, N - 1) : f);
+      const frame = rt.render.frames?.[effF];
       if (!frame) continue;
-      if (!force && refs.lastFrame === f && refs.lastVer === rt.version) continue;
+      if (!force && refs.lastFrame === effF && refs.lastVer === rt.version) continue;
       if (refs.vfxCanvas.width !== W || refs.vfxCanvas.height !== H) {
         refs.vfxCanvas.width = W;
         refs.vfxCanvas.height = H;
       }
-      const cacheKey = `m|${f}`;
+      const cacheKey = `m|${effF}`;
       let imgData = rt.frameCache?.get(cacheKey);
       if (!imgData) {
         const out = new Uint8ClampedArray(W * H * 4);
@@ -1624,7 +1627,7 @@ export class GraphCanvas {
         if (rt.frameCache) rt.frameCache.set(cacheKey, imgData);
       }
       refs.vfxCtx.putImageData(imgData, 0, 0);
-      refs.lastFrame = f;
+      refs.lastFrame = effF;
       refs.lastVer = rt.version;
     }
   }

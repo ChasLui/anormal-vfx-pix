@@ -52,7 +52,7 @@ const _NO_MID_TRAITS = new Set([
 const _RANGE_AWARE_TRAITS = new Set([
   "afterimage", "light_bend", "edge_crackle", "shock_rings",
   "gravity_pull", "fbm_erosion", "speed_lines", "cross_flare",
-  "runic_orbit"
+  "pixel_dither", "heat_shimmer", "runic_orbit"
 ]);
 let _dryInUse = false;
 let _composeInUse = false;

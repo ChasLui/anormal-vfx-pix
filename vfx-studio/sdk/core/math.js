@@ -1,7 +1,29 @@
 /** Shared deterministic math helpers (browser + Node). */
 
 const INV_2_32 = 1 / 4294967296;
+const INV_PI = 1 / Math.PI;
 const SD_STEP = Math.imul(17, 982451653);
+
+// @section fast_tanh | 无内存分支优化 Padé [5/4] 双曲正切
+export function fastTanh(x) {
+  if (x >= -3 && x <= 3) {
+    const x2 = x * x;
+    return (x * (945 + x2 * (105 + x2))) / (945 + x2 * (420 + x2 * 15));
+  }
+  if (x > 6) return 1;
+  if (x < -6) return -1;
+  return Math.tanh(x);
+}
+
+// @section fast_sin | 范围归约多项式正弦（误差小于 6e-8）
+export function fastSin(x) {
+  if (!(x > -1e9 && x < 1e9)) return Math.sin(x);
+  const k = Math.round(x * INV_PI);
+  const r = x - k * Math.PI;
+  const r2 = r * r;
+  const s = r * (1 - r2 * (0.16666666666666666 - r2 * (0.008333333333333333 - r2 * (0.0001984126984126984 - r2 * (2.7557319223985893e-6 - r2 * 2.505210838544172e-8)))));
+  return (k & 1) ? -s : s;
+}
 
 // @section clamp | 标量区间钳制
 export const clamp = (v, a = 0, b = 1) => (v < a ? a : v > b ? b : v);

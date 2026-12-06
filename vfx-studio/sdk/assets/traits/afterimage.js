@@ -187,6 +187,9 @@ export default {
             const i = row + x;
             if (level[i] > 0) continue; // Never overwrite crisp live body!
 
+            const bayerTh = BAYER4[bayerRow | (x & 3)] * 0.78;
+            if (maxPossibleDen < bayerTh) continue;
+
             let sx = x;
             if (jitter > 0) {
               let jn;
@@ -203,9 +206,6 @@ export default {
             const si = sRow + sx;
             const lv0 = snapLv[si];
             if (lv0 < 2) continue; // Skip dark outline pixels so ghosts don't bloat!
-
-            const bayerTh = BAYER4[bayerRow | (x & 3)] * 0.78;
-            if (maxPossibleDen < bayerTh) continue;
 
             // Organic wispy FBM + Bayer 4x4 breakup (progressive octave short-circuit!)
             let lv;

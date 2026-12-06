@@ -5,7 +5,6 @@
  * Includes per-file 1-second debounced autosave & manual saveNow() shared across both modes.
  */
 import { migrateFromVfxGraph } from "../sdk/core/vfx-file.js";
-import { encodeZip } from "../sdk/export/zip.js";
 import { BrowserProjectFS } from "./browser-fs.js";
 
 // @section read_forced_mode_query | 解析地址栏查询参数中的强制运行模式标记
@@ -593,6 +592,7 @@ export class ProjectFS {
     if (shapes.length) {
       entries.push({ name: "meta/custom-shapes.json", data: JSON.stringify({ shapes }, null, 2) });
     }
+    const { encodeZip } = await import("../sdk/export/zip.js");
     const bytes = encodeZip(entries, { comment: "Anormal VFX Studio Workspace Export" });
     const filename = `anormal-vfx-workspace-${new Date().toISOString().slice(0, 10)}.zip`;
     const downloaded = triggerZipDownload(bytes, filename);

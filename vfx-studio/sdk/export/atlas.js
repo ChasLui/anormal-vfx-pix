@@ -99,12 +99,49 @@ function validatePacked(packed) {
   return packed;
 }
 
-// @section find_alpha_bounds | 扫描单帧非零透明通道像素的紧致包围盒
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04;
+
+// @section find_alpha_bounds | 扫描单帧非零透明通道像素的紧致包围盒（32 位快路径）
 function findAlphaBounds(rgba, width, height) {
   let minX = width;
   let minY = height;
   let maxX = -1;
   let maxY = -1;
+  if (IS_LITTLE_ENDIAN && (rgba.byteOffset & 3) === 0) {
+    const u32 = new Uint32Array(rgba.buffer, rgba.byteOffset, width * height);
+    for (let y = 0; y < height; y++) {
+      const row = y * width;
+      let x = 0;
+      const lim4 = width & ~3;
+      let rowHas = false;
+      while (x < lim4) {
+        if ((u32[row + x] | u32[row + x + 1] | u32[row + x + 2] | u32[row + x + 3]) === 0) {
+          x += 4;
+          continue;
+        }
+        for (let k = 0; k < 4; k++, x++) {
+          if ((u32[row + x] >>> 24) > 0) {
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            rowHas = true;
+          }
+        }
+      }
+      for (; x < width; x++) {
+        if ((u32[row + x] >>> 24) > 0) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          rowHas = true;
+        }
+      }
+      if (rowHas) {
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+    if (maxX < minX) return null;
+    return { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 };
+  }
   for (let y = 0; y < height; y++) {
     const rowOff = y * width * 4;
     for (let x = 0; x < width; x++) {
@@ -120,10 +157,42 @@ function findAlphaBounds(rgba, width, height) {
   return { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 };
 }
 
-// @section blit_region_scaled | 将单帧裁切区域按最近邻倍数写入目标图集
+// @section blit_region_scaled | 将单帧裁切区域按行拷贝或 32 位最近邻放大写入图集
 function blitRegionScaled(dst, sheetWidth, dstX, dstY, src, srcW, cropX, cropY, cropW, cropH, scale) {
   const dstStride = sheetWidth * 4;
   const srcStride = srcW * 4;
+  if (scale === 1) {
+    const rowBytes = cropW * 4;
+    if (cropX === 0 && dstX === 0 && cropW === srcW && sheetWidth === srcW) {
+      dst.set(src.subarray(cropY * srcStride, (cropY + cropH) * srcStride), dstY * dstStride);
+      return;
+    }
+    let sOff = cropY * srcStride + cropX * 4;
+    let dOff = dstY * dstStride + dstX * 4;
+    for (let y = 0; y < cropH; y++, sOff += srcStride, dOff += dstStride) {
+      dst.set(src.subarray(sOff, sOff + rowBytes), dOff);
+    }
+    return;
+  }
+  if (IS_LITTLE_ENDIAN && (dst.byteOffset & 3) === 0 && (src.byteOffset & 3) === 0) {
+    const dst32 = new Uint32Array(dst.buffer, dst.byteOffset, dst.byteLength >>> 2);
+    const src32 = new Uint32Array(src.buffer, src.byteOffset, src.byteLength >>> 2);
+    const spanPx = cropW * scale;
+    for (let y = 0; y < cropH; y++) {
+      const sRow = (cropY + y) * srcW + cropX;
+      const dRowBase = (dstY + y * scale) * sheetWidth + dstX;
+      let di = dRowBase;
+      for (let x = 0; x < cropW; x++) {
+        const px = src32[sRow + x];
+        for (let kx = 0; kx < scale; kx++) dst32[di++] = px;
+      }
+      const firstRow = dst32.subarray(dRowBase, dRowBase + spanPx);
+      for (let ky = 1; ky < scale; ky++) {
+        dst32.set(firstRow, dRowBase + ky * sheetWidth);
+      }
+    }
+    return;
+  }
   for (let y = 0; y < cropH; y++) {
     const sy = cropY + y;
     const sRow = sy * srcStride;
