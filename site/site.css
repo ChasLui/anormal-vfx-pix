@@ -164,6 +164,7 @@ a:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 24px;
+  scroll-margin-top: 76px;
 }
 
 .hero-copy {
@@ -673,6 +674,7 @@ a:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 18px;
+  scroll-margin-top: 76px;
 }
 
 .section-head {
@@ -878,7 +880,7 @@ a:focus-visible {
 
 .bench-stats {
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 2.2fr) repeat(3, minmax(0, 1fr)) minmax(0, 1.3fr) minmax(0, 1fr);
   gap: 10px;
 }
 
@@ -1029,6 +1031,12 @@ a:focus-visible {
 
 .footer-links a:hover {
   color: var(--text);
+}
+
+@media (max-width: 1140px) {
+  .bench-stats {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
 }
 
 @media (max-width: 980px) {
