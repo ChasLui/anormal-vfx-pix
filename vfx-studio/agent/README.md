@@ -33,6 +33,47 @@ const out = vfx.renderFile(file, { outDir: "out/thunder" });
 | `generateAsset(options)` | Text-to-VFX through the configured AI channel (supports `sketchPath` / `sketchContext`). |
 | `runCode(code, { timeoutMs, signal })` | Isolated worker with this API bound as `vfx` (nested `runCode` disabled; used by MCP `vfx_run`). |
 
+## Performance & Parallel Batch Execution
+
+The SDK embeds three self-contained, browser+Node portable **WebAssembly SIMD128** kernels (compiled from `scripts/wasm-src/{pixel,noise_png,audio}.c` via `npm run wasm:build`, zero `node:*` imports in browser-copied SDK folders, automatic pure-JS fallback):
+
+- `vfx-studio/sdk/core/wasm-pixel.js` (~80 KB embedded WASM, `isWasmPixelReady()`)
+- `vfx-studio/sdk/core/wasm-noise.js` (~46.5 KB embedded WASM, `getWasmNoisePng()`)
+- `vfx-studio/sdk/audio/wasm-audio.js` (~107 KB embedded WASM, `HAS_WASM_AUDIO`)
+
+For multi-core Node.js batch rendering, import `vfx-studio/sdk/node/parallel.mjs`, which uses a persistent `.unref()`'d `worker_threads` pool over `SharedArrayBuffer` + `Atomics` cache-line-spaced doorbells (default `min(7, cpus - 1)` workers + main thread):
+
+| Export (`vfx-studio/sdk/node/parallel.mjs`) | Purpose |
+| :--- | :--- |
+| `registerNodeParallelBackend()` | Hook synchronous multi-core clip/frame rendering into `sdk/core/pipeline.js`. |
+| `unregisterNodeParallelBackend()` | Clear the registered pipeline parallel hooks. |
+| `renderClipsParallel(projects, registry?, opts?)` | Render multiple compiled projects across worker shards. |
+| `renderPipelineBatchParallel(rawVfxFiles, opts?)` | End-to-end parallel render + audio bake + PNG/WAV encode for a batch of `.vfx.json` objects or paths. |
+| `bakeClipsAudioParallel(items, registry?, opts?)` | Parallel stereo DSP audio baking across multiple clips. |
+| `renderPreviewsParallel(rawVfxFiles, opts?)` | Parallel contact-sheet preview rendering for multiple `.vfx.json` files. |
+| `warmupWorkerPool()` | Pre-spawn workers ahead of latency-sensitive runs. |
+| `shutdownWorkerPool()` | Gracefully terminate the persistent worker pool. |
+| `getWorkerPoolInfo()` | Inspect current pool sizing and state. |
+
+```js
+import {
+  registerNodeParallelBackend,
+  renderPipelineBatchParallel,
+  shutdownWorkerPool
+} from "/absolute/path/to/vfx-studio/sdk/node/parallel.mjs";
+
+registerNodeParallelBackend();
+const batch = renderPipelineBatchParallel([
+  "vfx-studio/sdk/templates/projectile_fireball.vfx.json",
+  "vfx-studio/sdk/templates/aoe_gravity.vfx.json"
+]);
+shutdownWorkerPool();
+```
+
+Environment toggles:
+- `VFX_NO_WASM=1`: disable embedded WASM SIMD128 kernels and force pure-JS fallback.
+- `VFX_WORKERS=0|N`: disable worker pool (`0`) or set explicit worker thread count (`N`).
+
 ## Notes
 
 - Relative paths resolve from `process.cwd()`; pass absolute paths when unsure.

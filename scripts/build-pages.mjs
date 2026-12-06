@@ -47,6 +47,31 @@ function copyTree(srcDir, dstDir) {
   return count;
 }
 
+// @section scan_browser_sdk_node_imports | 递归检查浏览器 SDK 零 node 导入
+function scanBrowserSdkNodeImports(sdkOutDir, subdirs) {
+  const issues = [];
+  const nodeImportRx = /(?:^|[^\w$])(?:from\s+|import\s+|import\s*\(\s*)["'`]node:/;
+  const walk = dir => {
+    if (!fs.existsSync(dir)) return;
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walk(full);
+      } else if (ent.isFile() && /\.m?js$/.test(ent.name)) {
+        const src = fs.readFileSync(full, "utf8");
+        if (nodeImportRx.test(src)) {
+          const rel = path.relative(sdkOutDir, full).split(path.sep).join("/");
+          issues.push(`Browser-copied sdk/${rel} must not import node:* built-in modules`);
+        }
+      }
+    }
+  };
+  for (const sub of subdirs) {
+    walk(path.join(sdkOutDir, sub));
+  }
+  return issues;
+}
+
 // @section collect_html_local_refs | 提取 HTML 中的本地相对资源引用并校验无内联脚本
 function inspectHtmlFile(htmlPath, outDir) {
   const issues = [];
@@ -58,6 +83,15 @@ function inspectHtmlFile(htmlPath, outDir) {
   const inlineScriptRx = /<script(?![^>]*\bsrc=)[^>]*>/gi;
   if (inlineScriptRx.test(html)) {
     issues.push(`Inline <script> tag found in ${relHtml} (violates strict script-src 'self' CSP)`);
+  }
+  const tagRx = /<[a-z][a-z0-9:-]*((?:\s+|\/+)(?:[^>"']|"[^"]*"|'[^']*')*)>/gi;
+  let tagMatch;
+  while ((tagMatch = tagRx.exec(html)) !== null) {
+    const attrsOnly = tagMatch[1].replace(/"[^"]*"|'[^']*'/g, '""');
+    if (/(?:^|[\s/])on[a-z]+\s*=/i.test(attrsOnly)) {
+      issues.push(`Inline event handler attribute found in ${relHtml} (violates strict CSP)`);
+      break;
+    }
   }
   const refRx = /\b(?:src|href)="([^"]+)"/gi;
   let match;
@@ -167,16 +201,7 @@ export function buildPages({ repoRoot = REPO_ROOT, outDir = path.join(REPO_ROOT,
         }
       }
     }
-    const coreOutDir = path.join(absOut, "sdk", "core");
-    if (fs.existsSync(coreOutDir)) {
-      for (const ent of fs.readdirSync(coreOutDir, { withFileTypes: true })) {
-        if (!ent.isFile() || !/\.m?js$/.test(ent.name)) continue;
-        const src = fs.readFileSync(path.join(coreOutDir, ent.name), "utf8");
-        if (/\bfrom\s+["']node:/.test(src)) {
-          issues.push(`Browser-copied sdk/core/${ent.name} must not import node:* built-in modules`);
-        }
-      }
-    }
+    issues.push(...scanBrowserSdkNodeImports(path.join(absOut, "sdk"), BROWSER_SDK_SUBDIRS));
   }
 
   return {

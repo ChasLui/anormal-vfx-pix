@@ -143,6 +143,8 @@ node vfx-studio/sdk/cli/vfx.mjs mc3d vfx-studio/sdk/templates/mc3d_molten_slash.
 node vfx-studio/sdk/cli/vfx.mjs mc3d vfx-studio/sdk/templates out/mc3d --ns pixvfx
 ```
 
+> **多核并行加速说明**：当一次导出多套模板时，`vfx-studio/sdk/mc3d/exporter.js` 会自动复用持久化 `worker_threads` 池与内置 WASM SIMD128 噪声/流场/像素/音频核并行完成全部 CPU 预处理，同时在主线程保留安全文件落盘与符号链接边界校验。可通过 `VFX_WORKERS=0|N` 禁用或限定工作线程数（默认 `min(7, cpus - 1)` worker + 主线程），通过 `VFX_NO_WASM=1` 回退纯 JS 路径。
+
 导出结构：
 
 - `RP/models/entity/<ns>_<slug>.geo.json`：基岩 `1.12.0` 参数化 `poly_mesh`（Kind 0 立体曲面/管束/法阵、Kind 1 48 枚速度拉伸 3D 火花、Kind 2 中心耀斑、Kind 3 24×12 封闭球壳/穹顶）。

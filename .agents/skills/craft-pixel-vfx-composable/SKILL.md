@@ -92,8 +92,10 @@ Step 6 离线渲染 / 内置预览器交付（严禁自写 HTML）
   - `sdk/core/custom-shape.js`：多曲线自定义形态渲染器（手绘平滑拟合 + 贝塞尔混合、错帧时序）
   - `sdk/core/projectile.js` / `sdk/core/beam.js` / `sdk/core/emitter.js`：弹道飞行拖尾、三段式激光光束与数学无缝循环状态发射器（均支持内置 `data.motion` 运动路径）
   - `sdk/core/compositor.js`：分色槽 Bayer 4×4 像素辉光合成
-  - `sdk/core/pipeline.js`：统一多图层管线（支持 `custom_shape / ribbon / body / projectile / beam / emitter`、`色板 → 元素 → 动态修饰 → 主体` 分色槽与 48 槽 LRU 缓存）+ `renderClipFrame` 单帧极速预览
-- **视觉遥测驱动音效引擎**：`sdk/audio/dsp_core.js` · `sdk/audio/element_kits.js` · `sdk/audio/trait_fx.js` · `sdk/audio/clip-audio.js`
+  - `sdk/core/pipeline.js`：统一多图层管线（支持 `custom_shape / ribbon / body / projectile / beam / emitter`、`色板 → 元素 → 动态修饰 → 主体` 分色槽、48 槽 LRU 缓存与浏览器安全的可选并行渲染钩子）+ `renderClipFrame` 单帧极速预览
+  - `sdk/core/wasm-pixel.js`（`isWasmPixelReady()`）& `sdk/core/wasm-noise.js`（`getWasmNoisePng()`）：自包含便携 WASM SIMD128 像素与无缝噪声/流场加速核（零 `node:*` 导入，浏览器与 Node 通用，自动纯 JS 回退，支持 `VFX_NO_WASM=1`）
+- **视觉遥测驱动音效引擎**：`sdk/audio/dsp_core.js` · `sdk/audio/element_kits.js` · `sdk/audio/trait_fx.js` · `sdk/audio/clip-audio.js` · `sdk/audio/wasm-audio.js`（`HAS_WASM_AUDIO`，WASM SIMD128 便携加速核，自动纯 JS 回退）
+- **Node.js 多核并行后端**：`sdk/node/parallel.mjs`（持久化 `.unref()` `worker_threads` + `SharedArrayBuffer`/`Atomics` 门铃槽，支持 `VFX_WORKERS=0|N`，默认 `min(7, cpus - 1)` worker + 主线程；提供 `registerNodeParallelBackend`、`renderClipsParallel`、`renderPipelineBatchParallel`、`bakeClipsAudioParallel`、`renderPreviewsParallel` 等接口）
 - **可执行命令行工具**：
   ```bash
   # 1. 列出框架内已注册的全部节点类型与资产（5 笔触 / 9 主体 / 7 修饰 / 6 元素 / 13 色板，另含 6 种 MC 3D 着色器与 6 种 MC 深度后处理）
@@ -116,7 +118,7 @@ Step 6 离线渲染 / 内置预览器交付（严禁自写 HTML）
   node sdk/cli/vfx.mjs mc3d <file.vfx.json|目录> <outDir> [--ns pixvfx]
   ```
 
-> 路径约定：Skill 内的 `sdk/` 是「部署到项目后」的生成副本；**在本仓库里引擎实际位于 `vfx-studio/sdk/`**，从仓库根执行时把命令里的 `sdk/` 换成 `vfx-studio/sdk/`（改完 `vfx-studio/sdk` 后运行 `npm run skill:sync` 同步副本）。
+> 路径约定：Skill 内的 `sdk/` 是「部署到项目后」的生成副本；**在本仓库里引擎实际位于 `vfx-studio/sdk/`**，从仓库根执行时把命令里的 `sdk/` 换成 `vfx-studio/sdk/`（改完 `vfx-studio/sdk` 后运行 `npm run skill:sync` 同步副本；改完 `scripts/wasm-src/*.c` 后运行 `npm run wasm:build`；完整工程门禁运行 `npm run check`）。浏览器分发目录 `vfx-studio/sdk/{assets,audio,character,core,preview,schema,templates}` 严禁导入 `node:*`。
 >
 > Minecraft 目标工程验收与 2D/3D 桥接规范见 [vfx-studio/docs/minecraft-bridge.md](../../../vfx-studio/docs/minecraft-bridge.md)：2D 翻转书按网易 / 基岩版实机工程规范校准（`max_frame` 取帧总数、贴图为垂直条带、材质 `particles_alpha`），3D 链路支持 `mc_shader` / `mc_postfx` 节点与完整 RP + BP 静态校验导出。
 

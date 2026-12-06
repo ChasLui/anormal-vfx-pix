@@ -20,6 +20,8 @@ npm run doctor
 ## 核心工程约束
 
 - **零外部依赖**：仅使用 Node 标准库与原生 Web API，不引入 `node_modules`。
+- **浏览器安全边界（零 `node:*` 导入）**：`vfx-studio/sdk/{assets,audio,character,core,preview,schema,templates}` 直接服务于浏览器与 GitHub Pages，禁止导入任何 `node:*` 内置模块；Node 专用多核并行与 I/O 能力统一放在 `vfx-studio/sdk/node/`（如 `parallel.mjs` / `worker-pool.mjs`）。
+- **便携 WASM SIMD128 源码同步**：三个自包含加速模块（`sdk/core/wasm-pixel.js`、`sdk/core/wasm-noise.js`、`sdk/audio/wasm-audio.js`）由 `scripts/wasm-src/{pixel,noise_png,audio}.c` 经 `zig cc -target wasm32-freestanding -O3 -msimd128 -nostdlib` 构建生成；改动 C 源码后须运行 `npm run wasm:build` 重新生成，并保证支持自动纯 JS 回退及 `VFX_NO_WASM=1` / `VFX_WORKERS=0|N` 开关。
 - **四层正交与白模契约**：颜色仅来自 `palette`；`shape / body / trait / element` 只输出 `0..6` 阶亮度与速度场，不硬编码 RGB/Hex 颜色。
 - **确定性渲染**：禁止在运行时代码中使用 `Math.random()`，统一使用 `mulberry32` / `hash2` / `ctx.rng`。
 - **代码分区锚点**：顶层函数及 `draw / sample / apply / decorate / audioFx` 内部逻辑段上方添加一行 `// @section <id> | <8-20 字中文描述>`。
@@ -39,8 +41,10 @@ npm run check
 1. `npm run skill:sync` 与 `npm run skill:check`（确保 Skill 内置 SDK 副本零漂移）
 2. `npm run lint:syntax`（全仓语法检查 + 确定性随机规范扫描）
 3. `npm run validate:all`（音画一致性 + 全模板与工程校验）
-4. `npm test`（Core / CLI / Server / Agent & MCP 全量测试）
-5. `npm run pages:build -- --check`（GitHub Pages 静态站点构建与完整性自检）
+4. `npm test`（Core / CLI / Server / Agent & MCP 全量 91 项测试）
+5. `npm run pages:build -- --check`（GitHub Pages 静态站点构建、完整性与浏览器目录零 `node:*` 导入自检）
+
+如修改了 `scripts/wasm-src/*.c`，请先运行 `npm run wasm:build` 再执行 `npm run check`；调试纯 JS 或单线程对比时可使用 `VFX_NO_WASM=1` 与 `VFX_WORKERS=0`。
 
 ## 分支与 PR 约定
 

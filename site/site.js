@@ -6,6 +6,9 @@ import { createRegistry } from "./sdk/assets/registry.js";
 import { compileVfxFile } from "./sdk/core/vfx-file.js";
 import { renderClip } from "./sdk/core/pipeline.js";
 import { bakeClipAudio } from "./sdk/audio/clip-audio.js";
+import { isWasmPixelReady } from "./sdk/core/wasm-pixel.js";
+import { getWasmNoisePng } from "./sdk/core/wasm-noise.js";
+import { HAS_WASM_AUDIO } from "./sdk/audio/wasm-audio.js";
 
 const registry = createRegistry([]);
 
@@ -23,6 +26,18 @@ const tplCount = document.getElementById("tpl-count");
 const tplList = document.getElementById("tpl-list");
 const paletteGrid = document.getElementById("palette-grid");
 const elementGrid = document.getElementById("element-grid");
+const mixerCard = document.getElementById("mixer-card");
+const perfEngineBadge = document.getElementById("perf-engine-badge");
+const btnRunBench = document.getElementById("btn-run-bench");
+const btnCancelBench = document.getElementById("btn-cancel-bench");
+const benchStatus = document.getElementById("bench-status");
+const benchProgressFill = document.getElementById("bench-progress-fill");
+const benchEngineEl = document.getElementById("bench-engine");
+const benchTotalMsEl = document.getElementById("bench-total-ms");
+const benchPixelMsEl = document.getElementById("bench-pixel-ms");
+const benchAudioMsEl = document.getElementById("bench-audio-ms");
+const benchThroughputEl = document.getElementById("bench-throughput");
+const benchAvgMsEl = document.getElementById("bench-avg-ms");
 
 const state = {
   templates: [],
@@ -43,7 +58,8 @@ const state = {
   baked: null,
   impactFrames: new Set(),
   audioBuffer: null,
-  peaks: null
+  peaks: null,
+  benchmarkRunning: false
 };
 
 const ESC_MAP = { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" };
@@ -57,12 +73,61 @@ let scratchImg = null;
 let scratchW = 0;
 let scratchH = 0;
 let loadSeq = 0;
+let benchRunId = 0;
+
+// @section get_engine_caps | 检测浏览器 WASM SIMD128 状态
+function getEngineCaps() {
+  const pixel = Boolean(isWasmPixelReady());
+  const audio = Boolean(HAS_WASM_AUDIO);
+  const noise = Boolean(getWasmNoisePng());
+  const activeParts = [];
+  if (pixel) activeParts.push("Pixel");
+  if (audio) activeParts.push("Audio");
+  if (noise) activeParts.push("Noise");
+  const allWasm = pixel && audio && noise;
+  const anyWasm = activeParts.length > 0;
+  const shortLabel = pixel && audio
+    ? "WASM SIMD128"
+    : (anyWasm ? `WASM 混合 (${activeParts.join("/")})` : "纯 JS 回退");
+  const detailLabel = anyWasm
+    ? `WASM SIMD128 (${activeParts.join("/")})`
+    : "纯 JS 回退";
+  return { pixel, audio, noise, allWasm, anyWasm, activeParts, shortLabel, detailLabel };
+}
+
+// @section render_engine_badge | 渲染性能区浏览器实时 WASM 能力徽标
+function renderEngineBadge() {
+  const caps = getEngineCaps();
+  if (perfEngineBadge) {
+    perfEngineBadge.textContent = caps.anyWasm
+      ? `当前浏览器：${caps.detailLabel} 已启用`
+      : "当前浏览器：纯 JS 回退模式（无 SIMD128）";
+  }
+  if (benchEngineEl && benchEngineEl.textContent === "—") {
+    benchEngineEl.textContent = caps.detailLabel;
+  }
+}
 
 // @section set_status | 更新页面顶部状态徽标与语义样式
 function setStatus(text, kind = "") {
   statusPill.textContent = text;
   statusPill.classList.toggle("ok", kind === "ok");
   statusPill.classList.toggle("err", kind === "err");
+}
+
+// @section set_bench_status | 更新性能实测卡片状态徽标与语义样式
+function setBenchStatus(text, kind = "") {
+  if (!benchStatus) return;
+  benchStatus.textContent = text;
+  benchStatus.classList.toggle("ok", kind === "ok");
+  benchStatus.classList.toggle("err", kind === "err");
+}
+
+// @section yield_frame | 让出主线程一帧以保持浏览器基准测试界面流畅
+function yieldFrame() {
+  return new Promise(resolve => {
+    requestAnimationFrame(() => setTimeout(resolve, 0));
+  });
 }
 
 // @section ensure_audio | 按需创建并恢复浏览器 WebAudio 上下文
@@ -89,13 +154,13 @@ function stopSfx() {
 
 // @section play_sfx | 播放当前烘焙好的立体声程序化音效
 function playSfx() {
-  if (!state.audioOn || !state.audioBuffer) return;
+  if (!state.audioOn || !state.audioBuffer || state.benchmarkRunning) return;
   const ac = ensureAudio();
   if (!ac) return;
   stopSfx();
   const token = ++playSeq;
   const startNow = () => {
-    if (!state.audioOn || !state.audioBuffer || token !== playSeq || ac.state !== "running") return;
+    if (!state.audioOn || !state.audioBuffer || state.benchmarkRunning || token !== playSeq || ac.state !== "running") return;
     try {
       const src = ac.createBufferSource();
       src.buffer = state.audioBuffer;
@@ -156,8 +221,11 @@ function applyCanvasSize() {
   canvas.width = width;
   canvas.height = height;
   canvas.style.width = `${width * state.scale}px`;
-  canvas.style.height = `${height * state.scale}px`;
-  tplMeta.textContent = `${width}×${height} · ${frameCount} 帧 · ${fps} fps`;
+  canvas.style.height = "auto";
+  const isMc3d = (state.activeFileObj?.pipeline || "pixel") === "mc3d";
+  tplMeta.textContent = isMc3d
+    ? `${width}×${height} · ${frameCount} 帧 · ${fps} fps · MC 3D (2D 代理预览)`
+    : `${width}×${height} · ${frameCount} 帧 · ${fps} fps`;
 }
 
 // @section paint_frame | 绘制当前帧的复合前后景像素画
@@ -230,7 +298,7 @@ function updateScrubberActive() {
 
 // @section bake_current | 应用色板、元素与白模覆写后即时烘焙像素与音频
 function bakeCurrent(autoPlay = false) {
-  if (!state.activeFileObj) return;
+  if (!state.activeFileObj || state.benchmarkRunning) return;
   try {
     const compiled = compileVfxFile(state.activeFileObj, registry);
     for (const layer of compiled.layers) {
@@ -254,8 +322,12 @@ function bakeCurrent(autoPlay = false) {
     }
     const t0 = performance.now();
     const rendered = renderClip(compiled, registry);
+    const t1 = performance.now();
     const baked = bakeClipAudio(rendered, compiled, registry);
-    const ms = Math.max(1, Math.round(performance.now() - t0));
+    const t2 = performance.now();
+    const pxMs = t1 - t0;
+    const auMs = t2 - t1;
+    const caps = getEngineCaps();
 
     state.render = rendered;
     state.baked = baked;
@@ -268,38 +340,189 @@ function bakeCurrent(autoPlay = false) {
     paintFrame();
     updateScrubberActive();
     syncAudioBuffer(autoPlay);
-    setStatus(`纯 ESM 实时烘焙 · ${ms} ms`, "ok");
+    setStatus(`${caps.shortLabel} · 像素 ${pxMs.toFixed(1)} ms + 音效 ${auMs.toFixed(1)} ms`, "ok");
   } catch (err) {
     console.error("[site] bake failed:", err);
     setStatus(`渲染失败：${err?.message || err}`, "err");
   }
 }
 
+// @section fetch_template_json | 按需拉取并缓存内置模板工程文件
+async function fetchTemplateJson(file) {
+  let obj = state.templateCache.get(file);
+  if (!obj) {
+    const res = await fetch(`./sdk/templates/${encodeURIComponent(file)}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    obj = await res.json();
+    state.templateCache.set(file, obj);
+  }
+  return obj;
+}
+
 // @section select_template | 异步加载指定模板文件并触发实时渲染
 async function selectTemplate(file, autoPlay = false) {
+  if (state.benchmarkRunning) return;
   const token = ++loadSeq;
-  state.activeTemplateFile = file;
-  for (const btn of tplList.querySelectorAll(".tpl-btn")) {
-    btn.classList.toggle("active", btn.dataset.file === file);
-  }
-  const meta = state.templates.find(t => t.file === file);
-  tplTitle.textContent = meta?.name || file;
+  const prevStatusText = statusPill.textContent;
+  const prevStatusKind = statusPill.classList.contains("ok")
+    ? "ok"
+    : (statusPill.classList.contains("err") ? "err" : "");
   setStatus("正在加载模板…");
 
   try {
-    let obj = state.templateCache.get(file);
-    if (!obj) {
-      const res = await fetch(`./sdk/templates/${encodeURIComponent(file)}`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      obj = await res.json();
-      state.templateCache.set(file, obj);
+    const obj = await fetchTemplateJson(file);
+    if (token !== loadSeq || state.benchmarkRunning) {
+      if (state.benchmarkRunning && statusPill.textContent === "正在加载模板…") {
+        setStatus(prevStatusText, prevStatusKind);
+      }
+      return;
     }
-    if (token !== loadSeq) return;
+    state.activeTemplateFile = file;
+    for (const btn of tplList.querySelectorAll(".tpl-btn")) {
+      btn.classList.toggle("active", btn.dataset.file === file);
+    }
+    const meta = state.templates.find(t => t.file === file);
+    tplTitle.textContent = meta?.name || file;
     state.activeFileObj = obj;
     bakeCurrent(autoPlay);
   } catch (err) {
-    if (token !== loadSeq) return;
+    if (token !== loadSeq || state.benchmarkRunning) {
+      if (state.benchmarkRunning && statusPill.textContent === "正在加载模板…") {
+        setStatus(prevStatusText, prevStatusKind);
+      }
+      return;
+    }
     setStatus(`模板加载失败：${err?.message || err}`, "err");
+  }
+}
+
+// @section reset_bench_stats | 将浏览器基准测试统计卡片重置为空白占位
+function resetBenchStats() {
+  if (benchEngineEl) benchEngineEl.textContent = getEngineCaps().detailLabel;
+  if (benchTotalMsEl) benchTotalMsEl.textContent = "—";
+  if (benchPixelMsEl) benchPixelMsEl.textContent = "—";
+  if (benchAudioMsEl) benchAudioMsEl.textContent = "—";
+  if (benchThroughputEl) benchThroughputEl.textContent = "—";
+  if (benchAvgMsEl) benchAvgMsEl.textContent = "—";
+}
+
+// @section update_bench_stats | 刷新浏览器端性能实测各项指标卡片
+function updateBenchStats({ engineLabel, totalMs, pixelMs, audioMs, totalFrames, count }) {
+  if (benchEngineEl) benchEngineEl.textContent = engineLabel;
+  if (benchTotalMsEl) benchTotalMsEl.textContent = `${totalMs.toFixed(1)} ms`;
+  if (benchPixelMsEl) benchPixelMsEl.textContent = `${pixelMs.toFixed(1)} ms`;
+  if (benchAudioMsEl) benchAudioMsEl.textContent = `${audioMs.toFixed(1)} ms`;
+  const fpsThroughput = totalMs > 0 ? (totalFrames / (totalMs / 1000)) : 0;
+  if (benchThroughputEl) benchThroughputEl.textContent = `${totalFrames} 帧 · ${Math.round(fpsThroughput)} fps`;
+  const avgMs = count > 0 ? (totalMs / count) : 0;
+  if (benchAvgMsEl) benchAvgMsEl.textContent = `${avgMs.toFixed(1)} ms`;
+}
+
+// @section set_benchmark_ui_busy | 切换基准测试运行时的按钮与混音台锁定状态
+function setBenchmarkUiBusy(running, targetCount = 15) {
+  state.benchmarkRunning = running;
+  if (mixerCard) {
+    mixerCard.classList.toggle("is-busy", running);
+    mixerCard.setAttribute("aria-busy", running ? "true" : "false");
+  }
+  if (btnRunBench) {
+    btnRunBench.disabled = running;
+    btnRunBench.textContent = running ? "正在实测…" : `在当前浏览器实测 ${targetCount} 套模板`;
+  }
+  if (btnCancelBench) {
+    btnCancelBench.classList.toggle("hidden", !running);
+  }
+}
+
+// @section cancel_browser_benchmark | 安全中止正在进行的浏览器基准测试
+function cancelBrowserBenchmark() {
+  if (!state.benchmarkRunning) return;
+  benchRunId += 1;
+  const targets = state.templates.filter(t => (t.pipeline || "pixel") !== "mc3d");
+  setBenchmarkUiBusy(false, targets.length || 15);
+  if (benchProgressFill) benchProgressFill.style.width = "0%";
+  resetBenchStats();
+  setBenchStatus("已中止实测", "");
+}
+
+// @section run_browser_benchmark | 顺序实测浏览器端 2D 模板耗时与吞吐
+async function runBrowserBenchmark() {
+  if (state.benchmarkRunning) return;
+  const targets = state.templates.filter(t => (t.pipeline || "pixel") !== "mc3d");
+  if (!targets.length) {
+    setBenchStatus("模板列表尚未就绪", "err");
+    return;
+  }
+
+  const runId = ++benchRunId;
+  stopSfx();
+  setBenchmarkUiBusy(true, targets.length);
+  if (benchProgressFill) benchProgressFill.style.width = "0%";
+  setBenchStatus(`正在加载 ${targets.length} 套模板…`);
+
+  try {
+    const loaded = [];
+    for (let i = 0; i < targets.length; i++) {
+      if (runId !== benchRunId) return;
+      const tpl = targets[i];
+      const obj = await fetchTemplateJson(tpl.file);
+      loaded.push({ tpl, obj });
+    }
+    if (runId !== benchRunId) return;
+
+    const caps = getEngineCaps();
+    let compileMs = 0;
+    let pixelMs = 0;
+    let audioMs = 0;
+    let totalFrames = 0;
+
+    for (let i = 0; i < loaded.length; i++) {
+      if (runId !== benchRunId) return;
+      const { tpl, obj } = loaded[i];
+      setBenchStatus(`实测中 ${i + 1} / ${loaded.length} · ${tpl.name || tpl.file}`);
+
+      const t0 = performance.now();
+      const compiled = compileVfxFile(obj, registry);
+      const t1 = performance.now();
+      const rendered = renderClip(compiled, registry);
+      const t2 = performance.now();
+      bakeClipAudio(rendered, compiled, registry);
+      const t3 = performance.now();
+
+      compileMs += t1 - t0;
+      pixelMs += t2 - t1;
+      audioMs += t3 - t2;
+      totalFrames += rendered.frameCount;
+
+      const totalMs = compileMs + pixelMs + audioMs;
+      const pct = Math.round(((i + 1) / loaded.length) * 100);
+      if (benchProgressFill) benchProgressFill.style.width = `${pct}%`;
+      updateBenchStats({
+        engineLabel: caps.detailLabel,
+        totalMs,
+        pixelMs,
+        audioMs,
+        totalFrames,
+        count: i + 1
+      });
+
+      await yieldFrame();
+    }
+
+    if (runId !== benchRunId) return;
+    const totalMs = compileMs + pixelMs + audioMs;
+    setBenchStatus(`实测完成 · ${loaded.length} 套模板共 ${totalMs.toFixed(1)} ms`, "ok");
+  } catch (err) {
+    if (runId !== benchRunId) return;
+    console.error("[site] benchmark failed:", err);
+    setBenchStatus(`实测失败：${err?.message || err}`, "err");
+  } finally {
+    if (runId === benchRunId) {
+      setBenchmarkUiBusy(false, targets.length);
+      if (btnRunBench && benchStatus?.classList.contains("ok")) {
+        btnRunBench.textContent = `重新实测 ${targets.length} 套模板`;
+      }
+    }
   }
 }
 
@@ -394,6 +617,7 @@ function renderMixerControls() {
   defaultPalBtn.dataset.pal = "";
   defaultPalBtn.innerHTML = `<span class="pal-name">模板原配色板</span><span class="pal-ramp" style="background:linear-gradient(90deg,#1a1f2c,#4c6b9b,#86d3b2,#ffe8a3,#ffffff)"></span>`;
   defaultPalBtn.addEventListener("click", () => {
+    if (state.benchmarkRunning) return;
     state.paletteOverride = "";
     state.whitebox = false;
     syncMixerSelection();
@@ -410,6 +634,7 @@ function renderMixerControls() {
     const swatches = colors.map(c => `<span style="background:${esc(c)}"></span>`).join("");
     btn.innerHTML = `<span class="pal-name">${esc(pal.name)}</span><span class="pal-ramp">${swatches}</span>`;
     btn.addEventListener("click", () => {
+      if (state.benchmarkRunning) return;
       state.paletteOverride = pal.id;
       state.whitebox = false;
       syncMixerSelection();
@@ -431,6 +656,7 @@ function renderMixerControls() {
     chip.dataset.elem = opt.id;
     chip.textContent = opt.name;
     chip.addEventListener("click", () => {
+      if (state.benchmarkRunning) return;
       state.elementOverride = opt.id;
       state.whitebox = false;
       syncMixerSelection();
@@ -451,7 +677,7 @@ function syncMixerSelection() {
   }
 }
 
-// @section bind_ui | 绑定画布缩放、背景、播放控制与键盘快捷键
+// @section bind_ui | 绑定画布缩放、背景、播放控制、基准测试与键盘快捷键
 function bindUi() {
   document.querySelectorAll("#scale-seg .seg-btn").forEach(btn => {
     btn.addEventListener("click", () => {
@@ -470,6 +696,7 @@ function bindUi() {
   });
 
   document.getElementById("btn-whitebox").addEventListener("click", () => {
+    if (state.benchmarkRunning) return;
     state.whitebox = !state.whitebox;
     syncMixerSelection();
     bakeCurrent(false);
@@ -527,6 +754,9 @@ function bindUi() {
   document.getElementById("btn-exp-png").addEventListener("click", exportPng);
   document.getElementById("btn-exp-wav").addEventListener("click", exportWav);
 
+  if (btnRunBench) btnRunBench.addEventListener("click", runBrowserBenchmark);
+  if (btnCancelBench) btnCancelBench.addEventListener("click", cancelBrowserBenchmark);
+
   window.addEventListener("keydown", e => {
     const t = e.target;
     if (t?.tagName === "INPUT" || t?.tagName === "SELECT" || t?.tagName === "TEXTAREA" || t?.isContentEditable) return;
@@ -541,6 +771,7 @@ function bindUi() {
   });
 
   window.addEventListener("pagehide", () => {
+    cancelBrowserBenchmark();
     stopSfx();
     if (audioCtx && audioCtx.state !== "closed") {
       audioCtx.close().catch(() => {});
@@ -552,6 +783,7 @@ function bindUi() {
 // @section boot | 加载模板索引清单并启动首个特效实时预览
 async function boot() {
   renderMixerControls();
+  renderEngineBadge();
   bindUi();
   try {
     const res = await fetch("./sdk/templates/index.json");
@@ -561,7 +793,14 @@ async function boot() {
       document.getElementById("version-badge").textContent = `v${manifest.version}`;
     }
     state.templates = Array.isArray(manifest.templates) ? manifest.templates : [];
-    tplCount.textContent = `${state.templates.length} 套`;
+    const mc3dCount = state.templates.filter(t => (t.pipeline || "pixel") === "mc3d").length;
+    const pixelCount = state.templates.length - mc3dCount;
+    tplCount.textContent = mc3dCount > 0
+      ? `${state.templates.length} 套 (${pixelCount} 2D · ${mc3dCount} MC3D)`
+      : `${state.templates.length} 套`;
+    if (btnRunBench && pixelCount > 0) {
+      btnRunBench.textContent = `在当前浏览器实测 ${pixelCount} 套模板`;
+    }
 
     tplList.innerHTML = "";
     for (const tpl of state.templates) {
@@ -569,8 +808,11 @@ async function boot() {
       btn.type = "button";
       btn.className = "tpl-btn";
       btn.dataset.file = tpl.file;
-      const tags = [tpl.category, ...(tpl.elements || [])].filter(Boolean).join(" · ");
-      btn.innerHTML = `<span class="tpl-name">${esc(tpl.name || tpl.file)}</span><span class="tpl-sub">${esc(tags || tpl.file)}</span>`;
+      const isMc3d = (tpl.pipeline || "pixel") === "mc3d";
+      const frameTag = tpl.playback?.frameCount ? `${tpl.playback.frameCount} 帧` : "";
+      const tags = [frameTag, tpl.category, ...(tpl.elements || [])].filter(Boolean).join(" · ");
+      const badgeHtml = isMc3d ? `<span class="tpl-badge mc3d">MC 3D</span>` : "";
+      btn.innerHTML = `<span class="tpl-row"><span class="tpl-name">${esc(tpl.name || tpl.file)}</span>${badgeHtml}</span><span class="tpl-sub">${esc(tags || tpl.file)}</span>`;
       btn.addEventListener("click", () => selectTemplate(tpl.file, true));
       tplList.appendChild(btn);
     }
@@ -580,6 +822,9 @@ async function boot() {
       await selectTemplate(preferred.file, false);
     } else {
       setStatus("未找到内置模板", "err");
+    }
+    if (btnRunBench) {
+      btnRunBench.disabled = pixelCount === 0;
     }
   } catch (err) {
     console.error("[site] bootstrap failed:", err);
@@ -593,7 +838,7 @@ let lastMs = performance.now();
 function tick(now) {
   const dt = Math.min(0.1, (now - lastMs) / 1000);
   lastMs = now;
-  if (!document.hidden && state.playing && state.render?.frameCount > 0) {
+  if (!document.hidden && state.playing && !state.benchmarkRunning && state.render?.frameCount > 0) {
     const step = 1 / Math.max(1, state.render.fps || 24);
     state.accum += dt;
     if (state.accum >= step) {

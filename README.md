@@ -15,6 +15,12 @@
 
 ## 最新更新说明 (What's New)
 
+- **便携 WebAssembly SIMD128 加速核与 Node.js 多核并行后端（PR #7）**：
+  - 零外部依赖内置三大自包含 **WASM SIMD128** 加速模块（`sdk/core/wasm-pixel.js` ~80 KB、`sdk/core/wasm-noise.js` ~46.5 KB、`sdk/audio/wasm-audio.js` ~107 KB），由 `scripts/wasm-src/{pixel,noise_png,audio}.c` 经 `zig cc -target wasm32-freestanding -O3 -msimd128 -nostdlib` 编译生成（`npm run wasm:build` 一键复现）；浏览器与 Node >= 20 通用（浏览器分发目录零 `node:*` 导入），支持自动纯 JS 回退与 `VFX_NO_WASM=1` 开关。
+  - 新增 Node.js 持久化 `.unref()` `worker_threads` 多核并行后端（`vfx-studio/sdk/node/parallel.mjs`），采用 `SharedArrayBuffer` + `Atomics` 缓存行间隔门铃槽（`VFX_WORKERS=0|N`，默认 `min(7, cpus - 1)` worker + 主线程），并提供 `registerNodeParallelBackend` / `renderPipelineBatchParallel` / `renderPreviewsParallel` / `bakeClipsAudioParallel` 等批量接口；MC 3D 多模板导出（`sdk/mc3d/exporter.js`）同步接入多核并行 CPU 预处理（主线程保留安全落盘与符号链接校验）。
+  - Apple M1 Max / Node v24 实测（对比基线 `71b9955b`）：256×256 噪声+流场热缓存 **~2,537×** / 冷烘焙 **59.5×**、15 模板 4× 联系表 **15.0×**、MC 3D 3 模板含落盘与校验导出 **11.6×**、15 模板 DSP 音频 **10.3×**、15 模板端到端像素管线 **7.63×**（15 模板与 30 张预览 PNG 0 像素差异）。
+- **UKL 启发式纯 ESM 单线程全链路性能优化（PR #6）**：
+  - 面向 `sdk/{core,assets,audio,mc3d,node}` 34 个核心模块实施零分配热路径重写、帧级缓冲复用、预计算查表与采样器内联，显著降低单线程像素渲染、DSP 音频烘焙与 PNG/WAV 编码开销，并完成音频子带边界与非有限峰值安全加固。
 - **Codex 自定义 Provider HTTP/SSE 流式兼容（PR #2 · Contributed by [@ZYM-GAME](https://github.com/ZYM-GAME)）**：
   - 在「AI 配置 → 本机 CLI → Codex」中新增可选的 **Codex HTTP/SSE 自定义 provider** 配置项，调用 `codex exec` 时以单次 `-c model_providers.<id>.supports_websockets=false` 覆写为 HTTP/SSE（不修改本机 `~/.codex/config.toml`），解决自定义 WebSocket provider 断流重连导致连通测试或生成超时的问题，并在日志命中流断开时给出针对性排查指引。
 - **打破 AI 生成黑盒（实时详情抽屉、手动出代码、思考草稿接续）**：
@@ -90,7 +96,9 @@
 4. **遥测驱动三层程序化音效 (DSP)**
    - 由视觉渲染帧自动输出 `impact / energy / headX / headY` 遥测曲线，实时烘焙 44.1kHz 立体声 WAV 音效，并在导出透明高清 MP4 时自动封装音画同步轨道。
 5. **Minecraft（NetEase / 基岩版）2D & 3D 导出桥接**
-   - 支持离线导出 2D 翻转书粒子（`vfx.mjs mc`）与 3D 参数化网格 + ES100/ES300 GLSL + 5-Pass 深度后处理 + Python 2.7 ModSDK 运行时（`vfx.mjs mc3d`），内置 6 种 MC 3D 着色器与 6 种 MC 深度后处理节点，并在 Studio 内提供默认 2D、可一键切换的 `3D MC` 实时 WebGL1 预览。
+   - 支持离线导出 2D 翻转书粒子（`vfx.mjs mc`）与 3D 参数化网格 + ES100/ES300 GLSL + 5-Pass 深度后处理 + Python 2.7 ModSDK 运行时（`vfx.mjs mc3d`），内置 6 种 MC 3D 着色器与 6 种 MC 深度后处理节点，并在 Studio 内提供默认 2D、可一键切换的 `3D MC` 实时 WebGL1 预览；批量导出多模板时自动利用多核 Worker 池并行预处理。
+6. **便携 WebAssembly SIMD128 与 Node.js 多核并行加速**
+   - 保持零 npm 依赖与纯 ESM 架构，内置像素、无缝噪声/流场、DSP 音频三大自包含 WASM SIMD128 核（浏览器与 Node 通用、自动纯 JS 回退），并配备持久化 `worker_threads` + `SharedArrayBuffer`/`Atomics` 多核并行后端，显著加速批量渲染、联系表抽帧与 MC 3D 导出。
 
 ---
 
@@ -144,10 +152,14 @@ http://127.0.0.1:4180/app/
 > [!TIP]
 > **Codex 自定义 Provider 提示**：使用自定义 Codex provider 时，如果「测试连通性」提示响应流断开或重连，可在「AI 配置 → 本机 CLI → Codex」的 **Codex HTTP/SSE 自定义 provider** 中填写 Codex 配置里当前 `model_provider` 的 ID（例如 `custom`）。测试成功后保存，生成请求也会通过 HTTP/SSE 连接该 provider，且仅作用于工作室发起的 Codex 调用，不会改写本机 `~/.codex/config.toml`。
 
-### SDK 命令行校验
+### SDK 命令行与全仓门禁校验
 
 ```bash
+# 校验全套资产、音画一致性与模板
 node vfx-studio/sdk/cli/vfx.mjs validate --all
+
+# 一键执行完整工程门禁（skill:sync → skill:check → lint:syntax → validate:all → test [91 tests] → pages:build --check）
+npm run check
 ```
 
 ### 导出到我的世界（NetEase / 基岩版）
@@ -193,9 +205,74 @@ const out = vfx.renderFile(file, { outDir: "out/thunder" });
 ```
 
 MCP 工具：`vfx_catalog` / `vfx_validate` / `vfx_create` / `vfx_render` / `vfx_preview` / `vfx_check_asset` / `vfx_install_asset` / `vfx_install_palette` / `vfx_generate` / `vfx_job` / `vfx_run`。
-Agent 契约见 [AGENTS.md](AGENTS.md)，API 参考见 [vfx-studio/agent/README.md](vfx-studio/agent/README.md)。修改 `vfx-studio/sdk` 后运行 `npm run skill:sync` 同步 Skill 副本。
+Node 批量离线渲染还可直接导入 `vfx-studio/sdk/node/parallel.mjs` 调用多核并行管线。Agent 契约见 [AGENTS.md](AGENTS.md)，API 参考见 [vfx-studio/agent/README.md](vfx-studio/agent/README.md)。修改 `vfx-studio/sdk` 后运行 `npm run skill:sync` 同步 Skill 副本，或直接执行 `npm run check` 运行全量门禁。
 
 更多版本迭代与 Bug 修复记录见 [CHANGELOG.md](CHANGELOG.md)。
+
+---
+
+## 性能架构与实测基准 (Performance & WASM SIMD128)
+
+在保持 **零 npm 依赖、纯 ESM、浏览器与 Node >= 20 同构** 的前提下，引擎通过 **PR #6（UKL 启发式零分配 ESM 优化）** 与 **PR #7（便携 WASM SIMD128 + Node.js `worker_threads` 并行后端）** 形成三层加速体系：
+
+- **三大自包含 WASM SIMD128 核**（由 `scripts/wasm-src/{noise_png,pixel,audio}.c` 经 `zig cc -target wasm32-freestanding -O3 -msimd128 -nostdlib` 编译，运行 `npm run wasm:build` 可一键复现）：
+  - `vfx-studio/sdk/core/wasm-pixel.js`（内嵌 ~80 KB WASM，`isWasmPixelReady()`）：像素光栅化、距离场、暗边与合成热点；
+  - `vfx-studio/sdk/core/wasm-noise.js`（内嵌 ~46.5 KB WASM，`getWasmNoisePng()`）：256×256 四方连续噪声、Curl Flowmap 与 CRC32；
+  - `vfx-studio/sdk/audio/wasm-audio.js`（内嵌 ~107 KB WASM，`HAS_WASM_AUDIO`）：DSP 滤波、元素/修饰声纹、限幅与 PCM16 编码。
+  - 所有浏览器分发目录（`vfx-studio/sdk/{assets,audio,character,core,preview,schema,templates}`）严格**零 `node:*` 导入**，遇到不支持 WASM SIMD128 或设置 `VFX_NO_WASM=1` 时自动无损回退纯 JS。
+- **Node.js 持久化多核并行后端**（`vfx-studio/sdk/node/{worker-pool,render-worker,parallel}.mjs` + `sdk/core/pipeline.js` 浏览器安全钩子）：
+  - 基于 `.unref()` 持久化 `worker_threads` 与 `SharedArrayBuffer` / `Atomics` 缓存行间隔独立门铃槽，主线程作为 shard 0 共同参与计算，默认启用 `min(7, cpus - 1)` 个 worker + 主线程（不阻塞进程正常退出）。
+  - `vfx-studio/sdk/mc3d/exporter.js` 在导出多套 MC 3D 模板时自动调用 Worker 池并行执行 CPU 预处理，同时在主线程保留安全文件写入与符号链接边界校验。
+
+### 实测基准（Apple M1 Max 8P+2E · Node v24.22.2）
+
+> 对比基线：`71b9955b`（PR #6/#7 之前），预热后 `RUNS=5` 取均值。一致性验收：15 套内置 2D 模板与 30 张预览 PNG **0 像素差异**，噪声/流场贴图 **SHA-256 位级一致**，音频最大 RMS 差异 `0.537%` / 最小包络余弦相似度 `0.99928`。
+
+| 基准项 | 基线 (`71b9955b`) | 1T WASM SIMD128 | 多核并行 (8T) | 加速比 |
+| :--- | :---: | :---: | :---: | :---: |
+| 256×256 噪声 + 流场（热缓存） | 65.96 ms | **0.026 ms** | — | **~2,537×** |
+| 256×256 噪声 + 流场（冷烘焙） | 66.84 ms | **1.12 ms** | — | **59.5×** |
+| 4× 预览联系表（15 模板） | 211.61 ms | 36.36 ms | **14.11 ms** (batch) | **15.0×** |
+| MC 3D 导出（3 模板，含落盘与静态校验） | 410.30 ms | — | **35.28 ms** | **11.6×** |
+| DSP 音频合成（15 模板） | 147.66 ms | **14.38 ms** | — | **10.3×** |
+| 端到端 15 模板像素管线 | 338.21 ms | 106.04 ms | **44.33 ms** (batch) | **7.63×** |
+| 像素渲染（15 模板） | 155.02 ms | 76.20 ms | 33.98 ms (sync) / **26.75 ms** (batch) | **5.79×** |
+| WAV 编码（15 模板） | 7.50 ms | **2.02 ms** | — | **3.72×** |
+| 单帧预览（15 模板） | 41.08 ms | **11.74 ms** | — | **3.50×** |
+| PNG 前后双层编码（15 模板） | 28.03 ms | **13.45 ms** | — | **2.08×** |
+
+### 环境变量与 Node 并行 API
+
+```bash
+# 禁用 WASM SIMD128，强制走纯 JS 回退路径（调试 / A/B 对比）
+VFX_NO_WASM=1 node vfx-studio/sdk/cli/vfx.mjs validate --all
+
+# 控制 Node worker_threads 数量：0 关闭并行，N 指定 worker 线程数（默认 min(7, cpus - 1)）
+VFX_WORKERS=4 node vfx-studio/sdk/cli/vfx.mjs mc3d vfx-studio/sdk/templates out/mc3d --ns pixvfx
+
+# 修改 scripts/wasm-src/*.c 后一键重新编译并写回三大 WASM 模块（需本机安装 zig）
+npm run wasm:build
+```
+
+```js
+import {
+  registerNodeParallelBackend,
+  renderPipelineBatchParallel,
+  shutdownWorkerPool
+} from "./vfx-studio/sdk/node/parallel.mjs";
+
+// 可选：让单工程 renderClip / renderClipFrames 也启用同步多核并行
+registerNodeParallelBackend();
+
+// 跨核批量端到端渲染（画帧 + 音效 + PNG/WAV 编码）
+const results = renderPipelineBatchParallel([
+  "vfx-studio/sdk/templates/projectile_fireball.vfx.json",
+  "vfx-studio/sdk/templates/aoe_gravity.vfx.json"
+]);
+
+// 可选：任务结束后显式释放持久化 Worker 池（池内线程已 .unref()，进程可自然退出）
+shutdownWorkerPool();
+```
 
 ---
 
@@ -208,15 +285,20 @@ Agent 契约见 [AGENTS.md](AGENTS.md)，API 参考见 [vfx-studio/agent/README.
 │   ├── ai/                         # AI 文生特效管道、代码区块索引与 5 帧受限沙箱
 │   ├── app/                        # 前端可视化节点画布、多曲线画板、2D/3D MC 舞台预览与实时追踪抽屉
 │   ├── sdk/                        # 零依赖纯 ESM 四层像素特效与 DSP 音效 SDK
-│   │   ├── core/                   # IndexSurface、贝塞尔/样条、管线、合成器、自定义形态引擎与噪声烘焙
+│   │   ├── core/                   # IndexSurface、管线、合成器、噪声烘焙与 wasm-pixel / wasm-noise SIMD128 核
 │   │   ├── assets/                 # 内置色板、元素粒子、动态修饰、笔触、主体与 MC 着色器/后处理
-│   │   ├── audio/                  # 遥测驱动三层程序化 DSP 音频合成引擎
+│   │   ├── audio/                  # 遥测驱动三层程序化 DSP 音频合成引擎与 wasm-audio SIMD128 核
 │   │   ├── mc3d/                   # Minecraft 3D 参数化网格、ES100/ES300 GLSL、Python 运行时与校验器
 │   │   ├── templates/              # 18 套内置特效工程模板（15 套 2D + 3 套 MC 3D）
 │   │   ├── cli/                    # CLI 批量校验、渲染、资产门禁、doctor 与 MC 2D/3D 导出
-│   │   └── node/                   # Node 渲染与 PNG / WAV 编码
+│   │   └── node/                   # Node 渲染、PNG/WAV 编码与 worker_threads 多核并行后端（parallel.mjs）
 │   ├── agent/                      # Agent API、MCP server 与 Code Mode worker
 │   └── docs/                       # 像素特效设计原则 + Minecraft 桥接文档
+├── scripts/                        # 仓库工程脚本与 WASM 源码
+│   ├── wasm-src/                   # C 源码（pixel.c / noise_png.c / audio.c），经 npm run wasm:build 编译
+│   ├── build-wasm*.mjs             # zig cc WASM SIMD128 构建与 ESM 封装脚本
+│   ├── check-repo.mjs              # 语法与确定性随机门禁（npm run lint:syntax）
+│   └── build-pages.mjs             # GitHub Pages 静态站点构建与零 node:* 导入校验
 ├── .agents/skills/                 # AI 锻造配套子 Skill（body/texture/trait/element/audio-design）
 ├── .mcp.json                       # Claude Code 项目级 MCP 注册
 ├── AGENTS.md                       # Agent 工程契约（MCP / CLI / Code Mode）
