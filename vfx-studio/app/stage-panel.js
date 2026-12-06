@@ -100,9 +100,17 @@ export class StagePanel {
     for (const r of this.rows2d) r.classList.toggle("hidden", is3d);
   }
 
+  // @section ensure_stage_3d | 惰性加载并初始化三维舞台渲染实例
   async _ensureStage3d() {
     if (this._destroyed || !this.canvas3d) return null;
-    if (this.stage3d) return this.stage3d;
+    if (this.stage3d) {
+      if (!this.stage3d.ok && !this.stage3d._contextLost) {
+        this.stage3d.destroy();
+        this.stage3d = null;
+      } else {
+        return this.stage3d;
+      }
+    }
     const runtime = await loadMc3dRuntime();
     if (this._destroyed) return null;
     this._mc3dRuntime = runtime;
@@ -111,7 +119,7 @@ export class StagePanel {
         ...runtime.stage3dDeps,
         onContextLost: () => {
           if (this.viewMode === "3d") {
-            this.cb.onToast?.("WebGL 上下文丢失，正在等待恢复或可切回 2D 像素预览");
+            this.cb.onToast?.("3D WebGL 上下文已丢失，请稍候恢复或重新切换");
           }
         }
       });
@@ -122,6 +130,7 @@ export class StagePanel {
     return this.stage3d;
   }
 
+  // @section apply_view_mode | 切换二维像素与三维视图并处理异常回退
   async _applyViewMode(mode, persist = true) {
     const seq = ++this._viewSeq;
     let target = mode === "3d" ? "3d" : "2d";
@@ -135,11 +144,18 @@ export class StagePanel {
       }
       if (this._destroyed || seq !== this._viewSeq) return;
       if (!s3d || !s3d.ok) {
+        const isContextLost = Boolean(s3d?._contextLost);
+        if (s3d && !s3d.ok && !isContextLost) {
+          s3d.destroy();
+          if (this.stage3d === s3d) this.stage3d = null;
+        }
         target = "2d";
         if (persist) {
           const reason = loadErr
             ? "MC 3D 预览模块暂不可用，已自动切换回 2D 像素预览"
-            : "当前浏览器不支持 WebGL，已自动切换回 2D 像素预览";
+            : (isContextLost
+                ? "3D WebGL 上下文已丢失，请稍候恢复或重新切换"
+                : "当前浏览器不支持 WebGL，已自动切换回 2D 像素预览");
           this.cb.onToast?.(reason);
         }
       } else {
@@ -257,13 +273,19 @@ export class StagePanel {
     }).catch(() => {});
   }
 
+  // @section sync_meta | 同步舞台元数据并处理空工程清屏状态
   syncMeta() {
     const store = this.cb.getStore();
     this.playBtn.textContent = this.cb.isPlaying() ? "暂停" : "播放";
     this.muteBtn.textContent = this.cb.isMuted() ? "已静音" : "音效开";
     this.muteBtn.classList.toggle("active", !this.cb.isMuted());
 
-    if (!store) return;
+    if (!store) {
+      this._viewSeq++;
+      this._clearPreview();
+      this._hadRender = false;
+      return;
+    }
     const f = store.file;
     const anchor = f.anchor?.type || "weapon";
     const normalizedAnchor = ["weapon", "target", "ground", "caster_to_target", "body"].includes(anchor) ? anchor : "weapon";
@@ -316,7 +338,15 @@ export class StagePanel {
     }
   }
 
+  // @section clear_preview | 清空二维画布波形与三维舞台残帧状态
+  clearPreview() {
+    this._clearPreview();
+    this._hadRender = false;
+  }
+
   _clearPreview() {
+    this.mc3dScene = null;
+    this.stage3d?.setScene(null);
     this.pixelCtx.clearRect(0, 0, this.pixelCanvas.width, this.pixelCanvas.height);
     this.waveCtx.clearRect(0, 0, this.waveCanvas.width, this.waveCanvas.height);
     if (this.frameReadoutEl) this.frameReadoutEl.textContent = "帧 -- / --";

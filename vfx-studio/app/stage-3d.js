@@ -1052,7 +1052,10 @@ export class Stage3D {
     this._contextLost = false;
     this.scene = null;
     this.layerMeshes = [];
+    this._layerGeoSig = "";
+    this._layerMeshesBuilt = false;
     this.progs = null;
+    this._locs = null;
     this.fbos = null;
     this.fboSize = null;
     this.quadBuf = null;
@@ -1063,6 +1066,7 @@ export class Stage3D {
     this.noiseTex = null;
     this.flowTex = null;
     this.reliefTex = null;
+    this._reliefTexSize = null;
     this._reliefMergeBuf = null;
     this._evtAbort = null;
 
@@ -1097,8 +1101,9 @@ export class Stage3D {
       return;
     }
 
-    this._initGpuState();
-    this._bindEvents();
+    if (this._initGpuState()) {
+      this._bindEvents();
+    }
   }
 
   static async create(canvas, opts = {}) {
@@ -1106,20 +1111,74 @@ export class Stage3D {
     return new Stage3D(canvas, { ...deps, ...opts });
   }
 
+  // @section release_gpu_resources | 释放当前上下文全部着色器缓冲与纹理
+  _releaseGpuResources() {
+    const gl = this.gl;
+    if (gl && !gl.isContextLost()) {
+      this._disposeLayerMeshes();
+      this._disposeStaticGeo(this.arenaGpu);
+      this._disposeStaticGeo(this.dummyGpu);
+      this._disposeStaticGeo(this.fpArmGpu);
+      this._disposeStaticGeo(this.sparksGpu);
+      if (this.quadBuf) gl.deleteBuffer(this.quadBuf);
+      if (this.noiseTex) gl.deleteTexture(this.noiseTex);
+      if (this.flowTex) gl.deleteTexture(this.flowTex);
+      if (this.reliefTex) gl.deleteTexture(this.reliefTex);
+      if (this.fbos) {
+        for (const k of Object.keys(this.fbos)) this._deleteFbo(this.fbos[k]);
+      }
+      if (this.progs) {
+        for (const prog of Object.values(this.progs)) {
+          if (prog) gl.deleteProgram(prog);
+        }
+      }
+    }
+    this.layerMeshes = [];
+    this._layerGeoSig = "";
+    this._layerMeshesBuilt = false;
+    this.arenaGpu = null;
+    this.dummyGpu = null;
+    this.fpArmGpu = null;
+    this.sparksGpu = null;
+    this.quadBuf = null;
+    this.noiseTex = null;
+    this.flowTex = null;
+    this.reliefTex = null;
+    this._reliefTexSize = null;
+    this._lastReliefFrame = -1;
+    this._lastReliefRenderRef = null;
+    this.fbos = null;
+    this.fboSize = null;
+    this.progs = null;
+    this._locs = null;
+  }
+
+  // @section init_gpu_state | 初始化着色器静态网格纹理与离屏缓冲
   _initGpuState() {
     this.errors = [];
+    this._releaseGpuResources();
     if (!this.gl || this.gl.isContextLost()) {
       this.errors.push("WebGL context lost");
       this.ok = false;
       return false;
     }
     this._initPrograms();
+    const allProgsOk = this.progs && Object.values(this.progs).every(Boolean);
+    if (!allProgsOk || this.errors.length > 0) {
+      this._releaseGpuResources();
+      this.ok = false;
+      return false;
+    }
     this._initStaticBuffers();
     this._initTextures();
-    this._initFbos(this.canvas.width || 384, this.canvas.height || 384);
-    const allProgsOk = this.progs && Object.values(this.progs).every(Boolean);
-    this.ok = this.errors.length === 0 && Boolean(allProgsOk);
-    return this.ok;
+    const fbosOk = this._initFbos(this.canvas.width || 384, this.canvas.height || 384);
+    if (!fbosOk || this.errors.length > 0) {
+      this._releaseGpuResources();
+      this.ok = false;
+      return false;
+    }
+    this.ok = true;
+    return true;
   }
 
   getCompileStatus() {
@@ -1179,6 +1238,18 @@ export class Stage3D {
     return prog;
   }
 
+  // @section cache_program_locations | 预查询并缓存着色器属性与统一变量位置
+  _cacheProgramLocations(prog, attribs, uniforms) {
+    if (!prog || !this.gl) return null;
+    const gl = this.gl;
+    const a = {};
+    const u = {};
+    for (const name of attribs) a[name] = gl.getAttribLocation(prog, name);
+    for (const name of uniforms) u[name] = gl.getUniformLocation(prog, name);
+    return { a, u };
+  }
+
+  // @section init_programs | 编译链接全部三维与后处理着色器程序
   _initPrograms() {
     this.progs = {
       sky: this._linkProgram(QUAD_VS, SKY_FS, "sky"),
@@ -1189,6 +1260,57 @@ export class Stage3D {
       ppExtract: this._linkProgram(QUAD_VS, PP_EXTRACT_FS, "pp_extract"),
       ppBlur: this._linkProgram(QUAD_VS, PP_BLUR_FS, "pp_blur"),
       ppCompose: this._linkProgram(QUAD_VS, PP_COMPOSE_FS, "pp_compose")
+    };
+    const vfxLocs = this._cacheProgramLocations(
+      this.progs.vfx,
+      ["aPos", "aNorm", "aUv", "aExtra"],
+      [
+        "uView", "uProj", "uCamPos", "uCamRight", "uCamUp",
+        "uAge", "uPower", "uTime", "uScale", "uElevation",
+        "uShaderMode", "uPassInk", "uGlowWeight", "uFresnelPow",
+        "uDissolveSharp", "uNoiseSpeed", "uContactRim", "uFlowStrength",
+        "uRes", "uNear", "uFar",
+        "uCol0", "uCol1", "uCol2", "uCol3", "uCol4", "uCol5", "uCol6",
+        "uNoiseTex", "uReliefTex", "uFlowTex", "uDepthTex"
+      ]
+    );
+    if (vfxLocs) {
+      vfxLocs.u.cols = [
+        vfxLocs.u.uCol0, vfxLocs.u.uCol1, vfxLocs.u.uCol2, vfxLocs.u.uCol3,
+        vfxLocs.u.uCol4, vfxLocs.u.uCol5, vfxLocs.u.uCol6
+      ];
+    }
+    this._locs = {
+      sky: this._cacheProgramLocations(this.progs.sky, ["aPos"], ["uSkyTop", "uSkyBot"]),
+      depth: this._cacheProgramLocations(this.progs.depth, ["aPos"], ["uModel", "uView", "uProj", "uNear", "uFar"]),
+      voxel: this._cacheProgramLocations(
+        this.progs.voxel,
+        ["aPos", "aNorm", "aCol", "aUv"],
+        ["uModel", "uView", "uProj", "uSunDir", "uSunCol", "uAmbient", "uHitFlash"]
+      ),
+      vfx: vfxLocs,
+      ppMain: this._cacheProgramLocations(
+        this.progs.ppMain,
+        ["aPos"],
+        [
+          "uSceneTex", "uDepthTex", "uTexel", "uProjDiag", "uNear", "uFar",
+          "uAnchorAndTime", "uWorldUpInt", "uWorldEastPeak",
+          "uHotCol", "uRimCol", "uBloomTint",
+          "uLightCfg", "uLightCfg2", "uOutlineCfg", "uOutlineCfg2",
+          "uDarkenCfg", "uWarpCfg", "uWarpCfg2", "uImpactCfg"
+        ]
+      ),
+      ppExtract: this._cacheProgramLocations(
+        this.progs.ppExtract,
+        ["aPos"],
+        ["uTex", "uTexel", "uThreshold", "uTintMix", "uBloomTint"]
+      ),
+      ppBlur: this._cacheProgramLocations(this.progs.ppBlur, ["aPos"], ["uTex", "uStep"]),
+      ppCompose: this._cacheProgramLocations(
+        this.progs.ppCompose,
+        ["aPos"],
+        ["uSceneTex", "uMainTex", "uBloomTex", "uDepthTex", "uBloomGain", "uShoulder", "uDebugPass", "uPostEnabled", "uNear", "uFar"]
+      )
     };
   }
 
@@ -1234,6 +1356,7 @@ export class Stage3D {
     this.sparksGpu = this._uploadStaticGeo(this._deps.buildSparkShardsPreviewMesh(48));
   }
 
+  // @section init_textures | 初始化无缝噪声流场与像素浮雕动态纹理
   _initTextures() {
     const gl = this.gl;
     const noiseRgba = this._deps.bakeSeamlessNoiseRgba(256, 1337);
@@ -1259,14 +1382,17 @@ export class Stage3D {
     this.reliefTex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, this.reliefTex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 255, 255, 255]));
+    this._reliefTexSize = { w: 1, h: 1 };
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   }
 
+  // @section create_fbo | 创建离屏帧缓冲并在不完整时立即释放
   _createFbo(w, h, withDepth = false, filter = null) {
     const gl = this.gl;
+    if (!gl || gl.isContextLost()) return null;
     const tex = gl.createTexture();
     const f = filter || gl.LINEAR;
     gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -1288,13 +1414,16 @@ export class Stage3D {
       gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthRb);
     }
 
+    const obj = { fbo, tex, depthRb, w, h };
     const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
-    if (status !== gl.FRAMEBUFFER_COMPLETE) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    if (!tex || !fbo || (withDepth && !depthRb) || status !== gl.FRAMEBUFFER_COMPLETE) {
       this.errors.push(`[fbo] Incomplete framebuffer (${status})`);
+      this._deleteFbo(obj);
+      return null;
     }
 
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    return { fbo, tex, depthRb, w, h };
+    return obj;
   }
 
   _deleteFbo(obj) {
@@ -1304,7 +1433,15 @@ export class Stage3D {
     if (obj.depthRb) this.gl.deleteRenderbuffer(obj.depthRb);
   }
 
+  // @section init_fbos | 初始化或重建全部后处理离屏帧缓冲
   _initFbos(w, h) {
+    const gl = this.gl;
+    if (!gl || gl.isContextLost()) {
+      this.fbos = null;
+      this.fboSize = null;
+      this.ok = false;
+      return false;
+    }
     const W = Math.max(64, w | 0);
     const H = Math.max(64, h | 0);
     const qW = Math.max(32, Math.floor(W / 4));
@@ -1312,18 +1449,36 @@ export class Stage3D {
 
     if (this.fbos) {
       for (const k of Object.keys(this.fbos)) this._deleteFbo(this.fbos[k]);
+      this.fbos = null;
     }
+
+    const specs = [
+      ["depth", W, H, true, gl.NEAREST],
+      ["scene", W, H, true, gl.LINEAR],
+      ["ppMain", W, H, false, gl.LINEAR],
+      ["ppExtract", qW, qH, false, gl.LINEAR],
+      ["ppBlurH", qW, qH, false, gl.LINEAR],
+      ["ppBlurV", qW, qH, false, gl.LINEAR]
+    ];
+    const next = {};
+    for (const [key, fw, fh, withDepth, filter] of specs) {
+      const created = this._createFbo(fw, fh, withDepth, filter);
+      if (!created) {
+        for (const prev of Object.values(next)) this._deleteFbo(prev);
+        this.fbos = null;
+        this.fboSize = null;
+        this.ok = false;
+        return false;
+      }
+      next[key] = created;
+    }
+
     this.fboSize = { W, H, qW, qH };
-    this.fbos = {
-      depth: this._createFbo(W, H, true, this.gl.NEAREST),
-      scene: this._createFbo(W, H, true, this.gl.LINEAR),
-      ppMain: this._createFbo(W, H, false, this.gl.LINEAR),
-      ppExtract: this._createFbo(qW, qH, false, this.gl.LINEAR),
-      ppBlurH: this._createFbo(qW, qH, false, this.gl.LINEAR),
-      ppBlurV: this._createFbo(qW, qH, false, this.gl.LINEAR)
-    };
+    this.fbos = next;
+    return true;
   }
 
+  // @section bind_events | 绑定轨道拖拽滚轮缩放与上下文丢失监听
   _bindEvents() {
     if (this._evtAbort) this._evtAbort.abort();
     const ctrl = new AbortController();
@@ -1348,6 +1503,7 @@ export class Stage3D {
     const endDrag = () => { this._dragging = false; };
     this.canvas.addEventListener("pointerup", endDrag, { signal: sig });
     this.canvas.addEventListener("pointercancel", endDrag, { signal: sig });
+    this.canvas.addEventListener("lostpointercapture", endDrag, { signal: sig });
 
     this.canvas.addEventListener("wheel", e => {
       e.preventDefault();
@@ -1358,9 +1514,15 @@ export class Stage3D {
       e.preventDefault();
       this._contextLost = true;
       this.ok = false;
+      this._dragging = false;
       this.layerMeshes = [];
+      this._layerGeoSig = "";
+      this._layerMeshesBuilt = false;
       this.fbos = null;
+      this.fboSize = null;
       this.progs = null;
+      this._locs = null;
+      this._reliefTexSize = null;
       this.onContextLost?.();
     }, { signal: sig });
 
@@ -1383,31 +1545,103 @@ export class Stage3D {
   _disposeLayerMeshes() {
     if (!this.gl) {
       this.layerMeshes = [];
+      this._layerMeshesBuilt = false;
       return;
     }
     for (const item of this.layerMeshes) {
       this._disposeStaticGeo(item.gpu);
     }
     this.layerMeshes = [];
+    this._layerMeshesBuilt = false;
   }
 
+  // @section compute_layer_geo_signature | 计算图层几何签名以跳过纯后处理网格重建
+  _computeLayerGeoSignature(compiledScene) {
+    if (!compiledScene || !Array.isArray(compiledScene.layers)) return "";
+    const parts = compiledScene.layers.map((layer, idx) => {
+      const sp = layer?.mcShader?.params || {};
+      const geoParams = {
+        scaleBlocks: sp.scaleBlocks ?? null,
+        curvature: sp.curvature ?? null,
+        extrudeDepth: sp.extrudeDepth ?? null,
+        tiltPitch: sp.tiltPitch ?? null,
+        tiltRoll: sp.tiltRoll ?? null,
+        elevation: sp.elevation ?? null,
+        meshMode: sp.meshMode ?? null
+      };
+      const base = {
+        idx,
+        id: layer?.id ?? "",
+        kind: layer?.kind ?? "",
+        meshMode: layer?.meshMode ?? "",
+        geoParams
+      };
+      if (idx > 0) {
+        const d = layer?.data;
+        if (layer?.kind === "ribbon") base.geo = d?.geometry ?? null;
+        else if (layer?.kind === "custom_shape") base.curves = d?.curves ?? null;
+        else if (layer?.kind === "body") base.assetId = d?.assetId ?? null;
+        else base.data = d ?? null;
+      }
+      return base;
+    });
+    return JSON.stringify({
+      anchorType: compiledScene.anchorType || "weapon",
+      layers: parts
+    });
+  }
+
+  // @section set_scene | 绑定三维场景按签名更新网格或清空残帧
   setScene(compiledScene) {
+    if (!compiledScene) {
+      this.scene = null;
+      this._layerGeoSig = "";
+      this._lastReliefFrame = -1;
+      this._lastReliefRenderRef = null;
+      this._disposeLayerMeshes();
+      if (!this._destroyed && !this._contextLost && this.gl && !this.gl.isContextLost()) {
+        const gl = this.gl;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      }
+      return;
+    }
+
+    const prevSceneId = this.scene?.id;
     this.scene = compiledScene;
+    if (prevSceneId !== compiledScene.id) {
+      this._lastReliefFrame = -1;
+      this._lastReliefRenderRef = null;
+    }
+    if (this._destroyed || this._contextLost || !this.gl || !this.ok || this.gl.isContextLost()) return;
+
+    const layers = Array.isArray(compiledScene.layers) ? compiledScene.layers : [];
+    const nextSig = this._computeLayerGeoSignature(compiledScene);
+    if (nextSig && nextSig === this._layerGeoSig && this._layerMeshesBuilt) {
+      for (const item of this.layerMeshes) {
+        if (layers[item.layerIdx]) item.layer = layers[item.layerIdx];
+      }
+      return;
+    }
+
+    this._disposeLayerMeshes();
+    this._layerGeoSig = nextSig;
+    this._layerMeshesBuilt = true;
     this._lastReliefFrame = -1;
     this._lastReliefRenderRef = null;
-    if (this._destroyed || this._contextLost || !this.gl || !this.ok || this.gl.isContextLost()) return;
-    this._disposeLayerMeshes();
-    if (!compiledScene?.layers) return;
-    compiledScene.layers.forEach((layer, idx) => {
+    if (!layers.length) return;
+    layers.forEach((layer, idx) => {
       // Layer 0 carries the composite faithful curved 3D pixel-art volume;
       // Secondary layers (e.g. ground magic sigil under a shield) render as procedural 3D accents.
       const mesh = this._deps.buildLayerPreviewMeshes(layer, compiledScene, { proceduralOnly: idx > 0 });
       if (mesh && mesh.indexCount > 0) {
-        this.layerMeshes.push({ layer, gpu: this._uploadStaticGeo(mesh), pixelVolume: Boolean(mesh.pixelVolume) });
+        this.layerMeshes.push({ layer, layerIdx: idx, gpu: this._uploadStaticGeo(mesh), pixelVolume: Boolean(mesh.pixelVolume) });
       }
     });
   }
 
+  // @section upload_relief_frame | 合并前后景帧并按同尺寸复用上传浮雕纹理
   _uploadReliefFrameIfNeeded(frameIdx, renderRes) {
     if (!renderRes?.frames?.length) return false;
     const f = clamp(frameIdx, 0, renderRes.frames.length - 1);
@@ -1441,7 +1675,12 @@ export class Stage3D {
     }
     const gl = this.gl;
     gl.bindTexture(gl.TEXTURE_2D, this.reliefTex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, W, H, 0, gl.RGBA, gl.UNSIGNED_BYTE, merged);
+    if (this._reliefTexSize && this._reliefTexSize.w === W && this._reliefTexSize.h === H) {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, merged);
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, W, H, 0, gl.RGBA, gl.UNSIGNED_BYTE, merged);
+      this._reliefTexSize = { w: W, h: H };
+    }
     return true;
   }
 
@@ -1473,28 +1712,30 @@ export class Stage3D {
     return { eye, target, view, proj, camRight, camUp };
   }
 
-  _drawQuad(prog) {
+  // @section draw_quad | 使用预缓存属性位置绘制全屏后处理四边形
+  _drawQuad(locPos) {
     const gl = this.gl;
-    const loc = gl.getAttribLocation(prog, "aPos");
-    if (loc < 0) return;
+    if (locPos === undefined || locPos === null || locPos < 0) return;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuf);
-    gl.enableVertexAttribArray(loc);
-    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+    gl.enableVertexAttribArray(locPos);
+    gl.vertexAttribPointer(locPos, 2, gl.FLOAT, false, 0, 0);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-    gl.disableVertexAttribArray(loc);
+    gl.disableVertexAttribArray(locPos);
   }
 
+  // @section draw_voxel_depth | 绘制体素世界与手臂的线性深度预通道
   _drawVoxelDepth(gpu, modelMat, viewMat, projMat) {
     const gl = this.gl;
     const p = this.progs.depth;
+    const loc = this._locs.depth;
     gl.useProgram(p);
-    gl.uniformMatrix4fv(gl.getUniformLocation(p, "uModel"), false, modelMat);
-    gl.uniformMatrix4fv(gl.getUniformLocation(p, "uView"), false, viewMat);
-    gl.uniformMatrix4fv(gl.getUniformLocation(p, "uProj"), false, projMat);
-    gl.uniform1f(gl.getUniformLocation(p, "uNear"), this._near);
-    gl.uniform1f(gl.getUniformLocation(p, "uFar"), this._far);
+    gl.uniformMatrix4fv(loc.u.uModel, false, modelMat);
+    gl.uniformMatrix4fv(loc.u.uView, false, viewMat);
+    gl.uniformMatrix4fv(loc.u.uProj, false, projMat);
+    gl.uniform1f(loc.u.uNear, this._near);
+    gl.uniform1f(loc.u.uFar, this._far);
 
-    const locPos = gl.getAttribLocation(p, "aPos");
+    const locPos = loc.a.aPos;
     if (locPos < 0) return;
     gl.bindBuffer(gl.ARRAY_BUFFER, gpu.pos);
     gl.enableVertexAttribArray(locPos);
@@ -1504,30 +1745,31 @@ export class Stage3D {
     gl.disableVertexAttribArray(locPos);
   }
 
+  // @section draw_voxel_color | 绘制带光照与受击闪白的体素场景网格
   _drawVoxelColor(gpu, modelMat, viewMat, projMat, env, hitFlash = 0) {
     const gl = this.gl;
     const p = this.progs.voxel;
+    const loc = this._locs.voxel;
     gl.useProgram(p);
-    gl.uniformMatrix4fv(gl.getUniformLocation(p, "uModel"), false, modelMat);
-    gl.uniformMatrix4fv(gl.getUniformLocation(p, "uView"), false, viewMat);
-    gl.uniformMatrix4fv(gl.getUniformLocation(p, "uProj"), false, projMat);
-    gl.uniform3fv(gl.getUniformLocation(p, "uSunDir"), env.sunDir);
-    gl.uniform3fv(gl.getUniformLocation(p, "uSunCol"), env.sunCol);
-    gl.uniform3fv(gl.getUniformLocation(p, "uAmbient"), env.ambient);
-    gl.uniform1f(gl.getUniformLocation(p, "uHitFlash"), hitFlash);
+    gl.uniformMatrix4fv(loc.u.uModel, false, modelMat);
+    gl.uniformMatrix4fv(loc.u.uView, false, viewMat);
+    gl.uniformMatrix4fv(loc.u.uProj, false, projMat);
+    gl.uniform3fv(loc.u.uSunDir, env.sunDir);
+    gl.uniform3fv(loc.u.uSunCol, env.sunCol);
+    gl.uniform3fv(loc.u.uAmbient, env.ambient);
+    gl.uniform1f(loc.u.uHitFlash, hitFlash);
 
-    const bindAttr = (name, buf, size) => {
-      const loc = gl.getAttribLocation(p, name);
-      if (loc < 0 || !buf) return -1;
+    const bindAttr = (attrLoc, buf, size) => {
+      if (attrLoc < 0 || !buf) return -1;
       gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-      gl.enableVertexAttribArray(loc);
-      gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
-      return loc;
+      gl.enableVertexAttribArray(attrLoc);
+      gl.vertexAttribPointer(attrLoc, size, gl.FLOAT, false, 0, 0);
+      return attrLoc;
     };
-    const l0 = bindAttr("aPos", gpu.pos, 3);
-    const l1 = bindAttr("aNorm", gpu.norm, 3);
-    const l2 = bindAttr("aCol", gpu.col, 3);
-    const l3 = bindAttr("aUv", gpu.uv, 2);
+    const l0 = bindAttr(loc.a.aPos, gpu.pos, 3);
+    const l1 = bindAttr(loc.a.aNorm, gpu.norm, 3);
+    const l2 = bindAttr(loc.a.aCol, gpu.col, 3);
+    const l3 = bindAttr(loc.a.aUv, gpu.uv, 2);
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gpu.idx);
     gl.drawElements(gl.TRIANGLES, gpu.indexCount, gl.UNSIGNED_SHORT, 0);
     if (l0 >= 0) gl.disableVertexAttribArray(l0);
@@ -1536,67 +1778,69 @@ export class Stage3D {
     if (l3 >= 0) gl.disableVertexAttribArray(l3);
   }
 
+  // @section draw_vfx_mesh | 绘制三维特效体积网格与多阶色板着色
   _drawVfxMesh(gpu, layer, cam, ageNorm, power, nowSec, passInk) {
     const gl = this.gl;
     const p = this.progs.vfx;
+    const loc = this._locs.vfx;
+    const u = loc.u;
     const sp = layer.mcShader.params;
     const pal = layer.palette.rgb;
 
     gl.useProgram(p);
-    gl.uniformMatrix4fv(gl.getUniformLocation(p, "uView"), false, cam.view);
-    gl.uniformMatrix4fv(gl.getUniformLocation(p, "uProj"), false, cam.proj);
-    gl.uniform3fv(gl.getUniformLocation(p, "uCamPos"), cam.eye);
-    gl.uniform3fv(gl.getUniformLocation(p, "uCamRight"), cam.camRight);
-    gl.uniform3fv(gl.getUniformLocation(p, "uCamUp"), cam.camUp);
-    gl.uniform1f(gl.getUniformLocation(p, "uAge"), ageNorm);
-    gl.uniform1f(gl.getUniformLocation(p, "uPower"), power);
-    gl.uniform1f(gl.getUniformLocation(p, "uTime"), nowSec);
-    gl.uniform1f(gl.getUniformLocation(p, "uScale"), sp.scaleBlocks ?? 3.2);
-    gl.uniform1f(gl.getUniformLocation(p, "uElevation"), sp.elevation ?? 1.0);
-    gl.uniform1f(gl.getUniformLocation(p, "uShaderMode"), SHADER_MODE_INDEX[layer.mcShader.shaderKind] ?? 0);
-    gl.uniform1f(gl.getUniformLocation(p, "uPassInk"), passInk ? 1.0 : 0.0);
-    gl.uniform1f(gl.getUniformLocation(p, "uGlowWeight"), sp.glowWeight ?? 0.85);
-    gl.uniform1f(gl.getUniformLocation(p, "uFresnelPow"), sp.fresnelPower ?? 2.2);
-    gl.uniform1f(gl.getUniformLocation(p, "uDissolveSharp"), sp.dissolveSharp ?? 0.65);
-    gl.uniform1f(gl.getUniformLocation(p, "uNoiseSpeed"), sp.noiseSpeed ?? 1.4);
-    gl.uniform1f(gl.getUniformLocation(p, "uContactRim"), sp.contactRim ?? 0.65);
-    gl.uniform1f(gl.getUniformLocation(p, "uFlowStrength"), sp.flowStrength ?? 0.35);
-    gl.uniform2f(gl.getUniformLocation(p, "uRes"), this.fboSize.W, this.fboSize.H);
-    gl.uniform1f(gl.getUniformLocation(p, "uNear"), this._near);
-    gl.uniform1f(gl.getUniformLocation(p, "uFar"), this._far);
+    gl.uniformMatrix4fv(u.uView, false, cam.view);
+    gl.uniformMatrix4fv(u.uProj, false, cam.proj);
+    gl.uniform3fv(u.uCamPos, cam.eye);
+    gl.uniform3fv(u.uCamRight, cam.camRight);
+    gl.uniform3fv(u.uCamUp, cam.camUp);
+    gl.uniform1f(u.uAge, ageNorm);
+    gl.uniform1f(u.uPower, power);
+    gl.uniform1f(u.uTime, nowSec);
+    gl.uniform1f(u.uScale, sp.scaleBlocks ?? 3.2);
+    gl.uniform1f(u.uElevation, sp.elevation ?? 1.0);
+    gl.uniform1f(u.uShaderMode, SHADER_MODE_INDEX[layer.mcShader.shaderKind] ?? 0);
+    gl.uniform1f(u.uPassInk, passInk ? 1.0 : 0.0);
+    gl.uniform1f(u.uGlowWeight, sp.glowWeight ?? 0.85);
+    gl.uniform1f(u.uFresnelPow, sp.fresnelPower ?? 2.2);
+    gl.uniform1f(u.uDissolveSharp, sp.dissolveSharp ?? 0.65);
+    gl.uniform1f(u.uNoiseSpeed, sp.noiseSpeed ?? 1.4);
+    gl.uniform1f(u.uContactRim, sp.contactRim ?? 0.65);
+    gl.uniform1f(u.uFlowStrength, sp.flowStrength ?? 0.35);
+    gl.uniform2f(u.uRes, this.fboSize.W, this.fboSize.H);
+    gl.uniform1f(u.uNear, this._near);
+    gl.uniform1f(u.uFar, this._far);
 
     for (let i = 0; i < 7; i++) {
-      gl.uniform3fv(gl.getUniformLocation(p, `uCol${i}`), pal[i] || [1, 1, 1]);
+      gl.uniform3fv(u.cols[i], pal[i] || [1, 1, 1]);
     }
 
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.noiseTex);
-    gl.uniform1i(gl.getUniformLocation(p, "uNoiseTex"), 0);
+    gl.uniform1i(u.uNoiseTex, 0);
 
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, this.reliefTex);
-    gl.uniform1i(gl.getUniformLocation(p, "uReliefTex"), 1);
+    gl.uniform1i(u.uReliefTex, 1);
 
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, this.flowTex);
-    gl.uniform1i(gl.getUniformLocation(p, "uFlowTex"), 2);
+    gl.uniform1i(u.uFlowTex, 2);
 
     gl.activeTexture(gl.TEXTURE3);
     gl.bindTexture(gl.TEXTURE_2D, this.fbos.depth.tex);
-    gl.uniform1i(gl.getUniformLocation(p, "uDepthTex"), 3);
+    gl.uniform1i(u.uDepthTex, 3);
 
-    const bindAttr = (name, buf, size) => {
-      const loc = gl.getAttribLocation(p, name);
-      if (loc < 0 || !buf) return -1;
+    const bindAttr = (attrLoc, buf, size) => {
+      if (attrLoc < 0 || !buf) return -1;
       gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-      gl.enableVertexAttribArray(loc);
-      gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
-      return loc;
+      gl.enableVertexAttribArray(attrLoc);
+      gl.vertexAttribPointer(attrLoc, size, gl.FLOAT, false, 0, 0);
+      return attrLoc;
     };
-    const l0 = bindAttr("aPos", gpu.pos, 3);
-    const l1 = bindAttr("aNorm", gpu.norm, 3);
-    const l2 = bindAttr("aUv", gpu.uv, 2);
-    const l3 = bindAttr("aExtra", gpu.extra, 4);
+    const l0 = bindAttr(loc.a.aPos, gpu.pos, 3);
+    const l1 = bindAttr(loc.a.aNorm, gpu.norm, 3);
+    const l2 = bindAttr(loc.a.aUv, gpu.uv, 2);
+    const l3 = bindAttr(loc.a.aExtra, gpu.extra, 4);
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gpu.idx);
     gl.drawElements(gl.TRIANGLES, gpu.indexCount, gl.UNSIGNED_SHORT, 0);
     if (l0 >= 0) gl.disableVertexAttribArray(l0);
@@ -1605,13 +1849,14 @@ export class Stage3D {
     if (l3 >= 0) gl.disableVertexAttribArray(l3);
   }
 
+  // @section render_frame | 执行三维主场景与五通道后处理渲染管线
   render(frameIndex, nowSec, renderRes = null) {
-    if (this._destroyed || this._contextLost || !this.gl || !this.ok || this.gl.isContextLost()) return;
+    if (this._destroyed || this._contextLost || !this.gl || !this.ok || !this._locs || this.gl.isContextLost()) return;
     const gl = this.gl;
     const W = Math.max(64, (this.canvas.width || 384) | 0);
     const H = Math.max(64, (this.canvas.height || 384) | 0);
-    if (!this.fboSize || this.fboSize.W !== W || this.fboSize.H !== H) {
-      this._initFbos(W, H);
+    if (!this.fboSize || !this.fbos || this.fboSize.W !== W || this.fboSize.H !== H) {
+      if (!this._initFbos(W, H)) return;
     }
 
     const scene = this.scene;
@@ -1663,10 +1908,11 @@ export class Stage3D {
     // Sky quad (no depth write)
     gl.disable(gl.DEPTH_TEST);
     gl.depthMask(false);
+    const skyLoc = this._locs.sky;
     gl.useProgram(this.progs.sky);
-    gl.uniform3fv(gl.getUniformLocation(this.progs.sky, "uSkyTop"), env.skyTop);
-    gl.uniform3fv(gl.getUniformLocation(this.progs.sky, "uSkyBot"), env.skyBot);
-    this._drawQuad(this.progs.sky);
+    gl.uniform3fv(skyLoc.u.uSkyTop, env.skyTop);
+    gl.uniform3fv(skyLoc.u.uSkyBot, env.skyBot);
+    this._drawQuad(skyLoc.a.aPos);
 
     // Voxel arena + dummy + optional FP arm
     gl.enable(gl.DEPTH_TEST);
@@ -1738,25 +1984,26 @@ export class Stage3D {
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbos.ppMain.fbo);
     gl.viewport(0, 0, W, H);
-    const pm = this.progs.ppMain;
-    gl.useProgram(pm);
+    const pmLoc = this._locs.ppMain;
+    const pmu = pmLoc.u;
+    gl.useProgram(this.progs.ppMain);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.fbos.scene.tex);
-    gl.uniform1i(gl.getUniformLocation(pm, "uSceneTex"), 0);
+    gl.uniform1i(pmu.uSceneTex, 0);
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, this.fbos.depth.tex);
-    gl.uniform1i(gl.getUniformLocation(pm, "uDepthTex"), 1);
+    gl.uniform1i(pmu.uDepthTex, 1);
 
-    gl.uniform2f(gl.getUniformLocation(pm, "uTexel"), 1 / W, 1 / H);
-    gl.uniform2f(gl.getUniformLocation(pm, "uProjDiag"), cam.proj[0], cam.proj[5]);
-    gl.uniform1f(gl.getUniformLocation(pm, "uNear"), this._near);
-    gl.uniform1f(gl.getUniformLocation(pm, "uFar"), this._far);
-    gl.uniform4f(gl.getUniformLocation(pm, "uAnchorAndTime"), anchorCam[0], anchorCam[1], anchorCam[2], nowSec);
-    gl.uniform4f(gl.getUniformLocation(pm, "uWorldUpInt"), worldUpCam[0], worldUpCam[1], worldUpCam[2], postInt);
-    gl.uniform4f(gl.getUniformLocation(pm, "uWorldEastPeak"), worldEastCam[0], worldEastCam[1], worldEastCam[2], peakPulse);
-    gl.uniform3fv(gl.getUniformLocation(pm, "uHotCol"), pal.hotRgb || [1, 0.72, 0.3]);
-    gl.uniform3fv(gl.getUniformLocation(pm, "uRimCol"), pal.rimRgb || [0.35, 0.18, 0.65]);
-    gl.uniform3fv(gl.getUniformLocation(pm, "uBloomTint"), pal.bloomTint || [1, 0.65, 0.3]);
+    gl.uniform2f(pmu.uTexel, 1 / W, 1 / H);
+    gl.uniform2f(pmu.uProjDiag, cam.proj[0], cam.proj[5]);
+    gl.uniform1f(pmu.uNear, this._near);
+    gl.uniform1f(pmu.uFar, this._far);
+    gl.uniform4f(pmu.uAnchorAndTime, anchorCam[0], anchorCam[1], anchorCam[2], nowSec);
+    gl.uniform4f(pmu.uWorldUpInt, worldUpCam[0], worldUpCam[1], worldUpCam[2], postInt);
+    gl.uniform4f(pmu.uWorldEastPeak, worldEastCam[0], worldEastCam[1], worldEastCam[2], peakPulse);
+    gl.uniform3fv(pmu.uHotCol, pal.hotRgb || [1, 0.72, 0.3]);
+    gl.uniform3fv(pmu.uRimCol, pal.rimRgb || [0.35, 0.18, 0.65]);
+    gl.uniform3fv(pmu.uBloomTint, pal.bloomTint || [1, 0.65, 0.3]);
 
     const dl = pf.depthLight || {};
     const ol = pf.depthOutline || {};
@@ -1765,16 +2012,16 @@ export class Stage3D {
     const imp = pf.impactFrame || {};
     const bl = pf.bloom || {};
 
-    gl.uniform4f(gl.getUniformLocation(pm, "uLightCfg"), dl.enabled ? 1 : 0, dl.radiusBlocks ?? 6.5, dl.intensity ?? 1.0, dl.scorch ?? 0.4);
-    gl.uniform4f(gl.getUniformLocation(pm, "uLightCfg2"), dl.groundRing ?? 0.3, dl.nearFade ?? 1.8, 0, 0);
-    gl.uniform4f(gl.getUniformLocation(pm, "uOutlineCfg"), ol.enabled ? 1 : 0, ol.strength ?? 0.8, ol.edgeThreshold ?? 0.48, ol.waveSpeed ?? 4.0);
-    gl.uniform4f(gl.getUniformLocation(pm, "uOutlineCfg2"), ol.rangeBlocks ?? 18.0, ol.desaturate ?? 0.5, 0, 0);
-    gl.uniform4f(gl.getUniformLocation(pm, "uDarkenCfg"), ed.enabled ? 1 : 0, ed.darken ?? 0.48, ed.pocketRadius ?? 3.0, ed.affectSky ?? 0.75);
+    gl.uniform4f(pmu.uLightCfg, dl.enabled ? 1 : 0, dl.radiusBlocks ?? 6.5, dl.intensity ?? 1.0, dl.scorch ?? 0.4);
+    gl.uniform4f(pmu.uLightCfg2, dl.groundRing ?? 0.3, dl.nearFade ?? 1.8, 0, 0);
+    gl.uniform4f(pmu.uOutlineCfg, ol.enabled ? 1 : 0, ol.strength ?? 0.8, ol.edgeThreshold ?? 0.48, ol.waveSpeed ?? 4.0);
+    gl.uniform4f(pmu.uOutlineCfg2, ol.rangeBlocks ?? 18.0, ol.desaturate ?? 0.5, 0, 0);
+    gl.uniform4f(pmu.uDarkenCfg, ed.enabled ? 1 : 0, ed.darken ?? 0.48, ed.pocketRadius ?? 3.0, ed.affectSky ?? 0.75);
     const warpNum = sw.warpMode === "shock" ? 1 : sw.warpMode === "vortex" ? 2 : 0;
-    gl.uniform4f(gl.getUniformLocation(pm, "uWarpCfg"), sw.enabled ? 1 : 0, warpNum, sw.strength ?? 0.45, sw.radiusBlocks ?? 7.0);
-    gl.uniform4f(gl.getUniformLocation(pm, "uWarpCfg2"), sw.chromatic ?? 0.3, 0, 0, 0);
-    gl.uniform4f(gl.getUniformLocation(pm, "uImpactCfg"), imp.enabled ? 1 : 0, imp.strength ?? 0.85, imp.threshold ?? 0.52, imp.radialLines ?? 0.7);
-    this._drawQuad(pm);
+    gl.uniform4f(pmu.uWarpCfg, sw.enabled ? 1 : 0, warpNum, sw.strength ?? 0.45, sw.radiusBlocks ?? 7.0);
+    gl.uniform4f(pmu.uWarpCfg2, sw.chromatic ?? 0.3, 0, 0, 0);
+    gl.uniform4f(pmu.uImpactCfg, imp.enabled ? 1 : 0, imp.strength ?? 0.85, imp.threshold ?? 0.52, imp.radialLines ?? 0.7);
+    this._drawQuad(pmLoc.a.aPos);
 
     // =====================================================================
     // Pass 1 (0.25x): Brightest-weighted Extract
@@ -1782,71 +2029,75 @@ export class Stage3D {
     const { qW, qH } = this.fboSize;
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbos.ppExtract.fbo);
     gl.viewport(0, 0, qW, qH);
-    const pe = this.progs.ppExtract;
-    gl.useProgram(pe);
+    const peLoc = this._locs.ppExtract;
+    const peu = peLoc.u;
+    gl.useProgram(this.progs.ppExtract);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.fbos.ppMain.tex);
-    gl.uniform1i(gl.getUniformLocation(pe, "uTex"), 0);
-    gl.uniform2f(gl.getUniformLocation(pe, "uTexel"), 1 / W, 1 / H);
-    gl.uniform1f(gl.getUniformLocation(pe, "uThreshold"), bl.threshold ?? 0.28);
-    gl.uniform1f(gl.getUniformLocation(pe, "uTintMix"), bl.tintMix ?? 0.72);
-    gl.uniform3fv(gl.getUniformLocation(pe, "uBloomTint"), pal.bloomTint || [1, 0.65, 0.3]);
-    this._drawQuad(pe);
+    gl.uniform1i(peu.uTex, 0);
+    gl.uniform2f(peu.uTexel, 1 / W, 1 / H);
+    gl.uniform1f(peu.uThreshold, bl.threshold ?? 0.28);
+    gl.uniform1f(peu.uTintMix, bl.tintMix ?? 0.72);
+    gl.uniform3fv(peu.uBloomTint, pal.bloomTint || [1, 0.65, 0.3]);
+    this._drawQuad(peLoc.a.aPos);
 
     // =====================================================================
     // Pass 2 & 3 (0.25x): Separable H / V Gaussian Blur
     // =====================================================================
     const spread = bl.spread ?? 1.35;
-    const pb = this.progs.ppBlur;
-    gl.useProgram(pb);
-    gl.uniform1i(gl.getUniformLocation(pb, "uTex"), 0);
+    const pbLoc = this._locs.ppBlur;
+    const pbu = pbLoc.u;
+    gl.useProgram(this.progs.ppBlur);
+    gl.uniform1i(pbu.uTex, 0);
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbos.ppBlurH.fbo);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.fbos.ppExtract.tex);
-    gl.uniform2f(gl.getUniformLocation(pb, "uStep"), (1 / qW) * spread, 0);
-    this._drawQuad(pb);
+    gl.uniform2f(pbu.uStep, (1 / qW) * spread, 0);
+    this._drawQuad(pbLoc.a.aPos);
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbos.ppBlurV.fbo);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.fbos.ppBlurH.tex);
-    gl.uniform2f(gl.getUniformLocation(pb, "uStep"), 0, (1 / qH) * spread);
-    this._drawQuad(pb);
+    gl.uniform2f(pbu.uStep, 0, (1 / qH) * spread);
+    this._drawQuad(pbLoc.a.aPos);
 
     // =====================================================================
     // Pass 4 (1.0x Screen): Soft-Shoulder Compose / Debug Pass View
     // =====================================================================
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, W, H);
-    const pc = this.progs.ppCompose;
-    gl.useProgram(pc);
+    const pcLoc = this._locs.ppCompose;
+    const pcu = pcLoc.u;
+    gl.useProgram(this.progs.ppCompose);
 
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.fbos.scene.tex);
-    gl.uniform1i(gl.getUniformLocation(pc, "uSceneTex"), 0);
+    gl.uniform1i(pcu.uSceneTex, 0);
 
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, this.fbos.ppMain.tex);
-    gl.uniform1i(gl.getUniformLocation(pc, "uMainTex"), 1);
+    gl.uniform1i(pcu.uMainTex, 1);
 
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, this.fbos.ppBlurV.tex);
-    gl.uniform1i(gl.getUniformLocation(pc, "uBloomTex"), 2);
+    gl.uniform1i(pcu.uBloomTex, 2);
 
     gl.activeTexture(gl.TEXTURE3);
     gl.bindTexture(gl.TEXTURE_2D, this.fbos.depth.tex);
-    gl.uniform1i(gl.getUniformLocation(pc, "uDepthTex"), 3);
+    gl.uniform1i(pcu.uDepthTex, 3);
 
     const dbgMap = { final: 0, mesh_only: 1, bloom_extract: 2, depth: 3 };
-    gl.uniform1f(gl.getUniformLocation(pc, "uBloomGain"), bl.enabled ? (bl.gain ?? 2.3) : 0.0);
-    gl.uniform1f(gl.getUniformLocation(pc, "uShoulder"), bl.softShoulder ?? 0.85);
-    gl.uniform1f(gl.getUniformLocation(pc, "uDebugPass"), dbgMap[this.options.debugPass] ?? 0);
-    gl.uniform1f(gl.getUniformLocation(pc, "uPostEnabled"), this.options.postfxEnabled ? 1.0 : 0.0);
-    gl.uniform1f(gl.getUniformLocation(pc, "uNear"), this._near);
-    gl.uniform1f(gl.getUniformLocation(pc, "uFar"), this._far);
-    this._drawQuad(pc);
+    gl.uniform1f(pcu.uBloomGain, bl.enabled ? (bl.gain ?? 2.3) : 0.0);
+    gl.uniform1f(pcu.uShoulder, bl.softShoulder ?? 0.85);
+    gl.uniform1f(pcu.uDebugPass, dbgMap[this.options.debugPass] ?? 0);
+    gl.uniform1f(pcu.uPostEnabled, this.options.postfxEnabled ? 1.0 : 0.0);
+    gl.uniform1f(pcu.uNear, this._near);
+    gl.uniform1f(pcu.uFar, this._far);
+    this._drawQuad(pcLoc.a.aPos);
   }
 
+  // @section destroy_stage3d | 销毁三维舞台监听与全部显存资源状态
   destroy() {
     if (this._destroyed) return;
     this._destroyed = true;
@@ -1858,40 +2109,8 @@ export class Stage3D {
       this._evtAbort = null;
     }
 
-    const gl = this.gl;
-    if (gl && !gl.isContextLost()) {
-      this._disposeLayerMeshes();
-      this._disposeStaticGeo(this.arenaGpu);
-      this._disposeStaticGeo(this.dummyGpu);
-      this._disposeStaticGeo(this.fpArmGpu);
-      this._disposeStaticGeo(this.sparksGpu);
-      if (this.quadBuf) gl.deleteBuffer(this.quadBuf);
-      if (this.noiseTex) gl.deleteTexture(this.noiseTex);
-      if (this.flowTex) gl.deleteTexture(this.flowTex);
-      if (this.reliefTex) gl.deleteTexture(this.reliefTex);
-      if (this.fbos) {
-        for (const k of Object.keys(this.fbos)) this._deleteFbo(this.fbos[k]);
-      }
-      if (this.progs) {
-        for (const prog of Object.values(this.progs)) {
-          if (prog) gl.deleteProgram(prog);
-        }
-      }
-    }
-
-    this.layerMeshes = [];
-    this.arenaGpu = null;
-    this.dummyGpu = null;
-    this.fpArmGpu = null;
-    this.sparksGpu = null;
-    this.quadBuf = null;
-    this.noiseTex = null;
-    this.flowTex = null;
-    this.reliefTex = null;
-    this.fbos = null;
-    this.progs = null;
+    this._releaseGpuResources();
     this._reliefMergeBuf = null;
-    this._lastReliefRenderRef = null;
     this.scene = null;
     this.gl = null;
   }

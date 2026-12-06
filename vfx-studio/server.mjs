@@ -166,13 +166,32 @@ function ensureProjectsDir() {
   fs.mkdirSync(PROJECTS_DIR, { recursive: true });
 }
 
+// @section is_valid_custom_palette | 校验自定义七阶色板对象结构
+function isValidCustomPalette(p) {
+  return Boolean(
+    p
+    && typeof p === "object"
+    && !Array.isArray(p)
+    && typeof p.id === "string"
+    && ASSET_ID_RX.test(p.id)
+    && typeof p.name === "string"
+    && p.name.trim().length > 0
+    && Array.isArray(p.colors)
+    && p.colors.length === 7
+    && p.colors.every(c => typeof c === "string" && /^#[0-9a-f]{6}$/i.test(c))
+  );
+}
+
 // @section read_custom_palettes_disk | 从磁盘目录配置读取合法自定义色板列表
 function readCustomPalettesFromDisk() {
   const catPath = path.join(PROJECTS_DIR, ".catalog.json");
   if (!fs.existsSync(catPath)) return [];
   try {
     const parsed = JSON.parse(fs.readFileSync(catPath, "utf8"));
-    return Array.isArray(parsed?.customPalettes) ? parsed.customPalettes : [];
+    if (!Array.isArray(parsed?.customPalettes)) return [];
+    return parsed.customPalettes
+      .filter(isValidCustomPalette)
+      .map(p => ({ ...p, name: p.name.trim(), colors: p.colors.map(c => c.toLowerCase()) }));
   } catch {
     return [];
   }
@@ -188,18 +207,23 @@ async function buildServerRegistry() {
 // @section resolve_mc3d_export_target | 严格校验并解析 MC3D 导出目录与命名空间
 function resolveMc3dExportTarget(body, fileObj) {
   const rawNs = body?.namespace;
+  let ns = "pixvfx";
   if (rawNs !== undefined && rawNs !== null && rawNs !== "") {
     if (typeof rawNs !== "string" || /[\x00-\x1f/\\]/.test(rawNs) || rawNs.includes("..")) {
       throw Object.assign(new Error("非法的导出命名空间"), { status: 400 });
     }
-  }
-  const ns = String(rawNs || "pixvfx")
-    .toLowerCase()
-    .replace(/[^a-z0-9_]+/g, "_")
-    .replace(/^_+|_+$/g, "")
-    .slice(0, 64) || "pixvfx";
-  if (WIN_RESERVED_NAME_RX.test(ns)) {
-    throw Object.assign(new Error("导出命名空间不能使用系统保留名称"), { status: 400 });
+    const cleanNs = rawNs
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_]+/g, "_")
+      .replace(/_+$/g, "");
+    if (!cleanNs || cleanNs.length > 64 || !/^[a-z][a-z0-9_]*$/.test(cleanNs)) {
+      throw Object.assign(new Error("导出命名空间须以小写字母开头，仅含小写字母/数字/下划线且不超过 64 字符"), { status: 400 });
+    }
+    if (WIN_RESERVED_NAME_RX.test(cleanNs)) {
+      throw Object.assign(new Error("导出命名空间不能使用系统保留名称"), { status: 400 });
+    }
+    ns = cleanNs;
   }
 
   const rawSubdir = body?.outSubdir;
@@ -741,7 +765,7 @@ async function handleApi(req, res, urlObj) {
           : prev.hidden;
         const customPalettes = Array.isArray(body?.customPalettes)
           ? body.customPalettes
-            .filter(p => p && /^[a-z0-9_-]+$/i.test(p.id || "") && typeof p.name === "string" && p.name.trim() && Array.isArray(p.colors) && p.colors.length === 7 && p.colors.every(c => typeof c === "string" && /^#[0-9a-f]{6}$/i.test(c)))
+            .filter(isValidCustomPalette)
             .map(p => ({ ...p, name: p.name.trim(), colors: p.colors.map(c => c.toLowerCase()) }))
           : prev.customPalettes;
         const merged = { hidden, customPalettes };
@@ -992,7 +1016,16 @@ async function handleApi(req, res, urlObj) {
         return sendJson(res, 501, { ok: false, error: "MC3D 导出模块未安装或不可用" });
       }
       const srvRegistry = await buildServerRegistry();
-      const res3d = exportVfxToMc3d([fileObj], srvRegistry, { outDir, namespace: ns, includeManifests: true });
+      const check = validateVfxFile(fileObj, srvRegistry);
+      if (!check.ok) {
+        return sendJson(res, 400, { ok: false, error: "Validation failed", errors: check.errors });
+      }
+      const res3d = exportVfxToMc3d([fileObj], srvRegistry, {
+        outDir,
+        allowedRoot: path.resolve(PROJECTS_DIR, "_mc3d_exports"),
+        namespace: ns,
+        includeManifests: true
+      });
       const relOutDir = path.relative(DIR, outDir).replace(/\\/g, "/");
       return sendJson(res, 200, {
         ok: Boolean(res3d?.ok),
@@ -1085,9 +1118,11 @@ async function handleApi(req, res, urlObj) {
       const handoffCtrl = new AbortController();
       activeGenerateJobs.set(jobId, { handoffCtrl, abortCtrl: reqAbort, createdAt: Date.now() });
       if (res.destroyed || req.socket?.destroyed) reqAbort.abort();
+      let cfgSnapshot = null;
+      try { cfgSnapshot = readAiConfig(); } catch {}
       if (wantsNdjson) {
         let modelLabel = "";
-        try { modelLabel = activeModelLabel(readAiConfig(), mode); } catch {}
+        try { modelLabel = cfgSnapshot ? activeModelLabel(cfgSnapshot, mode) : ""; } catch {}
         writeNdjson({ type: "meta", jobId, mode, targetKind, model: modelLabel });
       }
       const hb = setInterval(() => {
@@ -1127,7 +1162,12 @@ async function handleApi(req, res, urlObj) {
         }
       } catch (genErr) {
         if (!res.writableEnded && !res.destroyed) {
-          const errObj = { ok: false, error: sanitizeErrorText(genErr?.message || "生成服务内部错误") };
+          let secrets = [];
+          try {
+            const cfg = cfgSnapshot || readAiConfig();
+            secrets = [cfg?.apiKey, cfg?.anthropicApiKey].filter(Boolean);
+          } catch {}
+          const errObj = { ok: false, error: sanitizeErrorText(genErr?.message || "生成服务内部错误", secrets) };
           if (wantsNdjson) {
             writeNdjson({ type: "result", data: errObj });
             res.end();

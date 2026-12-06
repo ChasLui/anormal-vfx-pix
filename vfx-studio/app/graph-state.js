@@ -256,8 +256,9 @@ export class GraphStore {
     return true;
   }
 
+  // @section can_spawn | 校验当前画布是否允许创建指定节点类型
   canSpawn(type) {
-    return PIXEL_NODE_TYPES.has(type) || type === "mc_shader" || type === "mc_postfx";
+    return PIXEL_NODE_TYPES.has(type);
   }
 
   spawnNode(type, assetId, x, y, registry, customShapes = []) {

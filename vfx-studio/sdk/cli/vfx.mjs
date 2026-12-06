@@ -34,7 +34,10 @@ import { getElementKit } from "../audio/element_kits.js";
 import { encodePng, encodeWav, prepareProject, renderToDir } from "../node/render.mjs";
 import { runDoctor } from "./doctor.mjs";
 
-const PRESETS = ["curve", "blank", "projectile", "beam", "emitter", "status", "body", "impact", "aoe"];
+const PRESETS = [
+  "curve", "blank", "projectile", "beam", "emitter", "status", "body", "impact", "aoe",
+  "mc3d_slash", "mc3d_ink", "mc3d_beam"
+];
 const CHECK_KINDS = ["texture", "body", "trait", "element"];
 const GENERATE_KINDS = ["body", "texture", "trait", "element", "palette"];
 const MC_ANCHOR_MODES = ["auto", "head", "centroid", "none"];
@@ -81,7 +84,7 @@ const COMMAND_HELP = {
   list: [
     "VFX Studio SDK CLI — list",
     "Usage: vfx list",
-    "Prints registered node types, textures, bodies, traits, elements, palettes, and templates as JSON."
+    "Prints registered node types, textures, bodies, traits, elements, palettes, mcShaders, mcPostFx, and templates as JSON."
   ].join("\n"),
   validate: [
     "VFX Studio SDK CLI — validate",
@@ -496,7 +499,7 @@ export function buildFlipbookParticle({ ns, name, frameSize, frameCount, fps, si
   };
 }
 
-// @section mc_sound_definitions | 增量合并写入音效定义并在原文件损坏时先行备份
+// @section mc_sound_definitions | 原子合并写入音效定义并备份损坏文件
 function mergeSoundDefinition(root, ns, name, durationSec) {
   const dir = path.join(root, "sounds");
   fs.mkdirSync(dir, { recursive: true });
@@ -537,8 +540,22 @@ function mergeSoundDefinition(root, ns, name, durationSec) {
     sounds: [{ name: `sounds/${ns}/${name}`, stream: false, volume: 1.0 }]
   };
   const tmp = `${fp}.tmp.${process.pid}.${randomUUID()}`;
-  fs.writeFileSync(tmp, JSON.stringify(doc, null, 2) + "\n", "utf8");
-  fs.renameSync(tmp, fp);
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(doc, null, 2) + "\n", "utf8");
+    try {
+      fs.renameSync(tmp, fp);
+    } catch (err) {
+      if (process.platform === "win32" && (err?.code === "EPERM" || err?.code === "EACCES" || err?.code === "EEXIST")) {
+        fs.copyFileSync(tmp, fp);
+      } else {
+        throw err;
+      }
+    }
+  } finally {
+    try {
+      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+    } catch {}
+  }
   return { key, path: "sounds/sound_definitions.json", durationSec, warnings };
 }
 

@@ -122,7 +122,7 @@ function sanitizeId(raw, fallback = "vfx") {
   return WIN_RESERVED_RE.test(clean) ? `vfx_${clean}` : clean;
 }
 
-// @section validate_namespace | 校验命名空间禁止空字节路径分隔符与穿越片段
+// @section validate_namespace | 校验命名空间格式禁止非法字符与非字母开头
 function validateNamespace(rawNs) {
   if (rawNs === undefined || rawNs === null || rawNs === "") return "pixvfx";
   if (typeof rawNs !== "string") {
@@ -132,11 +132,12 @@ function validateNamespace(rawNs) {
     throw new Error(`Invalid namespace "${rawNs}": path separators, traversal, and null bytes are forbidden`);
   }
   const clean = rawNs
+    .trim()
     .toLowerCase()
     .replace(/[^a-z0-9_]+/g, "_")
-    .replace(/^_+|_+$/g, "");
-  if (!clean || WIN_RESERVED_RE.test(clean)) {
-    throw new Error(`Invalid namespace "${rawNs}": must contain alphanumeric characters and not be a reserved name`);
+    .replace(/_+$/g, "");
+  if (!clean || !/^[a-z][a-z0-9_]*$/.test(clean) || WIN_RESERVED_RE.test(clean)) {
+    throw new Error(`Invalid namespace "${rawNs}": must start with a lowercase letter (a-z), match /^[a-z][a-z0-9_]*$/, and not be a reserved name`);
   }
   return clean;
 }
@@ -296,6 +297,11 @@ function writeSafeFile(realRoot, filePath, data, encoding, verifiedDirs = null) 
   }
 }
 
+// @section is_plain_object | 判断输入值是否为非数组普通对象
+function isPlainObject(val) {
+  return Boolean(val) && typeof val === "object" && !Array.isArray(val);
+}
+
 // @section load_json_incremental | 增量读取 JSON 并在损坏时自动备份后重建
 function loadJsonIncremental(realRoot, filePath, defaultObj, verifiedDirs = null) {
   const safePath = assertContainedPath(realRoot, filePath, verifiedDirs);
@@ -303,12 +309,25 @@ function loadJsonIncremental(realRoot, filePath, defaultObj, verifiedDirs = null
   const raw = fs.readFileSync(safePath, "utf8");
   try {
     const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+    if (isPlainObject(parsed)) return parsed;
   } catch {
-    // Back up corrupt existing file before recreating
-    writeSafeFile(realRoot, `${safePath}.bak`, raw, "utf8", verifiedDirs);
+    // Fall through to back up corrupt JSON
   }
+  // Back up corrupt or non-object existing file before recreating
+  writeSafeFile(realRoot, `${safePath}.bak`, raw, "utf8", verifiedDirs);
   return structuredClone(defaultObj);
+}
+
+// @section ensure_incremental_section | 校验增量嵌套对象并在异常时备份重置
+function ensureIncrementalSection(realRoot, filePath, rootObj, fieldKey, defaultSection, verifiedDirs = null) {
+  if (!isPlainObject(rootObj[fieldKey])) {
+    const safePath = assertContainedPath(realRoot, filePath, verifiedDirs);
+    if (fs.existsSync(safePath)) {
+      const raw = fs.readFileSync(safePath, "utf8");
+      writeSafeFile(realRoot, `${safePath}.bak`, raw, "utf8", verifiedDirs);
+    }
+    rootObj[fieldKey] = structuredClone(defaultSection);
+  }
 }
 
 // @section build_clip_registry | 合并基础注册表与工程自定义色板
@@ -475,13 +494,13 @@ export function exportVfxToMc3d(fileObjs, registry, options = {}) {
   const soundDefsPath = path.join(rpDir, "sounds", "sound_definitions.json");
 
   const entityMatJson = loadJsonIncremental(realOutDir, entityMatPath, { materials: { version: "1.0.0" } }, verifiedDirs);
-  if (!entityMatJson.materials || typeof entityMatJson.materials !== "object") entityMatJson.materials = { version: "1.0.0" };
+  ensureIncrementalSection(realOutDir, entityMatPath, entityMatJson, "materials", { version: "1.0.0" }, verifiedDirs);
 
   const postMatJson = loadJsonIncremental(realOutDir, postMatPath, { materials: { version: "1.0.0" } }, verifiedDirs);
-  if (!postMatJson.materials || typeof postMatJson.materials !== "object") postMatJson.materials = { version: "1.0.0" };
+  ensureIncrementalSection(realOutDir, postMatPath, postMatJson, "materials", { version: "1.0.0" }, verifiedDirs);
 
   const soundDefsJson = loadJsonIncremental(realOutDir, soundDefsPath, { format_version: "1.14.0", sound_definitions: {} }, verifiedDirs);
-  if (!soundDefsJson.sound_definitions || typeof soundDefsJson.sound_definitions !== "object") soundDefsJson.sound_definitions = {};
+  ensureIncrementalSection(realOutDir, soundDefsPath, soundDefsJson, "sound_definitions", {}, verifiedDirs);
 
   const usedSlugs = new Set();
   const slugs = new Array(fileObjs.length);
@@ -603,6 +622,9 @@ export function exportVfxToMc3d(fileObjs, registry, options = {}) {
       const renderRes = clipProj.layers.length ? renderClip(clipProj, clipReg) : null;
       const scene = compileMc3dScene(fileObj, clipReg, renderRes);
 
+      hasFrames = Boolean(renderRes?.frames?.length);
+      scene.frameCount = hasFrames ? renderRes.frames.length : 1;
+
       const primaryLayer = scene.layers[0];
       primaryShaderKind = primaryLayer?.mcShader?.shaderKind || "mc_energy_mesh";
       meshMode = primaryLayer?.meshMode || "ribbon3d";
@@ -618,7 +640,6 @@ export function exportVfxToMc3d(fileObjs, registry, options = {}) {
       const noiseSeed = (primaryLayer?.seed || 1337) + idx * 31;
       noisePng = getCachedNoisePng(noiseSeed);
       flowPng = getCachedFlowPng(noiseSeed + 77);
-      hasFrames = Boolean(renderRes?.frames?.length);
       framesPng = hasFrames
         ? encodePngRgbaCompositeSheet(renderRes.frames, renderRes.width, renderRes.height)
         : null;

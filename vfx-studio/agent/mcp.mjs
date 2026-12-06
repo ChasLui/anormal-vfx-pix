@@ -2,10 +2,12 @@
 /**
  * Zero-dependency MCP (Model Context Protocol) stdio server for VFX Studio.
  *
- * Tools:  vfx_catalog / vfx_validate / vfx_create / vfx_render / vfx_preview /
- *         vfx_check_asset / vfx_install_asset / vfx_install_palette /
- *         vfx_generate / vfx_job / vfx_run (code mode)
+ * Tools:  vfx_catalog / vfx_validate / vfx_create / vfx_render / vfx_export_mc3d /
+ *         vfx_preview / vfx_check_asset / vfx_install_asset / vfx_install_palette /
+ *         vfx_generate (with resumeThinking/resumeCode) / vfx_job (poll/handoff/cancel) /
+ *         vfx_run (code mode)
  * Resources: skill SOP, subskills, vfx-file schema, postfx principles,
+ *            minecraft-bridge guide (vfx://docs/minecraft-bridge),
  *            agent-api README, AGENTS.md contract.
  *
  * Transport: JSON-RPC 2.0 on stdin/stdout supporting both newline-delimited
@@ -39,6 +41,8 @@ const SERVER_VERSION = "1.1.0";
 const SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
 const MAX_HEADER_BYTES = 16 * 1024;
+const MAX_RESUME_THINKING_CHARS = 64 * 1024;
+const MAX_RESUME_CODE_CHARS = 128 * 1024;
 const CRLF2 = Buffer.from("\r\n\r\n");
 const LF2 = Buffer.from("\n\n");
 const HEADER_LINE_RE = /^(?:content-length|content-type)\s*:/i;
@@ -210,7 +214,17 @@ const TOOLS = [
         sketchPath: { type: "string", description: "Path to a vfx-sketch-request/1 JSON file (alternative to sketchContext)." },
         editAsset: { type: "object", description: "Optional { kind, id } to surgically edit an existing generated asset." },
         regenerateWithSketch: { type: "boolean", default: false },
-        background: { type: "boolean", default: false, description: "Return a jobId immediately; poll with vfx_job." }
+        resumeThinking: {
+          type: "string",
+          maxLength: MAX_RESUME_THINKING_CHARS,
+          description: "Optional saved thinking notes (max 64KB) to skip rethinking and jump directly into code generation."
+        },
+        resumeCode: {
+          type: "string",
+          maxLength: MAX_RESUME_CODE_CHARS,
+          description: "Optional partial code draft (max 128KB) preserved alongside resumeThinking."
+        },
+        background: { type: "boolean", default: false, description: "Return a jobId immediately; poll, handoff, or cancel with vfx_job." }
       },
       required: ["prompt"],
       additionalProperties: false
@@ -219,12 +233,17 @@ const TOOLS = [
   },
   {
     name: "vfx_job",
-    description: "Poll or cancel a background vfx_generate job (started with background:true). Returns status, progress, and the final result.",
+    description: "Poll, hand off thinking to code, or cancel a background vfx_generate job (started with background:true). Returns status, progress, and the final result.",
     inputSchema: {
       type: "object",
       properties: {
         jobId: { type: "string" },
-        cancel: { type: "boolean", default: false }
+        cancel: { type: "boolean", default: false },
+        handoff: {
+          type: "boolean",
+          default: false,
+          description: "End thinking early and switch directly to code generation while the job is running."
+        }
       },
       required: ["jobId"],
       additionalProperties: false
@@ -320,6 +339,9 @@ function validateToolArgs(toolDef, args) {
     if (val === undefined) continue;
     if (spec.type === "string") {
       if (typeof val !== "string") return `Argument "${key}" must be a string`;
+      if (spec.maxLength !== undefined && val.length > spec.maxLength) {
+        return `Argument "${key}" exceeds maximum length of ${spec.maxLength}`;
+      }
     } else if (spec.type === "number") {
       if (typeof val !== "number" || !Number.isFinite(val)) return `Argument "${key}" must be a finite number`;
       if (spec.minimum !== undefined && val < spec.minimum) return `Argument "${key}" must be >= ${spec.minimum}`;
@@ -345,6 +367,9 @@ function validateToolArgs(toolDef, args) {
   }
   if (toolDef.name === "vfx_job" && !args.jobId.trim()) {
     return 'Argument "jobId" must be a non-empty string';
+  }
+  if (toolDef.name === "vfx_job" && args.cancel === true && args.handoff === true) {
+    return 'Arguments "cancel" and "handoff" cannot both be true';
   }
   if (toolDef.name === "vfx_run" && !args.code.trim()) {
     return 'Argument "code" must be a non-empty string';
@@ -400,7 +425,7 @@ function pruneJobs(now = Date.now()) {
   if (jobs.size === 0) stopPruneTimer();
 }
 
-// @section start_generate_job | 启动带并发上限与取消支持的后台生成任务
+// @section start_generate_job | 启动带并发上限与接管支持的后台任务
 function startGenerateJob(args = {}) {
   pruneJobs();
   const running = [...jobs.values()].filter(job => job.status === "running").length;
@@ -410,28 +435,34 @@ function startGenerateJob(args = {}) {
   const { background, ...generateArgs } = args;
   const jobId = `gen_${Date.now().toString(36)}_${(++jobSeq).toString(36)}`;
   const controller = new AbortController();
+  const handoffController = new AbortController();
   const job = {
     id: jobId,
     status: "running",
     createdAt: Date.now(),
     finishedAt: null,
     cancelRequested: false,
-    progress: { step: 0, message: "queued" },
+    handoffRequested: false,
+    progress: { step: 0, stage: "queued", message: "queued" },
     result: null,
     error: null,
-    controller
+    controller,
+    handoffController
   };
   jobs.set(jobId, job);
   ensurePruneTimer();
   const run = async () => generateAsset({
     ...generateArgs,
     signal: controller.signal,
+    handoffSignal: handoffController.signal,
     onProgress: event => {
       if (job.finishedAt) return;
       const ev = event && typeof event === "object" ? event : {};
+      const stage = typeof ev.stage === "string" && ev.stage ? ev.stage : (job.progress.stage || "progress");
       job.progress = {
         step: job.progress.step + 1,
-        message: ev.text || `${ev.stage || "progress"}${ev.attempt ? ` #${ev.attempt}` : ""}`
+        stage,
+        message: ev.text || `${stage}${ev.attempt ? ` #${ev.attempt}` : ""}`
       };
     }
   });
@@ -442,6 +473,7 @@ function startGenerateJob(args = {}) {
     job.error = result?.ok === false ? (result.error || "generation failed") : null;
     job.finishedAt = Date.now();
     job.controller = null;
+    job.handoffController = null;
   }).catch(err => {
     const cancelled = Boolean(controller.signal.aborted || err?.code === "CANCELLED" || err?.name === "AbortError");
     job.status = cancelled ? "cancelled" : "failed";
@@ -449,19 +481,26 @@ function startGenerateJob(args = {}) {
     job.result = { ok: false, ...(cancelled ? { cancelled: true } : {}), error: job.error };
     job.finishedAt = Date.now();
     job.controller = null;
+    job.handoffController = null;
   });
   return { ok: true, jobId, status: "running" };
 }
 
-// @section get_job | 查询或取消指定后台生成任务状态
-function getJob(jobId, cancel = false) {
+// @section get_job | 查询接管或取消指定后台生成任务状态
+function getJob(jobId, { cancel = false, handoff = false } = {}) {
   pruneJobs();
+  if (cancel && handoff) {
+    return { ok: false, error: 'Cannot set both "cancel" and "handoff" to true' };
+  }
   const job = jobs.get(jobId);
   if (!job) return { ok: false, error: `Unknown jobId: ${jobId}` };
   const wasRunning = job.status === "running";
   if (cancel && wasRunning) {
     job.cancelRequested = true;
     job.controller?.abort();
+  } else if (handoff && wasRunning) {
+    job.handoffRequested = true;
+    job.handoffController?.abort();
   }
   return {
     ok: true,
@@ -470,10 +509,12 @@ function getJob(jobId, cancel = false) {
     progress: job.progress,
     createdAt: job.createdAt,
     finishedAt: job.finishedAt,
+    ...(job.handoffRequested && !handoff ? { handoffRequested: true } : {}),
     ...(job.status === "done" ? { result: job.result } : {}),
     ...(job.status === "failed" ? { error: job.error, result: job.result } : {}),
     ...(job.status === "cancelled" ? { result: job.result } : {}),
-    ...(cancel ? { cancelRequested: wasRunning } : {})
+    ...(cancel ? { cancelRequested: wasRunning } : {}),
+    ...(handoff ? { handoffRequested: wasRunning, ...(wasRunning ? {} : { handoffIgnored: true }) } : {})
   };
 }
 
@@ -577,13 +618,15 @@ async function callTool(name, args = {}, signal = null, onProgress = null) {
         sketchPath: args.sketchPath,
         editAsset: args.editAsset,
         regenerateWithSketch: args.regenerateWithSketch,
+        resumeThinking: args.resumeThinking,
+        resumeCode: args.resumeCode,
         signal,
         onProgress
       }));
     case "vfx_run":
       return jsonResult(await runCode(args.code, { timeoutMs: args.timeoutMs, signal }));
     case "vfx_job":
-      return jsonResult(getJob(args.jobId, Boolean(args.cancel)));
+      return jsonResult(getJob(args.jobId, { cancel: Boolean(args.cancel), handoff: Boolean(args.handoff) }));
     default:
       throw new Error(`Unknown tool: ${name}`);
   }
@@ -592,9 +635,10 @@ async function callTool(name, args = {}, signal = null, onProgress = null) {
 const SERVER_INSTRUCTIONS = [
   "VFX Studio agent surface. Read resource vfx://skill before authoring effects.",
   "Compose: vfx_create -> vfx_validate -> vfx_preview (visual check) -> vfx_render.",
+  "Minecraft 3D export: read vfx://docs/minecraft-bridge -> vfx_export_mc3d.",
   "Author assets: read the matching subskill -> vfx_check_asset -> vfx_install_asset.",
   "Generated palettes: vfx_install_palette, then reference the palette id in a palette node.",
-  "Long generations: vfx_generate {background:true}, then poll/cancel with vfx_job.",
+  "Long generations: vfx_generate {background:true} (supports resumeThinking/resumeCode drafts), then poll, handoff thinking early ({handoff:true}), or cancel ({cancel:true}) with vfx_job.",
   "Hard rules: white-box levels 1..6 only, color comes from palettes, deterministic PRNG, // @section anchors."
 ].join("\n");
 

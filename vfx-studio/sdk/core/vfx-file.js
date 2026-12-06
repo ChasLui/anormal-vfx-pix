@@ -2,7 +2,7 @@
  * .vfx.json file format helpers: create, validate, and legacy migration.
  * Pure Pixel VFX node-graph contract shared by Studio App, server.mjs, and CLI.
  */
-import { ELEMENT_IDS, PIPELINE_MODES, PIXEL_NODE_TYPES } from "./categories.js";
+import { ELEMENT_IDS, LAYER_NODE_TYPES, PIPELINE_MODES, PIXEL_NODE_TYPES } from "./categories.js";
 import mcShaders from "../assets/mc-shaders/index.js";
 import mcPostFx from "../assets/mc-postfx/index.js";
 
@@ -15,7 +15,7 @@ const WIRE_SOURCE_PORTS = new Map([
   ["mc_shader", "shader"]
 ]);
 const WIRE_PORT_TYPES = new Set(WIRE_SOURCE_PORTS.values());
-const WIRE_TARGET_TYPES = new Set(["ribbon", "curve", "custom_shape", "body", "projectile", "beam", "emitter"]);
+const WIRE_TARGET_TYPES = LAYER_NODE_TYPES;
 
 const STAGE_SCENE_IDS = new Set(["cathedral", "plains", "dungeon", "dark"]);
 const STAGE_VIEW_MODES = new Set(["3d", "2d"]);
@@ -388,10 +388,9 @@ export function compileVfxFile(fileObj, registry) {
   let frameCount = Number.isFinite(rawFrames) && rawFrames > 0 ? Math.round(rawFrames) : 20;
   const safeNum = (v, fallback) => (Number.isFinite(v) ? v : fallback);
 
-  const LAYER_TYPES = new Set(["custom_shape", "ribbon", "curve", "body", "projectile", "beam", "emitter"]);
   for (const n of nodes) {
     if (!n || n.bypass) continue;
-    if (!LAYER_TYPES.has(n.type)) continue;
+    if (!LAYER_NODE_TYPES.has(n.type)) continue;
     const incoming = wires.filter(w => w && w.to === n.id);
     let textureId = (n.type === "ribbon" || n.type === "curve") ? (n.data?.brushId || "crescent_blade") : null;
     let paletteId = null, elementId = null, elementPaletteId = null;

@@ -32,17 +32,17 @@ node vfx-studio/sdk/cli/vfx.mjs mc <file.vfx.json> <outDir> --ns pixvfx --frame 
 # 整套模板批量导出
 node vfx-studio/sdk/cli/vfx.mjs mc vfx-studio/sdk/templates <outDir> --ns pixvfx --frame 64 --split
 
-# 直接写进一个已存在的资源包根目录（增量，不覆盖其它条目）
-node vfx-studio/sdk/cli/vfx.mjs mc <file.vfx.json> <忽略> --pack "<path/to/your/RP>" --ns pixvfx
+# 直接写进一个已存在的资源包根目录（增量，不覆盖其它条目；指定 --pack 时可省略 outDir）
+node vfx-studio/sdk/cli/vfx.mjs mc <file.vfx.json> --pack "<path/to/your/RP>" --ns pixvfx
 ```
 
 ### 参数
 
 | 参数 | 默认 | 说明 |
 | :--- | :--- | :--- |
-| `--pack <RP 目录>` | — | 直接部署到资源包根（`textures/` `particles/` `sounds/` 都会就地写入）。与 `outDir` 互斥，优先 `--pack` |
+| `--pack <RP 目录>` | — | 直接部署到资源包根（`textures/` `particles/` `sounds/` 都会就地写入）。指定 `--pack` 时可省略 `<outDir>`；若同时传入则优先 `--pack` |
 | `--ns <命名空间>` | `pixel` | 粒子 identifier 前缀与贴图/音效子目录名，非 `A-Za-z0-9_` 字符会被替换 |
-| `--name <名字>` | 源文件名 | 输出文件名与粒子短名 |
+| `--name <名字>` | 源文件名 | 输出文件名与粒子短名（仅限单文件导出；批量导出目录时不可指定） |
 | `--frame <边长>` | `64` | 单帧像素边长（8–128）。128 = 不降采样，保留原分辨率 |
 | `--size <格>` | `1.0` | 粒子 billboard 边长（游戏内方块单位） |
 | `--fps <帧率>` | 工程 fps | 翻转书播放帧率；同时决定粒子存活时长（帧数/fps） |
@@ -133,15 +133,24 @@ node vfx-studio/sdk/cli/vfx.mjs mc <file.vfx.json> <忽略> --pack "<path/to/you
 - **6 种 MC 深度后处理阶段（`mc_postfx`）**：`mc_bloom`（1/4 分辨率 2×2 最亮加权 0.75 + 保色相封顶 + 软肩合成）、`mc_depth_light`（深度地形打光 + 草地防黄绿 + 朝天表面焦痕）、`mc_depth_outline`（高阈值反深度轮廓熔线）、`mc_env_darken`（空间前沿压暗）、`mc_space_warp`（局部 3D 扭曲 + 深度防撕裂）、`mc_impact_frame`（峰值冲击帧）。
 - **VFX Studio 右侧预览默认保持 `2D 像素` 模式**，打开 `mc3d` 模板时自动切换、亦可在顶部随时一键切换至 `3D MC` 视图（并展示 `导出 MC 3D (RP+BP)` 按钮），内置草地、三阶石阶、墙体、水池、树木树冠、受击假人与第一人称手持模型，支持 `third`/`first`/`top`/`free` 视角、`day_plains`/`dusk_ruins`/`night_arena`/`dark_lab` 环境及 `final`/`mesh_only`/`bloom_extract`/`depth` 通道排查；若浏览器不支持 WebGL1 则自动回退至 `2D 像素`。
 
-### 2. CLI 导出完整 RP + BP
+### 2. CLI、MCP 与 Code Mode 导出完整 RP + BP
 
 ```bash
 # 单个特效导出为网易 MC 3D RP+BP
 node vfx-studio/sdk/cli/vfx.mjs mc3d vfx-studio/sdk/templates/mc3d_molten_slash.vfx.json out/mc3d --ns pixvfx
 
+# 增量写入已有 RP/BP 目录时跳过生成 pack manifest.json
+node vfx-studio/sdk/cli/vfx.mjs mc3d vfx-studio/sdk/templates/mc3d_molten_slash.vfx.json out/mc3d --ns pixvfx --no-manifest
+
 # 批量导出全部模板（含旧版 2D 模板自动映射 3D 形态）并执行静态/ES100/材质/Python 校验
 node vfx-studio/sdk/cli/vfx.mjs mc3d vfx-studio/sdk/templates out/mc3d --ns pixvfx
 ```
+
+CLI 参数：`--ns <namespace>`（资源包/行为包命名空间，默认 `pixvfx`）、`--no-manifest`（跳过生成 `RP/manifest.json` 与 `BP/manifest.json`）。
+
+Agent / 编程调用入口：
+- **MCP 工具**：`vfx_export_mc3d`（参数 `{ file | path, outDir, namespace?, includeManifests? }`，可通过资源 `vfx://docs/minecraft-bridge` 读取本文档）。
+- **Code Mode API**：`exportMc3dFile(fileOrPath, { outDir, namespace, includeManifests })`（详见 [vfx-studio/agent/README.md](../agent/README.md)）。
 
 > **多核并行加速说明**：当一次导出多套模板时，`vfx-studio/sdk/mc3d/exporter.js` 会自动复用持久化 `worker_threads` 池与内置 WASM SIMD128 噪声/流场/像素/音频核并行完成全部 CPU 预处理，同时在主线程保留安全文件落盘与符号链接边界校验。可通过 `VFX_WORKERS=0|N` 禁用或限定工作线程数（默认 `min(7, cpus - 1)` worker + 主线程），通过 `VFX_NO_WASM=1` 回退纯 JS 路径。
 

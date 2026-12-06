@@ -16,7 +16,8 @@ import {
   validateVfxFile
 } from "./vfx-file.js";
 import { bakeSeamlessCurlFlowmapRgba, bakeSeamlessNoiseRgba } from "./noise-baker.js";
-import { encodePngRgba, encodeWavPcm16 } from "../node/media-encode.mjs";
+import { encodePngRgba, encodePngRgbaCompositeSheet, encodeWavPcm16 } from "../node/media-encode.mjs";
+import { extractAllBuiltinPalettes } from "../node/worker-pool.mjs";
 import { compileMc3dScene } from "../mc3d/compiler.js";
 import {
   buildBedrockPolyMeshGeo,
@@ -947,9 +948,15 @@ test("WASM SIMD128 kernels and worker_threads parallel backend match single-thre
   const { getWasmNoisePng } = await import("./wasm-noise.js");
   const { HAS_WASM_AUDIO } = await import("../audio/wasm-audio.js");
 
-  assert.equal(isWasmPixelReady(), true, "pixel WASM SIMD128 module should initialize on Node >= 20");
-  assert.ok(getWasmNoisePng(), "noise/png WASM SIMD128 module should initialize on Node >= 20");
-  assert.equal(HAS_WASM_AUDIO, true, "audio WASM SIMD128 module should initialize on Node >= 20");
+  if (process.env.VFX_NO_WASM === "1") {
+    assert.equal(isWasmPixelReady(), false, "pixel WASM should be disabled when VFX_NO_WASM=1");
+    assert.equal(getWasmNoisePng(), null, "noise/png WASM should be disabled when VFX_NO_WASM=1");
+    assert.equal(HAS_WASM_AUDIO, false, "audio WASM should be disabled when VFX_NO_WASM=1");
+  } else {
+    assert.equal(isWasmPixelReady(), true, "pixel WASM SIMD128 module should initialize on Node >= 20");
+    assert.ok(getWasmNoisePng(), "noise/png WASM SIMD128 module should initialize on Node >= 20");
+    assert.equal(HAS_WASM_AUDIO, true, "audio WASM SIMD128 module should initialize on Node >= 20");
+  }
 
   const registry = createRegistry();
   const tplNames = [
@@ -1043,4 +1050,227 @@ test("WASM SIMD128 kernels and worker_threads parallel backend match single-thre
     unregisterNodeParallelBackend();
     shutdownWorkerPool();
   }
+});
+
+test("MC3D regressions: namespace, frameCount sync, incremental array backup, symlink root, WAV/closure, GLSL guards", () => {
+  const registry = createRegistry();
+
+  // 1. Namespace validation rejects digit-leading / underscore-leading names
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "vfx-mc3d-reg-"));
+  const outDir = path.join(tmpRoot, "pack_out");
+  try {
+    const slashFile = createVfxFile("mc3d_slash", { id: "slash_reg", name: "Slash Reg" });
+    for (const badNs of ["123pack", "0abc", "_pack", "__test", "-dash", "   "]) {
+      assert.throws(
+        () => exportVfxToMc3d([slashFile], registry, { outDir, namespace: badNs, allowedRoot: tmpRoot }),
+        /Invalid namespace/i,
+        `expected namespace=${JSON.stringify(badNs)} to be rejected`
+      );
+    }
+
+    // 2. compileMc3dScene frameCount parity with compileVfxFile & renderRes override
+    const customShapeFile = createVfxFile("blank", { id: "cs_frames", name: "CS Frames", playback: { frames: 10, fps: 24 } });
+    customShapeFile.graph.nodes.push({
+      id: "cs_node",
+      type: "custom_shape",
+      x: 0,
+      y: 0,
+      data: { name: "cs", frameCount: 34, curves: [] }
+    });
+    const cs2d = compileVfxFile(customShapeFile, registry);
+    const cs3d = compileMc3dScene(customShapeFile, registry);
+    assert.equal(cs3d.frameCount, cs2d.clip.frameCount);
+    assert.equal(cs3d.frameCount, 34);
+
+    const shortBeamFile = createVfxFile("blank", { id: "beam_short", name: "Short Beam", playback: { frames: 4, fps: 24 } });
+    shortBeamFile.graph.nodes.push({
+      id: "bm_node",
+      type: "beam",
+      x: 0,
+      y: 0,
+      data: { name: "short", frameStart: 1, chargeFrames: 0, holdFrames: 1, fadeFrames: 1 }
+    });
+    const bm2d = compileVfxFile(shortBeamFile, registry);
+    const bm3d = compileMc3dScene(shortBeamFile, registry);
+    assert.equal(bm3d.frameCount, bm2d.clip.frameCount);
+    assert.equal(bm3d.frameCount, 5);
+
+    const overriddenScene = compileMc3dScene(shortBeamFile, registry, { frames: new Array(11) });
+    assert.equal(overriddenScene.frameCount, 11);
+
+    // Zero-active-layer blank file + multi-effect batch (exercises parallel worker path when VFX_WORKERS != 0)
+    const blankFile = createVfxFile("blank", { id: "empty_fx", name: "Empty FX", playback: { frames: 20, fps: 24 } });
+    const batchRes = exportVfxToMc3d([slashFile, customShapeFile, blankFile], registry, {
+      outDir,
+      namespace: "My-Pack2",
+      allowedRoot: tmpRoot
+    });
+    assert.equal(batchRes.ok, true, `Batch export failed: ${batchRes.validation.errors.join("; ")}`);
+    assert.equal(batchRes.namespace, "my_pack2");
+    const emptyEff = batchRes.effects.find(e => e.slug === "empty_fx");
+    const emptyFrag = fs.readFileSync(emptyEff.files.fragment, "utf8");
+    assert.match(emptyFrag, /const float VFX_FRAME_COUNT = 1\.0;/);
+
+    // 3. Incremental merge backs up and recovers from JSON arrays (top-level and nested)
+    const entMatPath = path.join(outDir, "RP", "materials", "entity.material");
+    const postMatPath = path.join(outDir, "RP", "materials", "postprocess.material");
+    const soundDefsPath = path.join(outDir, "RP", "sounds", "sound_definitions.json");
+    fs.writeFileSync(entMatPath, "[]", "utf8");
+    fs.writeFileSync(postMatPath, '{"materials":[]}', "utf8");
+    fs.writeFileSync(soundDefsPath, '{"sound_definitions":[]}', "utf8");
+
+    const recoverRes = exportVfxToMc3d([slashFile], registry, { outDir, namespace: "my_pack2", allowedRoot: tmpRoot });
+    assert.equal(recoverRes.ok, true, `Array recovery failed: ${recoverRes.validation.errors.join("; ")}`);
+    assert.equal(fs.readFileSync(`${entMatPath}.bak`, "utf8"), "[]");
+    assert.equal(fs.readFileSync(`${postMatPath}.bak`, "utf8"), '{"materials":[]}');
+    assert.equal(fs.readFileSync(`${soundDefsPath}.bak`, "utf8"), '{"sound_definitions":[]}');
+    const entMatParsed = JSON.parse(fs.readFileSync(entMatPath, "utf8"));
+    assert.equal(Array.isArray(entMatParsed.materials), false);
+    assert.ok(entMatParsed.materials[recoverRes.effects[0].materialKey]);
+
+    // 4. Validator symlinked export root (simulating macOS /var -> /private/var) passes without false escape
+    const symOutDir = path.join(tmpRoot, "sym_pack_out");
+    fs.symlinkSync(outDir, symOutDir);
+    const sharedFiles = {
+      commonH: path.join(recoverRes.outDir, "RP", "shaders", "glsl", "my_pack2_vfx_common.h"),
+      ppQuadVertex: path.join(recoverRes.outDir, "RP", "shaders", "glsl", "my_pack2_pp_quad.vertex"),
+      entityMaterial: path.join(recoverRes.outDir, "RP", "materials", "entity.material"),
+      postMaterial: path.join(recoverRes.outDir, "RP", "materials", "postprocess.material"),
+      soundDefs: path.join(recoverRes.outDir, "RP", "sounds", "sound_definitions.json"),
+      pyFiles: ["__init__.py", "modMain.py", "camera_view.py", "post_lease.py", "effect_profiles.py", "vfx_client_system.py"]
+        .map(fn => path.join(recoverRes.outDir, "BP", "scripts", "my_pack2_vfx", fn))
+    };
+    const symRootCheck = validateMc3dExport({
+      outDir: symOutDir,
+      pkgName: "my_pack2_vfx",
+      effects: recoverRes.effects,
+      sharedFiles
+    });
+    assert.equal(symRootCheck.ok, true, `Symlinked root validation failed: ${symRootCheck.errors.join("; ")}`);
+
+    // 5. Validator catches frameCount mismatch, corrupt WAV, entity reference closure breaks, and Python pkg mismatch
+    const eff0 = recoverRes.effects[0];
+    const origFrag = fs.readFileSync(eff0.files.fragment, "utf8");
+    fs.writeFileSync(eff0.files.fragment, origFrag.replace(/const float VFX_FRAME_COUNT = [0-9.]+;/, "const float VFX_FRAME_COUNT = 99.0;"), "utf8");
+    const badFramesCheck = validateMc3dExport({ outDir: symOutDir, pkgName: "my_pack2_vfx", effects: recoverRes.effects, sharedFiles });
+    assert.equal(badFramesCheck.ok, false);
+    assert.match(badFramesCheck.errors.join("\n"), /framesPng frame count mismatch/);
+    fs.writeFileSync(eff0.files.fragment, origFrag, "utf8");
+
+    const origWav = fs.readFileSync(eff0.files.wav);
+    fs.writeFileSync(eff0.files.wav, Buffer.from("NOT_A_WAV_FILE_HEADER_12345678901234567890123456"), undefined);
+    const badWavCheck = validateMc3dExport({ outDir: symOutDir, pkgName: "my_pack2_vfx", effects: recoverRes.effects, sharedFiles });
+    assert.equal(badWavCheck.ok, false);
+    assert.match(badWavCheck.errors.join("\n"), /Invalid WAV RIFF\/WAVE header/);
+    fs.writeFileSync(eff0.files.wav, origWav);
+
+    const origEntity = fs.readFileSync(eff0.files.entity, "utf8");
+    const brokenEntity = JSON.parse(origEntity);
+    brokenEntity["minecraft:client_entity"].description.materials.ghost = "missing_mat_name";
+    brokenEntity["minecraft:client_entity"].description.render_controllers.push("controller.render.missing_rc");
+    fs.writeFileSync(eff0.files.entity, JSON.stringify(brokenEntity, null, 2), "utf8");
+    const badClosureCheck = validateMc3dExport({ outDir: symOutDir, pkgName: "my_pack2_vfx", effects: recoverRes.effects, sharedFiles });
+    assert.equal(badClosureCheck.ok, false);
+    assert.match(badClosureCheck.errors.join("\n"), /not found in entity\.material/);
+    assert.match(badClosureCheck.errors.join("\n"), /not defined in render_controllers JSON/);
+    fs.writeFileSync(eff0.files.entity, origEntity, "utf8");
+
+    const modMainPath = sharedFiles.pyFiles.find(p => p.endsWith("modMain.py"));
+    const clientSysPath = sharedFiles.pyFiles.find(p => p.endsWith("vfx_client_system.py"));
+    const origModMain = fs.readFileSync(modMainPath, "utf8");
+    const origClientSys = fs.readFileSync(clientSysPath, "utf8");
+    fs.writeFileSync(modMainPath, origModMain.replaceAll("my_pack2_vfx", "_123pack_vfx"), "utf8");
+    fs.writeFileSync(clientSysPath, origClientSys.replaceAll("my_pack2_vfx", "_123pack_vfx"), "utf8");
+    const badPyPkgCheck = validateMc3dExport({ outDir: symOutDir, pkgName: "my_pack2_vfx", effects: recoverRes.effects, sharedFiles });
+    assert.equal(badPyPkgCheck.ok, false);
+    assert.match(badPyPkgCheck.errors.join("\n"), /modMain\.py.*does not match disk package/);
+    assert.match(badPyPkgCheck.errors.join("\n"), /vfx_client_system\.py imports.*does not match disk package/);
+    fs.writeFileSync(modMainPath, origModMain, "utf8");
+    fs.writeFileSync(clientSysPath, origClientSys, "utf8");
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+
+  // 6. encodePngRgbaCompositeSheet input validation & valid round-trip
+  const px2x2 = new Uint8ClampedArray(2 * 2 * 4);
+  px2x2.set([255, 64, 32, 255], 0);
+  const empty2x2 = new Uint8ClampedArray(2 * 2 * 4);
+  const back2x2 = new Uint8ClampedArray(2 * 2 * 4);
+  back2x2.set([0, 128, 255, 255], 4);
+  const compSheet = decodePng(encodePngRgbaCompositeSheet(
+    [{ front: px2x2, back: empty2x2 }, { front: px2x2, back: back2x2 }],
+    2,
+    2
+  ));
+  assert.equal(compSheet.w, 4);
+  assert.equal(compSheet.h, 2);
+  assert.deepEqual([...compSheet.rgba.subarray(0, 4)], [255, 64, 32, 255]);
+  assert.throws(() => encodePngRgbaCompositeSheet(null, 2, 2), TypeError);
+  assert.throws(() => encodePngRgbaCompositeSheet([], 2, 2), RangeError);
+  assert.throws(() => encodePngRgbaCompositeSheet([{ front: px2x2, back: empty2x2 }], 0, 2), RangeError);
+  assert.throws(() => encodePngRgbaCompositeSheet([{ front: px2x2, back: empty2x2 }], 2, 1.5), RangeError);
+  assert.throws(() => encodePngRgbaCompositeSheet([null], 2, 2), TypeError);
+  assert.throws(() => encodePngRgbaCompositeSheet([{ front: new Float32Array(16), back: empty2x2 }], 2, 2), TypeError);
+  assert.throws(() => encodePngRgbaCompositeSheet([{ front: new Uint8Array(4), back: empty2x2 }], 2, 2), RangeError);
+
+  // 7. GLSL post-process safety hardening & compiler null-registry postfx merge & worker-pool palette name pass-through
+  const nullRegFile = createVfxFile("mc3d_slash");
+  nullRegFile.graph.nodes.push({
+    id: "n_pp_warp",
+    type: "mc_postfx",
+    x: 700,
+    y: 400,
+    data: { assetId: "mc_space_warp", params: { warpMode: "shock", strength: 0.9, radiusBlocks: Number.POSITIVE_INFINITY } }
+  });
+  nullRegFile.graph.nodes.push({
+    id: "n_pp_imp",
+    type: "mc_postfx",
+    x: 700,
+    y: 520,
+    data: { assetId: "mc_impact_frame", params: { strength: 0.75 } }
+  });
+  const bloomNode = nullRegFile.graph.nodes.find(n => n.type === "mc_postfx" && n.data?.assetId === "mc_bloom");
+  bloomNode.data.params = { gain: 2.6, threshold: Number.NaN };
+  const dlNode = nullRegFile.graph.nodes.find(n => n.type === "mc_postfx" && n.data?.assetId === "mc_depth_light");
+  dlNode.data.params = { radiusBlocks: 0, intensity: Number.NaN };
+
+  const nullRegScene = compileMc3dScene(nullRegFile, null);
+  assert.equal(nullRegScene.postfx.bloom.enabled, true);
+  assert.equal(nullRegScene.postfx.bloom.gain, 2.6);
+  assert.equal(nullRegScene.postfx.bloom.threshold, 0.36);
+  assert.equal(nullRegScene.postfx.bloom.spread, 1.25);
+  assert.equal(nullRegScene.postfx.spaceWarp.enabled, true);
+  assert.equal(nullRegScene.postfx.spaceWarp.warpMode, "shock");
+  assert.equal(nullRegScene.postfx.spaceWarp.strength, 0.9);
+  assert.equal(nullRegScene.postfx.spaceWarp.radiusBlocks, 7.0);
+
+  const ppSafe = generatePostProcessShaders("pixvfx", "safe_probe", {
+    ...nullRegScene,
+    postfx: {
+      ...nullRegScene.postfx,
+      bloom: { ...nullRegScene.postfx.bloom, threshold: Number.NaN, spread: Number.POSITIVE_INFINITY },
+      depthLight: { ...nullRegScene.postfx.depthLight, enabled: true, radiusBlocks: 0, intensity: Number.NaN }
+    }
+  });
+  for (const [k, code] of Object.entries(ppSafe)) {
+    assert.equal(/\bNaN\b|\bInfinity\b/.test(code), false, `${k} must not contain NaN or Infinity`);
+  }
+  assert.equal(/\bnormalize\s*\(/.test(ppSafe.ppMain), false, "ppMain must not use bare normalize()");
+  assert.match(ppSafe.ppMain, /vfxSafeNorm3\s*\(/);
+  assert.match(ppSafe.ppMain, /max\s*\(\s*length\s*\(/);
+  assert.match(ppSafe.ppMain, /float rad = max\s*\([^,]+,\s*0\.001\s*\)/);
+  assert.equal(/atan\s*\(\s*dc\.y\s*,\s*dc\.x\s*\)/.test(ppSafe.ppMain), false, "impactFrame must guard atan away from (0,0)");
+
+  const namedPalReg = createRegistry([
+    {
+      id: "custom_named_pal",
+      name: "炽金自定义",
+      colors: ["#000000", "#111111", "#333333", "#666666", "#999999", "#cccccc", "#ffffff"]
+    }
+  ]);
+  const extractedPals = extractAllBuiltinPalettes(namedPalReg);
+  assert.ok(Array.isArray(extractedPals));
+  const foundPal = extractedPals.find(p => p.id === "custom_named_pal");
+  assert.ok(foundPal);
+  assert.equal(foundPal.name, "炽金自定义");
 });

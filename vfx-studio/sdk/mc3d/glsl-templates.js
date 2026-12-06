@@ -25,6 +25,11 @@ function sanitizeGlslIdent(raw, fallback = "vfx") {
   return s || fallback;
 }
 
+// @section safe_num_f | 提取有限数值参数并在异常时回退默认
+function safeNumF(v, fallback) {
+  return Number.isFinite(v) ? v : fallback;
+}
+
 // @section fmt_f | 格式化有限浮点数为 GLSL 浮点字面量
 function fmtF(n) {
   const v = Number.isFinite(n) ? n : 0;
@@ -595,9 +600,9 @@ void main() {
   bool isFirstPerson = (!isSky) && (viewZ < 0.22); // K-99 first-person arm/weapon exemption
 
   vec3 anchorCam = EXTRA_VECTOR1.xyz;
-  vec3 skUp = normalize(EXTRA_VECTOR2.xyz + vec3(0.0, 0.0001, 0.0));
-  vec3 skEast = normalize(EXTRA_VECTOR3.xyz + vec3(0.0001, 0.0, 0.0));
-  vec3 skSouth = normalize(cross(skEast, skUp));
+  vec3 skUp = vfxSafeNorm3(EXTRA_VECTOR2.xyz + vec3(0.0, 0.0001, 0.0));
+  vec3 skEast = vfxSafeNorm3(EXTRA_VECTOR3.xyz + vec3(0.0001, 0.0, 0.0));
+  vec3 skSouth = vfxSafeNorm3(cross(skEast, skUp));
 
   vec3 relCam = viewPos - anchorCam;
   vec3 localPos = vec3(dot(relCam, skEast), dot(relCam, skUp), dot(relCam, skSouth));
@@ -612,7 +617,7 @@ void main() {
     vec3 pU = vfxReconstructViewPos(uv + vec2(0.0, texel.y), dU);
     vec3 nCross = cross(pR - viewPos, pU - viewPos);
     if (dot(nCross, nCross) > 0.000001) {
-      viewNorm = normalize(nCross);
+      viewNorm = vfxSafeNorm3(nCross);
       worldNormY = abs(dot(viewNorm, skUp));
     }
   }
@@ -622,14 +627,15 @@ void main() {
 
   // Stage A: Localized 3D space warp (with depth-edge tear guard K-97)
   ${sw.enabled ? `{
-    float warpRadius = ${fmtF(sw.radiusBlocks ?? 7.0)};
-    float warpStr = ${fmtF(sw.strength ?? 0.45)} * intensity;
+    float warpRadius = max(${fmtF(safeNumF(sw.radiusBlocks, 7.0))}, 0.001);
+    float warpStr = ${fmtF(safeNumF(sw.strength, 0.45))} * intensity;
     float warpFalloff = smoothstep(warpRadius, 0.4, dist3D) * (isFirstPerson ? 0.0 : 1.0);
     if (warpFalloff > 0.005) {
       vec2 wOff = vec2(0.0);
       ${warpModeNum === 1 ? `
       float ring = exp(-abs(dist3D - fract(tSec * 0.85) * warpRadius) * 2.4);
-      vec2 dir2 = normalize(uv - vec2(0.5) + vec2(0.0001));
+      vec2 d2Shock = uv - vec2(0.5);
+      vec2 dir2 = d2Shock / max(length(d2Shock), 0.0001);
       wOff = dir2 * ring * 0.014 * warpStr;
       ` : warpModeNum === 2 ? `
       vec2 d2 = uv - vec2(0.5);
@@ -642,7 +648,7 @@ void main() {
       vec2 sampleUv = clamp(uv + wOff, vec2(0.002), vec2(0.998));
       float dTest = VFX_TEX2D(TEXTURE_2, sampleUv).r;
       if (abs(vfxLinearizeDepth(dTest) - viewZ) < 1.2 || isSky) {
-        float chrom = ${fmtF(sw.chromatic ?? 0.3)} * 0.55;
+        float chrom = ${fmtF(safeNumF(sw.chromatic, 0.3))} * 0.55;
         vec2 cOff = wOff * chrom;
         color.r = VFX_TEX2D(TEXTURE_0, clamp(sampleUv + cOff, vec2(0.002), vec2(0.998))).r;
         color.g = VFX_TEX2D(TEXTURE_0, sampleUv).g;
@@ -653,10 +659,10 @@ void main() {
 
   // Stage B: Spatial frontier environment darkening (DrawExposure pattern)
   ${ed.enabled ? `{
-    float darkAmt = ${fmtF(ed.darken ?? 0.48)} * intensity;
-    float pocketR = ${fmtF(ed.pocketRadius ?? 3.0)};
-    float softEdge = max(${fmtF(ed.edgeSoftness ?? 0.45)}, 0.05);
-    float affectSky = ${fmtF(ed.affectSky ?? 0.75)};
+    float darkAmt = ${fmtF(safeNumF(ed.darken, 0.48))} * intensity;
+    float pocketR = ${fmtF(safeNumF(ed.pocketRadius, 3.0))};
+    float softEdge = max(${fmtF(safeNumF(ed.edgeSoftness, 0.45))}, 0.05);
+    float affectSky = ${fmtF(safeNumF(ed.affectSky, 0.75))};
     float pocket = isSky ? 0.0 : smoothstep(pocketR + softEdge * 4.0, pocketR * 0.4, dist3D);
     float darkMask = (isSky ? affectSky : (1.0 - pocket)) * (isFirstPerson ? 0.0 : 1.0);
     float selfLit = max(entityBloom, smoothstep(0.82, 1.0, max(color.r, max(color.g, color.b))));
@@ -668,9 +674,9 @@ void main() {
   // Stage C: Depth-reconstructed local terrain lighting + upward-only scorch & ground wave (K-03 / K-122)
   ${dl.enabled ? `{
     if (!isSky && !isFirstPerson) {
-      float rad = ${fmtF(dl.radiusBlocks ?? 6.5)};
-      float lInt = ${fmtF(dl.intensity ?? 1.0)} * intensity;
-      float nearFade = smoothstep(0.22, max(${fmtF(dl.nearFade ?? 1.8)}, 0.4), viewZ);
+      float rad = max(${fmtF(safeNumF(dl.radiusBlocks, 6.5))}, 0.001);
+      float lInt = ${fmtF(safeNumF(dl.intensity, 1.0))} * intensity;
+      float nearFade = smoothstep(0.22, max(${fmtF(safeNumF(dl.nearFade, 1.8))}, 0.4), viewZ);
       float att = vfxSafePow(clamp(1.0 - dist3D / rad, 0.0, 1.0), 1.8) * nearFade;
       vec3 lightCol = ${hotCol};
       float isGreen = clamp(color.g - max(color.r, color.b), 0.0, 1.0);
@@ -679,16 +685,16 @@ void main() {
 
       float upMask = smoothstep(0.58, 0.88, worldNormY) * smoothstep(1.35, 0.18, abs(localPos.y));
       float rXZ = length(localPos.xz);
-      float scorchAmt = ${fmtF(dl.scorch ?? 0.45)} * upMask * smoothstep(rad * 0.62, 0.25, rXZ) * intensity;
+      float scorchAmt = ${fmtF(safeNumF(dl.scorch, 0.45))} * upMask * smoothstep(rad * 0.62, 0.25, rXZ) * intensity;
       float crackN = vfxFbm2(localPos.xz * 2.2);
       color = mix(color, color * 0.32 + ${hotCol} * smoothstep(0.62, 0.88, crackN) * 0.55, scorchAmt * 0.72);
 
-      float ringPulse = exp(-abs(rXZ - fract(tSec * 0.75) * rad * 0.85) * 3.8) * upMask * ${fmtF(dl.groundRing ?? 0.35)} * intensity;
+      float ringPulse = exp(-abs(rXZ - fract(tSec * 0.75) * rad * 0.85) * 3.8) * upMask * ${fmtF(safeNumF(dl.groundRing, 0.35))} * intensity;
       color += ${bloomTint} * ringPulse * 0.75;
 
       // 3D Surface-Shell Intersection Contact Rim where terrain/walls meet the active effect envelope
-      float shellR = ${fmtF((scene?.layers?.[0]?.mcShader?.params?.scaleBlocks ?? 3.2) * 0.56)};
-      float cRimStr = ${fmtF(scene?.layers?.[0]?.mcShader?.params?.contactRim ?? 0.65)};
+      float shellR = ${fmtF(safeNumF(scene?.layers?.[0]?.mcShader?.params?.scaleBlocks, 3.2) * 0.56)};
+      float cRimStr = ${fmtF(safeNumF(scene?.layers?.[0]?.mcShader?.params?.contactRim, 0.65))};
       float contactRim = exp(-abs(dist3D - shellR) * 6.5) * nearFade * cRimStr * intensity;
       color += ${hotCol} * contactRim * 0.45;
       emitCoverage = max(emitCoverage, clamp(ringPulse * 0.85 + contactRim * 0.75 + att * lInt * 0.28, 0.0, 1.0));
@@ -697,19 +703,19 @@ void main() {
 
   // Stage D: Inverse-depth 2nd-derivative molten contour outline (high threshold K-123)
   ${ol.enabled ? `{
-    if (!isSky && !isFirstPerson && dist3D < ${fmtF(ol.rangeBlocks ?? 18.0)}) {
+    if (!isSky && !isFirstPerson && dist3D < ${fmtF(safeNumF(ol.rangeBlocks, 18.0))}) {
       float invC = 1.0 / max(viewZ, 0.25);
       float invL = 1.0 / max(vfxLinearizeDepth(VFX_TEX2D(TEXTURE_2, uv - vec2(texel.x, 0.0)).r), 0.25);
       float invR = 1.0 / max(vfxLinearizeDepth(VFX_TEX2D(TEXTURE_2, uv + vec2(texel.x, 0.0)).r), 0.25);
       float invD = 1.0 / max(vfxLinearizeDepth(VFX_TEX2D(TEXTURE_2, uv - vec2(0.0, texel.y)).r), 0.25);
       float invU = 1.0 / max(vfxLinearizeDepth(VFX_TEX2D(TEXTURE_2, uv + vec2(0.0, texel.y)).r), 0.25);
       float lap = abs(invL + invR + invD + invU - 4.0 * invC) * viewZ;
-      float thr = ${fmtF(ol.edgeThreshold ?? 0.48)};
+      float thr = ${fmtF(safeNumF(ol.edgeThreshold, 0.48))};
       float edge = smoothstep(thr, thr * 1.9, lap);
-      float wave = 0.55 + 0.45 * sin(dist3D * 1.4 - tSec * ${fmtF(ol.waveSpeed ?? 4.0)});
-      float rangeFade = smoothstep(${fmtF(ol.rangeBlocks ?? 18.0)}, 2.0, dist3D);
-      float olMask = edge * wave * rangeFade * ${fmtF(ol.strength ?? 0.8)} * intensity;
-      float desat = ${fmtF(ol.desaturate ?? 0.5)} * rangeFade * intensity;
+      float wave = 0.55 + 0.45 * sin(dist3D * 1.4 - tSec * ${fmtF(safeNumF(ol.waveSpeed, 4.0))});
+      float rangeFade = smoothstep(${fmtF(safeNumF(ol.rangeBlocks, 18.0))}, 2.0, dist3D);
+      float olMask = edge * wave * rangeFade * ${fmtF(safeNumF(ol.strength, 0.8))} * intensity;
+      float desat = ${fmtF(safeNumF(ol.desaturate, 0.5))} * rangeFade * intensity;
       float gray = dot(color, vec3(0.299, 0.587, 0.114));
       color = mix(color, vec3(gray) * 0.42, desat * 0.55);
       color += ${hotCol} * olMask * 1.1;
@@ -719,13 +725,15 @@ void main() {
 
   // Stage E: Peak-only impact frame (T-90)
   ${imp.enabled ? `{
-    float impStr = ${fmtF(imp.strength ?? 0.85)} * peakPulse * intensity;
+    float impStr = ${fmtF(safeNumF(imp.strength, 0.85))} * peakPulse * intensity;
     if (impStr > 0.02) {
       float lum = dot(color, vec3(0.299, 0.587, 0.114));
-      float bw = step(${fmtF(imp.threshold ?? 0.52)}, lum);
+      float bw = step(${fmtF(safeNumF(imp.threshold, 0.52))}, lum);
       vec2 dc = uv - vec2(0.5);
-      float ang = atan(dc.y, dc.x);
-      float rays = smoothstep(0.65, 0.96, sin(ang * 28.0 + tSec * 12.0)) * smoothstep(0.18, 0.65, length(dc)) * ${fmtF(imp.radialLines ?? 0.7)};
+      float dcLen = length(dc);
+      vec2 safeDc = dcLen > 0.0001 ? dc : vec2(1.0, 0.0);
+      float ang = atan(safeDc.y, safeDc.x);
+      float rays = smoothstep(0.65, 0.96, sin(ang * 28.0 + tSec * 12.0)) * smoothstep(0.18, 0.65, dcLen) * ${fmtF(safeNumF(imp.radialLines, 0.7))};
       vec3 impCol = mix(vec3(0.04), vec3(0.98), clamp(bw + rays * 0.6, 0.0, 1.0));
       color = mix(color, impCol, impStr * 0.88);
     }
@@ -748,7 +756,7 @@ varying vec2 uv;
 vec3 vfxExtractSample(vec2 p) {
   vec4 s = VFX_TEX2D(TEXTURE_0, clamp(p, vec2(0.001), vec2(0.999)));
   float cov = s.a;
-  float thr = ${fmtF(bloom.threshold ?? 0.36)};
+  float thr = ${fmtF(safeNumF(bloom.threshold, 0.36))};
   float w = smoothstep(thr * 0.55, thr + 0.35, cov) * cov;
   vec3 c = s.rgb * w;
   float mx = max(c.r, max(c.g, c.b));
@@ -768,12 +776,12 @@ void main() {
   vec3 brightest = max(max(s0, s1), max(s2, s3));
   vec3 outCol = mix(avg, brightest, 0.75);
   float outLum = max(outCol.r, max(outCol.g, outCol.b));
-  vec3 tinted = mix(outCol, ${bloomTint} * outLum, clamp(${fmtF(bloom.tintMix ?? 0.82)} * 0.85, 0.0, 0.95));
+  vec3 tinted = mix(outCol, ${bloomTint} * outLum, clamp(${fmtF(safeNumF(bloom.tintMix, 0.82))} * 0.85, 0.0, 0.95));
   gl_FragColor = vec4(tinted, 1.0);
 }
 `;
 
-  const spread = fmtF(bloom.spread ?? 1.35);
+  const spread = fmtF(safeNumF(bloom.spread, 1.35));
   const ppBlurH = `// __multiversion__
 // Post-Process Pass 2 (0.25x scale): 9-tap separable horizontal Gaussian blur
 #include "fragmentVersionSimple.h"
@@ -823,8 +831,8 @@ varying vec2 uv;
 
 void main() {
   vec3 sceneCol = VFX_TEX2D(TEXTURE_3, uv).rgb;
-  vec3 bloomCol = VFX_TEX2D(TEXTURE_0, uv).rgb * (${fmtF(bloom.enabled ? (bloom.gain ?? 1.5) : 0.0)} * 0.34);
-  vec3 finalCol = vfxSoftShoulderAdd(sceneCol, bloomCol, ${fmtF(bloom.softShoulder ?? 0.72)});
+  vec3 bloomCol = VFX_TEX2D(TEXTURE_0, uv).rgb * (${fmtF(bloom.enabled ? safeNumF(bloom.gain, 1.5) : 0.0)} * 0.34);
+  vec3 finalCol = vfxSoftShoulderAdd(sceneCol, bloomCol, ${fmtF(safeNumF(bloom.softShoulder, 0.72))});
   gl_FragColor = vec4(finalCol, 1.0);
 }
 `;

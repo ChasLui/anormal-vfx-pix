@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createStudioServer, buildPortCandidates, listenWithFallback } from "./server.mjs";
+import { createVfxFile } from "./sdk/core/vfx-file.js";
 import {
   staticSafetyCheck,
   sanitizeErrorText,
@@ -15,6 +16,8 @@ import {
   persistGeneratedAsset,
   deleteGeneratedAsset,
   parseCodexHttpProvider,
+  buildCliTurnArgs,
+  spawnSingleCliTurn,
   formatCliFailureMessage,
   formatCliTimeoutError,
   readClaudeDirectChannel,
@@ -864,7 +867,7 @@ test("Anthropic thinking budget, HTTP 400 adaptation, thinking-to-code handoff, 
         },
         "sys",
         [{ role: "user", content: "ping" }],
-        { mode: "fast", timeoutMs: 120 }
+        { mode: "fast", timeoutMs: 400 }
       ),
       /超时/
     );
@@ -879,7 +882,7 @@ test("Anthropic thinking budget, HTTP 400 adaptation, thinking-to-code handoff, 
         },
         "sys",
         [{ role: "user", content: "ping" }],
-        { mode: "fast", timeoutMs: 120 }
+        { mode: "fast", timeoutMs: 400 }
       ),
       /超时/
     );
@@ -1228,5 +1231,248 @@ test("SSE explicit API error after partial content is NOT silently salvaged as t
     );
   } finally {
     await new Promise(resolve => mock.close(resolve));
+  }
+});
+
+test("POST /api/export/mc3d validates vfx-file before creating directories, exports valid mc3d packs, and skips corrupt custom palettes", async () => {
+  const hasExporter = fs.existsSync(path.join(DIR, "sdk", "mc3d", "exporter.js"));
+  if (!hasExporter) return;
+
+  const exportsRoot = path.join(DIR, "projects", "_mc3d_exports");
+  const invalidSlug = `invalid_mc3d_${Date.now().toString(36)}`;
+  const validSlug = `valid_mc3d_${Date.now().toString(36)}`;
+  const invalidDir = path.join(exportsRoot, invalidSlug);
+  const validDir = path.join(exportsRoot, validSlug);
+  const catalogPath = path.join(DIR, "projects", ".catalog.json");
+  let prevCatalog = null;
+  try {
+    prevCatalog = fs.readFileSync(catalogPath, "utf8");
+  } catch (err) {
+    if (err?.code !== "ENOENT") throw err;
+  }
+
+  try {
+    // Inject a corrupt palette alongside a valid one to verify readCustomPalettesFromDisk skips corrupt entries safely
+    fs.mkdirSync(path.join(DIR, "projects"), { recursive: true });
+    fs.writeFileSync(catalogPath, JSON.stringify({
+      hidden: [],
+      customPalettes: [
+        { id: "bad_pal", name: "Broken", colors: "not-an-array" },
+        { id: "bad_len", name: "Short", colors: ["#111111"] },
+        { id: "good_pal_srv", name: "好色板", colors: ["#0b0204", "#1c0808", "#3a1410", "#6b2418", "#a83a20", "#e07030", "#fff0c0"] }
+      ]
+    }, null, 2), "utf8");
+
+    await withServer(async port => {
+      // 1. Invalid fileObj must return 400 and must NOT create output directory on disk
+      const badFile = { format: "vfx-file/1", id: "broken_mc3d", name: "" };
+      const badRes = await request(port, "/api/export/mc3d", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ file: badFile, namespace: "pixvfx", outSubdir: invalidSlug })
+      });
+      assert.equal(badRes.status, 400);
+      const badJson = JSON.parse(badRes.body);
+      assert.equal(badJson.ok, false);
+      assert.equal(badJson.error, "Validation failed");
+      assert.ok(Array.isArray(badJson.errors) && badJson.errors.length > 0);
+      assert.equal(fs.existsSync(invalidDir), false, "Invalid MC3D export must not create directory");
+
+      // 2. Valid mc3d_slash file rejects non-letter-leading namespaces with HTTP 400 (never 500 or silent strip)
+      const validFile = createVfxFile("mc3d_slash", { name: "服务端3D斩击" });
+      for (const badNs of ["123abc", "_leading", "---"]) {
+        const badNsRes = await request(port, "/api/export/mc3d", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ file: validFile, namespace: badNs, outSubdir: invalidSlug })
+        });
+        assert.equal(badNsRes.status, 400, `namespace=${badNs} should return 400, got ${badNsRes.status}: ${badNsRes.body}`);
+      }
+      assert.equal(fs.existsSync(invalidDir), false, "Invalid namespace must not create directory");
+
+      // 3. Valid mc3d_slash file exports cleanly end-to-end
+      const okRes = await request(port, "/api/export/mc3d", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ file: validFile, namespace: "pixvfx", outSubdir: validSlug })
+      });
+      assert.equal(okRes.status, 200, okRes.body);
+      const okJson = JSON.parse(okRes.body);
+      assert.equal(okJson.ok, true, JSON.stringify(okJson));
+      assert.equal(okJson.validation?.ok, true, JSON.stringify(okJson.validation));
+      assert.equal(okJson.relOutDir, `projects/_mc3d_exports/${validSlug}`);
+      assert.ok(fs.existsSync(path.join(validDir, "mc3d-manifest.json")));
+      assert.ok(fs.existsSync(path.join(validDir, "BP", "scripts", "pixvfx_vfx", "vfx_client_system.py")));
+    });
+  } finally {
+    fs.rmSync(invalidDir, { recursive: true, force: true });
+    fs.rmSync(validDir, { recursive: true, force: true });
+    if (prevCatalog === null) fs.rmSync(catalogPath, { force: true });
+    else fs.writeFileSync(catalogPath, prevCatalog, "utf8");
+  }
+});
+
+test("spawnSingleCliTurn pre-aborted handoffSignal avoids TDZ/spawn, buildCliTurnArgs formats Codex flags, and testAiConnection rejects invalid codexHttpProvider", async () => {
+  // 1. Pre-aborted handoffSignal resolves immediately without ReferenceError or child process spawn
+  const hc = new AbortController();
+  hc.abort();
+  const handoffTurn = await spawnSingleCliTurn(
+    {},
+    "system prompt",
+    [{ role: "user", content: "draw slash" }],
+    {
+      cli: "claude",
+      allowThinkingHandoff: true,
+      handoffSignal: hc.signal,
+      timeoutMs: 500
+    }
+  );
+  assert.deepEqual(handoffTurn, {
+    content: "",
+    thinkingText: "",
+    reasoningLen: 0,
+    finishReason: "thinking_handoff",
+    handoffReason: "manual"
+  });
+
+  // 2. buildCliTurnArgs Codex HTTP/SSE flag construction & validation
+  assert.deepEqual(
+    buildCliTurnArgs({ cli: "codex", codexHttpProvider: "custom_sse_1" }),
+    ["exec", "-c", "model_providers.custom_sse_1.supports_websockets=false", "-"]
+  );
+  assert.deepEqual(
+    buildCliTurnArgs({ cli: "codex", codexHttpProvider: "" }),
+    ["exec", "-"]
+  );
+  assert.throws(
+    () => buildCliTurnArgs({ cli: "codex", codexHttpProvider: "bad;id" }),
+    err => err?.status === 400 && err?.nonRetryable === true
+  );
+  const claudeArgs = buildCliTurnArgs({
+    cli: "claude",
+    validatedModel: "sonnet",
+    mode: "deep",
+    useStreamJson: true
+  });
+  assert.ok(claudeArgs.includes("--output-format") && claudeArgs.includes("stream-json"));
+  assert.ok(claudeArgs.includes("--effort") && claudeArgs.includes("high"));
+  assert.ok(claudeArgs.includes("--model") && claudeArgs.includes("sonnet"));
+
+  // 3. testAiConnection rejects invalid codexHttpProvider cleanly
+  const badProbe = await testAiConnection({
+    provider: "cli",
+    cliTool: "codex",
+    codexHttpProvider: "invalid provider!"
+  });
+  assert.equal(badProbe.ok, false);
+  assert.match(badProbe.error, /Codex provider ID/);
+});
+
+test("OpenAI forceDisableThinking preserves reasoning_effort for o3/gpt-5/gemini and keeps thinking disabled only for supported families", async () => {
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    let raw = "";
+    req.setEncoding("utf8");
+    req.on("data", c => { raw += c; });
+    req.on("end", () => {
+      seen.push(JSON.parse(raw));
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        choices: [{ message: { content: "ok" }, finish_reason: "stop" }]
+      }));
+    });
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
+  try {
+    for (const model of ["o3", "gpt-5", "gemini-2.5-pro"]) {
+      await callOpenAiCompatible(
+        { baseUrl, apiKey: "test-key", model },
+        "sys",
+        [{ role: "user", content: "hi" }],
+        { mode: "deep", forceDisableThinking: true, allowContinue: false }
+      );
+    }
+    for (const model of ["glm-4.5", "minimax-m2"]) {
+      await callOpenAiCompatible(
+        { baseUrl, apiKey: "test-key", model },
+        "sys",
+        [{ role: "user", content: "hi" }],
+        { mode: "deep", forceDisableThinking: true, allowContinue: false }
+      );
+    }
+
+    assert.equal(seen.length, 5);
+    // o3, gpt-5, gemini-2.5-pro: reasoning_effort = "low", NO thinking object, NO temperature
+    for (let i = 0; i < 3; i++) {
+      assert.equal(seen[i].reasoning_effort, "low", `Expected reasoning_effort=low for ${seen[i].model}`);
+      assert.equal(seen[i].thinking, undefined, `Unexpected thinking object for ${seen[i].model}`);
+      assert.equal(seen[i].temperature, undefined, `Unexpected temperature for ${seen[i].model}`);
+    }
+    // glm-4.5, minimax-m2: thinking = { type: "disabled" }, temperature allowed
+    for (let i = 3; i < 5; i++) {
+      assert.deepEqual(seen[i].thinking, { type: "disabled" }, `Expected disabled thinking for ${seen[i].model}`);
+      assert.equal(seen[i].reasoning_effort, undefined);
+      assert.equal(seen[i].temperature, 0.4);
+    }
+  } finally {
+    await new Promise(resolve => { server.close(resolve); server.closeAllConnections?.(); });
+  }
+});
+
+test("streaming manualHandoff race guard preserves visible code already received in the same SSE chunk", async () => {
+  const oaiServer = http.createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "brief plan" } }] })}\n\n`);
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "export default { id: 'kept_oai' };" }, finish_reason: "stop" }] })}\n\n`);
+    res.write("data: [DONE]\n\n");
+    res.end();
+  });
+  const antServer = http.createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+    res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", delta: { type: "thinking_delta", thinking: "brief plan" } })}\n\n`);
+    res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", delta: { type: "text_delta", text: "export default { id: 'kept_ant' };" } })}\n\n`);
+    res.write(`event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`);
+    res.end();
+  });
+  await new Promise(resolve => oaiServer.listen(0, "127.0.0.1", resolve));
+  await new Promise(resolve => antServer.listen(0, "127.0.0.1", resolve));
+  try {
+    const oaiHandoff = new AbortController();
+    const oaiOut = await callOpenAiCompatible(
+      { baseUrl: `http://127.0.0.1:${oaiServer.address().port}/v1`, apiKey: "test-key", model: "deepseek-reasoner" },
+      "sys",
+      [{ role: "user", content: "hi" }],
+      {
+        mode: "deep",
+        allowContinue: false,
+        handoffSignal: oaiHandoff.signal,
+        onProgress: ev => {
+          if (ev.stage === "thinking") oaiHandoff.abort();
+        }
+      }
+    );
+    assert.match(oaiOut, /kept_oai/);
+
+    const antHandoff = new AbortController();
+    const antOut = await callAnthropicCompatible(
+      { anthropicBaseUrl: `http://127.0.0.1:${antServer.address().port}`, anthropicApiKey: "test-key", anthropicModel: "claude-sonnet-4-20250514" },
+      "sys",
+      [{ role: "user", content: "hi" }],
+      {
+        mode: "deep",
+        allowContinue: false,
+        handoffSignal: antHandoff.signal,
+        onProgress: ev => {
+          if (ev.stage === "thinking") antHandoff.abort();
+        }
+      }
+    );
+    assert.match(antOut, /kept_ant/);
+  } finally {
+    await new Promise(resolve => { oaiServer.close(resolve); oaiServer.closeAllConnections?.(); });
+    await new Promise(resolve => { antServer.close(resolve); antServer.closeAllConnections?.(); });
   }
 });

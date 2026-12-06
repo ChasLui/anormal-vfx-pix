@@ -17,7 +17,8 @@ const PORT_COLORS = {
   trait: "#6ca6f8",
   shader: "#e5b567"
 };
-const isAllowedNodeType = type => PIXEL_NODE_TYPES.has(type) || type === "mc_shader" || type === "mc_postfx";
+// @section is_allowed_node_type | 校验画布节点类型是否属于受支持集合
+const isAllowedNodeType = type => PIXEL_NODE_TYPES.has(type);
 const STAGE_LABELS = { trail: "轨迹", surface: "表面", deform: "形变", overlay: "叠加" };
 // Keyed by texture object reference so hot-reloaded AI textures invalidate automatically without leaks
 const texPreviewCache = new WeakMap();

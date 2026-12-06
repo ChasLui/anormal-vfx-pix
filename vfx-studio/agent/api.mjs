@@ -53,6 +53,8 @@ const CATALOG_PATH = path.join(STUDIO_DIR, "projects", ".catalog.json");
 
 const MAX_ID_LEN = 64;
 const MAX_CODE_MODE_BYTES = 256 * 1024;
+const MAX_RESUME_THINKING_CHARS = 64 * 1024;
+const MAX_RESUME_CODE_CHARS = 128 * 1024;
 const VALID_ID_RE = /^[a-z0-9_-]{1,64}$/i;
 
 export const GENERATED_ASSET_KINDS = ["texture", "body", "trait", "element"];
@@ -465,7 +467,23 @@ export async function installAsset({
 // @section generate_asset | 读取分镜上下文并调用双通道文生特效
 export async function generateAsset(options = {}) {
   const opts = options && typeof options === "object" ? options : {};
-  const { sketchPath, ...rest } = opts;
+  const { sketchPath, resumeThinking, resumeCode, handoffSignal = null, ...rest } = opts;
+  if (resumeThinking !== undefined) {
+    if (typeof resumeThinking !== "string") {
+      throw new Error("resumeThinking must be a string");
+    }
+    if (resumeThinking.length > MAX_RESUME_THINKING_CHARS) {
+      throw new Error(`resumeThinking exceeds ${MAX_RESUME_THINKING_CHARS} characters limit`);
+    }
+  }
+  if (resumeCode !== undefined) {
+    if (typeof resumeCode !== "string") {
+      throw new Error("resumeCode must be a string");
+    }
+    if (resumeCode.length > MAX_RESUME_CODE_CHARS) {
+      throw new Error(`resumeCode exceeds ${MAX_RESUME_CODE_CHARS} characters limit`);
+    }
+  }
   let sketchContext = rest.sketchContext;
   if (sketchPath !== undefined && sketchPath !== null && sketchPath !== "") {
     if (typeof sketchPath !== "string" || sketchPath.includes("\0")) {
@@ -477,7 +495,13 @@ export async function generateAsset(options = {}) {
       throw new Error(`Failed to load sketchPath "${sketchPath}": ${err.message}`);
     }
   }
-  return generateVfxAsset({ ...rest, sketchContext });
+  return generateVfxAsset({
+    ...rest,
+    sketchContext,
+    ...(resumeThinking !== undefined ? { resumeThinking } : {}),
+    ...(resumeCode !== undefined ? { resumeCode } : {}),
+    handoffSignal
+  });
 }
 
 export { getGeneratedModuleSource, loadGeneratedAssets };

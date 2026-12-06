@@ -190,12 +190,41 @@ function compositeFrameRgba(dst, front, back, frameBytes) {
   }
 }
 
-// @section encode_png_rgba_composite_sheet | 融合前后景合成与横向序列条带 32 位 RGBA PNG 编码
+// @section encode_png_rgba_composite_sheet | 融合前后景合成并编码横向序列 PNG
 export function encodePngRgbaCompositeSheet(frames, W, H, opts = null) {
+  if (!Array.isArray(frames)) {
+    throw new TypeError("frames must be a non-empty array");
+  }
+  if (frames.length === 0) {
+    throw new RangeError("frames must not be empty");
+  }
+  if (!Number.isInteger(W) || !Number.isInteger(H) || W <= 0 || H <= 0) {
+    throw new RangeError(`Invalid PNG sheet dimensions: ${W}x${H}`);
+  }
   const N = frames.length;
   const totalW = W * N;
   const frameRowBytes = W * 4;
   const frameBytes = frameRowBytes * H;
+  if (!Number.isSafeInteger(totalW) || !Number.isSafeInteger(frameBytes) || !Number.isSafeInteger(totalW * H * 4)) {
+    throw new RangeError(`PNG sheet dimensions overflow safe integer range: ${W}x${H}x${N}`);
+  }
+  for (let f = 0; f < N; f++) {
+    const fr = frames[f];
+    if (!fr || typeof fr !== "object") {
+      throw new TypeError(`Invalid frame object at index ${f}`);
+    }
+    const { front, back } = fr;
+    if (
+      !ArrayBuffer.isView(front) || !ArrayBuffer.isView(back) ||
+      !(front instanceof Uint8Array || front instanceof Uint8ClampedArray) ||
+      !(back instanceof Uint8Array || back instanceof Uint8ClampedArray)
+    ) {
+      throw new TypeError(`Frame ${f} front and back must be Uint8Array or Uint8ClampedArray views`);
+    }
+    if (front.byteLength < frameBytes || back.byteLength < frameBytes) {
+      throw new RangeError(`Frame ${f} buffer length too small: expected at least ${frameBytes}`);
+    }
+  }
   const sheetStride = totalW * 4;
   const rowStride = 1 + sheetStride;
   const rawLen = H * rowStride;

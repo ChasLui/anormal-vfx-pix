@@ -120,7 +120,7 @@ export class AiTracePanel {
     });
 
     this.el.querySelector(".ait-textarea").addEventListener("input", e => {
-      if (this.busy) return;
+      if (this.busy || !this.resumeContext) return;
       this.thinkingText = e.target.value;
       this._updateCounters();
       this._syncResumeBar();
@@ -191,15 +191,17 @@ export class AiTracePanel {
     if (lCnt) lCnt.textContent = String(this.logs.length);
   }
 
+  // @section sync_thinking_pane | 同步思考过程文本区只读态与续跑提示
   _syncThinkingPane() {
     const ta = this.el.querySelector(".ait-textarea");
     if (!ta) return;
     const nearBottom = ta.scrollHeight - ta.scrollTop - ta.clientHeight < 28;
+    const editable = !this.busy && Boolean(this.resumeContext);
     ta.value = this.thinkingText;
-    ta.readOnly = this.busy;
+    ta.readOnly = !editable;
     if (nearBottom) ta.scrollTop = ta.scrollHeight;
     const hint = this.el.querySelector(".ait-edit-hint");
-    hint?.classList.toggle("hidden", this.busy || !this.thinkingText.trim());
+    hint?.classList.toggle("hidden", !editable || !this.thinkingText.trim());
   }
 
   _syncCodePane() {
