@@ -38,6 +38,7 @@ import mcPostFx from "./mc-postfx/index.js";
 
 export const ASSET_TYPES = ["texture", "body", "trait", "element", "palette", "mc_shader", "mc_postfx"];
 
+// @section prepare_asset | 复制资产定义并预计算色板 RGB 三元组
 const prepareAsset = a => {
   const base = { ...a };
   if (a.palette || a.colors) base.rgb = (a.palette || a.colors).map(hexToRgb);
@@ -57,16 +58,39 @@ export const BUILTIN = {
   mc_postfx: mcPostFx.map(prepareAsset)
 };
 
+// @section builtin_maps_init | 预构建只读内置资产映射表以支持零拷贝默认注册表
+const BUILTIN_MAPS = Object.create(null);
+for (const type of ASSET_TYPES) {
+  BUILTIN_MAPS[type] = new Map(BUILTIN[type].map(a => [a.id, a]));
+}
+
+const DEFAULT_CACHE_KEY = "builtin:0";
 let registrySeq = 0;
 
-// @section create_registry | 创建支持自定义色板与扩展资产的资产注册表
+// @section clone_builtin_maps | 按需克隆内置资产映射表用于写时复制隔离
+function cloneBuiltinMaps() {
+  const maps = Object.create(null);
+  for (const type of ASSET_TYPES) {
+    maps[type] = new Map(BUILTIN_MAPS[type]);
+  }
+  return maps;
+}
+
+// @section create_registry | 创建支持写时复制默认快路径与自定义扩展的资产注册表
 export function createRegistry(customPalettes = [], extraAssets = []) {
-  const maps = {};
-  const registryId = ++registrySeq;
+  const hasCustom = Array.isArray(customPalettes) && customPalettes.length > 0;
+  const hasExtra = Array.isArray(extraAssets) && extraAssets.length > 0;
+  let maps = (hasCustom || hasExtra) ? cloneBuiltinMaps() : null;
+  let registryId = (hasCustom || hasExtra) ? ++registrySeq : 0;
   let revision = 0;
-  for (const type of ASSET_TYPES) maps[type] = new Map(BUILTIN[type].map(a => [a.id, a]));
+
+  // @section registry_register | 注册自定义或派生资产并维护不可变写时复制状态
   const register = (type, asset) => {
-    if (!maps[type] || !asset?.id) return;
+    if (!BUILTIN_MAPS[type] || !asset?.id) return;
+    if (!maps) {
+      maps = cloneBuiltinMaps();
+      registryId = ++registrySeq;
+    }
     let next = { ...asset, type };
     if (
       type === "palette"
@@ -83,16 +107,31 @@ export function createRegistry(customPalettes = [], extraAssets = []) {
     maps[type].set(asset.id, prepareAsset(next));
     revision += 1;
   };
-  for (const cp of customPalettes) {
-    register("palette", { ...cp, custom: true });
+
+  if (hasCustom) {
+    for (const cp of customPalettes) {
+      register("palette", { ...cp, custom: true });
+    }
   }
-  for (const ex of extraAssets) {
-    if (ex?.type && ex?.id) register(ex.type, { ...ex, aiGenerated: true });
+  if (hasExtra) {
+    for (const ex of extraAssets) {
+      if (ex?.type && ex?.id) register(ex.type, { ...ex, aiGenerated: true });
+    }
   }
+
   return {
-    get: (type, id) => (id ? maps[type]?.get(id) || null : null),
-    list: type => [...(maps[type]?.values() || [])],
+    get: (type, id) => {
+      if (!id) return null;
+      const table = maps ? maps[type] : BUILTIN_MAPS[type];
+      return table ? (table.get(id) || null) : null;
+    },
+    list: type => {
+      if (!maps) return BUILTIN[type] ? BUILTIN[type].slice() : [];
+      return [...(maps[type]?.values() || [])];
+    },
     register,
-    get cacheKey() { return `${registryId}:${revision}`; }
+    get cacheKey() {
+      return maps ? `${registryId}:${revision}` : DEFAULT_CACHE_KEY;
+    }
   };
 }

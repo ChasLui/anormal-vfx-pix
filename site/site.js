@@ -60,6 +60,9 @@ const state = {
   paletteOverride: "",
   elementOverride: "__keep__",
   hueShift: 0,
+  satScale: 1,
+  lightShift: 0,
+  speed: 1,
   remixSeed: 1337,
   remixActive: false,
   whitebox: false,
@@ -78,7 +81,8 @@ const state = {
   impactFrames: new Set(),
   audioBuffer: null,
   peaks: null,
-  benchmarkRunning: false
+  benchmarkRunning: false,
+  lastBenchmark: null
 };
 
 const wasmCaps = {
@@ -115,6 +119,10 @@ let inspectorModPromise = null;
 let remixModPromise = null;
 let exportModPromise = null;
 let mc3dModPromise = null;
+let webmcpHandle = null;
+let webmcpBootPromise = null;
+let pendingBakeResolve = null;
+let activeBakePromise = null;
 
 // @section load_audio_module | 按需懒加载音效合成与音频 WASM 模块
 function loadAudioModule() {
@@ -619,8 +627,14 @@ function updateHuePreview() {
   }
   const pal = registry.get("palette", palId || "azure") || registry.list("palette")[0];
   const baseColors = pal?.colors || pal?.palette || [];
-  const effDerive = state.hueShift !== 0
-    ? { ...(baseDerive || {}), hueShift: state.hueShift }
+  const hasColorAdjust = state.hueShift !== 0 || state.satScale !== 1 || state.lightShift !== 0;
+  const effDerive = hasColorAdjust
+    ? {
+        ...(baseDerive || {}),
+        ...(state.hueShift !== 0 ? { hueShift: state.hueShift } : {}),
+        ...(state.satScale !== 1 ? { satScale: state.satScale } : {}),
+        ...(state.lightShift !== 0 ? { lightShift: state.lightShift } : {})
+      }
     : baseDerive;
   const derived = effDerive
     ? derivePaletteColors(baseColors, effDerive)
@@ -628,7 +642,7 @@ function updateHuePreview() {
   hueSwatchStrip.innerHTML = derived.map(c => `<span style="background:${esc(c)}"></span>`).join("");
 }
 
-// @section build_clip_cache_key | 生成含模板、色板、元素、色相与变体信息的缓存键
+// @section build_clip_cache_key | 生成含模板、色板、元素、色彩派生与变体信息的缓存键
 function buildClipCacheKey() {
   const remixKey = state.remixActive ? `remix:${state.remixSeed}` : "base";
   return [
@@ -637,6 +651,8 @@ function buildClipCacheKey() {
     state.whitebox ? "" : (state.paletteOverride || ""),
     state.whitebox ? "" : (state.elementOverride ?? "__keep__"),
     state.whitebox ? 0 : (state.hueShift || 0),
+    state.whitebox ? 1 : (state.satScale ?? 1),
+    state.whitebox ? 0 : (state.lightShift || 0),
     remixKey
   ].join("|");
 }
@@ -700,8 +716,13 @@ function buildCompiledWithOverrides(fileObj) {
         layer.elementPaletteId = state.paletteOverride || null;
         delete layer.elementPaletteDerive;
       }
-      if (state.hueShift !== 0) {
-        layer.paletteTransform = { ...(layer.paletteTransform || {}), hueShift: state.hueShift };
+      if (state.hueShift !== 0 || state.satScale !== 1 || state.lightShift !== 0) {
+        layer.paletteTransform = {
+          ...(layer.paletteTransform || {}),
+          ...(state.hueShift !== 0 ? { hueShift: state.hueShift } : {}),
+          ...(state.satScale !== 1 ? { satScale: state.satScale } : {}),
+          ...(state.lightShift !== 0 ? { lightShift: state.lightShift } : {})
+        };
       }
     }
   }
@@ -839,9 +860,28 @@ function applyCachedEntry(entry, seq, autoPlay, tStart) {
   ensureRafLoop();
 }
 
+// @section settle_pending_bake | 结束上一轮挂起的烘焙期约以避免调用方永久等待
+function settlePendingBake(result) {
+  if (pendingBakeResolve) {
+    const resolve = pendingBakeResolve;
+    pendingBakeResolve = null;
+    resolve(result);
+  }
+}
+
 // @section bake_current | 执行缓存命中、首帧瞬时点亮、渐进全帧烘焙与延迟音频合成
 function bakeCurrent(autoPlay = false) {
-  if (!state.activeFileObj || state.benchmarkRunning) return;
+  if (!state.activeFileObj) {
+    settlePendingBake({ ok: false, error: "No active template loaded" });
+    activeBakePromise = Promise.resolve({ ok: false, error: "No active template loaded" });
+    return activeBakePromise;
+  }
+  if (state.benchmarkRunning) {
+    settlePendingBake({ ok: false, error: "Benchmark is currently running" });
+    activeBakePromise = Promise.resolve({ ok: false, error: "Benchmark is currently running" });
+    return activeBakePromise;
+  }
+  settlePendingBake({ ok: false, superseded: true });
   const seq = ++bakeSeq;
   const cacheKey = buildClipCacheKey();
   const tStart = performance.now();
@@ -850,8 +890,20 @@ function bakeCurrent(autoPlay = false) {
   const cached = getCachedClip(cacheKey);
   if (cached?.render) {
     applyCachedEntry(cached, seq, autoPlay, tStart);
-    return;
+    activeBakePromise = Promise.resolve({ ok: true, entry: cached, cached: true, seq });
+    return activeBakePromise;
   }
+
+  let resolveBake;
+  const donePromise = new Promise(resolve => { resolveBake = resolve; });
+  pendingBakeResolve = resolveBake;
+  activeBakePromise = donePromise;
+  const finish = payload => {
+    if (pendingBakeResolve === resolveBake) {
+      pendingBakeResolve = null;
+    }
+    resolveBake(payload);
+  };
 
   // @section bake_current:instant_first_frame | 未命中缓存时立即点亮峰值首帧
   try {
@@ -889,13 +941,19 @@ function bakeCurrent(autoPlay = false) {
 
     // @section bake_current:deferred_full_render | 下一帧完成全帧渲染并后台延迟烘焙音效与遥测
     scheduleNextFrame(() => {
-      if (seq !== bakeSeq || state.benchmarkRunning) return;
+      if (seq !== bakeSeq || state.benchmarkRunning) {
+        finish({ ok: false, superseded: true });
+        return;
+      }
       try {
         const tRender0 = performance.now();
         const rendered = renderClip(compiled, registry);
         const pxMs = performance.now() - tRender0;
 
-        if (seq !== bakeSeq || state.benchmarkRunning) return;
+        if (seq !== bakeSeq || state.benchmarkRunning) {
+          finish({ ok: false, superseded: true });
+          return;
+        }
 
         const frameCanvases = new Array(rendered.frameCount).fill(null);
         if (firstCanvas && previewIdx >= 0 && previewIdx < frameCanvases.length) {
@@ -934,6 +992,7 @@ function bakeCurrent(autoPlay = false) {
         updateScrubberActive();
         setStatus(`${getEngineCaps().shortLabel} · 像素 ${pxMs.toFixed(1)} ms`, "ok");
         ensureRafLoop();
+        finish({ ok: true, entry, cached: false, seq });
 
         const runDeferredPost = () => {
           if (seq !== bakeSeq || state.benchmarkRunning || state.activeCacheEntry !== entry) return;
@@ -945,15 +1004,21 @@ function bakeCurrent(autoPlay = false) {
           scheduleNextFrame(() => scheduleIdleTask(runDeferredPost, 350));
         }
       } catch (err) {
-        if (seq !== bakeSeq) return;
+        if (seq !== bakeSeq) {
+          finish({ ok: false, superseded: true });
+          return;
+        }
         console.error("[site] full clip render failed:", err);
         setStatus(`渲染失败：${err?.message || err}`, "err");
+        finish({ ok: false, error: err?.message || String(err) });
       }
     });
   } catch (err) {
     console.error("[site] bake failed:", err);
     setStatus(`渲染失败：${err?.message || err}`, "err");
+    finish({ ok: false, error: err?.message || String(err) });
   }
+  return donePromise;
 }
 
 // @section derive_manifest_from_bundle | 从单文件模板合集包派生清单并填充全量模板缓存
@@ -1133,18 +1198,33 @@ function cancelBrowserBenchmark() {
   setBenchStatus("已中止实测", "");
 }
 
-// @section run_browser_benchmark | 顺序实测浏览器端 2D 模板耗时与吞吐
-async function runBrowserBenchmark() {
-  if (state.benchmarkRunning) return;
-  const targets = state.templates.filter(t => (t.pipeline || "pixel") !== "mc3d");
-  if (!targets.length) {
+// @section run_browser_benchmark | 顺序实测浏览器端 2D 模板耗时与吞吐并返回结构化摘要
+async function runBrowserBenchmark(options = {}) {
+  const opts = options && typeof options === "object" ? options : {};
+  const allTargets = state.templates.filter(t => (t.pipeline || "pixel") !== "mc3d");
+  const limit = Number.isInteger(opts.limit) && opts.limit > 0
+    ? Math.min(opts.limit, allTargets.length)
+    : allTargets.length;
+
+  if (opts.cached && state.lastBenchmark && (!opts.limit || state.lastBenchmark.count === limit)) {
+    return { ...state.lastBenchmark, cached: true };
+  }
+  if (state.benchmarkRunning) {
+    return { ok: false, error: "Benchmark is already running" };
+  }
+  if (!allTargets.length) {
     setBenchStatus("模板列表尚未就绪", "err");
-    return;
+    return { ok: false, error: "Templates have not finished loading" };
+  }
+  const targets = allTargets.slice(0, limit);
+  const signal = opts.signal || null;
+  if (signal?.aborted) {
+    return { ok: false, aborted: true, error: "Benchmark aborted" };
   }
 
   const runId = ++benchRunId;
   stopSfx();
-  setBenchmarkUiBusy(true, targets.length);
+  setBenchmarkUiBusy(true, allTargets.length);
   if (benchProgressFill) benchProgressFill.style.width = "0%";
   setBenchStatus(`正在准备引擎与 ${targets.length} 套模板…`);
 
@@ -1153,16 +1233,25 @@ async function runBrowserBenchmark() {
       loadAudioModule(),
       loadWasmNoiseModule().catch(() => null)
     ]);
-    if (runId !== benchRunId) return;
+    if (runId !== benchRunId || signal?.aborted) {
+      if (signal?.aborted) cancelBrowserBenchmark();
+      return { ok: false, aborted: true, error: "Benchmark aborted" };
+    }
 
     const loaded = [];
     for (let i = 0; i < targets.length; i++) {
-      if (runId !== benchRunId) return;
+      if (runId !== benchRunId || signal?.aborted) {
+        if (signal?.aborted) cancelBrowserBenchmark();
+        return { ok: false, aborted: true, error: "Benchmark aborted" };
+      }
       const tpl = targets[i];
       const obj = await fetchTemplateJson(tpl.file);
       loaded.push({ tpl, obj });
     }
-    if (runId !== benchRunId) return;
+    if (runId !== benchRunId || signal?.aborted) {
+      if (signal?.aborted) cancelBrowserBenchmark();
+      return { ok: false, aborted: true, error: "Benchmark aborted" };
+    }
 
     const caps = getEngineCaps();
     let compileMs = 0;
@@ -1171,7 +1260,10 @@ async function runBrowserBenchmark() {
     let totalFrames = 0;
 
     for (let i = 0; i < loaded.length; i++) {
-      if (runId !== benchRunId) return;
+      if (runId !== benchRunId || signal?.aborted) {
+        if (signal?.aborted) cancelBrowserBenchmark();
+        return { ok: false, aborted: true, error: "Benchmark aborted" };
+      }
       const { tpl, obj } = loaded[i];
       setBenchStatus(`实测中 ${i + 1} / ${loaded.length} · ${tpl.name || tpl.file}`);
 
@@ -1203,18 +1295,43 @@ async function runBrowserBenchmark() {
       await yieldFrame();
     }
 
-    if (runId !== benchRunId) return;
+    if (runId !== benchRunId || signal?.aborted) {
+      if (signal?.aborted) cancelBrowserBenchmark();
+      return { ok: false, aborted: true, error: "Benchmark aborted" };
+    }
     const totalMs = compileMs + pixelMs + audioMs;
+    const summary = {
+      ok: true,
+      engine: caps.detailLabel,
+      capabilities: {
+        pixel: caps.pixel,
+        audio: caps.audio,
+        noise: caps.noise
+      },
+      count: loaded.length,
+      totalTemplates: allTargets.length,
+      totalFrames,
+      totalMs: Number(totalMs.toFixed(2)),
+      compileMs: Number(compileMs.toFixed(2)),
+      pixelMs: Number(pixelMs.toFixed(2)),
+      audioMs: Number(audioMs.toFixed(2)),
+      avgMsPerTemplate: Number((loaded.length > 0 ? totalMs / loaded.length : 0).toFixed(2)),
+      fpsThroughput: Math.round(totalMs > 0 ? (totalFrames / (totalMs / 1000)) : 0),
+      cached: false
+    };
+    state.lastBenchmark = summary;
     setBenchStatus(`实测完成 · ${loaded.length} 套模板共 ${totalMs.toFixed(1)} ms`, "ok");
+    return summary;
   } catch (err) {
-    if (runId !== benchRunId) return;
+    if (runId !== benchRunId) return { ok: false, aborted: true, error: "Benchmark aborted" };
     console.error("[site] benchmark failed:", err);
     setBenchStatus(`实测失败：${err?.message || err}`, "err");
+    return { ok: false, error: err?.message || String(err) };
   } finally {
     if (runId === benchRunId) {
-      setBenchmarkUiBusy(false, targets.length);
+      setBenchmarkUiBusy(false, allTargets.length);
       if (btnRunBench && benchStatus?.classList.contains("ok")) {
-        btnRunBench.textContent = `重新实测 ${targets.length} 套模板`;
+        btnRunBench.textContent = `重新实测 ${allTargets.length} 套模板`;
       }
     }
   }
@@ -1471,6 +1588,9 @@ function resetQuickRemix() {
   state.activeFileObj = state.baseFileObj;
   state.remixActive = false;
   state.hueShift = 0;
+  state.satScale = 1;
+  state.lightShift = 0;
+  state.speed = 1;
   state.paletteOverride = "";
   state.elementOverride = "__keep__";
   state.whitebox = false;
@@ -1701,7 +1821,7 @@ function bindUi() {
   document.getElementById("btn-quick-remix")?.addEventListener("click", applyQuickRemix);
   document.getElementById("btn-reset-remix")?.addEventListener("click", resetQuickRemix);
 
-  if (btnRunBench) btnRunBench.addEventListener("click", runBrowserBenchmark);
+  if (btnRunBench) btnRunBench.addEventListener("click", () => runBrowserBenchmark());
   if (btnCancelBench) btnCancelBench.addEventListener("click", cancelBrowserBenchmark);
 
   window.addEventListener("keydown", e => {
@@ -1726,11 +1846,356 @@ function bindUi() {
     stopRafLoop();
     cancelBrowserBenchmark();
     stopSfx();
+    if (webmcpHandle && typeof webmcpHandle.dispose === "function") {
+      try { webmcpHandle.dispose(); } catch {}
+      webmcpHandle = null;
+    }
     if (audioCtx && audioCtx.state !== "closed") {
       audioCtx.close().catch(() => {});
       audioCtx = null;
     }
   });
+}
+
+// @section get_site_overrides_snapshot | 获取演练台当前生效的全部覆写参数快照
+function getSiteOverridesSnapshot() {
+  return {
+    palette: state.paletteOverride || "",
+    hue: state.hueShift || 0,
+    sat: state.satScale ?? 1,
+    light: state.lightShift || 0,
+    element: state.elementOverride ?? "__keep__",
+    speed: state.speed ?? 1,
+    whitebox: Boolean(state.whitebox)
+  };
+}
+
+// @section resolve_template_meta | 按文件名或模板 ID 匹配内置模板元数据
+function resolveTemplateMeta(fileOrId) {
+  if (typeof fileOrId !== "string" || !fileOrId.trim()) return null;
+  const clean = fileOrId.trim();
+  return state.templates.find(
+    t => t.file === clean || t.id === clean || t.file === `${clean}.vfx.json`
+  ) || null;
+}
+
+// @section build_site_webmcp_api | 组装面向 WebMCP 桥接层的演练台受控状态与缓存接口
+function buildSiteWebMcpApi() {
+  return {
+    getState() {
+      const caps = getEngineCaps();
+      const meta = state.templates.find(t => t.file === state.activeTemplateFile) || null;
+      return {
+        activeTemplate: state.activeTemplateFile
+          ? {
+              file: state.activeTemplateFile,
+              id: meta?.id || state.activeFileObj?.id || "",
+              name: meta?.name || state.activeFileObj?.name || state.activeTemplateFile,
+              pipeline: state.activeFileObj?.pipeline || meta?.pipeline || "pixel",
+              category: meta?.category || state.activeFileObj?.category || ""
+            }
+          : null,
+        templatesCount: state.templates.length,
+        clipReady: Boolean(state.clipReady),
+        playing: Boolean(state.playing),
+        dimensions: state.render
+          ? {
+              width: state.render.width,
+              height: state.render.height,
+              frameCount: state.render.frameCount,
+              fps: state.render.fps
+            }
+          : null,
+        overrides: getSiteOverridesSnapshot(),
+        engine: {
+          pixelWasm: caps.pixel,
+          audioWasm: wasmCaps.audio,
+          noiseWasm: wasmCaps.noise,
+          label: caps.detailLabel
+        },
+        telemetry: state.inspection || state.activeCacheEntry?.inspection || null,
+        cache: {
+          entries: clipCache.size,
+          maxEntries: MAX_CLIP_CACHE
+        },
+        benchmarkRunning: Boolean(state.benchmarkRunning),
+        hasLastBenchmark: Boolean(state.lastBenchmark)
+      };
+    },
+
+    listTemplates() {
+      return state.templates;
+    },
+
+    async getTemplateByFile(fileName) {
+      if (typeof fileName !== "string" || !fileName.trim()) return null;
+      const clean = fileName.trim();
+      const matched = resolveTemplateMeta(clean);
+      const targetFile = matched ? matched.file : clean;
+      if (
+        !targetFile.endsWith(".vfx.json")
+        || targetFile.includes("/")
+        || targetFile.includes("\\")
+        || targetFile.includes("..")
+      ) {
+        return null;
+      }
+      try {
+        return await fetchTemplateJson(targetFile);
+      } catch {
+        return null;
+      }
+    },
+
+    async selectTemplate(fileOrId, { includeTelemetry = true } = {}) {
+      if (state.benchmarkRunning) {
+        return { ok: false, error: "Benchmark is currently running" };
+      }
+      const matched = resolveTemplateMeta(fileOrId);
+      const targetFile = matched ? matched.file : String(fileOrId || "").trim();
+      if (
+        !targetFile
+        || !targetFile.endsWith(".vfx.json")
+        || targetFile.includes("/")
+        || targetFile.includes("\\")
+        || targetFile.includes("..")
+      ) {
+        return { ok: false, error: `Unknown template "${fileOrId}"` };
+      }
+      await selectTemplate(targetFile, false);
+      if (state.activeTemplateFile !== targetFile) {
+        return { ok: false, error: `Failed to load template "${targetFile}"` };
+      }
+      const bakeResult = activeBakePromise ? await activeBakePromise : null;
+      const entry = bakeResult?.entry || state.activeCacheEntry;
+      if (!entry?.render) {
+        return { ok: false, error: bakeResult?.error || `Failed to render "${targetFile}"` };
+      }
+      if (includeTelemetry && !entry.inspection) {
+        await bakeEntryAudioAndInspect(entry, bakeSeq, false);
+      }
+      const meta = resolveTemplateMeta(targetFile);
+      return {
+        ok: true,
+        file: targetFile,
+        id: meta?.id || state.activeFileObj?.id || "",
+        name: meta?.name || state.activeFileObj?.name || targetFile,
+        pipeline: state.activeFileObj?.pipeline || meta?.pipeline || "pixel",
+        width: entry.render.width,
+        height: entry.render.height,
+        frameCount: entry.render.frameCount,
+        fps: entry.render.fps,
+        cached: Boolean(bakeResult?.cached),
+        telemetry: entry.inspection || null
+      };
+    },
+
+    async setOverrides(opts = {}) {
+      if (state.benchmarkRunning) {
+        return { ok: false, error: "Benchmark is currently running" };
+      }
+      const input = opts && typeof opts === "object" ? opts : {};
+      let needsRebake = false;
+
+      if (input.reset) {
+        state.paletteOverride = "";
+        state.elementOverride = "__keep__";
+        state.hueShift = 0;
+        state.satScale = 1;
+        state.lightShift = 0;
+        state.speed = 1;
+        state.whitebox = false;
+        needsRebake = true;
+      }
+
+      if (typeof input.paletteId === "string") {
+        const palId = input.paletteId.trim();
+        if (palId && !registry.get("palette", palId)) {
+          return { ok: false, error: `Unknown paletteId "${palId}"` };
+        }
+        if (state.paletteOverride !== palId) {
+          state.paletteOverride = palId;
+          needsRebake = true;
+        }
+        if (input.whitebox === undefined && state.whitebox) {
+          state.whitebox = false;
+          needsRebake = true;
+        }
+      }
+
+      if (typeof input.elementId === "string") {
+        const elemId = input.elementId.trim();
+        if (elemId && elemId !== "__keep__" && !registry.get("element", elemId)) {
+          return { ok: false, error: `Unknown elementId "${elemId}"` };
+        }
+        if (state.elementOverride !== elemId) {
+          state.elementOverride = elemId;
+          needsRebake = true;
+        }
+        if (input.whitebox === undefined && state.whitebox) {
+          state.whitebox = false;
+          needsRebake = true;
+        }
+      }
+
+      if (Number.isFinite(input.hueShift)) {
+        const hue = Math.max(-180, Math.min(180, Math.round(input.hueShift)));
+        if (state.hueShift !== hue) {
+          state.hueShift = hue;
+          needsRebake = true;
+        }
+        if (input.whitebox === undefined && state.whitebox) {
+          state.whitebox = false;
+          needsRebake = true;
+        }
+      }
+
+      if (Number.isFinite(input.satScale)) {
+        const sat = Math.max(0, Math.min(4, Number(input.satScale)));
+        if (state.satScale !== sat) {
+          state.satScale = sat;
+          needsRebake = true;
+        }
+        if (input.whitebox === undefined && state.whitebox) {
+          state.whitebox = false;
+          needsRebake = true;
+        }
+      }
+
+      if (Number.isFinite(input.lightShift)) {
+        const light = Math.max(-1, Math.min(1, Number(input.lightShift)));
+        if (state.lightShift !== light) {
+          state.lightShift = light;
+          needsRebake = true;
+        }
+        if (input.whitebox === undefined && state.whitebox) {
+          state.whitebox = false;
+          needsRebake = true;
+        }
+      }
+
+      if (typeof input.whitebox === "boolean" && state.whitebox !== input.whitebox) {
+        state.whitebox = input.whitebox;
+        needsRebake = true;
+      }
+
+      if (Number.isFinite(input.speed)) {
+        state.speed = Math.max(0.1, Math.min(4, Number(input.speed)));
+      }
+
+      if (hueShiftRange) hueShiftRange.value = String(state.hueShift);
+      syncMixerSelection();
+      updateHuePreview();
+
+      let cached = true;
+      let entry = state.activeCacheEntry;
+      if (needsRebake && state.activeFileObj) {
+        const bakeResult = await bakeCurrent(false);
+        cached = Boolean(bakeResult?.cached);
+        entry = bakeResult?.entry || state.activeCacheEntry;
+        if (!entry?.render) {
+          return { ok: false, error: bakeResult?.error || "Failed to re-bake active template" };
+        }
+      }
+
+      if (input.includeTelemetry !== false && entry?.render && !entry.inspection) {
+        await bakeEntryAudioAndInspect(entry, bakeSeq, false);
+      }
+
+      const render = entry?.render || state.render;
+      return {
+        ok: true,
+        overrides: getSiteOverridesSnapshot(),
+        width: render?.width ?? null,
+        height: render?.height ?? null,
+        frameCount: render?.frameCount ?? null,
+        fps: render?.fps ?? null,
+        cached,
+        rebaked: needsRebake,
+        telemetry: entry?.inspection || state.inspection || null
+      };
+    },
+
+    async runBenchmark(opts = {}) {
+      return runBrowserBenchmark(opts);
+    },
+
+    async renderClipAsync(project, customRegistry = null, { includeAudio = false, whitebox = false } = {}) {
+      const effRegistry = customRegistry || registry;
+      const compiled = Array.isArray(project?.layers) && project?.stage && project?.clip
+        ? project
+        : compileVfxFile(project, effRegistry);
+
+      for (const cachedEntry of clipCache.values()) {
+        if (cachedEntry?.compiled === compiled && cachedEntry.render && (!whitebox || state.whitebox)) {
+          let audio = null;
+          if (includeAudio) {
+            if (!cachedEntry.baked) {
+              const audioMod = await loadAudioModule();
+              cachedEntry.baked = audioMod.bakeClipAudio(cachedEntry.render, compiled, effRegistry);
+              cachedEntry.peaks = cachedEntry.baked?.wetPeaks || null;
+            }
+            audio = cachedEntry.baked;
+          }
+          return { render: cachedEntry.render, audio };
+        }
+      }
+
+      const targetCompiled = whitebox
+        ? {
+            ...compiled,
+            layers: (compiled.layers || []).map(layer => ({
+              ...layer,
+              paletteId: "mono",
+              elementId: null,
+              elementPaletteId: null,
+              elementPaletteDerive: undefined,
+              paletteTransform: undefined,
+              traits: Array.isArray(layer.traits)
+                ? layer.traits.map(tr => ({ ...tr, elementId: null, paletteId: null, paletteDerive: undefined }))
+                : layer.traits
+            }))
+          }
+        : compiled;
+
+      const render = renderClip(targetCompiled, effRegistry);
+      let audio = null;
+      if (includeAudio) {
+        const audioMod = await loadAudioModule();
+        audio = audioMod.bakeClipAudio(render, targetCompiled, effRegistry);
+      }
+      return { render, audio };
+    }
+  };
+}
+
+// @section schedule_webmcp_bootstrap | 首屏完成后按原生宿主优先或主线程空闲时机懒加载 WebMCP 桥接
+function scheduleWebMcpBootstrap() {
+  if (webmcpBootPromise) return;
+  const start = () => {
+    if (webmcpBootPromise) return;
+    webmcpBootPromise = import("./webmcp-bridge.js")
+      .then(mod => {
+        if (typeof mod?.initSiteWebMcp === "function") {
+          webmcpHandle = mod.initSiteWebMcp(buildSiteWebMcpApi());
+        }
+        return webmcpHandle;
+      })
+      .catch(err => {
+        webmcpBootPromise = null;
+        console.warn("[site] WebMCP lazy bootstrap skipped:", err?.message || err);
+        return null;
+      });
+  };
+  const hasNativeHost = Boolean(
+    (typeof document !== "undefined" && document?.modelContext)
+    || (typeof navigator !== "undefined" && navigator?.modelContext)
+  );
+  if (hasNativeHost) {
+    Promise.resolve().then(start);
+  } else {
+    scheduleIdleTask(start, 1800);
+  }
 }
 
 // @section boot | 单请求水合模板合集并启动首帧瞬时点亮与实时预览
@@ -1795,16 +2260,18 @@ async function boot() {
   } catch (err) {
     console.error("[site] bootstrap failed:", err);
     setStatus(`初始化失败：${err?.message || err}`, "err");
+  } finally {
+    scheduleWebMcpBootstrap();
   }
 }
 
-// @section tick | 驱动按模板帧率步进的离屏贴图播放与循环音效触发
+// @section tick | 驱动按模板帧率与倍速步进的离屏贴图播放与循环音效触发
 function tick(now) {
   rafId = 0;
   if (!shouldRunRaf()) return;
   const dt = Math.min(0.1, Math.max(0, (now - lastMs) / 1000));
   lastMs = now;
-  const step = 1 / Math.max(1, state.render.fps || 24);
+  const step = 1 / Math.max(1, (state.render.fps || 24) * Math.max(0.1, state.speed || 1));
   state.accum += dt;
   if (state.accum >= step) {
     state.accum %= step;
