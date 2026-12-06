@@ -119,7 +119,7 @@
 
 无需克隆仓库或安装 Node.js，直接打开 GitHub Pages 即可使用完整 **VFX Studio**：
 
-- **[在线 VFX Studio](https://chaslui.github.io/anormal-vfx-pix/studio/)**：基于 **Dual-Mode `ProjectFS`** 自动运行于 **浏览器独立版**，工程与自定义色板/形态持久化保存在本机浏览器 **IndexedDB**；开箱即享完整三栏节点编排、2D 像素 + 3D MC WebGL1 实时舞台、多曲线画板、变体矩阵、浏览器原生 **WebM/MP4 / GIF / APNG / 五大引擎 Atlas / MC 3D (RP+BP) `.zip`** 直出，以及零 API Key **离线智能合成** 与 **BYOK（OpenAI / Anthropic）** 声明式 AI 生成；支持 `?template=<id>` 深链、拖拽导入 `.vfx.json` 与工作区 `.zip` 备份。
+- **[在线 VFX Studio](https://chaslui.github.io/anormal-vfx-pix/studio/)**：基于 **Dual-Mode `ProjectFS`** 自动运行于 **浏览器独立版**，工程与自定义色板/形态优先持久化至本机浏览器 **OPFS 高速二进制 WAL 存储**（Dedicated Worker `SyncAccessHandle` → 异步 OPFS → IndexedDB → 内存回退，支持老用户 IndexedDB 无损自动迁移与 **BakePool L2 持久化二进制像素/音频缓存**）；开箱即享完整三栏节点编排、2D 像素 + 3D MC WebGL1 实时舞台、多曲线画板、变体矩阵、浏览器原生 **WebM/MP4 / GIF / APNG / 五大引擎 Atlas / MC 3D (RP+BP) `.zip`** 直出，以及零 API Key **离线智能合成** 与 **BYOK（OpenAI / Anthropic）** 声明式 AI 生成；支持 `?template=<id>` 深链、拖拽导入 `.vfx.json` 与工作区 `.zip` 备份。
 - **[交互演练台](https://chaslui.github.io/anormal-vfx-pix/)** 与 **[SDK 完整音画验收台](https://chaslui.github.io/anormal-vfx-pix/sdk/preview/viewer.html)**：快速浏览 26 套内置模板、体验 WASM SIMD128 实时基准与一键跳转 Studio 编辑。
 
 ### 方式 2：本地 Node 服务模式（完整磁盘工程 + 本机 AI CLI + ffmpeg MP4）

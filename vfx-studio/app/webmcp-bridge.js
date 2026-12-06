@@ -403,6 +403,8 @@ export function createStudioWebMcpTools(ctx = {}, handleRef = { current: null })
             fps: stageRt?.render?.fps || ctx.stagePanel?.mc3dScene?.fps || file?.playback?.fps || 24
           },
           bakePool: typeof ctx.bakePool?.getCacheStats === "function" ? ctx.bakePool.getCacheStats() : null,
+          storage: ctx.fsClient?.storageBackend || (ctx.fsClient?.isBrowserMode ? "opfs" : "disk"),
+          storageStats: typeof ctx.fsClient?.getStorageStats === "function" ? ctx.fsClient.getStorageStats() : null,
           webmcp: handleRef.current
             ? {
                 hostInfo: handleRef.current.hostInfo,
@@ -858,7 +860,7 @@ export function createStudioWebMcpTools(ctx = {}, handleRef = { current: null })
     {
       name: "studio_save_file",
       title: "Save Active Studio File",
-      description: "Persist the active (or specified open) VFX Studio tab immediately to disk (server mode) or browser IndexedDB (browser mode) via ProjectFS.",
+      description: "Persist the active (or specified open) VFX Studio tab immediately to disk (server mode) or browser OPFS/IndexedDB storage (browser mode) via ProjectFS.",
       inputSchema: {
         type: "object",
         properties: {
@@ -912,7 +914,7 @@ export function createStudioWebMcpTools(ctx = {}, handleRef = { current: null })
             ok: true,
             path: tab.path,
             mode: ctx.fsClient?.mode || (ctx.fsClient?.isBrowserMode ? "browser" : "unknown"),
-            storage: ctx.fsClient?.isBrowserMode ? "indexeddb" : "disk",
+            storage: ctx.fsClient?.storageBackend || (ctx.fsClient?.isBrowserMode ? "opfs" : "disk"),
             dirty: Boolean(tab.dirty)
           });
         } catch (err) {

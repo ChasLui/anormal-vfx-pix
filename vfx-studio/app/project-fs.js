@@ -1,7 +1,7 @@
 /**
  * Dual-Mode Auto-Detect ProjectFS Facade for VFX Studio.
  * - Server Mode: disk-backed /api/fs/*, /api/templates, /api/generate via local Node server
- * - Browser Mode: 100% client-side IndexedDB + Offline/BYOK AI + MC 3D ZIP export (zero /api/* 404s)
+ * - Browser Mode: 100% client-side OPFS (SyncAccessHandle WAL -> Async OPFS -> IndexedDB -> Memory) + Offline/BYOK AI + MC 3D ZIP export
  * Includes per-file 1-second debounced autosave & manual saveNow() shared across both modes.
  */
 import { migrateFromVfxGraph } from "../sdk/core/vfx-file.js";
@@ -121,6 +121,46 @@ export class ProjectFS {
 
   get isBrowserMode() {
     return this.mode === "browser";
+  }
+
+  get storageBackend() {
+    if (this.mode === "server") return "disk";
+    if (this._browserFs) return this._browserFs.storageBackend;
+    return this.mode === "browser" ? "memory" : "unknown";
+  }
+
+  // @section project_fs_storage_controls | 暴露底层存储遥测统计刷盘压缩 L2 烘焙缓存与释放方法
+  getStorageStats() {
+    if (this.mode === "server") return { backend: "disk", isOpfs: false };
+    return this._browserFs ? this._browserFs.getStorageStats() : null;
+  }
+
+  async flushStorage() {
+    if (this.mode === "browser" && this._browserFs) {
+      await this._browserFs.flushStorage();
+    }
+  }
+
+  async compactStorage() {
+    if (this.mode === "browser" && this._browserFs) {
+      return this._browserFs.compactStorage();
+    }
+    return null;
+  }
+
+  getBakeCache() {
+    if (this.mode === "browser" && this._browserFs) {
+      return this._browserFs.getBakeCache();
+    }
+    return null;
+  }
+
+  async destroy() {
+    for (const timer of this._timers.values()) clearTimeout(timer);
+    this._timers.clear();
+    if (this._browserFs) {
+      await this._browserFs.destroy();
+    }
   }
 
   // @section project_fs_init | 自动探测运行模式并按需初始化浏览器虚拟文件系统后端

@@ -1,13 +1,21 @@
 /**
  * Browser-side Virtual Project Filesystem for VFX Studio Standalone Mode.
- * - IndexedDB persistence (`anormal-vfx-studio-v1`, object stores: `files`, `meta`)
- * - Graceful in-memory + localStorage fallback for Node unit tests & private browsing
+ * - OPFS high-speed binary WAL persistence (Dedicated Worker SyncAccessHandle -> Async OPFS -> IndexedDB -> Memory/localStorage)
+ * - Automatic one-time read-only migration from legacy IndexedDB (`anormal-vfx-studio-v1`) into OPFS
+ * - O(1) tree summary cache, registry cache, and single-frame atomic batch writes
  * - Built-in 26 template loader with manifest support & curated starter workspace
  * - Strict .vfx.json schema validation, catalog/shapes persistence, MC 3D ZIP & workspace ZIP export
  * Strictly browser-safe: zero node:*, zero unguarded Buffer, zero Math.random().
  */
 import { createRegistry } from "../sdk/assets/registry.js";
 import { createVfxFile, migrateFromVfxGraph, validateVfxFile } from "../sdk/core/vfx-file.js";
+import {
+  OpfsWorkspaceStore,
+  OP_PUT_FILE,
+  OP_DEL_FILE,
+  OP_CLEAR_FILES,
+  OP_PUT_META
+} from "../sdk/storage/index.js";
 
 const BROWSER_AI_STORAGE_KEY = "anormal_vfx_browser_ai_cfg_v1";
 const VALID_BROWSER_PROVIDERS = new Set(["offline", "openai", "anthropic"]);
@@ -206,201 +214,126 @@ function safeSlug(name, fallback = "vfx") {
   return cleaned || fallback;
 }
 
-// @section kv_storage_adapter | 封装 IndexedDB 与内存本地存储回退的统一异步键值引擎
-class VirtualStorageAdapter {
-  constructor({ dbName = IDB_NAME, fallbackKey = FALLBACK_STORAGE_KEY, forceMemory = false } = {}) {
-    this.dbName = dbName;
-    this.fallbackKey = fallbackKey;
-    this.forceMemory = Boolean(forceMemory);
-    this.db = null;
-    this.backend = "memory";
-    this._readyPromise = null;
-    this._filesMap = new Map();
-    this._metaMap = new Map();
-  }
-
-  // @section kv_storage_adapter:init | 优先初始化 IndexedDB 并在不可用时回退至内存与 localStorage
-  async init() {
-    if (this._readyPromise) return this._readyPromise;
-    this._readyPromise = (async () => {
-      if (!this.forceMemory && typeof globalThis.indexedDB !== "undefined" && globalThis.indexedDB) {
-        try {
-          this.db = await this._openIndexedDb();
-          this.backend = "indexeddb";
-          return this.backend;
-        } catch {
-          this.db = null;
-        }
-      }
-      this.backend = "memory";
-      this._hydrateFromLocalStorage();
-      return this.backend;
-    })();
-    return this._readyPromise;
-  }
-
-  _openIndexedDb() {
-    return new Promise((resolve, reject) => {
-      let req;
-      try {
-        req = globalThis.indexedDB.open(this.dbName, IDB_VERSION);
-      } catch (err) {
-        reject(err);
-        return;
-      }
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains("files")) {
-          db.createObjectStore("files", { keyPath: "path" });
-        }
-        if (!db.objectStoreNames.contains("meta")) {
-          db.createObjectStore("meta", { keyPath: "key" });
+// @section clone_tree_nodes | 以固定隐藏类快速复制目录树节点替代慢速通用结构化克隆
+function cloneTreeNodes(nodes) {
+  const len = nodes.length;
+  const out = new Array(len);
+  for (let i = 0; i < len; i++) {
+    const n = nodes[i];
+    if (n.type === "folder") {
+      out[i] = {
+        type: "folder",
+        kind: "dir",
+        name: n.name,
+        path: n.path,
+        children: cloneTreeNodes(n.children)
+      };
+    } else {
+      const m = n.meta;
+      const elems = n.elements.slice();
+      out[i] = {
+        type: "file",
+        kind: "file",
+        fileName: n.fileName,
+        name: n.name,
+        path: n.path,
+        subtype: n.subtype,
+        elements: elems,
+        updatedAt: n.updatedAt,
+        meta: {
+          id: m.id,
+          name: m.name,
+          pipeline: m.pipeline,
+          category: m.category,
+          subtype: m.subtype,
+          elements: elems,
+          nodes: m.nodes
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error || new Error("Failed to open IndexedDB"));
-      req.onblocked = () => reject(new Error("IndexedDB open blocked"));
-    });
-  }
-
-  _hydrateFromLocalStorage() {
-    if (this.forceMemory) return;
-    try {
-      if (typeof globalThis.localStorage === "undefined" || !globalThis.localStorage) return;
-      const raw = globalThis.localStorage.getItem(this.fallbackKey);
-      if (!raw) return;
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed?.files)) {
-        for (const rec of parsed.files) {
-          if (rec && typeof rec.path === "string") this._filesMap.set(rec.path, rec);
-        }
-      }
-      if (Array.isArray(parsed?.meta)) {
-        for (const rec of parsed.meta) {
-          if (rec && typeof rec.key === "string") this._metaMap.set(rec.key, rec.value);
-        }
-      }
-    } catch {}
-  }
-
-  _persistFallbackLocalStorage() {
-    if (this.forceMemory || this.backend !== "memory") return;
-    try {
-      if (typeof globalThis.localStorage === "undefined" || !globalThis.localStorage) return;
-      const payload = JSON.stringify({
-        files: [...this._filesMap.values()],
-        meta: [...this._metaMap.entries()].map(([key, value]) => ({ key, value }))
-      });
-      if (payload.length <= MAX_FALLBACK_LS_CHARS) {
-        globalThis.localStorage.setItem(this.fallbackKey, payload);
-      }
-    } catch {}
-  }
-
-  _idbTx(storeName, mode, op) {
-    return new Promise((resolve, reject) => {
-      try {
-        const tx = this.db.transaction(storeName, mode);
-        const store = tx.objectStore(storeName);
-        const req = op(store);
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error || new Error(`IDB ${storeName} op failed`));
-      } catch (err) {
-        reject(err);
-      }
-    });
-  }
-
-  async getFile(relPath) {
-    await this.init();
-    if (this.db) return (await this._idbTx("files", "readonly", s => s.get(relPath))) || null;
-    const rec = this._filesMap.get(relPath);
-    return rec ? structuredClone(rec) : null;
-  }
-
-  async putFile(record) {
-    await this.init();
-    const copy = structuredClone(record);
-    if (this.db) {
-      await this._idbTx("files", "readwrite", s => s.put(copy));
-      return;
     }
-    this._filesMap.set(copy.path, copy);
-    this._persistFallbackLocalStorage();
   }
-
-  async deleteFile(relPath) {
-    await this.init();
-    if (this.db) {
-      await this._idbTx("files", "readwrite", s => s.delete(relPath));
-      return;
-    }
-    this._filesMap.delete(relPath);
-    this._persistFallbackLocalStorage();
-  }
-
-  async getAllFiles() {
-    await this.init();
-    if (this.db) return (await this._idbTx("files", "readonly", s => s.getAll())) || [];
-    return [...this._filesMap.values()].map(r => structuredClone(r));
-  }
-
-  async clearFiles() {
-    await this.init();
-    if (this.db) {
-      await this._idbTx("files", "readwrite", s => s.clear());
-      return;
-    }
-    this._filesMap.clear();
-    this._persistFallbackLocalStorage();
-  }
-
-  async getMeta(key, fallback = null) {
-    await this.init();
-    if (this.db) {
-      const rec = await this._idbTx("meta", "readonly", s => s.get(key));
-      return rec !== undefined && rec !== null ? rec.value : fallback;
-    }
-    return this._metaMap.has(key) ? structuredClone(this._metaMap.get(key)) : fallback;
-  }
-
-  async putMeta(key, value) {
-    await this.init();
-    const copy = structuredClone(value);
-    if (this.db) {
-      await this._idbTx("meta", "readwrite", s => s.put({ key, value: copy }));
-      return;
-    }
-    this._metaMap.set(key, copy);
-    this._persistFallbackLocalStorage();
-  }
+  return out;
 }
 
-// @section browser_project_fs_class | 浏览器端虚拟项目文件系统与模板导出后端
+// @section browser_project_fs_class | 浏览器端虚拟项目文件系统与高速 OPFS 持久化后端
 export class BrowserProjectFS {
   constructor(opts = {}) {
-    this.storage = new VirtualStorageAdapter({
+    this.storage = new OpfsWorkspaceStore({
       dbName: opts.dbName || IDB_NAME,
+      idbVersion: IDB_VERSION,
+      opfsDirName: opts.opfsDirName || opts.dbName || IDB_NAME,
       fallbackKey: opts.fallbackKey || FALLBACK_STORAGE_KEY,
-      forceMemory: Boolean(opts.forceMemory)
+      forceMemory: Boolean(opts.forceMemory),
+      preferredBackend: opts.storageBackend || (opts.forceMemory ? "memory" : "auto"),
+      storageManager: opts.storageManager || null,
+      workerFactory: opts.workerFactory || null,
+      workerUrl: opts.workerUrl || null,
+      syncEngine: opts.syncEngine || null,
+      enableBakeCache: opts.enableBakeCache !== false && !opts.forceMemory,
+      migrateFromIndexedDb: opts.migrateFromIndexedDb !== false,
+      compactMinBytes: opts.compactMinBytes
     });
     this._templateLoader = typeof opts.templateLoader === "function" ? opts.templateLoader : null;
     this._templateListCache = null;
     this._templateDataCache = new Map();
     this._bundlePromise = null;
     this._initPromise = null;
+    this._initialized = false;
+    this._treeCache = null;
+    this._treeCacheVersion = -1;
+    this._catalogCache = null;
+    this._catalogCacheVersion = -1;
+    this._baseRegistryCache = null;
+    this._baseRegistryVersion = -1;
+    this._bakeCache = null;
+  }
+
+  get storageBackend() {
+    return this.storage.backend;
+  }
+
+  // @section browser_fs_storage_helpers | 暴露存储后端统计刷盘压缩 L2 烘焙缓存与句柄释放接口
+  getStorageStats() {
+    return this.storage.getStats();
+  }
+
+  async flushStorage() {
+    await this.init();
+    return this.storage.flush();
+  }
+
+  async compactStorage() {
+    await this.init();
+    return this.storage.compact();
+  }
+
+  getBakeCache() {
+    if (!this._bakeCache) {
+      this._bakeCache = this.storage.createBakeCache();
+    }
+    return this._bakeCache;
+  }
+
+  async destroy() {
+    if (this._bakeCache) {
+      this._bakeCache.destroy();
+      this._bakeCache = null;
+    }
+    await this.storage.close();
   }
 
   // @section browser_fs_init | 初始化虚拟存储引擎并按需预置精选示例工作区
   async init() {
+    if (this._initialized) return this;
     if (this._initPromise) return this._initPromise;
     this._initPromise = (async () => {
       await this.storage.init();
-      const existingFiles = await this.storage.getAllFiles();
+      const existingSummaries = await this.storage.listFileSummaries();
       const seeded = await this.storage.getMeta("workspaceSeeded", false);
-      if (existingFiles.length === 0 && !seeded) {
+      if (existingSummaries.length === 0 && !seeded) {
         await this._seedStarterWorkspace();
       }
+      this._initialized = true;
       return this;
     })();
     return this._initPromise;
@@ -494,10 +427,10 @@ export class BrowserProjectFS {
     return null;
   }
 
-  // @section seed_starter_workspace | 首次启动时向虚拟工作区写入精选可编辑示例工程
-  async _seedStarterWorkspace() {
+  // @section seed_starter_workspace | 首次启动时以单次原子批量写入预置精选可编辑示例工程
+  async _seedStarterWorkspace(prefixOps = []) {
     const now = new Date().toISOString();
-    await this.storage.putFile({ kind: "folder", path: "samples", updatedAt: now });
+    const batchOps = [...prefixOps, { op: OP_PUT_FILE, record: { kind: "folder", path: "samples", updatedAt: now } }];
     await this._tryHydrateTemplateBundle();
     const loadedStarters = await Promise.all(
       DEFAULT_STARTER_SAMPLES.map(async fileName => ({
@@ -508,13 +441,15 @@ export class BrowserProjectFS {
     let seededCount = 0;
     for (const { fileName, tplData } of loadedStarters) {
       if (!tplData) continue;
-      const copy = structuredClone(tplData);
-      copy.meta = { ...(copy.meta || {}), source: "template", updatedAt: now };
-      await this.storage.putFile({
-        kind: "file",
-        path: `samples/${fileName}`,
-        data: copy,
-        updatedAt: now
+      const copy = { ...tplData, meta: { ...(tplData.meta || {}), source: "template", updatedAt: now } };
+      batchOps.push({
+        op: OP_PUT_FILE,
+        record: {
+          kind: "file",
+          path: `samples/${fileName}`,
+          data: copy,
+          updatedAt: now
+        }
       });
       seededCount++;
     }
@@ -522,17 +457,21 @@ export class BrowserProjectFS {
       // Offline / Node test fallback when HTTP template fetch is unavailable
       const fallbackCurve = createVfxFile("curve", { name: "月牙挥砍示例" });
       fallbackCurve.meta = { ...(fallbackCurve.meta || {}), source: "template", updatedAt: now };
-      await this.storage.putFile({
-        kind: "file",
-        path: "samples/attack_crescent.vfx.json",
-        data: fallbackCurve,
-        updatedAt: now
+      batchOps.push({
+        op: OP_PUT_FILE,
+        record: {
+          kind: "file",
+          path: "samples/attack_crescent.vfx.json",
+          data: fallbackCurve,
+          updatedAt: now
+        }
       });
     }
-    await this.storage.putMeta("workspaceSeeded", true);
+    batchOps.push({ op: OP_PUT_META, key: "workspaceSeeded", value: true });
+    await this.storage.applyBatch(batchOps);
   }
 
-  // @section build_browser_registry | 合并工程内嵌与目录自定义色板构建浏览器资产注册表
+  // @section build_browser_registry | 合并工程内嵌与目录自定义色板并缓存基础资产注册表
   async buildBrowserRegistry(fileObj = null) {
     const inlinePalettes = Array.isArray(fileObj?.customPalettes)
       ? fileObj.customPalettes.filter(p => (
@@ -542,29 +481,42 @@ export class BrowserProjectFS {
       ))
       : [];
     const catalog = await this.fetchCatalog();
+    if (inlinePalettes.length === 0) {
+      if (this._baseRegistryCache && this._baseRegistryVersion === this.storage.metaVersion) {
+        return this._baseRegistryCache;
+      }
+      const reg = createRegistry(catalog.customPalettes || []);
+      this._baseRegistryCache = reg;
+      this._baseRegistryVersion = this.storage.metaVersion;
+      return reg;
+    }
     return createRegistry([...inlinePalettes, ...(catalog.customPalettes || [])]);
   }
 
-  // @section ensure_ancestor_folders | 递归补全目标路径之上的全部虚拟目录记录
-  async _ensureAncestorFolders(segments) {
-    const now = new Date().toISOString();
+  // @section collect_ancestor_folder_ops | 收集目标路径之上缺失的虚拟目录批处理操作
+  _collectAncestorFolderOps(segments, now = new Date().toISOString()) {
+    const ops = [];
     let acc = "";
     for (let i = 0; i < segments.length - 1; i++) {
       acc = acc ? `${acc}/${segments[i]}` : segments[i];
-      const existing = await this.storage.getFile(acc);
+      const existing = this.storage.getFileSummary(acc);
       if (existing && existing.kind === "file") {
         throw new Error(`Parent path "${acc}" is an existing file`);
       }
       if (!existing) {
-        await this.storage.putFile({ kind: "folder", path: acc, updatedAt: now });
+        ops.push({ op: OP_PUT_FILE, record: { kind: "folder", path: acc, updatedAt: now } });
       }
     }
+    return ops;
   }
 
-  // @section fetch_tree | 构建与服务端完全一致的项目目录树与文件元数据摘要
-  async fetchTree() {
-    await this.init();
-    const allRecords = await this.storage.getAllFiles();
+  // @section fetch_tree | 基于增量元数据摘要与版本号缓存高速构建项目目录树
+  async fetchTree({ readonly = false } = {}) {
+    if (!this._initialized) await this.init();
+    if (this._treeCache !== null && this._treeCacheVersion === this.storage.filesVersion) {
+      return readonly ? this._treeCache : cloneTreeNodes(this._treeCache);
+    }
+    const allSummaries = await this.storage.listFileSummaries();
     const rootMap = new Map();
 
     const getOrCreateFolder = (folderPath) => {
@@ -591,22 +543,22 @@ export class BrowserProjectFS {
       return folderNode;
     };
 
-    for (const rec of allRecords) {
+    for (let i = 0; i < allSummaries.length; i++) {
+      const rec = allSummaries[i];
       if (!rec?.path) continue;
       if (rec.kind === "folder") {
         getOrCreateFolder(rec.path);
       } else if (rec.kind === "file" && rec.path.endsWith(".vfx.json")) {
         const segs = rec.path.split("/").filter(Boolean);
-        const fileName = segs[segs.length - 1];
+        const fileName = rec.fileName || segs[segs.length - 1];
         const parentPath = segs.slice(0, -1).join("/");
         const targetMap = parentPath ? getOrCreateFolder(parentPath)._childMap : rootMap;
-        const parsed = rec.data && typeof rec.data === "object" ? rec.data : {};
-        const displayName = parsed.name || fileName.replace(/\.vfx\.json$/, "");
-        const elements = Array.isArray(parsed.elements) ? parsed.elements : [];
-        const subtype = parsed.subtype || "";
-        const pipeline = parsed.pipeline || "pixel";
-        const category = parsed.category || "";
-        const nodesCount = Array.isArray(parsed.graph?.nodes) ? parsed.graph.nodes.length : 0;
+        const displayName = rec.name || fileName.replace(/\.vfx\.json$/, "");
+        const elements = Array.isArray(rec.elements) ? rec.elements.slice() : [];
+        const subtype = rec.subtype || "";
+        const pipeline = rec.pipeline || "pixel";
+        const category = rec.category || "";
+        const nodesCount = Number.isInteger(rec.nodes) ? rec.nodes : 0;
         targetMap.set(rec.path, {
           type: "file",
           kind: "file",
@@ -615,9 +567,9 @@ export class BrowserProjectFS {
           path: rec.path,
           subtype,
           elements,
-          updatedAt: rec.updatedAt || parsed.meta?.updatedAt || new Date().toISOString(),
+          updatedAt: rec.updatedAt || new Date().toISOString(),
           meta: {
-            id: parsed.id || "",
+            id: rec.id || "",
             name: displayName,
             pipeline,
             category,
@@ -650,7 +602,10 @@ export class BrowserProjectFS {
       return [...folders, ...files];
     };
 
-    return finalize(rootMap);
+    const built = finalize(rootMap);
+    this._treeCache = built;
+    this._treeCacheVersion = this.storage.filesVersion;
+    return readonly ? built : cloneTreeNodes(built);
   }
 
   // @section fetch_templates | 加载全部 26 套内置模板并返回与服务端兼容的对象数组
@@ -678,18 +633,18 @@ export class BrowserProjectFS {
     return valid;
   }
 
-  // @section read_file | 从虚拟文件系统读取指定 .vfx.json 工程文件
+  // @section read_file | 从虚拟文件系统高速读取指定 .vfx.json 工程文件
   async readFile(relPath) {
-    await this.init();
+    if (!this._initialized) await this.init();
     const { rel } = normalizeVirtualPath(relPath, { requireVfxExt: true });
     const rec = await this.storage.getFile(rel);
     if (!rec || rec.kind !== "file" || !rec.data) {
       throw new Error("File not found");
     }
-    return structuredClone(rec.data);
+    return rec.data;
   }
 
-  // @section write_file | 严格校验并持久化 .vfx.json 工程文件至虚拟文件系统
+  // @section write_file | 严格校验并以单次原子批写持久化 .vfx.json 工程与祖先目录
   async writeFile(relPath, fileObj) {
     await this.init();
     const { rel, segments } = normalizeVirtualPath(relPath, { requireVfxExt: true });
@@ -697,7 +652,7 @@ export class BrowserProjectFS {
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
       throw new Error("Invalid file payload");
     }
-    const existing = await this.storage.getFile(rel);
+    const existing = this.storage.getFileSummary(rel);
     if (existing && existing.kind === "folder") {
       throw new Error("A folder already exists at this path");
     }
@@ -706,102 +661,120 @@ export class BrowserProjectFS {
     if (!check.ok) {
       throw new Error(check.errors.join("; "));
     }
-    await this._ensureAncestorFolders(segments);
     const updatedAt = new Date().toISOString();
-    const copy = structuredClone(payload);
-    copy.meta = { ...(copy.meta || {}), updatedAt };
-    await this.storage.putFile({
-      kind: "file",
-      path: rel,
-      data: copy,
-      updatedAt
+    const ops = this._collectAncestorFolderOps(segments, updatedAt);
+    const copy = { ...payload, meta: { ...(payload.meta || {}), updatedAt } };
+    ops.push({
+      op: OP_PUT_FILE,
+      record: {
+        kind: "file",
+        path: rel,
+        data: copy,
+        updatedAt
+      }
     });
+    await this.storage.applyBatch(ops);
     return { ok: true, path: rel, updatedAt };
   }
 
-  // @section mkdir | 在虚拟文件系统中递归创建目录
+  // @section mkdir | 在虚拟文件系统中单次批写递归创建目录
   async mkdir(relPath) {
     await this.init();
     const { rel, segments } = normalizeVirtualPath(relPath);
-    const existing = await this.storage.getFile(rel);
+    const existing = this.storage.getFileSummary(rel);
     if (existing && existing.kind === "file") {
       throw new Error("A file already exists at this path");
     }
-    await this._ensureAncestorFolders(segments);
+    const now = new Date().toISOString();
+    const ops = this._collectAncestorFolderOps(segments, now);
     if (!existing) {
-      await this.storage.putFile({ kind: "folder", path: rel, updatedAt: new Date().toISOString() });
+      ops.push({ op: OP_PUT_FILE, record: { kind: "folder", path: rel, updatedAt: now } });
+    }
+    if (ops.length > 0) {
+      await this.storage.applyBatch(ops);
     }
     return { ok: true, path: rel };
   }
 
-  // @section move | 移动或重命名虚拟文件系统中的工程文件或目录子树
+  // @section move | 单次原子批写移动或重命名工程文件或整个目录子树
   async move(from, to) {
     await this.init();
     const src = normalizeVirtualPath(from);
     const dst = normalizeVirtualPath(to);
-    const srcRec = await this.storage.getFile(src.rel);
-    if (!srcRec) {
+    const srcSummary = this.storage.getFileSummary(src.rel);
+    if (!srcSummary) {
       throw new Error("Source does not exist");
     }
     if (src.rel === dst.rel) {
       return { ok: true, from: src.rel, to: dst.rel };
     }
-    const dstRec = await this.storage.getFile(dst.rel);
-    if (dstRec) {
+    if (this.storage.hasFile(dst.rel)) {
       throw new Error("Destination already exists");
     }
-    if (srcRec.kind === "file") {
+    const now = new Date().toISOString();
+    if (srcSummary.kind === "file") {
       if (!dst.rel.endsWith(".vfx.json")) {
         throw new Error("Target file must end with .vfx.json");
       }
-      await this._ensureAncestorFolders(dst.segments);
-      await this.storage.putFile({ ...srcRec, path: dst.rel, updatedAt: new Date().toISOString() });
-      await this.storage.deleteFile(src.rel);
+      const srcRec = await this.storage.getFile(src.rel);
+      const ops = this._collectAncestorFolderOps(dst.segments, now);
+      ops.push({ op: OP_PUT_FILE, record: { ...srcRec, path: dst.rel, updatedAt: now } });
+      ops.push({ op: OP_DEL_FILE, key: src.rel });
+      await this.storage.applyBatch(ops);
       return { ok: true, from: src.rel, to: dst.rel };
     }
     // Folder move
     if (dst.rel.startsWith(`${src.rel}/`)) {
       throw new Error("Cannot move folder into itself");
     }
-    await this._ensureAncestorFolders(dst.segments);
+    const ops = this._collectAncestorFolderOps(dst.segments, now);
     const all = await this.storage.getAllFiles();
     const prefix = `${src.rel}/`;
     const affected = all.filter(r => r.path === src.rel || r.path.startsWith(prefix));
-    for (const rec of affected) {
+    for (let i = 0; i < affected.length; i++) {
+      const rec = affected[i];
       const nextPath = rec.path === src.rel ? dst.rel : `${dst.rel}${rec.path.slice(src.rel.length)}`;
-      await this.storage.putFile({ ...rec, path: nextPath });
+      ops.push({ op: OP_PUT_FILE, record: { ...rec, path: nextPath } });
     }
-    for (const rec of affected) {
-      await this.storage.deleteFile(rec.path);
+    for (let i = 0; i < affected.length; i++) {
+      ops.push({ op: OP_DEL_FILE, key: affected[i].path });
     }
+    await this.storage.applyBatch(ops);
     return { ok: true, from: src.rel, to: dst.rel };
   }
 
-  // @section remove | 删除虚拟文件系统中的指定工程文件或整个目录子树
+  // @section remove | 单次原子批删移除指定工程文件或整个目录子树
   async remove(relPath) {
     await this.init();
     const { rel } = normalizeVirtualPath(relPath);
-    const rec = await this.storage.getFile(rel);
-    if (!rec) {
+    const summary = this.storage.getFileSummary(rel);
+    if (!summary) {
       throw new Error("Entry not found");
     }
-    if (rec.kind === "file") {
+    if (summary.kind === "file") {
       await this.storage.deleteFile(rel);
     } else {
-      const all = await this.storage.getAllFiles();
+      const allSummaries = await this.storage.listFileSummaries();
       const prefix = `${rel}/`;
-      for (const item of all) {
-        if (item.path === rel || item.path.startsWith(prefix)) {
-          await this.storage.deleteFile(item.path);
-        }
+      const toDelete = [];
+      for (let i = 0; i < allSummaries.length; i++) {
+        const p = allSummaries[i].path;
+        if (p === rel || p.startsWith(prefix)) toDelete.push(p);
       }
+      await this.storage.deleteFilesBatch(toDelete);
     }
     return { ok: true, deleted: rel };
   }
 
-  // @section fetch_catalog | 读取持久化的隐藏节点列表与自定义七阶色板
+  // @section fetch_catalog | 读取持久化的隐藏节点列表与自定义七阶色板并按版本缓存
   async fetchCatalog() {
     await this.init();
+    if (this._catalogCache && this._catalogCacheVersion === this.storage.metaVersion) {
+      return {
+        hidden: this._catalogCache.hidden.slice(),
+        customPalettes: this._catalogCache.customPalettes.map(p => ({ ...p, colors: p.colors.slice() }))
+      };
+    }
     const saved = await this.storage.getMeta("catalog", null);
     const hidden = Array.isArray(saved?.hidden)
       ? [...new Set(saved.hidden.filter(x => typeof x === "string"))]
@@ -811,7 +784,12 @@ export class BrowserProjectFS {
         .filter(isValidCustomPalette)
         .map(p => ({ ...p, name: p.name.trim(), colors: p.colors.map(c => c.toLowerCase()) }))
       : [];
-    return { hidden, customPalettes };
+    this._catalogCache = { hidden, customPalettes };
+    this._catalogCacheVersion = this.storage.metaVersion;
+    return {
+      hidden: hidden.slice(),
+      customPalettes: customPalettes.map(p => ({ ...p, colors: p.colors.slice() }))
+    };
   }
 
   // @section save_catalog | 校验合并并持久化节点库配置与自定义色板
@@ -1018,12 +996,13 @@ export class BrowserProjectFS {
     };
   }
 
-  // @section reset_browser_workspace | 清空虚拟文件系统并重新写入默认精选示例工程
+  // @section reset_browser_workspace | 单次批写清空虚拟文件系统并重新写入默认精选示例工程
   async resetBrowserWorkspace() {
     await this.init();
-    await this.storage.clearFiles();
-    await this.storage.putMeta("workspaceSeeded", false);
-    await this._seedStarterWorkspace();
+    await this._seedStarterWorkspace([
+      { op: OP_CLEAR_FILES },
+      { op: OP_PUT_META, key: "workspaceSeeded", value: false }
+    ]);
     const entries = await this.fetchTree();
     return { ok: true, entries };
   }
