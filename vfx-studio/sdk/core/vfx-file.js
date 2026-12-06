@@ -514,7 +514,8 @@ export function compileVfxFile(fileObj, registry) {
     if (!n || n.bypass) continue;
     if (!LAYER_NODE_TYPES.has(n.type)) continue;
     const incoming = wires.filter(w => w && w.to === n.id);
-    let textureId = (n.type === "ribbon" || n.type === "curve") ? (n.data?.brushId || "crescent_blade") : null;
+    const trimId = v => (typeof v === "string" ? v.trim() : "") || null;
+    let textureId = (n.type === "ribbon" || n.type === "curve") ? (trimId(n.data?.brushId) || "crescent_blade") : null;
     let paletteId = null, paletteDerive = null, elementId = null, elementPaletteId = null;
     const resolveElPal = eid => {
       const pw = wires.find(x => x && x.to === eid && x.port === "palette");
@@ -523,22 +524,22 @@ export function compileVfxFile(fileObj, registry) {
       const derive = (pn.data?.derive && typeof pn.data.derive === "object" && !Array.isArray(pn.data.derive))
         ? pn.data.derive
         : null;
-      return { id: pn.data?.assetId || null, derive };
+      return { id: trimId(pn.data?.assetId), derive };
     };
     let elementPaletteDerive = null;
     const traits = [];
     for (const w of incoming) {
       const src = byId.get(w.from);
       if (!src || src.bypass) continue;
-      if (w.port === "texture" && src.type === "texture") textureId = src.data?.assetId || textureId;
+      if (w.port === "texture" && src.type === "texture") textureId = trimId(src.data?.assetId) || textureId;
       else if (w.port === "palette" && src.type === "palette") {
-        paletteId = src.data?.assetId || null;
+        paletteId = trimId(src.data?.assetId);
         paletteDerive = (src.data?.derive && typeof src.data.derive === "object" && !Array.isArray(src.data.derive))
           ? src.data.derive
           : null;
       }
       else if (w.port === "element" && src.type === "element") {
-        elementId = src.data?.assetId || null;
+        elementId = trimId(src.data?.assetId);
         const ep = resolveElPal(src.id);
         elementPaletteId = ep.id;
         elementPaletteDerive = ep.derive;
@@ -550,8 +551,8 @@ export function compileVfxFile(fileObj, registry) {
         const normTraitDerive = normalizePaletteDerive(tp.derive);
         traits.push({
           instanceId: src.id,
-          traitId: src.data?.assetId,
-          elementId: validEl ? en.data?.assetId : null,
+          traitId: trimId(src.data?.assetId),
+          elementId: validEl ? trimId(en.data?.assetId) : null,
           paletteId: tp.id,
           ...(normTraitDerive ? { paletteDerive: normTraitDerive } : {}),
           params: { ...(src.data?.params || {}) }
@@ -632,7 +633,7 @@ export function compileVfxFile(fileObj, registry) {
         emitter: d, motion: d.motion || null, traits, ...extras
       });
     } else {
-      const bodyId = n.data?.assetId || "hit_burst";
+      const bodyId = trimId(n.data?.assetId) || "hit_burst";
       const def = registry?.get("body", bodyId);
       const fStart = safeNum(n.data?.frameStart, 0);
       const durSec = Number.isFinite(def?.durationSec) && def.durationSec > 0 ? def.durationSec : 0.8;
@@ -915,8 +916,9 @@ export function validateVfxFile(obj, registry = null) {
         validatePaletteDeriveObj(n.data.derive, `节点 "${n.id}" 的 derive`, errors);
       }
       if (registry && ["texture", "body", "trait", "element", "palette", "mc_shader", "mc_postfx"].includes(n.type)) {
-        const hasAsset = Boolean(registry?.get?.(n.type, n.data?.assetId))
-          || (n.type === "palette" && customPaletteIds.has(n.data?.assetId));
+        const aid = typeof n.data?.assetId === "string" ? n.data.assetId.trim() : "";
+        const hasAsset = Boolean(registry?.get?.(n.type, aid))
+          || (n.type === "palette" && customPaletteIds.has(aid));
         if (!n.data?.custom && n.data?.assetId && !hasAsset) {
           errors.push(`节点 "${n.id}" 引用了不存在的 ${n.type} 资产: "${n.data.assetId}"`);
         }

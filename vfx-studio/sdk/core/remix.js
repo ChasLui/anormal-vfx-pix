@@ -48,6 +48,14 @@ function resolveCandidatePool(customList, assetType, registry, fallbackList, exc
   let pool;
   if (Array.isArray(customList) && customList.length > 0) {
     pool = customList.filter(id => typeof id === "string" && id.trim()).map(id => id.trim());
+  } else if (registry && typeof registry.listCurated === "function") {
+    pool = registry.listCurated(assetType).map(a => a.id);
+    if (typeof registry.listCustom === "function") {
+      for (const a of registry.listCustom(assetType)) {
+        if (a?.id) pool.push(a.id);
+      }
+    }
+    if (extraIds && extraIds.size > 0) pool.push(...extraIds);
   } else if (registry && typeof registry.list === "function") {
     pool = registry.list(assetType).map(a => a.id);
     if (extraIds && extraIds.size > 0) pool.push(...extraIds);
@@ -262,7 +270,8 @@ export function remixVfxFile(
         nodes.push({ id: eid, type: "element", x: 70, y: 360, bypass: false, data: { assetId: chosenEl } });
         wires.push({ id: allocUniqueId(wireIds, "w_rx_el"), from: eid, to: layerNodes[0].id, port: "element" });
       }
-      const tag = ELEMENT_TAG_MAP[chosenEl];
+      const baseEl = registry?.get?.("element", chosenEl)?.baseElementId || chosenEl;
+      const tag = ELEMENT_TAG_MAP[chosenEl] || ELEMENT_TAG_MAP[baseEl];
       if (tag && ELEMENT_IDS.includes(tag)) {
         variant.elements = [tag];
       }

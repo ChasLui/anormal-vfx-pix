@@ -121,6 +121,11 @@ export interface BodyAsset {
   archetype: BodyArchetype;
   durationSec: number;
   description: string;
+  family?: string;
+  baseId?: string;
+  baseBodyId?: string;
+  curated?: boolean;
+  tags?: string[];
   defaultPalette?: string;
   audio: { material: AudioMaterialId | (string & {}) };
   draw(surf: IndexSurfaceLike, t: number): RenderTelemetry;
@@ -150,6 +155,11 @@ export interface TextureAsset {
   type: "texture";
   name: string;
   description: string;
+  family?: string;
+  baseId?: string;
+  baseTextureId?: string;
+  curated?: boolean;
+  tags?: string[];
   darkRim?: boolean;
   audio: { material: AudioMaterialId | (string & {}) };
   timeline(life: number, revealFrac: number): TextureTimelineState;
@@ -183,10 +193,18 @@ export interface TraitAsset {
   stage: TraitStage;
   name: string;
   description: string;
+  family?: string;
+  baseId?: string;
+  baseTraitId?: string;
+  audioTraitId?: string;
+  curated?: boolean;
+  tags?: string[];
   /** Declare true if this trait maintains frame-to-frame history in ctx.state so sparse preview warms up automatically without editing pipeline.js. */
   stateful?: boolean;
   /** Declare true if this trait reads surf.edgeDist / edgePoints / hotPoints. */
   needsFields?: boolean;
+  /** Declare false if this trait does not require chamfer edgeDist even when needsFields is true. */
+  needsDist?: boolean;
   params?: Record<string, TraitParamSpec>;
   apply(surf: IndexSurfaceLike, ctx: TraitApplyContext, params: Record<string, number>): void;
 }
@@ -214,6 +232,11 @@ export interface ElementAsset {
   name: string;
   audioKit: string;
   description: string;
+  family?: string;
+  baseId?: string;
+  baseElementId?: string;
+  curated?: boolean;
+  tags?: string[];
   /** 7 Rec.709 luminance-monotonic #rrggbb colors (dark -> bright). */
   palette: [string, string, string, string, string, string, string];
   motion: ElementMotionParams;
@@ -225,6 +248,10 @@ export interface PaletteAsset {
   type?: "palette";
   name: string;
   description?: string;
+  family?: string;
+  baseId?: string;
+  curated?: boolean;
+  tags?: string[];
   colors: [string, string, string, string, string, string, string];
   custom?: boolean;
 }
@@ -292,6 +319,120 @@ export interface ElementAcousticKit {
     start?: number,
     end?: number
   ): { L: Float32Array; R: Float32Array };
+}
+
+export type AssetType = "texture" | "body" | "trait" | "element" | "palette" | "mc_shader" | "mc_postfx";
+export type McShaderKind =
+  | "mc_energy_mesh"
+  | "mc_ink_gold"
+  | "mc_plasma_volumetric"
+  | "mc_hex_shield"
+  | "mc_magic_sigil"
+  | "mc_pixel_relief";
+export type McPostFxStage = "bloom" | "lighting" | "outline" | "exposure" | "warp" | "impact";
+
+export interface McParamSpec {
+  type: "range" | "select";
+  label: string;
+  value: number | string;
+  min?: number;
+  max?: number;
+  step?: number;
+  options?: Array<{ value: string; label: string }>;
+}
+
+export interface McShaderAsset {
+  id: string;
+  type: "mc_shader";
+  name: string;
+  tag?: string;
+  shaderKind: McShaderKind;
+  blendMode: string;
+  description: string;
+  params: Record<string, McParamSpec>;
+  family?: string;
+  baseId?: string;
+  curated?: boolean;
+  tags?: string[];
+}
+
+export interface McPostFxAsset {
+  id: string;
+  type: "mc_postfx";
+  name: string;
+  tag?: string;
+  stage: McPostFxStage;
+  description: string;
+  params: Record<string, McParamSpec>;
+  family?: string;
+  baseId?: string;
+  curated?: boolean;
+  tags?: string[];
+}
+
+export interface AssetMeta {
+  id: string;
+  type: AssetType;
+  name: string;
+  description: string;
+  family: string;
+  baseId: string;
+  curated: boolean;
+  tags: string[];
+}
+
+export interface AssetQueryOptions {
+  q?: string;
+  search?: string;
+  family?: string | string[];
+  baseId?: string;
+  curated?: boolean;
+  tag?: string;
+  tags?: string[];
+  offset?: number;
+  limit?: number;
+}
+
+export interface AssetQueryResult {
+  total: number;
+  offset: number;
+  limit: number;
+  items: AssetMeta[];
+  facets: {
+    families: Record<string, number>;
+    curatedCount: number;
+    totalCount: number;
+  };
+}
+
+export interface AssetTypeStats {
+  total: number;
+  builtin: number;
+  curated: number;
+  procedural: number;
+  custom: number;
+}
+
+export interface AssetCatalogStats {
+  total: number;
+  builtin: number;
+  curated: number;
+  procedural: number;
+  custom: number;
+  byType: Record<AssetType, AssetTypeStats>;
+}
+
+export interface AssetRegistry {
+  get(type: AssetType, id: string): BodyAsset | TextureAsset | TraitAsset | ElementAsset | PaletteAsset | McShaderAsset | McPostFxAsset | null;
+  has(type: AssetType, id: string): boolean;
+  getMeta(type: AssetType, id: string): AssetMeta | null;
+  list(type: AssetType): Array<BodyAsset | TextureAsset | TraitAsset | ElementAsset | PaletteAsset | McShaderAsset | McPostFxAsset>;
+  listCurated(type: AssetType): Array<BodyAsset | TextureAsset | TraitAsset | ElementAsset | PaletteAsset | McShaderAsset | McPostFxAsset>;
+  listCustom(type: AssetType): Array<BodyAsset | TextureAsset | TraitAsset | ElementAsset | PaletteAsset | McShaderAsset | McPostFxAsset>;
+  query(type: AssetType, opts?: AssetQueryOptions): AssetQueryResult;
+  getStats(): AssetCatalogStats;
+  register(type: AssetType, asset: Record<string, unknown>): void;
+  readonly cacheKey: string;
 }
 
 export interface VfxFile {

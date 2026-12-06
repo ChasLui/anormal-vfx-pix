@@ -1,11 +1,10 @@
 /**
  * VFX Studio Main Entrypoint (V7: Game-Developer Taxonomy + Disk File System + Game Preview Panel)
  */
-import { createRegistry } from "../sdk/assets/registry.js";
+import { createRegistry, resolveCustomPaletteBatch } from "../sdk/assets/registry.js";
 import { renderClip, renderClipFrame } from "../sdk/core/pipeline.js";
 import { clamp } from "../sdk/core/math.js";
 import { createVfxFile, migrateFromVfxGraph } from "../sdk/core/vfx-file.js";
-import { derivePaletteColors } from "../sdk/core/palette-derive.js";
 
 import { BakePool } from "./bake-pool.js";
 import { ProjectFS } from "./project-fs.js";
@@ -103,24 +102,14 @@ function getEffectiveCustomPalettes(fileObj = null) {
   const embedded = Array.isArray(fileObj?.customPalettes)
     ? fileObj.customPalettes.filter(p => p && typeof p.id === "string" && p.id.trim())
     : [];
-  if (!embedded.length) return customPalettes;
-  const byId = new Map();
-  for (const p of customPalettes) {
-    if (p?.id) byId.set(p.id, p);
-  }
-  const baseReg = createRegistry([...byId.values()], loadedGenAssets);
-  for (const p of embedded) {
-    if (Array.isArray(p.colors) && p.colors.length === 7) {
-      byId.set(p.id, p);
-    } else if (p.derive && typeof p.derive === "object") {
-      const refId = p.basePaletteId || p.baseId || "mono";
-      const basePal = byId.get(refId) || baseReg.get("palette", refId) || baseReg.get("palette", "mono");
-      const baseColors = basePal?.colors || basePal?.palette || ["#0d0f14", "#2a2f3a", "#4a5262", "#737d90", "#a3acbd", "#d4d9e3", "#ffffff"];
-      const { derive: _bakedDerive, ...rest } = p;
-      byId.set(p.id, { ...rest, colors: derivePaletteColors(baseColors, p.derive) });
-    }
-  }
-  return [...byId.values()];
+  if (!embedded.length && !customPalettes.length) return [];
+  const lookup = loadedGenAssets.length
+    ? (() => {
+        const genReg = createRegistry([], loadedGenAssets);
+        return id => genReg.get("palette", id);
+      })()
+    : undefined;
+  return resolveCustomPaletteBatch([...customPalettes, ...embedded], lookup);
 }
 
 // @section rebuild_registry | 重建包含全局与工程内嵌自定义色板及动态资产的注册表

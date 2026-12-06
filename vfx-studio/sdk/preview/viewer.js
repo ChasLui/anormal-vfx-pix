@@ -325,7 +325,8 @@ function updateHuePreview() {
     if (pn?.data?.assetId) palId = pn.data.assetId;
     if (pn?.data?.derive && typeof pn.data.derive === "object") baseDerive = pn.data.derive;
   }
-  const pal = activeReg.get("palette", palId) || activeReg.list("palette")[0];
+  const pal = activeReg.get("palette", palId)
+    || (typeof activeReg.listCurated === "function" ? activeReg.listCurated("palette")[0] : activeReg.list("palette")[0]);
   const baseColors = pal?.colors || pal?.palette || [];
   const effDerive = state.sdkHueShift !== 0
     ? { ...(baseDerive || {}), hueShift: state.sdkHueShift }
@@ -478,7 +479,7 @@ async function tryBootSdk() {
   }
   try {
     const [
-      { createRegistry },
+      { createRegistry, resolveCustomPaletteBatch },
       { compileVfxFile },
       { renderClip },
       { bakeClipAudio },
@@ -503,6 +504,7 @@ async function tryBootSdk() {
     const wasmAudio = Boolean(wasmAudioMod?.HAS_WASM_AUDIO);
     state.sdk = {
       createRegistry,
+      resolveCustomPaletteBatch,
       registry,
       compileVfxFile,
       renderClip,
@@ -519,16 +521,19 @@ async function tryBootSdk() {
       el.innerHTML = (withNone ? `<option value="">无（白模 / 中性）</option>` : "") +
         list.map(a => `<option value="${esc(a.id)}">${esc(a.name)} (${esc(a.id)})</option>`).join("");
     };
-    fillSel("sdk-tex", registry.list("texture"));
-    fillSel("sdk-body", registry.list("body"));
-    fillSel("sdk-pal", registry.list("palette"));
+    const listForPicker = type => (typeof registry.listCurated === "function"
+      ? registry.listCurated(type)
+      : registry.list(type));
+    fillSel("sdk-tex", listForPicker("texture"));
+    fillSel("sdk-body", listForPicker("body"));
+    fillSel("sdk-pal", listForPicker("palette"));
     document.getElementById("sdk-pal").value = "azure";
-    fillSel("sdk-elem", registry.list("element"), true);
+    fillSel("sdk-elem", listForPicker("element"), true);
     document.getElementById("sdk-elem").value = "fire";
 
     const trWrap = document.getElementById("sdk-traits");
     trWrap.innerHTML = "";
-    for (const tr of registry.list("trait")) {
+    for (const tr of listForPicker("trait")) {
       const b = document.createElement("button");
       b.type = "button";
       b.className = `chip ${state.sdkTraits.has(tr.id) ? "active" : ""}`;
@@ -619,24 +624,15 @@ function syncSdkAudioBuffer(autoPlay = false) {
 // @section run_sdk_bake | 按当前资产组合或工程文件即时烘焙序列帧与 DSP 音效
 function runSdkBake(autoPlay = false) {
   if (!state.sdk) return;
-  const { createRegistry, registry: baseRegistry, compileVfxFile, renderClip, bakeClipAudio, inspectVfxRender, derivePaletteColors } = state.sdk;
+  const { createRegistry, resolveCustomPaletteBatch, registry: baseRegistry, compileVfxFile, renderClip, bakeClipAudio, inspectVfxRender } = state.sdk;
   let activeRegistry = baseRegistry;
   let proj;
 
   if (state.sdkVfxFile) {
-    const embedded = Array.isArray(state.sdkVfxFile.customPalettes)
-      ? state.sdkVfxFile.customPalettes.filter(p => p && typeof p.id === "string" && p.id.trim()).map(p => {
-          if (Array.isArray(p.colors) && p.colors.length === 7) return p;
-          if (p.derive && typeof p.derive === "object") {
-            const refId = p.basePaletteId || p.baseId || "mono";
-            const bp = baseRegistry.get("palette", refId) || baseRegistry.get("palette", "mono");
-            const bc = bp?.colors || bp?.palette || ["#0d0f14", "#2a2f3a", "#4a5262", "#737d90", "#a3acbd", "#d4d9e3", "#ffffff"];
-            const { derive: _bakedDerive, ...rest } = p;
-            return { ...rest, colors: derivePaletteColors(bc, p.derive) };
-          }
-          return p;
-        })
-      : [];
+    const embedded = resolveCustomPaletteBatch(
+      state.sdkVfxFile.customPalettes,
+      id => baseRegistry.get("palette", id)
+    );
     if (embedded.length) activeRegistry = createRegistry(embedded);
     proj = compileVfxFile(state.sdkVfxFile, activeRegistry);
     for (const layer of proj.layers) {

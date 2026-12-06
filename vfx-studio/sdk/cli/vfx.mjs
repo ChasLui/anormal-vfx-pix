@@ -32,7 +32,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createRegistry } from "../assets/registry.js";
+import { ASSET_TYPES, createRegistry } from "../assets/registry.js";
 import {
   CURATED_TEMPLATE_FILES,
   getTemplateById,
@@ -73,7 +73,7 @@ const USAGE = [
   "VFX Studio SDK CLI",
   "  doctor [--fix] [--install-cli=claude|codex|gemini] [--port=<p>] [--json]",
   "  setup [--install-cli=claude|codex|gemini] [--port=<p>] [--json]",
-  "  list",
+  "  list [--type=<assetType>] [--q=<text>] [--family=<id>] [--curated] [--offset=<n>] [--limit=<n>] [--all]",
   "  validate [file.vfx.json | --all] [--json]",
   "  create <preset> <out.vfx.json> [--name=<name>] | create --template=<id> <out.vfx.json> [--name=<name>]",
   "  render <file.vfx.json|proj.json|template:id> <outDir> [--prefix=<p>] [--gif] [--apng] [--atlas=<fmt>] [--trim] [--fps=<1..120>] [--scale=<1..4>]",
@@ -84,7 +84,7 @@ const USAGE = [
   "  mc3d <file.vfx.json|dir> <outDir> [--ns=<ns>] [--no-manifest]",
   "  check <texture|body|trait|element> <asset.js> [--audio]",
   "  generate <body|texture|trait|element|palette> \"<prompt>\" [--mode=fast|deep] [--audio] [--out=<file>] [--sketch=<req.json>] [--edit-kind=<k> --edit-id=<id>] [--regenerate]",
-  "  palette <install <palette.json> | list | derive <baseId|--colors=...> [options]>",
+  "  palette <install <palette.json> | list [--q=<text>] [--family=<id>] [--curated] [--offset=<n>] [--limit=<n>] [--all] | derive <baseId|--colors=...> [options]>",
   "  preview [port]",
   "  mcp",
   "",
@@ -109,8 +109,16 @@ const COMMAND_HELP = {
   ].join("\n"),
   list: [
     "VFX Studio SDK CLI — list",
-    "Usage: vfx list",
-    "Prints registered node types, textures, bodies, traits, elements, palettes, mcShaders, mcPostFx, and templates as JSON."
+    "Usage: vfx list [--type=<assetType>] [--q=<text>] [--family=<id>] [--curated] [--offset=<n>] [--limit=<n>] [--all]",
+    "Prints registered node types, textures, bodies, traits, elements, palettes, mcShaders, mcPostFx, assetStats (8,200+ built-in nodes), and templates as JSON.",
+    "Options:",
+    `  --type=<kind>                Filter & paginate one asset type (${ASSET_TYPES.join(" | ")})`,
+    "  --q=<text>                   Search text across asset id, name, description, family, and tags",
+    "  --family=<id>                Filter assets by curated family/baseId",
+    "  --curated                    Include only curated legacy assets",
+    "  --offset=<n>                 Pagination offset (default: 0)",
+    "  --limit=<0..5000>            Pagination limit (default: 50 when filtering)",
+    "  --all                        Include all 8,200+ built-in assets in full summary output"
   ].join("\n"),
   validate: [
     "VFX Studio SDK CLI — validate",
@@ -235,9 +243,16 @@ const COMMAND_HELP = {
     "VFX Studio SDK CLI — palette",
     "Usage:",
     "  vfx palette install <palette.json>",
-    "  vfx palette list",
+    "  vfx palette list [--q=<text>] [--family=<id>] [--curated] [--offset=<n>] [--limit=<n>] [--all]",
     "  vfx palette derive <baseId> [--id=<id>] [--name=<name>] [--description=<text>] [--hue=<deg>] [--sat=<n>] [--temp=<n>] [--contrast=<n>] [--light-shift=<-1..1>] [--invert] [--no-monotonic] [--preset=<name>] [--out=<file>] [--install]",
     "  vfx palette derive --colors=#c0,#c1,#c2,#c3,#c4,#c5,#c6 [options]",
+    "List options:",
+    "  --q=<text>                   Search palettes by id, name, description, family, or tag",
+    "  --family=<id>                Filter palettes by curated family/baseId",
+    "  --curated                    Include only curated palettes",
+    "  --offset=<n>                 Pagination offset (default: 0)",
+    "  --limit=<0..5000>            Pagination limit (default: 50 when filtering)",
+    "  --all                        Return all 2,300+ built-in and custom palettes",
     `Derive presets: ${Object.keys(PALETTE_DERIVE_PRESETS).join(" | ")}`
   ].join("\n"),
   preview: [
@@ -255,7 +270,7 @@ const COMMAND_HELP = {
 const COMMAND_FLAGS = {
   doctor: new Set(["fix", "json", "install-cli", "port", "install", "y"]),
   setup: new Set(["fix", "json", "install-cli", "port", "install", "y"]),
-  list: new Set(),
+  list: new Set(["type", "q", "family", "curated", "offset", "limit", "all"]),
   validate: new Set(["all", "json"]),
   create: new Set(["name", "template"]),
   render: new Set(["prefix", "gif", "apng", "atlas", "trim", "fps", "scale"]),
@@ -266,7 +281,7 @@ const COMMAND_FLAGS = {
   mc3d: new Set(["ns", "no-manifest"]),
   check: new Set(["audio"]),
   generate: new Set(["mode", "audio", "out", "sketch", "edit-kind", "edit-id", "regenerate"]),
-  palette: new Set(["id", "name", "description", "colors", "hue", "sat", "temp", "contrast", "light-shift", "invert", "no-monotonic", "preset", "out", "install"]),
+  palette: new Set(["id", "name", "description", "colors", "hue", "sat", "temp", "contrast", "light-shift", "invert", "no-monotonic", "preset", "out", "install", "q", "family", "curated", "offset", "limit", "all"]),
   preview: new Set(),
   mcp: new Set(),
   help: new Set()
@@ -275,12 +290,13 @@ const VALUE_FLAGS = new Set([
   "name", "template", "description", "colors", "prefix", "mode", "out", "sketch", "edit-kind", "edit-id", "install-cli", "port",
   "pack", "ns", "frame", "size", "fps", "material", "anchor", "max-frame",
   "atlas", "scale", "count", "seed", "palettes", "elements", "traits", "hue-shift", "seeds", "max",
-  "id", "hue", "sat", "temp", "contrast", "light-shift", "preset"
+  "id", "hue", "sat", "temp", "contrast", "light-shift", "preset",
+  "type", "q", "family", "offset", "limit"
 ]);
 const BOOLEAN_FLAGS = new Set([
   "all", "audio", "fix", "json", "install", "regenerate", "y", "help", "split", "no-manifest",
   "gif", "apng", "trim", "no-audio", "per-frame", "no-vary-seed", "no-vary-palette", "vary-element", "vary-trait",
-  "vary-symmetry", "vary-timing", "stdout", "inspect", "no-contact", "invert", "no-monotonic"
+  "vary-symmetry", "vary-timing", "stdout", "inspect", "no-contact", "invert", "no-monotonic", "curated"
 ]);
 
 // @section parse_args | 解析 CLI 位置参数与长短选项并防止布尔选项吞噬参数
@@ -988,6 +1004,11 @@ export function validateBuiltInAssets(reg, sdkRoot) {
   const VALID_ARCHETYPES = new Set(["detached", "impact"]);
   const VALID_STAGES = new Set(["trail", "surface", "deform", "overlay"]);
   const VALID_TRAIT_AUDIO_KINDS = new Set(["insert", "send"]);
+  const VALID_MC_SHADER_KINDS = new Set([
+    "mc_energy_mesh", "mc_ink_gold", "mc_plasma_volumetric", "mc_hex_shield", "mc_magic_sigil", "mc_pixel_relief"
+  ]);
+  const VALID_MC_BLEND_MODES = new Set(["dual_body_glow", "dual_ink_gold", "additive", "alpha_glow"]);
+  const VALID_MC_POSTFX_STAGES = new Set(["bloom", "lighting", "outline", "exposure", "warp", "impact"]);
 
   // 1. Snake-case IDs & uniqueness across built-in asset categories
   for (const type of ["texture", "body", "trait", "element", "palette", "mc_shader", "mc_postfx"]) {
@@ -1074,6 +1095,7 @@ export function validateBuiltInAssets(reg, sdkRoot) {
     return true;
   };
 
+  const verifiedAcousticKits = new Set();
   for (const el of reg.list("element")) {
     const ls = el.palette.map(lum);
     for (let i = 1; i < ls.length; i++) if (ls[i] < ls[i - 1] - 2) issues.push(`Element ${el.id} ramp not monotonic at index ${i}`);
@@ -1098,11 +1120,15 @@ export function validateBuiltInAssets(reg, sdkRoot) {
     if (!e1.every((v, i) => v === e2[i])) {
       issues.push(`Element ${el.id} decorate() is non-deterministic`);
     }
-    const kit = getElementKit(el.audioKit || el.id);
+    const kitId = el.audioKit || el.id;
+    const kit = getElementKit(kitId);
     if (!kit || typeof kit.colorAudio !== "function" || !kit.loopL?.length || !kit.hits?.length) {
       issues.push(`Element ${el.id} missing complete acoustic kit in sdk/audio/element_kits.js`);
       continue;
     }
+    const kitKey = kit.id || kitId;
+    if (verifiedAcousticKits.has(kitKey)) continue;
+    verifiedAcousticKits.add(kitKey);
     if (typeof kit.audioTag !== "string" || !kit.audioTag.trim() || !Number.isFinite(kit.pitchDrift)) {
       issues.push(`Element ${el.id} acoustic kit must define non-empty audioTag and finite pitchDrift`);
     }
@@ -1167,7 +1193,7 @@ export function validateBuiltInAssets(reg, sdkRoot) {
       issues.push(`Trait ${tr.id} leaked mutable state across instances or is non-deterministic (store state in ctx.state)`);
     }
 
-    const fx = TRAIT_AUDIO_FX[tr.id];
+    const fx = TRAIT_AUDIO_FX[tr.id] || TRAIT_AUDIO_FX[tr.audioTraitId || tr.baseTraitId];
     if (!fx || typeof fx.apply !== "function") {
       issues.push(`Trait ${tr.id} missing DSP processor in sdk/audio/trait_fx.js`);
       continue;
@@ -1270,7 +1296,117 @@ export function validateBuiltInAssets(reg, sdkRoot) {
     }
   }
 
+  const checkParamSpecs = (label, params) => {
+    if (!params || typeof params !== "object" || Array.isArray(params)) {
+      issues.push(`${label} must declare a params object`);
+      return;
+    }
+    for (const [key, spec] of Object.entries(params)) {
+      if (!spec || typeof spec !== "object") {
+        issues.push(`${label} param "${key}" must be an object`);
+        continue;
+      }
+      if (spec.type === "range") {
+        if (!Number.isFinite(spec.value) || !Number.isFinite(spec.min) || !Number.isFinite(spec.max) || spec.min > spec.max) {
+          issues.push(`${label} range param "${key}" has non-finite or inverted bounds`);
+        } else if (spec.value < spec.min - 1e-6 || spec.value > spec.max + 1e-6) {
+          issues.push(`${label} range param "${key}" value ${spec.value} out of [${spec.min}, ${spec.max}]`);
+        }
+      } else if (spec.type === "select") {
+        if (!Array.isArray(spec.options) || spec.options.length === 0 || !spec.options.some(o => o && o.value === spec.value)) {
+          issues.push(`${label} select param "${key}" value "${spec.value}" not in declared options`);
+        }
+      }
+    }
+  };
+
+  for (const sh of reg.list("mc_shader")) {
+    if (!VALID_MC_SHADER_KINDS.has(sh.shaderKind)) {
+      issues.push(`MC shader ${sh.id} has invalid shaderKind "${sh.shaderKind}"`);
+    }
+    if (!VALID_MC_BLEND_MODES.has(sh.blendMode)) {
+      issues.push(`MC shader ${sh.id} has invalid blendMode "${sh.blendMode}"`);
+    }
+    checkParamSpecs(`MC shader ${sh.id}`, sh.params);
+  }
+
+  for (const pf of reg.list("mc_postfx")) {
+    if (!VALID_MC_POSTFX_STAGES.has(pf.stage)) {
+      issues.push(`MC postfx ${pf.id} has invalid stage "${pf.stage}"`);
+    }
+    checkParamSpecs(`MC postfx ${pf.id}`, pf.params);
+  }
+
   return issues;
+}
+
+// @section cli_asset_helpers | 合并精选与自定义资产并按类型格式化 CLI 输出项
+function mergeCuratedAndCustomCli(reg, type) {
+  const curated = typeof reg.listCurated === "function" ? reg.listCurated(type) : reg.list(type);
+  const custom = typeof reg.listCustom === "function" ? reg.listCustom(type) : [];
+  if (!custom.length) return curated;
+  const seen = new Set(curated.map(item => item.id));
+  const out = curated.slice();
+  for (const item of custom) {
+    if (!seen.has(item.id)) {
+      out.push(item);
+      seen.add(item.id);
+    }
+  }
+  return out;
+}
+
+function formatCliAsset(type, x) {
+  if (type === "texture") {
+    return { id: x.id, name: x.name, material: x.audio?.material, family: x.family, curated: Boolean(x.curated), ...(x.aiGenerated ? { aiGenerated: true } : {}) };
+  }
+  if (type === "body") {
+    return { id: x.id, name: x.name, archetype: x.archetype, durationSec: x.durationSec, family: x.family, curated: Boolean(x.curated), ...(x.aiGenerated ? { aiGenerated: true } : {}) };
+  }
+  if (type === "trait") {
+    return { id: x.id, name: x.name, stage: x.stage, family: x.family, curated: Boolean(x.curated), ...(x.aiGenerated ? { aiGenerated: true } : {}) };
+  }
+  if (type === "element") {
+    return { id: x.id, name: x.name, motion: x.motion, family: x.family, curated: Boolean(x.curated), ...(x.aiGenerated ? { aiGenerated: true } : {}) };
+  }
+  if (type === "palette") {
+    return { id: x.id, name: x.name, custom: Boolean(x.custom), family: x.family, curated: Boolean(x.curated) };
+  }
+  if (type === "mc_shader") {
+    return { id: x.id, name: x.name, shaderKind: x.shaderKind, blendMode: x.blendMode, family: x.family, curated: Boolean(x.curated), ...(x.aiGenerated ? { aiGenerated: true } : {}) };
+  }
+  if (type === "mc_postfx") {
+    return { id: x.id, name: x.name, stage: x.stage, family: x.family, curated: Boolean(x.curated), ...(x.aiGenerated ? { aiGenerated: true } : {}) };
+  }
+  return { id: x.id, name: x.name };
+}
+
+function queryCliAssets(reg, type, { q, family, curated, offset, limit, formatItem = null }) {
+  const safeOffset = offset === Infinity
+    ? Number.MAX_SAFE_INTEGER
+    : (Number.isFinite(offset) ? Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Math.floor(offset))) : 0);
+  const safeLimit = Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : 50;
+  const page = reg.query(type, {
+    ...(q ? { q } : {}),
+    ...(family ? { family } : {}),
+    ...(curated === true ? { curated: true } : {}),
+    offset: safeLimit === 0 ? 0 : safeOffset,
+    limit: safeLimit === 0 ? 1 : safeLimit
+  });
+  const effectiveOffset = safeLimit === 0 ? Math.min(safeOffset, page.total) : page.offset;
+  const rawItems = safeLimit === 0
+    ? []
+    : page.items.map(meta => reg.get(type, meta.id)).filter(Boolean);
+  const mapper = formatItem || (item => formatCliAsset(type, item));
+  const items = rawItems.map(mapper);
+  return {
+    filtered: page.total,
+    offset: effectiveOffset,
+    limit: safeLimit,
+    hasMore: effectiveOffset + items.length < page.total,
+    facets: page.facets,
+    items
+  };
 }
 
 // @section run_cli | 执行主命令行路由与异常处理
@@ -1299,23 +1435,68 @@ async function runCli(argv) {
     const forward = cmdIdx >= 0 ? [...argv.slice(0, cmdIdx), ...argv.slice(cmdIdx + 1)] : argv;
     await runDoctor(cmd === "setup" ? ["--fix", ...forward] : forward);
   } else if (cmd === "list") {
-    const extraAssets = await loadOptionalGeneratedAssets();
-    const reg = createRegistry(loadCatalogPalettes(sdkRoot), extraAssets);
-    const tplStats = getTemplateStats();
-    const tplList = listTemplateMeta().templates.map(t => t.file);
-    console.log(JSON.stringify({
-      nodeTypes: [...PIXEL_NODE_TYPES],
-      textures: reg.list("texture").map(x => ({ id: x.id, name: x.name, material: x.audio?.material, ...(x.aiGenerated ? { aiGenerated: true } : {}) })),
-      bodies: reg.list("body").map(x => ({ id: x.id, name: x.name, archetype: x.archetype, durationSec: x.durationSec, ...(x.aiGenerated ? { aiGenerated: true } : {}) })),
-      traits: reg.list("trait").map(x => ({ id: x.id, name: x.name, stage: x.stage, ...(x.aiGenerated ? { aiGenerated: true } : {}) })),
-      elements: reg.list("element").map(x => ({ id: x.id, name: x.name, motion: x.motion, ...(x.aiGenerated ? { aiGenerated: true } : {}) })),
-      palettes: reg.list("palette").map(x => ({ id: x.id, name: x.name, custom: Boolean(x.custom) })),
-      mcShaders: (reg.list?.("mc_shader") || []).map(x => ({ id: x.id, name: x.name, shaderKind: x.shaderKind, blendMode: x.blendMode })),
-      mcPostFx: (reg.list?.("mc_postfx") || []).map(x => ({ id: x.id, name: x.name, stage: x.stage })),
-      templateCount: tplStats.total,
-      templateStats: tplStats,
-      templates: tplList
-    }, null, 2));
+    try {
+      const extraAssets = await loadOptionalGeneratedAssets();
+      const reg = createRegistry(loadCatalogPalettes(sdkRoot), extraAssets);
+      const assetStats = reg.getStats();
+      const q = typeof flags.q === "string" ? flags.q.trim() : "";
+      const family = typeof flags.family === "string" ? flags.family.trim() : "";
+      const curated = Boolean(flags.curated);
+      const hasOffset = flags.offset !== undefined;
+      const hasLimit = flags.limit !== undefined;
+      const offset = hasOffset ? parseCliIntRange(flags.offset, "offset", 0, 1000000) : 0;
+      const limit = hasLimit ? parseCliIntRange(flags.limit, "limit", 0, 5000) : (flags.all ? 5000 : 50);
+
+      if (flags.type !== undefined) {
+        const assetType = String(flags.type).trim();
+        if (!ASSET_TYPES.includes(assetType)) {
+          failJson(`Invalid --type "${flags.type}". Expected one of: ${ASSET_TYPES.join(", ")}`);
+          return;
+        }
+        const page = queryCliAssets(reg, assetType, { q, family, curated, offset, limit });
+        console.log(JSON.stringify({
+          type: assetType,
+          assetCount: assetStats.total,
+          assetStats,
+          total: assetStats.byType[assetType].total,
+          filtered: page.filtered,
+          offset: page.offset,
+          limit: page.limit,
+          hasMore: page.hasMore,
+          facets: page.facets,
+          items: page.items
+        }, null, 2));
+        return;
+      }
+
+      const hasQuery = Boolean(q || family || curated || hasOffset || hasLimit);
+      const pickList = type => {
+        if (hasQuery) {
+          return queryCliAssets(reg, type, { q, family, curated, offset, limit }).items;
+        }
+        const source = flags.all ? reg.list(type) : mergeCuratedAndCustomCli(reg, type);
+        return source.map(x => formatCliAsset(type, x));
+      };
+      const tplStats = getTemplateStats();
+      const tplList = listTemplateMeta().templates.map(t => t.file);
+      console.log(JSON.stringify({
+        nodeTypes: [...PIXEL_NODE_TYPES],
+        textures: pickList("texture"),
+        bodies: pickList("body"),
+        traits: pickList("trait"),
+        elements: pickList("element"),
+        palettes: pickList("palette"),
+        mcShaders: pickList("mc_shader"),
+        mcPostFx: pickList("mc_postfx"),
+        assetCount: assetStats.total,
+        assetStats,
+        templateCount: tplStats.total,
+        templateStats: tplStats,
+        templates: tplList
+      }, null, 2));
+    } catch (err) {
+      failJson(err.message);
+    }
   } else if (cmd === "validate") {
     const customPalettes = loadCatalogPalettes(sdkRoot);
     const reg = createRegistry(customPalettes);
@@ -1422,6 +1603,8 @@ async function runCli(argv) {
       checkedTraits: reg.list("trait").length,
       checkedElements: reg.list("element").length,
       checkedPalettes: reg.list("palette").length,
+      checkedMcShaders: reg.list("mc_shader").length,
+      checkedMcPostFx: reg.list("mc_postfx").length,
       checkedTemplates,
       checkedPixelTemplates,
       checkedMc3dTemplates,
@@ -2061,25 +2244,93 @@ async function runCli(argv) {
   } else if (cmd === "palette") {
     const action = rest[1];
     const providedFlags = Object.keys(flags).filter(k => k !== "help");
+    const PALETTE_LIST_FLAGS = new Set(["q", "family", "curated", "offset", "limit", "all"]);
+    const PALETTE_DERIVE_FLAGS = new Set(["id", "name", "description", "colors", "hue", "sat", "temp", "contrast", "light-shift", "invert", "no-monotonic", "preset", "out", "install"]);
     if (action === "list") {
-      if (providedFlags.length > 0) {
-        failJson(`Option --${providedFlags[0]} is only supported by 'palette derive', not 'palette list'`);
+      const badListFlag = providedFlags.find(k => !PALETTE_LIST_FLAGS.has(k));
+      if (badListFlag) {
+        failJson(`Option --${badListFlag} is only supported by 'palette derive', not 'palette list'`);
         return;
       }
-      const reg = createRegistry(loadCatalogPalettes(sdkRoot));
-      const palettes = reg.list("palette").map(p => ({
-        id: p.id,
-        name: p.name,
-        colors: p.palette || p.colors,
-        custom: Boolean(p.custom)
-      }));
-      console.log(JSON.stringify({
-        ok: true,
-        count: palettes.length,
-        presets: Object.keys(PALETTE_DERIVE_PRESETS),
-        palettes
-      }, null, 2));
+      try {
+        const reg = createRegistry(loadCatalogPalettes(sdkRoot));
+        const palStats = reg.getStats().byType.palette;
+        const formatPaletteItem = p => ({
+          id: p.id,
+          name: p.name,
+          colors: p.palette || p.colors,
+          custom: Boolean(p.custom),
+          family: p.family,
+          curated: Boolean(p.curated)
+        });
+        const q = typeof flags.q === "string" ? flags.q.trim() : "";
+        const family = typeof flags.family === "string" ? flags.family.trim() : "";
+        const curated = Boolean(flags.curated);
+        const hasOffset = flags.offset !== undefined;
+        const hasLimit = flags.limit !== undefined;
+        const hasQuery = Boolean(q || family || curated || hasOffset || hasLimit);
+        if (hasQuery) {
+          const offset = hasOffset ? parseCliIntRange(flags.offset, "offset", 0, 1000000) : 0;
+          const limit = hasLimit ? parseCliIntRange(flags.limit, "limit", 0, 5000) : (flags.all ? 5000 : 50);
+          const page = queryCliAssets(reg, "palette", {
+            q,
+            family,
+            curated,
+            offset,
+            limit,
+            formatItem: formatPaletteItem
+          });
+          console.log(JSON.stringify({
+            ok: true,
+            count: page.items.length,
+            total: palStats.total,
+            curated: palStats.curated,
+            filtered: page.filtered,
+            offset: page.offset,
+            limit: page.limit,
+            hasMore: page.hasMore,
+            facets: page.facets,
+            presets: Object.keys(PALETTE_DERIVE_PRESETS),
+            palettes: page.items
+          }, null, 2));
+        } else if (flags.all) {
+          const palettes = reg.list("palette").map(formatPaletteItem);
+          console.log(JSON.stringify({
+            ok: true,
+            count: palettes.length,
+            total: palStats.total,
+            curated: palStats.curated,
+            filtered: palettes.length,
+            offset: 0,
+            limit: palettes.length,
+            hasMore: false,
+            presets: Object.keys(PALETTE_DERIVE_PRESETS),
+            palettes
+          }, null, 2));
+        } else {
+          const palettes = mergeCuratedAndCustomCli(reg, "palette").map(formatPaletteItem);
+          console.log(JSON.stringify({
+            ok: true,
+            count: palettes.length,
+            total: palStats.total,
+            curated: palStats.curated,
+            filtered: palettes.length,
+            offset: 0,
+            limit: palettes.length,
+            hasMore: palettes.length < palStats.total,
+            presets: Object.keys(PALETTE_DERIVE_PRESETS),
+            palettes
+          }, null, 2));
+        }
+      } catch (err) {
+        failJson(err.message);
+      }
     } else if (action === "derive") {
+      const badDeriveFlag = providedFlags.find(k => !PALETTE_DERIVE_FLAGS.has(k));
+      if (badDeriveFlag) {
+        failJson(`Option --${badDeriveFlag} is only supported by 'palette list', not 'palette derive'`);
+        return;
+      }
       const baseId = rest[2] || "";
       const hasColorsFlag = flags.colors !== undefined;
       if ((!baseId && !hasColorsFlag) || (baseId && hasColorsFlag)) {
@@ -2178,7 +2429,7 @@ async function runCli(argv) {
       }
     } else if (action === "install") {
       if (providedFlags.length > 0) {
-        failJson(`Option --${providedFlags[0]} is only supported by 'palette derive', not 'palette install'`);
+        failJson(`'palette install' does not accept --${providedFlags[0]}`);
         return;
       }
       const file = rest[2];

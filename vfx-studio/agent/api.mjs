@@ -15,7 +15,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
-import { createRegistry } from "../sdk/assets/registry.js";
+import { ASSET_TYPES, createRegistry } from "../sdk/assets/registry.js";
 import {
   getTemplateById,
   getTemplateMeta,
@@ -185,7 +185,9 @@ function listTemplates(options = {}) {
   const parsedOffset = opts.offset !== undefined && opts.offset !== null && opts.offset !== ""
     ? Number(opts.offset)
     : 0;
-  const offset = Number.isFinite(parsedOffset) ? Math.max(0, Math.trunc(parsedOffset)) : 0;
+  const offset = parsedOffset === Infinity
+    ? Number.MAX_SAFE_INTEGER
+    : (Number.isFinite(parsedOffset) ? Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(parsedOffset))) : 0);
   return listTemplateMeta({
     ...(typeof opts.q === "string" && opts.q.trim() ? { q: opts.q.trim() } : {}),
     ...(typeof opts.pipeline === "string" && opts.pipeline.trim() ? { pipeline: opts.pipeline.trim() } : {}),
@@ -222,6 +224,165 @@ export function getTemplate(idOrFile) {
   return { ok: true, template: meta, file };
 }
 
+const REGISTRY_ASSET_TYPE_SET = new Set(ASSET_TYPES);
+const ASSET_CATALOG_KEYS = Object.freeze({
+  texture: "textures",
+  body: "bodies",
+  trait: "traits",
+  element: "elementAssets",
+  palette: "palettes",
+  mc_shader: "mcShaders",
+  mc_postfx: "mcPostfx"
+});
+
+// @section merge_curated_custom_assets | 合并精选内置资产与运行时自定义或生成资产以保护上下文窗口
+function mergeCuratedAndCustom(reg, assetType) {
+  const curated = reg.listCurated(assetType);
+  const custom = reg.listCustom(assetType);
+  if (!custom.length) return curated;
+  const seen = new Set(curated.map(item => item.id));
+  const merged = curated.slice();
+  for (const item of custom) {
+    if (!seen.has(item.id)) {
+      merged.push(item);
+      seen.add(item.id);
+    }
+  }
+  return merged;
+}
+
+// @section format_catalog_asset | 将物化后的资产对象格式化为稳定的 Agent API 目录条目
+function formatCatalogAsset(assetType, item) {
+  if (assetType === "texture") {
+    return {
+      id: item.id,
+      name: item.name,
+      material: item.audio?.material,
+      family: item.family,
+      curated: Boolean(item.curated),
+      ...(item.aiGenerated ? { aiGenerated: true } : {})
+    };
+  }
+  if (assetType === "body") {
+    return {
+      id: item.id,
+      name: item.name,
+      archetype: item.archetype,
+      durationSec: item.durationSec,
+      description: item.description,
+      family: item.family,
+      curated: Boolean(item.curated),
+      ...(item.aiGenerated ? { aiGenerated: true } : {})
+    };
+  }
+  if (assetType === "trait") {
+    return {
+      id: item.id,
+      name: item.name,
+      stage: item.stage,
+      params: item.params,
+      family: item.family,
+      curated: Boolean(item.curated),
+      ...(item.aiGenerated ? { aiGenerated: true } : {})
+    };
+  }
+  if (assetType === "element") {
+    return {
+      id: item.id,
+      name: item.name,
+      audioKit: item.audioKit,
+      motion: item.motion,
+      palette: item.palette,
+      family: item.family,
+      curated: Boolean(item.curated),
+      ...(item.aiGenerated ? { aiGenerated: true } : {})
+    };
+  }
+  if (assetType === "palette") {
+    return {
+      id: item.id,
+      name: item.name,
+      colors: item.palette || item.colors,
+      custom: Boolean(item.custom),
+      family: item.family,
+      curated: Boolean(item.curated)
+    };
+  }
+  if (assetType === "mc_shader") {
+    return {
+      id: item.id,
+      name: item.name,
+      tag: item.tag,
+      shaderKind: item.shaderKind,
+      blendMode: item.blendMode,
+      description: item.description,
+      params: item.params,
+      family: item.family,
+      curated: Boolean(item.curated),
+      ...(item.aiGenerated ? { aiGenerated: true } : {})
+    };
+  }
+  if (assetType === "mc_postfx") {
+    return {
+      id: item.id,
+      name: item.name,
+      tag: item.tag,
+      stage: item.stage,
+      description: item.description,
+      params: item.params,
+      family: item.family,
+      curated: Boolean(item.curated),
+      ...(item.aiGenerated ? { aiGenerated: true } : {})
+    };
+  }
+  return { id: item.id, name: item.name };
+}
+
+// @section query_catalog_assets | 对单个节点类型执行 8,200+ 全量检索、分面统计与按页物化
+function queryCatalogAssets(reg, assetType, opts = {}) {
+  const hasExplicitLimit = opts.limit !== undefined && opts.limit !== null && opts.limit !== "";
+  const parsedLimit = hasExplicitLimit ? Number(opts.limit) : Number.NaN;
+  const limit = Number.isFinite(parsedLimit)
+    ? Math.max(0, Math.min(500, Math.trunc(parsedLimit)))
+    : 50;
+  const parsedOffset = opts.offset !== undefined && opts.offset !== null && opts.offset !== ""
+    ? Number(opts.offset)
+    : 0;
+  const offset = parsedOffset === Infinity
+    ? Number.MAX_SAFE_INTEGER
+    : (Number.isFinite(parsedOffset) ? Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(parsedOffset))) : 0);
+  const curatedFilter = opts.curatedOnly === true || opts.curated === true
+    ? true
+    : (opts.curated === false ? false : undefined);
+  const queryOpts = {
+    ...(typeof opts.q === "string" && opts.q.trim() ? { q: opts.q.trim() } : {}),
+    ...(typeof opts.family === "string" && opts.family.trim()
+      ? { family: opts.family.trim() }
+      : (Array.isArray(opts.family) && opts.family.length ? { family: opts.family } : {})),
+    ...(typeof opts.tag === "string" && opts.tag.trim() ? { tag: opts.tag.trim() } : {}),
+    ...(curatedFilter !== undefined ? { curated: curatedFilter } : {}),
+    offset: limit === 0 ? 0 : offset,
+    limit: limit === 0 ? 1 : limit
+  };
+  const page = reg.query(assetType, queryOpts);
+  const effectiveOffset = limit === 0 ? Math.min(offset, page.total) : page.offset;
+  const rawItems = limit === 0
+    ? []
+    : page.items.map(meta => reg.get(assetType, meta.id)).filter(Boolean);
+  const items = rawItems.map(item => formatCatalogAsset(assetType, item));
+  const typeTotal = reg.getStats().byType[assetType].total;
+  const hasMore = effectiveOffset + items.length < page.total;
+  return {
+    items,
+    total: typeTotal,
+    filtered: page.total,
+    offset: effectiveOffset,
+    limit,
+    hasMore,
+    facets: page.facets
+  };
+}
+
 // @section get_catalog | 按类型聚合内置与自定义资产目录
 export function getCatalog(type = "all", options = {}) {
   const opts = options && typeof options === "object" ? options : {};
@@ -232,6 +393,7 @@ export function getCatalog(type = "all", options = {}) {
   }
   const customPalettes = getCustomPalettes();
   const reg = createRegistry(customPalettes, extraAssets);
+  const assetStats = reg.getStats();
   const all = resolvedType === "all";
   const pick = key => all || resolvedType === key;
   const catalog = {
@@ -242,7 +404,9 @@ export function getCatalog(type = "all", options = {}) {
     customPalettes,
     traitStages: TRAIT_STAGES,
     audioMaterials: Object.keys(MATERIALS),
-    elements: ELEMENTS
+    elements: ELEMENTS,
+    assetCount: assetStats.total,
+    assetStats
   };
   if (pick("node")) {
     catalog.nodeTypes = [...PIXEL_NODE_TYPES].map(id => ({
@@ -251,56 +415,27 @@ export function getCatalog(type = "all", options = {}) {
       layer: LAYER_NODE_TYPES.has(id)
     }));
   }
-  if (pick("texture")) {
-    catalog.textures = reg.list("texture").map(t => ({
-      id: t.id, name: t.name, material: t.audio?.material,
-      ...(t.aiGenerated ? { aiGenerated: true } : {})
-    }));
-  }
-  if (pick("body")) {
-    catalog.bodies = reg.list("body").map(b => ({
-      id: b.id, name: b.name, archetype: b.archetype,
-      durationSec: b.durationSec, description: b.description,
-      ...(b.aiGenerated ? { aiGenerated: true } : {})
-    }));
-  }
-  if (pick("trait")) {
-    catalog.traits = reg.list("trait").map(t => ({
-      id: t.id, name: t.name, stage: t.stage, params: t.params,
-      ...(t.aiGenerated ? { aiGenerated: true } : {})
-    }));
-  }
-  if (pick("element")) {
-    catalog.elementAssets = reg.list("element").map(e => ({
-      id: e.id, name: e.name, audioKit: e.audioKit, motion: e.motion, palette: e.palette,
-      ...(e.aiGenerated ? { aiGenerated: true } : {})
-    }));
-  }
-  if (pick("palette")) {
-    catalog.palettes = reg.list("palette").map(p => ({ id: p.id, name: p.name, colors: p.palette || p.colors, custom: Boolean(p.custom) }));
-  }
-  if (pick("mc_shader")) {
-    catalog.mcShaders = (reg.list?.("mc_shader") || []).map(s => ({
-      id: s.id,
-      name: s.name,
-      tag: s.tag,
-      shaderKind: s.shaderKind,
-      blendMode: s.blendMode,
-      description: s.description,
-      params: s.params,
-      ...(s.aiGenerated ? { aiGenerated: true } : {})
-    }));
-  }
-  if (pick("mc_postfx")) {
-    catalog.mcPostfx = (reg.list?.("mc_postfx") || []).map(p => ({
-      id: p.id,
-      name: p.name,
-      tag: p.tag,
-      stage: p.stage,
-      description: p.description,
-      params: p.params,
-      ...(p.aiGenerated ? { aiGenerated: true } : {})
-    }));
+  if (all) {
+    for (const assetType of ASSET_TYPES) {
+      catalog[ASSET_CATALOG_KEYS[assetType]] = mergeCuratedAndCustom(reg, assetType)
+        .map(item => formatCatalogAsset(assetType, item));
+    }
+  } else if (REGISTRY_ASSET_TYPE_SET.has(resolvedType)) {
+    const page = queryCatalogAssets(reg, resolvedType, opts);
+    catalog[ASSET_CATALOG_KEYS[resolvedType]] = page.items;
+    catalog.total = page.total;
+    catalog.filtered = page.filtered;
+    catalog.offset = page.offset;
+    catalog.limit = page.limit;
+    catalog.hasMore = page.hasMore;
+    catalog.facets = page.facets;
+    catalog.assetPagination = {
+      total: page.total,
+      filtered: page.filtered,
+      offset: page.offset,
+      limit: page.limit,
+      hasMore: page.hasMore
+    };
   }
   if (pick("template")) {
     const stats = getTemplateStats();
@@ -429,7 +564,14 @@ export function createFile(options = {}) {
     const preset = opts.preset || "curve";
     file = createVfxFile(preset, { ...opts, preset, source: opts.source || "agent" });
   }
-  const check = validateVfxFile(file, createRegistry(getCustomPalettes(), extraAssets));
+  if (Array.isArray(opts.customPalettes) && opts.customPalettes.length > 0) {
+    file.customPalettes = structuredClone(opts.customPalettes);
+  }
+  const customPalettes = [
+    ...getCustomPalettes(),
+    ...(Array.isArray(opts.customPalettes) ? opts.customPalettes : [])
+  ];
+  const check = validateVfxFile(file, createRegistry(customPalettes, extraAssets));
   return { ok: check.ok, file, errors: check.errors, warnings: check.warnings };
 }
 

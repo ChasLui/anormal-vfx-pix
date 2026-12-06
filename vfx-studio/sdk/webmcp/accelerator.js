@@ -6,7 +6,7 @@
  *   clips, single frames, audio, inspection reports, remixes, and encoded artifacts
  * - Single-flight promise coalescing & per-tool cold/warm speedup telemetry
  */
-import { createRegistry } from "../assets/registry.js";
+import { ASSET_TYPES, createRegistry } from "../assets/registry.js";
 import { compileVfxFile, validateVfxFile, VFX_FILE_FORMAT } from "../core/vfx-file.js";
 import {
   renderClip as renderClipSdk,
@@ -38,6 +38,7 @@ const BASE64_CHUNK_BYTES = 12288; // 4096 * 3: multiple of 3, safe under every e
 const CATALOG_TYPES = new Set([
   "all", "node", "texture", "body", "trait", "element", "palette", "mc_shader", "mc_postfx", "preset"
 ]);
+const REGISTRY_ASSET_TYPE_SET = new Set(ASSET_TYPES);
 
 const PRESET_IDS = Object.freeze([
   "curve", "blank", "projectile", "beam", "emitter", "status", "body", "impact", "aoe",
@@ -760,6 +761,81 @@ function roundNum(v, digits = 3) {
   return Math.round(v * factor) / factor;
 }
 
+// @section merge_curated_custom_webmcp | 合并精选内置节点与自定义/生成节点以控制全量目录体积
+function mergeCuratedAndCustomAssets(reg, assetType) {
+  const curated = reg.listCurated(assetType);
+  const custom = reg.listCustom(assetType);
+  if (!custom.length) return curated;
+  const seen = new Set(curated.map(item => item.id));
+  const out = curated.slice();
+  for (let i = 0; i < custom.length; i++) {
+    const item = custom[i];
+    if (!seen.has(item.id)) {
+      out.push(item);
+      seen.add(item.id);
+    }
+  }
+  return out;
+}
+
+// @section format_webmcp_asset | 按紧凑或完整模式格式化单条 WebMCP 目录资产
+function formatWebMcpAsset(assetType, item, compact) {
+  if (assetType === "texture") {
+    return compact
+      ? { id: item.id, name: item.name, material: item.audio?.material || null, family: item.family, curated: Boolean(item.curated) }
+      : { id: item.id, name: item.name, material: item.audio?.material || null, family: item.family, curated: Boolean(item.curated), description: item.description || "", ...(item.aiGenerated ? { aiGenerated: true } : {}) };
+  }
+  if (assetType === "body") {
+    return compact
+      ? { id: item.id, name: item.name, archetype: item.archetype, durationSec: item.durationSec, family: item.family, curated: Boolean(item.curated) }
+      : { id: item.id, name: item.name, archetype: item.archetype, durationSec: item.durationSec, family: item.family, curated: Boolean(item.curated), description: item.description || "", ...(item.aiGenerated ? { aiGenerated: true } : {}) };
+  }
+  if (assetType === "trait") {
+    return compact
+      ? { id: item.id, name: item.name, stage: item.stage, family: item.family, curated: Boolean(item.curated) }
+      : { id: item.id, name: item.name, stage: item.stage, family: item.family, curated: Boolean(item.curated), params: item.params || {}, ...(item.aiGenerated ? { aiGenerated: true } : {}) };
+  }
+  if (assetType === "element") {
+    return compact
+      ? { id: item.id, name: item.name, palette: item.palette, audioKit: item.audioKit, family: item.family, curated: Boolean(item.curated) }
+      : { id: item.id, name: item.name, palette: item.palette, audioKit: item.audioKit, motion: item.motion, family: item.family, curated: Boolean(item.curated), ...(item.aiGenerated ? { aiGenerated: true } : {}) };
+  }
+  if (assetType === "palette") {
+    return {
+      id: item.id,
+      name: item.name,
+      colors: item.palette || item.colors,
+      custom: Boolean(item.custom),
+      family: item.family,
+      curated: Boolean(item.curated)
+    };
+  }
+  if (assetType === "mc_shader") {
+    return compact
+      ? { id: item.id, name: item.name, shaderKind: item.shaderKind, blendMode: item.blendMode, family: item.family, curated: Boolean(item.curated) }
+      : { id: item.id, name: item.name, tag: item.tag, shaderKind: item.shaderKind, blendMode: item.blendMode, family: item.family, curated: Boolean(item.curated), description: item.description || "", params: item.params || {} };
+  }
+  if (assetType === "mc_postfx") {
+    return compact
+      ? { id: item.id, name: item.name, stage: item.stage, family: item.family, curated: Boolean(item.curated) }
+      : { id: item.id, name: item.name, tag: item.tag, stage: item.stage, family: item.family, curated: Boolean(item.curated), description: item.description || "", params: item.params || {} };
+  }
+  return { id: item.id, name: item.name };
+}
+
+// @section assign_webmcp_asset_field | 将单类型资产数组写入 WebMCP 快照标准属性键
+function assignWebMcpAssetField(data, assetType, list) {
+  if (assetType === "texture") data.textures = list;
+  else if (assetType === "body") data.bodies = list;
+  else if (assetType === "trait") data.traits = list;
+  else if (assetType === "element") {
+    data.elements = list;
+    data.elementAssets = list;
+  } else if (assetType === "palette") data.palettes = list;
+  else if (assetType === "mc_shader") data.mcShaders = list;
+  else if (assetType === "mc_postfx") data.mcPostFx = list;
+}
+
 // @section webmcp_accelerator_class | WebMCP 多级缓存、并发合并与懒加载加速引擎
 export class WebMcpAccelerator {
   // @section accelerator_ctor | 初始化各级 LRU 缓存、并发去重映射与性能遥测状态
@@ -842,19 +918,65 @@ export class WebMcpAccelerator {
     return reg;
   }
 
-  // @section accelerator_catalog_snapshot | 构建并缓存预序列化冻结的资产目录快照
-  getCatalogSnapshot(type = "all", { compact = true, customPalettes = [], extraAssets = null } = {}) {
+  // @section accelerator_catalog_snapshot | 构建并缓存预序列化冻结的资产目录快照（支持 8,200+ 节点检索分页）
+  getCatalogSnapshot(type = "all", opts = {}) {
     const resolvedType = type || "all";
     if (!CATALOG_TYPES.has(resolvedType)) {
       throw new RangeError(`Invalid catalog type "${resolvedType}". Expected one of: ${[...CATALOG_TYPES].join(", ")}`);
     }
+    const {
+      compact = true,
+      customPalettes = [],
+      extraAssets = null,
+      q = "",
+      family = "",
+      tag = "",
+      curatedOnly = false,
+      offset = 0,
+      limit = 50
+    } = opts || {};
     const reg = this.getRegistry(customPalettes, extraAssets);
-    const cacheKey = `cat:${resolvedType}:${compact ? 1 : 0}:${reg.cacheKey}`;
+    const isAssetType = REGISTRY_ASSET_TYPE_SET.has(resolvedType);
+    let cacheKey;
+    let cleanQ = "";
+    let cleanFamily = "";
+    let cleanTag = "";
+    let cleanCurated;
+    let safeOffset = 0;
+    let safeLimit = 50;
+    if (isAssetType) {
+      cleanQ = typeof q === "string" ? q.trim() : "";
+      cleanFamily = typeof family === "string" ? family.trim() : "";
+      cleanTag = typeof tag === "string" ? tag.trim() : "";
+      cleanCurated = curatedOnly === true ? true : undefined;
+      const hasOffset = opts && opts.offset !== undefined && opts.offset !== null && opts.offset !== "";
+      const parsedOff = hasOffset ? Number(offset) : 0;
+      safeOffset = parsedOff === Infinity
+        ? Number.MAX_SAFE_INTEGER
+        : (Number.isFinite(parsedOff) && parsedOff >= 0 ? Math.min(Number.MAX_SAFE_INTEGER, Math.floor(parsedOff)) : 0);
+      const hasLimit = opts && opts.limit !== undefined && opts.limit !== null && opts.limit !== "";
+      const parsedLim = hasLimit ? Number(limit) : Number.NaN;
+      safeLimit = Number.isFinite(parsedLim) ? Math.max(0, Math.min(200, Math.floor(parsedLim))) : 50;
+    }
+    cacheKey = JSON.stringify([
+      "cat",
+      resolvedType,
+      compact ? 1 : 0,
+      reg.cacheKey,
+      isAssetType ? cleanQ : "",
+      isAssetType ? cleanFamily : "",
+      isAssetType ? cleanTag : "",
+      isAssetType && cleanCurated ? 1 : 0,
+      isAssetType ? safeOffset : 0,
+      isAssetType ? safeLimit : 0
+    ]);
+
     const hit = this._catalogCache.get(cacheKey);
     if (hit) {
-      return { data: hit.data, json: hit.json, cached: true };
+      return { data: hit.data, json: hit.json, cacheKey, cached: true };
     }
 
+    const assetStats = reg.getStats();
     const all = resolvedType === "all";
     const pick = k => all || resolvedType === k;
     const data = {
@@ -863,7 +985,9 @@ export class WebMcpAccelerator {
       presets: PRESET_IDS,
       traitStages: TRAIT_STAGES,
       paletteDerivePresets: Object.keys(PALETTE_DERIVE_PRESETS),
-      elementTags: ELEMENTS
+      elementTags: ELEMENTS,
+      assetCount: assetStats.total,
+      assetStats
     };
 
     if (pick("node")) {
@@ -873,63 +997,52 @@ export class WebMcpAccelerator {
         layer: LAYER_NODE_TYPES.has(id)
       }));
     }
-    if (pick("texture")) {
-      data.textures = reg.list("texture").map(t => (
-        compact
-          ? { id: t.id, name: t.name, material: t.audio?.material || null }
-          : { id: t.id, name: t.name, material: t.audio?.material || null, description: t.description || "", ...(t.aiGenerated ? { aiGenerated: true } : {}) }
-      ));
-    }
-    if (pick("body")) {
-      data.bodies = reg.list("body").map(b => (
-        compact
-          ? { id: b.id, name: b.name, archetype: b.archetype, durationSec: b.durationSec }
-          : { id: b.id, name: b.name, archetype: b.archetype, durationSec: b.durationSec, description: b.description || "", ...(b.aiGenerated ? { aiGenerated: true } : {}) }
-      ));
-    }
-    if (pick("trait")) {
-      data.traits = reg.list("trait").map(t => (
-        compact
-          ? { id: t.id, name: t.name, stage: t.stage }
-          : { id: t.id, name: t.name, stage: t.stage, params: t.params || {}, ...(t.aiGenerated ? { aiGenerated: true } : {}) }
-      ));
-    }
-    if (pick("element")) {
-      const elemList = reg.list("element").map(e => (
-        compact
-          ? { id: e.id, name: e.name, palette: e.palette, audioKit: e.audioKit }
-          : { id: e.id, name: e.name, palette: e.palette, audioKit: e.audioKit, motion: e.motion, ...(e.aiGenerated ? { aiGenerated: true } : {}) }
-      ));
-      data.elements = elemList;
-      data.elementAssets = elemList;
-    }
-    if (pick("palette")) {
-      data.palettes = reg.list("palette").map(p => ({
-        id: p.id,
-        name: p.name,
-        colors: p.palette || p.colors,
-        custom: Boolean(p.custom)
-      }));
-    }
-    if (pick("mc_shader")) {
-      data.mcShaders = reg.list("mc_shader").map(s => (
-        compact
-          ? { id: s.id, name: s.name, shaderKind: s.shaderKind, blendMode: s.blendMode }
-          : { id: s.id, name: s.name, tag: s.tag, shaderKind: s.shaderKind, blendMode: s.blendMode, description: s.description || "", params: s.params || {} }
-      ));
-    }
-    if (pick("mc_postfx")) {
-      data.mcPostFx = reg.list("mc_postfx").map(p => (
-        compact
-          ? { id: p.id, name: p.name, postKind: p.postKind }
-          : { id: p.id, name: p.name, tag: p.tag, postKind: p.postKind, description: p.description || "", params: p.params || {} }
-      ));
+
+    if (all) {
+      for (let i = 0; i < ASSET_TYPES.length; i++) {
+        const assetType = ASSET_TYPES[i];
+        const items = mergeCuratedAndCustomAssets(reg, assetType)
+          .map(item => formatWebMcpAsset(assetType, item, compact));
+        assignWebMcpAssetField(data, assetType, items);
+      }
+    } else if (isAssetType) {
+      const page = reg.query(resolvedType, {
+        ...(cleanQ ? { q: cleanQ } : {}),
+        ...(cleanFamily ? { family: cleanFamily } : {}),
+        ...(cleanTag ? { tag: cleanTag } : {}),
+        ...(cleanCurated ? { curated: true } : {}),
+        offset: safeLimit === 0 ? 0 : safeOffset,
+        limit: safeLimit === 0 ? 1 : safeLimit
+      });
+      const effectiveOffset = safeLimit === 0 ? Math.min(safeOffset, page.total) : page.offset;
+      const rawItems = safeLimit === 0
+        ? []
+        : page.items
+          .map(meta => reg.get(resolvedType, meta.id))
+          .filter(Boolean);
+      const items = rawItems.map(item => formatWebMcpAsset(resolvedType, item, compact));
+      const typeTotal = assetStats.byType[resolvedType].total;
+      const hasMore = effectiveOffset + items.length < page.total;
+      assignWebMcpAssetField(data, resolvedType, items);
+      data.total = typeTotal;
+      data.filtered = page.total;
+      data.offset = effectiveOffset;
+      data.limit = safeLimit;
+      data.hasMore = hasMore;
+      data.facets = page.facets;
+      data.assetPagination = {
+        total: typeTotal,
+        filtered: page.total,
+        offset: effectiveOffset,
+        limit: safeLimit,
+        hasMore
+      };
     }
 
     const frozenData = Object.freeze(data);
     const json = JSON.stringify(frozenData);
     this._catalogCache.set(cacheKey, { data: frozenData, json }, 0);
-    return { data: frozenData, json, cached: false };
+    return { data: frozenData, json, cacheKey, cached: false };
   }
 
   // @section accelerator_validate | 校验工程结构并按内容键缓存校验结果与冻结 W3C 信封

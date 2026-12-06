@@ -434,7 +434,8 @@ export function executeClipOrFramesShard(shardId, ctrl, arenaSab, cachedEntry, i
     // Body / custom_shape + shock_rings: 2-stage barrier with zero duplicate work when ownedCount <= MAX_SURF_BANK
     let firstShockIdx = 0;
     for (let ti = 0; ti < prep.traits.length; ti++) {
-      if (prep.traits[ti].def.id === "shock_rings") { firstShockIdx = ti; break; }
+      const def = prep.traits[ti].def;
+      if ((def.baseTraitId || def.id) === "shock_rings") { firstShockIdx = ti; break; }
     }
     const useBank = ownedCount <= MAX_SURF_BANK;
     const { bank, tmp } = getThreadSurfaces(W, H, useBank ? Math.max(1, ownedCount + 1) : 1);

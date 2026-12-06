@@ -689,12 +689,36 @@ test("CLI render --gif --apng --atlas --trim, inspect, remix, batch, and palette
     assert.ok(fs.statSync(batchJson.manifestPath).isFile());
     assert.ok(batchJson.inspectSummary);
 
-    // 5. palette list & palette derive
+    // 5. palette list (compact default + paginated query + --all) & palette derive
     const palList = run(["palette", "list"]);
     assert.equal(palList.status, 0, palList.stderr);
     const palListJson = JSON.parse(palList.stdout);
     assert.equal(palListJson.ok, true);
-    assert.ok(palListJson.count >= 23);
+    assert.ok(palListJson.count >= 23 && palListJson.count < 50, `Default palette list must stay compact, got ${palListJson.count}`);
+    assert.ok(palListJson.total >= 2300, `Expected total >= 2300, got ${palListJson.total}`);
+    assert.equal(palListJson.curated, 23);
+    assert.equal(palListJson.hasMore, true);
+
+    const palListLimited = run(["palette", "list", "--limit=10", "--q=razor"]);
+    assert.equal(palListLimited.status, 0, palListLimited.stderr);
+    const palLimJson = JSON.parse(palListLimited.stdout);
+    assert.equal(palLimJson.ok, true);
+    assert.equal(palLimJson.count, 10);
+    assert.equal(palLimJson.limit, 10);
+    assert.equal(palLimJson.hasMore, true);
+    assert.ok(palLimJson.palettes.every(p => p.id.includes("razor")));
+
+    const palListZero = run(["palette", "list", "--limit=0"]);
+    assert.equal(palListZero.status, 0, palListZero.stderr);
+    const palZeroJson = JSON.parse(palListZero.stdout);
+    assert.equal(palZeroJson.count, 0);
+    assert.equal(palZeroJson.hasMore, true);
+
+    const palListAll = run(["palette", "list", "--all"]);
+    assert.equal(palListAll.status, 0, palListAll.stderr);
+    const palAllJson = JSON.parse(palListAll.stdout);
+    assert.ok(palAllJson.count >= 2300);
+    assert.equal(palAllJson.hasMore, false);
 
     const palDerive = run([
       "palette", "derive", "azure",
@@ -942,4 +966,93 @@ test("executable contract gates enforce zero-deps, no-exec, asset @section, ad-h
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("CLI list supports 8,200+ assetStats, context-capped default output, and --type/--q/--family/--curated/--offset/--limit filtering", () => {
+  const defRes = run(["list"]);
+  assert.equal(defRes.status, 0, defRes.stderr);
+  const defJson = JSON.parse(defRes.stdout);
+  assert.ok(defJson.assetCount >= 8200);
+  assert.equal(defJson.assetStats.builtin, 8200);
+  assert.equal(defJson.assetStats.byType.texture.builtin, 900);
+  assert.equal(defJson.assetStats.byType.body.builtin, 1400);
+  assert.equal(defJson.assetStats.byType.trait.builtin, 1300);
+  assert.equal(defJson.assetStats.byType.element.builtin, 1100);
+  assert.equal(defJson.assetStats.byType.palette.builtin, 2300);
+  assert.equal(defJson.assetStats.byType.mc_shader.builtin, 600);
+  assert.equal(defJson.assetStats.byType.mc_postfx.builtin, 600);
+  assert.equal(defJson.textures.length, 9);
+  assert.equal(defJson.bodies.length, 14);
+  assert.equal(defJson.mcShaders.length, 6);
+  assert.equal(defJson.mcPostFx.length, 6);
+
+  const bodyFiltered = run(["list", "--type=body", "--family=hit_burst", "--q=razor", "--offset=0", "--limit=5"]);
+  assert.equal(bodyFiltered.status, 0, bodyFiltered.stderr);
+  const bodyJson = JSON.parse(bodyFiltered.stdout);
+  assert.equal(bodyJson.type, "body");
+  assert.equal(bodyJson.total, 1400);
+  assert.ok(bodyJson.filtered >= 5);
+  assert.equal(bodyJson.items.length, 5);
+  assert.ok(bodyJson.items.every(item => item.family === "hit_burst" && item.id.includes("razor")));
+
+  const curatedShaders = run(["list", "--type=mc_shader", "--curated"]);
+  assert.equal(curatedShaders.status, 0, curatedShaders.stderr);
+  const shaderJson = JSON.parse(curatedShaders.stdout);
+  assert.equal(shaderJson.filtered, 6);
+  assert.equal(shaderJson.items.length, 6);
+  assert.ok(shaderJson.items.every(item => item.curated === true));
+
+  const badType = run(["list", "--type=nonexistent_kind"]);
+  assert.equal(badType.status, 1);
+  assert.equal(JSON.parse(badType.stderr).ok, false);
+
+  // --all without explicit --limit returns all matching entries for both list --type and palette list --q
+  const allBodiesRes = run(["list", "--type=body", "--all"]);
+  assert.equal(allBodiesRes.status, 0, allBodiesRes.stderr);
+  const allBodies = JSON.parse(allBodiesRes.stdout);
+  assert.equal(allBodies.total, 1400);
+  assert.equal(allBodies.filtered, 1400);
+  assert.equal(allBodies.items.length, 1400);
+  assert.equal(allBodies.hasMore, false);
+
+  const cappedBodiesRes = run(["list", "--type=body", "--all", "--limit=7"]);
+  assert.equal(cappedBodiesRes.status, 0, cappedBodiesRes.stderr);
+  const cappedBodies = JSON.parse(cappedBodiesRes.stdout);
+  assert.equal(cappedBodies.items.length, 7);
+  assert.equal(cappedBodies.hasMore, true);
+
+  const allFirePalRes = run(["palette", "list", "--all", "--q=fire"]);
+  assert.equal(allFirePalRes.status, 0, allFirePalRes.stderr);
+  const allFirePal = JSON.parse(allFirePalRes.stdout);
+  assert.equal(allFirePal.filtered, 100);
+  assert.equal(allFirePal.palettes.length, 100);
+  assert.equal(allFirePal.hasMore, false);
+
+  // palette install rejects unsupported flags without misattributing them to palette derive
+  const badInstallFlag = run(["palette", "install", "--limit=5"]);
+  assert.equal(badInstallFlag.status, 1);
+  const badInstallErr = JSON.parse(badInstallFlag.stderr);
+  assert.equal(badInstallErr.ok, false);
+  assert.match(badInstallErr.error, /palette install.*--limit/);
+  assert.doesNotMatch(badInstallErr.error, /palette derive/i);
+});
+
+test("CLI validate --all verifies all 8,200 built-in nodes and 2,600+ templates with zero issues", () => {
+  const res = spawnSync(process.execPath, [CLI, "validate", "--all"], {
+    cwd: REPO_ROOT,
+    encoding: "utf8",
+    timeout: 60000
+  });
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  const report = JSON.parse(res.stdout);
+  assert.equal(report.ok, true, JSON.stringify(report.issues));
+  assert.equal(report.checkedTextures, 900);
+  assert.equal(report.checkedBodies, 1400);
+  assert.equal(report.checkedTraits, 1300);
+  assert.equal(report.checkedElements, 1100);
+  assert.ok(report.checkedPalettes >= 2300);
+  assert.equal(report.checkedMcShaders, 600);
+  assert.equal(report.checkedMcPostFx, 600);
+  assert.ok(report.checkedTemplates >= 2600);
+  assert.deepEqual(report.issues, []);
 });

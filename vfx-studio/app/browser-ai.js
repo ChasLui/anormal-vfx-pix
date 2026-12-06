@@ -772,9 +772,29 @@ function selectByokTemplateCandidates(templates = [], intent = null, maxCount = 
   return picked;
 }
 
+// @section list_curated_and_custom | 读取指定类型的精选与自定义覆写资产列表避免展开全量变体
+function listCuratedAndCustom(registry, kind) {
+  const curated = typeof registry?.listCurated === "function"
+    ? registry.listCurated(kind)
+    : (registry?.list?.(kind) || []);
+  const custom = typeof registry?.listCustom === "function"
+    ? registry.listCustom(kind)
+    : [];
+  if (!custom.length) return curated;
+  const out = curated.slice();
+  const seen = new Set(out.map(a => a?.id));
+  for (const a of custom) {
+    if (a?.id && !seen.has(a.id)) {
+      seen.add(a.id);
+      out.push(a);
+    }
+  }
+  return out;
+}
+
 // @section pick_recommended_builtin | 为纯浏览器声明式回退匹配最接近的内置原子资产
 function pickRecommendedBuiltin(targetKind, intent, registry) {
-  const list = registry.list(targetKind);
+  const list = listCuratedAndCustom(registry, targetKind);
   if (!list.length) return null;
   const preferredMap = {
     body: {
@@ -1025,9 +1045,9 @@ async function callByokLlmJson(cfg, systemPrompt, userPrompt, { signal = null } 
 
 // @section build_byok_prompts | 构造仅输出安全声明式 JSON 的浏览器直连提示词
 function buildByokPrompts(targetKind, prompt, registry, templates = [], intent = null) {
-  const paletteIds = registry.list("palette").map(p => p.id).slice(0, 23).join(", ");
-  const elementIds = registry.list("element").map(e => e.id).join(", ");
-  const traitIds = registry.list("trait").map(t => t.id).join(", ");
+  const paletteIds = listCuratedAndCustom(registry, "palette").map(p => p.id).slice(0, 23).join(", ");
+  const elementIds = listCuratedAndCustom(registry, "element").map(e => e.id).slice(0, 20).join(", ");
+  const traitIds = listCuratedAndCustom(registry, "trait").map(t => t.id).slice(0, 20).join(", ");
   const templateIds = selectByokTemplateCandidates(templates, intent, 24).join(", ");
 
   if (targetKind === "palette") {

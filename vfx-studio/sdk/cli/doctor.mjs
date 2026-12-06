@@ -426,14 +426,15 @@ export async function runDoctor(argv = []) {
   // 4. SDK Registry & Sub-Skills Integrity
   try {
     const reg = createRegistry();
+    const byType = reg.getStats().byType;
     const counts = {
-      bodies: reg.list("body").length,
-      textures: reg.list("texture").length,
-      traits: reg.list("trait").length,
-      elements: reg.list("element").length,
-      palettes: reg.list("palette").length,
-      mcShaders: (reg.list?.("mc_shader") || []).length,
-      mcPostfx: (reg.list?.("mc_postfx") || []).length
+      bodies: byType.body.total,
+      textures: byType.texture.total,
+      traits: byType.trait.total,
+      elements: byType.element.total,
+      palettes: byType.palette.total,
+      mcShaders: byType.mc_shader.total,
+      mcPostfx: byType.mc_postfx.total
     };
     const mcSummary = counts.mcShaders || counts.mcPostfx
       ? ` / ${counts.mcShaders} MC着色器 / ${counts.mcPostfx} MC后处理`

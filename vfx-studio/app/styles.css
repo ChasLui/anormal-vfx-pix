@@ -1131,6 +1131,62 @@ input[type="range"] { width: 100%; height: 4px; accent-color: var(--accent); cur
   padding: 6px 8px 14px;
   display: flex; flex-direction: column; gap: 6px;
 }
+.nd-scope-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding: 2px 2px 6px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+  flex-shrink: 0;
+}
+.nd-scope-seg {
+  display: inline-flex; align-items: center; gap: 2px;
+  padding: 2px; border-radius: 6px;
+  background: rgba(0, 0, 0, 0.28);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+.nd-scope-btn {
+  height: 20px; padding: 0 7px; border: none; border-radius: 4px;
+  background: transparent; color: var(--text-muted);
+  font-size: 10.5px; font-weight: 500; cursor: pointer; white-space: nowrap;
+  transition: background 0.12s, color 0.12s;
+}
+.nd-scope-btn:hover { color: var(--text); }
+.nd-scope-btn.active { background: var(--accent-soft); color: #dceaff; }
+.nd-lib-badge {
+  font-family: var(--font-mono); font-size: 10px; color: var(--text-dim);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.nd-family-strip {
+  display: flex; align-items: center; gap: 4px;
+  padding: 3px 2px 6px; margin-bottom: 3px;
+  overflow-x: auto; scrollbar-width: none; -ms-overflow-style: none;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+}
+.nd-family-strip::-webkit-scrollbar { display: none; width: 0; height: 0; }
+.nd-fam-chip {
+  flex-shrink: 0; height: 20px; padding: 0 7px; border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.025);
+  color: var(--text-muted); font-size: 10px; cursor: pointer; white-space: nowrap;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+.nd-fam-chip:hover { color: var(--text); border-color: var(--border-strong); }
+.nd-fam-chip.active {
+  background: var(--accent-soft); border-color: var(--accent-border); color: #dceaff;
+}
+.nd-load-more {
+  width: 100%; margin-top: 4px; height: 25px; border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-muted); font-size: 10.5px; font-family: var(--font-mono);
+  cursor: pointer; transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+.nd-load-more:hover {
+  color: var(--text); border-color: var(--accent-border); background: var(--accent-soft);
+}
+.nd-empty {
+  padding: 18px 8px; text-align: center;
+  font-size: 11px; color: var(--text-dim); line-height: 1.45;
+}
 .nd-group {
   flex-shrink: 0;
   border-radius: 8px;

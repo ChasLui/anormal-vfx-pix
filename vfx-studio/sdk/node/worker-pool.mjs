@@ -8,7 +8,7 @@
 import os from "node:os";
 import { Worker, isMainThread } from "node:worker_threads";
 import { performance } from "node:perf_hooks";
-import { BUILTIN } from "../assets/registry.js";
+import { createRegistry, isBuiltinAssetRef } from "../assets/registry.js";
 import { DEFAULT_TEXTURE, WHITE_BOX_PALETTE, prepareLayer } from "../core/pipeline.js";
 import {
   ARENA_BYTES,
@@ -38,12 +38,11 @@ const JOB_TIMEOUT_MS = 30000;
 const MAIN_CACHE_LIMIT = 48;
 const WORKER_LRU_SAFE_WINDOW = 60;
 
-// Fast lookup maps of unmodified built-in asset references
-const BUILTIN_MAP = {};
-for (const [type, list] of Object.entries(BUILTIN)) {
-  const m = new Map();
-  for (let i = 0; i < list.length; i++) m.set(list[i].id, list[i]);
-  BUILTIN_MAP[type] = m;
+let _defaultBuiltinReg = null;
+// @section get_default_builtin_reg | 惰性获取内置注册表单例避免启动期全量物化
+function getDefaultBuiltinReg() {
+  if (!_defaultBuiltinReg) _defaultBuiltinReg = createRegistry();
+  return _defaultBuiltinReg;
 }
 
 let _pool = null;
@@ -248,25 +247,55 @@ function isStrictlySerializable(val, seen = new Set()) {
 
 // @section check_builtin_asset | 校验资产引用是否为未篡改的内置资产对象
 function isUnmodifiedBuiltin(type, id, registry) {
-  if (!id) return true;
-  const regVal = registry.get(type, id);
-  const biVal = BUILTIN_MAP[type]?.get(id) || null;
-  return regVal === biVal;
+  const cleanId = typeof id === "string" ? id.trim() : "";
+  if (!cleanId) return true;
+  if (typeof registry.listCustom === "function") {
+    const customs = registry.listCustom(type);
+    for (let i = 0; i < customs.length; i++) {
+      if (customs[i]?.id === cleanId) return false;
+    }
+    const defReg = getDefaultBuiltinReg();
+    const hasBi = defReg.has(type, cleanId);
+    const hasReg = typeof registry.has === "function" ? registry.has(type, cleanId) : Boolean(registry.get(type, cleanId));
+    return hasBi === hasReg;
+  }
+  const regVal = registry.get(type, cleanId);
+  if (regVal === null || regVal === undefined) {
+    return !getDefaultBuiltinReg().has(type, cleanId);
+  }
+  return isBuiltinAssetRef(regVal) && regVal.type === type && regVal.id === cleanId;
 }
 
 // @section collect_custom_palette | 校验并提取可序列化的自定义七阶色板数据
 function collectCustomPalette(pid, registry, outMap) {
-  if (!pid || outMap.has(pid)) return true;
-  const regPal = registry.get("palette", pid);
-  const biPal = BUILTIN_MAP.palette.get(pid) || null;
-  if (regPal === biPal) return true;
+  const cleanPid = typeof pid === "string" ? pid.trim() : "";
+  if (!cleanPid || outMap.has(cleanPid)) return true;
+  if (typeof registry.listCustom === "function") {
+    const customs = registry.listCustom("palette");
+    let customPal = null;
+    for (let i = 0; i < customs.length; i++) {
+      if (customs[i]?.id === cleanPid) { customPal = customs[i]; break; }
+    }
+    if (!customPal) return true;
+    if (Array.isArray(customPal.palette)) {
+      outMap.set(cleanPid, { id: cleanPid, ...(typeof customPal.name === "string" ? { name: customPal.name } : {}), ...(customPal.derive ? { derive: customPal.derive } : {}), palette: customPal.palette, custom: true });
+      return true;
+    }
+    if (Array.isArray(customPal.colors)) {
+      outMap.set(cleanPid, { id: cleanPid, ...(typeof customPal.name === "string" ? { name: customPal.name } : {}), ...(customPal.derive ? { derive: customPal.derive } : {}), colors: customPal.colors, custom: true });
+      return true;
+    }
+    return false;
+  }
+  const regPal = registry.get("palette", cleanPid);
   if (!regPal) return true;
+  if (isBuiltinAssetRef(regPal) && regPal.type === "palette" && regPal.id === cleanPid) return true;
   if (Array.isArray(regPal.palette)) {
-    outMap.set(pid, { id: pid, ...(typeof regPal.name === "string" ? { name: regPal.name } : {}), ...(regPal.derive ? { derive: regPal.derive } : {}), palette: regPal.palette, custom: true });
+    outMap.set(cleanPid, { id: cleanPid, ...(typeof regPal.name === "string" ? { name: regPal.name } : {}), ...(regPal.derive ? { derive: regPal.derive } : {}), palette: regPal.palette, custom: true });
     return true;
   }
   if (Array.isArray(regPal.colors)) {
-    outMap.set(pid, { id: pid, ...(typeof regPal.name === "string" ? { name: regPal.name } : {}), ...(regPal.derive ? { derive: regPal.derive } : {}), colors: regPal.colors, custom: true });
+    outMap.set(cleanPid, { id: cleanPid, ...(typeof regPal.name === "string" ? { name: regPal.name } : {}), ...(regPal.derive ? { derive: regPal.derive } : {}), colors: regPal.colors, custom: true });
     return true;
   }
   return false;
@@ -282,23 +311,54 @@ export function extractAllBuiltinPalettes(registry) {
     return [];
   }
   const nonPalTypes = ["texture", "body", "trait", "element", "mc_shader", "mc_postfx"];
+  if (typeof registry.listCustom === "function") {
+    for (let ti = 0; ti < nonPalTypes.length; ti++) {
+      if (registry.listCustom(nonPalTypes[ti]).length > 0) return null;
+    }
+    const customPals = [];
+    const palList = registry.listCustom("palette");
+    for (let i = 0; i < palList.length; i++) {
+      const p = palList[i];
+      if (!p) continue;
+      if (Array.isArray(p.palette)) {
+        customPals.push({
+          id: p.id,
+          ...(typeof p.name === "string" ? { name: p.name } : {}),
+          ...(p.derive ? { derive: p.derive } : {}),
+          palette: p.palette,
+          custom: true
+        });
+      } else if (Array.isArray(p.colors)) {
+        customPals.push({
+          id: p.id,
+          ...(typeof p.name === "string" ? { name: p.name } : {}),
+          ...(p.derive ? { derive: p.derive } : {}),
+          colors: p.colors,
+          custom: true
+        });
+      } else return null;
+    }
+    return customPals;
+  }
+  const defReg = getDefaultBuiltinReg();
   for (let ti = 0; ti < nonPalTypes.length; ti++) {
     const type = nonPalTypes[ti];
-    const biMap = BUILTIN_MAP[type];
     const list = registry.list(type);
-    if (list.length !== biMap.size) return null;
+    const biList = defReg.list(type);
+    if (list.length !== biList.length) return null;
+    const seenIds = new Set();
     for (let i = 0; i < list.length; i++) {
       const a = list[i];
-      if (!a || biMap.get(a.id) !== a) return null;
+      if (!a || !isBuiltinAssetRef(a) || a.type !== type || seenIds.has(a.id)) return null;
+      seenIds.add(a.id);
     }
   }
   const customPals = [];
   const palList = registry.list("palette");
-  const biPalMap = BUILTIN_MAP.palette;
   for (let i = 0; i < palList.length; i++) {
     const p = palList[i];
     if (!p) continue;
-    if (biPalMap.get(p.id) === p) continue;
+    if (isBuiltinAssetRef(p) && p.type === "palette") continue;
     if (Array.isArray(p.palette)) {
       customPals.push({
         id: p.id,

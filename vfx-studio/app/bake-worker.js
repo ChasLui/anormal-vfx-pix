@@ -5,9 +5,8 @@
  *   - "audio":  lazily loads `clip-audio.js` and synthesizes 3-tier DSP audio off the main thread
  *   - "full":   legacy full-clip render + optional audio (kept for backward compatibility)
  */
-import { createRegistry } from "../sdk/assets/registry.js";
+import { createRegistry, resolveCustomPaletteBatch } from "../sdk/assets/registry.js";
 import { renderClip, renderClipFrames } from "../sdk/core/pipeline.js";
-import { derivePaletteColors } from "../sdk/core/palette-derive.js";
 
 const layerCache = new Map();
 const loadedModules = new Map(); // url -> asset
@@ -62,18 +61,7 @@ async function syncGeneratedModules(list = []) {
 
 // @section normalize_worker_palettes | 归一化自定义与派生色板为标准七阶色表
 function normalizeWorkerPalettes(customPalettes) {
-  return (Array.isArray(customPalettes) ? customPalettes : []).map(cp => {
-    if (!cp || typeof cp !== "object" || typeof cp.id !== "string") return null;
-    if (Array.isArray(cp.colors) && cp.colors.length === 7) return cp;
-    if (cp.derive && typeof cp.derive === "object") {
-      const refId = cp.basePaletteId || cp.baseId || "mono";
-      const basePal = registry.get("palette", refId) || registry.get("palette", "mono");
-      const baseColors = basePal?.colors || basePal?.palette || ["#0d0f14", "#2a2f3a", "#4a5262", "#737d90", "#a3acbd", "#d4d9e3", "#ffffff"];
-      const { derive: _bakedDerive, ...rest } = cp;
-      return { ...rest, colors: derivePaletteColors(baseColors, cp.derive) };
-    }
-    return cp;
-  }).filter(Boolean);
+  return resolveCustomPaletteBatch(customPalettes);
 }
 
 // @section ensure_worker_registry | 同步自定义色板与动态生成资产并按需重建注册表

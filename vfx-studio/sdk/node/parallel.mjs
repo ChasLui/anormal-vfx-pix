@@ -54,7 +54,7 @@ function copyAlignedF32(bin, byteOff, count) {
 }
 
 // @section estimate_project_weight | 估算工程渲染耗时权重用于降序调度
-function estimateProjectWeight(project) {
+function estimateProjectWeight(project, registry = null) {
   const W = project?.stage?.width || 128;
   const H = project?.stage?.height || 128;
   const N = project?.clip?.frameCount || 1;
@@ -63,8 +63,14 @@ function estimateProjectWeight(project) {
   for (let i = 0; i < layers.length; i++) {
     const l = layers[i];
     let w = l.kind === "body" ? 3.0 : 1.2;
-    if (l.elementId === "fire") w *= 1.6;
-    if (Array.isArray(l.traits) && l.traits.some(t => t.traitId === "shock_rings" || t.traitId === "fbm_erosion")) {
+    const baseEl = l.elementId
+      ? (registry?.get?.("element", l.elementId)?.baseElementId || l.elementId)
+      : null;
+    if (baseEl === "fire") w *= 1.6;
+    if (Array.isArray(l.traits) && l.traits.some(t => {
+      const baseTr = registry?.get?.("trait", t.traitId)?.baseTraitId || t.traitId;
+      return baseTr === "shock_rings" || baseTr === "fbm_erosion";
+    })) {
       w *= 1.5;
     }
     mult += w;
@@ -296,13 +302,13 @@ export function renderPipelineBatchParallel(rawVfxFiles, opts = {}) {
   for (let i = 0; i < rawVfxFiles.length; i++) {
     const loaded = loadVfxInput(rawVfxFiles[i]);
     const extraPals = mergeCustomPalettes(
-      Array.isArray(loaded.customPalettes) ? loaded.customPalettes : [],
-      customPalettes
+      customPalettes,
+      Array.isArray(loaded.customPalettes) ? loaded.customPalettes : []
     );
     let itemPals;
     let reg;
     if (regOpt) {
-      itemPals = mergeCustomPalettes(extraPals, basePals);
+      itemPals = mergeCustomPalettes(basePals, extraPals);
       reg = extraPals.length > 0 ? createRegistry(itemPals) : regOpt;
     } else {
       itemPals = extraPals;
@@ -312,7 +318,7 @@ export function renderPipelineBatchParallel(rawVfxFiles, opts = {}) {
     loadedList[i] = loaded;
     preparedList[i] = { project: prep.project, registry: reg };
     itemPalettes[i] = itemPals;
-    weights[i] = estimateProjectWeight(prep.project);
+    weights[i] = estimateProjectWeight(prep.project, reg);
   }
 
   // Hybrid straggler split: only frame-parallelize giant stateful body clips (e.g. 38-40 frame shock_rings)
@@ -325,7 +331,10 @@ export function renderPipelineBatchParallel(rawVfxFiles, opts = {}) {
       const W = project.stage.width, H = project.stage.height, N = project.clip.frameCount;
       const layers = (project.layers || []).filter(l => !l.hidden);
       const hasGiantBody = N >= 36 && W * H * N >= 550000
-        && layers.some(l => l.kind === "body" && Array.isArray(l.traits) && l.traits.some(t => t.traitId === "shock_rings"));
+        && layers.some(l => l.kind === "body" && Array.isArray(l.traits) && l.traits.some(t => {
+          const baseTr = registry?.get?.("trait", t.traitId)?.baseTraitId || t.traitId;
+          return baseTr === "shock_rings";
+        }));
       if (!hasGiantBody) continue;
       const rawFps = project.clip.fps;
       const fps = Number.isFinite(rawFps) && rawFps > 0 ? rawFps : 24;

@@ -1570,7 +1570,20 @@ export class SketchShapeModal {
       `;
 
     if (this.workMode === "brush") {
-      const brushes = this.getRegistry().list("texture");
+      const reg = this.getRegistry();
+      const curated = typeof reg.listCurated === "function" ? reg.listCurated("texture") : reg.list("texture");
+      const custom = typeof reg.listCustom === "function" ? reg.listCustom("texture") : [];
+      const brushes = [];
+      const seenBrush = new Set();
+      for (const t of [...curated, ...custom]) {
+        if (!t?.id || seenBrush.has(t.id)) continue;
+        seenBrush.add(t.id);
+        brushes.push(t);
+      }
+      if (sel.brushId && !seenBrush.has(sel.brushId)) {
+        const extra = reg.get?.("texture", sel.brushId);
+        if (extra?.id) brushes.push(extra);
+      }
       const brushOpts = brushes.map(t => `<option value="${esc(t.id)}" ${sel.brushId === t.id ? "selected" : ""}>${esc(t.name)}</option>`).join("");
       propBox.innerHTML = `
         <div class="sk-prop-head">

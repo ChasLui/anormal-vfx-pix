@@ -6,10 +6,9 @@
  * - Strictly browser-safe: zero node:*, zero Buffer, zero Math.random().
  */
 import { createVfxWebMcp, formatToolResult } from "../sdk/webmcp/index.js";
-import { createRegistry } from "../sdk/assets/registry.js";
+import { createRegistry, resolveCustomPaletteBatch } from "../sdk/assets/registry.js";
 import { renderClip } from "../sdk/core/pipeline.js";
 import { validateVfxFile } from "../sdk/core/vfx-file.js";
-import { derivePaletteColors } from "../sdk/core/palette-derive.js";
 import { normalizeVirtualPath } from "./browser-fs.js";
 
 const FORBIDDEN_PATCH_KEYS = new Set(["__proto__", "constructor", "prototype"]);
@@ -52,26 +51,15 @@ function mergeEffectivePalettes(basePalettes = [], fileObj = null, extraAssets =
   const embedded = Array.isArray(fileObj?.customPalettes)
     ? fileObj.customPalettes.filter(p => p && typeof p.id === "string" && p.id.trim())
     : [];
-  if (!embedded.length) return baseList;
-  const byId = new Map();
-  for (const p of baseList) {
-    if (p?.id) byId.set(p.id, p);
-  }
-  const baseReg = createRegistry([...byId.values()], Array.isArray(extraAssets) ? extraAssets : []);
-  for (const p of embedded) {
-    if (Array.isArray(p.colors) && p.colors.length === 7) {
-      byId.set(p.id, p);
-    } else if (isPlainObject(p.derive)) {
-      const refId = p.basePaletteId || p.baseId || "mono";
-      const basePal = byId.get(refId) || baseReg.get("palette", refId) || baseReg.get("palette", "mono");
-      const baseColors = basePal?.colors || basePal?.palette || [
-        "#0d0f14", "#2a2f3a", "#4a5262", "#737d90", "#a3acbd", "#d4d9e3", "#ffffff"
-      ];
-      const { derive: _bakedDerive, ...rest } = p;
-      byId.set(p.id, { ...rest, colors: derivePaletteColors(baseColors, p.derive) });
-    }
-  }
-  return [...byId.values()];
+  if (!embedded.length && !baseList.length) return [];
+  const extras = Array.isArray(extraAssets) ? extraAssets : [];
+  const lookup = extras.length
+    ? (() => {
+        const baseReg = createRegistry([], extras);
+        return id => baseReg.get("palette", id);
+      })()
+    : undefined;
+  return resolveCustomPaletteBatch([...baseList, ...embedded], lookup);
 }
 
 // @section flatten_tree_files | 递归展平项目文件树为有序文件摘要列表

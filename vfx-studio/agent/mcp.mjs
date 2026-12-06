@@ -65,7 +65,7 @@ const FILE_INPUT_PROPS = {
 const TOOLS = [
   {
     name: "vfx_catalog",
-    description: "List VFX assets, node types, palettes, elements, Minecraft 3D shaders/postfx, presets, generated assets, and 2,600 built-in templates (2,200 2D + 400 MC 3D) with filter and pagination support. Call this before composing or authoring.",
+    description: "List 8,200+ built-in VFX nodes (textures, bodies, traits, elements, palettes, MC3D shaders/postfx), node types, presets, generated assets, and 2,600+ built-in templates (2,200 2D + 400 MC 3D) with search, family/tag filter, and pagination support. Call this before composing or authoring.",
     inputSchema: {
       type: "object",
       properties: {
@@ -74,7 +74,9 @@ const TOOLS = [
           enum: CATALOG_TYPES,
           default: "all"
         },
-        q: { type: "string", description: "Optional search text for templates (matches name, id, category, subtype, tags)." },
+        q: { type: "string", description: "Optional search text for assets or templates (matches name, id, description, family, category, subtype, tags)." },
+        family: { type: "string", description: "Optional asset family/baseId filter (e.g. azure, hit_burst, fire, mc_bloom) when querying a specific asset type." },
+        tag: { type: "string", description: "Optional asset or template tag filter (e.g. curated, variant, razor, 3d)." },
         pipeline: { type: "string", enum: ["pixel", "mc3d"], description: "Optional template pipeline filter." },
         category: { type: "string", description: "Optional template category filter." },
         element: { type: "string", description: "Optional template element filter." },
@@ -82,9 +84,9 @@ const TOOLS = [
         trait: { type: "string", description: "Optional template trait filter." },
         shapeKind: { type: "string", description: "Optional template shapeKind filter." },
         playbackMode: { type: "string", description: "Optional template playbackMode filter." },
-        curatedOnly: { type: "boolean", description: "Return only the 26 curated flagship templates." },
-        offset: { type: "integer", minimum: 0, default: 0, description: "Pagination offset for templates." },
-        limit: { type: "integer", minimum: 0, maximum: 200, default: 50, description: "Max templates returned per call (0..200; default 50)." }
+        curatedOnly: { type: "boolean", description: "Return only curated legacy assets (for asset types) or curated flagship templates." },
+        offset: { type: "integer", minimum: 0, default: 0, description: "Pagination offset for assets or templates." },
+        limit: { type: "integer", minimum: 0, maximum: 200, default: 50, description: "Max items returned per call (0..200; default 50)." }
       },
       additionalProperties: false
     },
@@ -710,6 +712,8 @@ async function callTool(name, args = {}, signal = null, onProgress = null) {
     case "vfx_catalog":
       return jsonResult(getCatalog(args.type || "all", {
         q: args.q,
+        family: args.family,
+        tag: args.tag,
         pipeline: args.pipeline,
         category: args.category,
         element: args.element,

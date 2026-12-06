@@ -256,6 +256,24 @@ function buildPaletteDeriveHtml(node) {
   `;
 }
 
+// @section build_brush_select_list | 构造条带笔触下拉列表仅含精选、自定义与当前选中变体
+function buildBrushSelectList(reg, selectedBrushId) {
+  const curated = typeof reg.listCurated === "function" ? reg.listCurated("texture") : reg.list("texture");
+  const custom = typeof reg.listCustom === "function" ? reg.listCustom("texture") : [];
+  const out = [];
+  const seen = new Set();
+  for (const t of [...curated, ...custom]) {
+    if (!t?.id || seen.has(t.id)) continue;
+    seen.add(t.id);
+    out.push(t);
+  }
+  if (selectedBrushId && !seen.has(selectedBrushId)) {
+    const extra = reg.get?.("texture", selectedBrushId);
+    if (extra?.id) out.push(extra);
+  }
+  return out;
+}
+
 // @section get_tex_preview | 生成并按纹理对象引用缓存白模笔触预览数据地址
 function getTexPreview(tex, monoRgb) {
   if (!tex || !monoRgb) return "";
@@ -840,8 +858,9 @@ export class GraphCanvas {
       const hasWiredTex = Boolean(texSrc && !texSrc.bypass && texSrc.type === "texture");
       const wiredTexDef = hasWiredTex ? reg.get("texture", texSrc.data?.assetId) : null;
       const wiredTexLabel = wiredTexDef?.name || texSrc?.data?.assetId || "已连线";
-      const brushOpts = reg.list("texture").map(t =>
-        `<option value="${esc(t.id)}" ${(d.brushId || "crescent_blade") === t.id ? "selected" : ""}>${esc(t.name)}</option>`
+      const selectedBrushId = d.brushId || "crescent_blade";
+      const brushOpts = buildBrushSelectList(reg, selectedBrushId).map(t =>
+        `<option value="${esc(t.id)}" ${selectedBrushId === t.id ? "selected" : ""}>${esc(t.name)}</option>`
       ).join("");
       const fStart = numVal(d.frameStart, 5);
       const fEnd = numVal(d.frameEnd, 15);

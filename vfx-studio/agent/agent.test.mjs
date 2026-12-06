@@ -1997,3 +1997,122 @@ test("Agent API & MCP expose 2,600+ paginated/filterable templates, getTemplate,
   assert.equal(scCreate.ok, true);
   assert.equal(scCreate.file.name, "MCP 模板克隆");
 });
+
+test("Agent API & MCP expose 8,200+ built-in nodes with context-protected default catalog and filtered/paginated queries", async () => {
+  const catAll = api.getCatalog("all");
+  assert.ok(catAll.assetCount >= 8200, `Expected assetCount >= 8200, got ${catAll.assetCount}`);
+  assert.equal(catAll.assetStats.builtin, 8200);
+  assert.equal(catAll.assetStats.curated, 82);
+  assert.equal(catAll.assetStats.procedural, 8118);
+  assert.equal(catAll.assetStats.byType.texture.builtin, 900);
+  assert.equal(catAll.assetStats.byType.body.builtin, 1400);
+  assert.equal(catAll.assetStats.byType.trait.builtin, 1300);
+  assert.equal(catAll.assetStats.byType.element.builtin, 1100);
+  assert.equal(catAll.assetStats.byType.palette.builtin, 2300);
+  assert.equal(catAll.assetStats.byType.mc_shader.builtin, 600);
+  assert.equal(catAll.assetStats.byType.mc_postfx.builtin, 600);
+
+  const customCount = catAll.customPalettes.length;
+  assert.equal(catAll.textures.length, 9);
+  assert.equal(catAll.bodies.length, 14);
+  assert.equal(catAll.traits.length, 13);
+  assert.equal(catAll.elementAssets.length, 11);
+  assert.equal(catAll.palettes.length, 23 + customCount);
+  assert.equal(catAll.mcShaders.length, 6);
+  assert.equal(catAll.mcPostfx.length, 6);
+
+  const bodyPage = api.getCatalog("body", { family: "hit_burst", q: "razor", offset: 0, limit: 10 });
+  assert.equal(bodyPage.total, 1400);
+  assert.ok(bodyPage.filtered >= 5 && bodyPage.filtered <= 100);
+  assert.ok(bodyPage.bodies.length > 0 && bodyPage.bodies.length <= 10);
+  assert.ok(bodyPage.bodies.every(b => b.family === "hit_burst" && b.id.includes("razor")));
+  assert.equal(bodyPage.assetPagination.total, 1400);
+  assert.equal(bodyPage.assetPagination.filtered, bodyPage.filtered);
+  assert.ok(bodyPage.facets && bodyPage.facets.families.hit_burst === bodyPage.filtered);
+
+  const zeroPal = api.getCatalog("palette", { limit: 0 });
+  assert.equal(zeroPal.limit, 0);
+  assert.equal(zeroPal.palettes.length, 0);
+  assert.ok(zeroPal.total >= 2300);
+  assert.equal(zeroPal.hasMore, true, "limit: 0 over non-empty asset catalog must report hasMore: true");
+  assert.equal(zeroPal.assetPagination.hasMore, true);
+
+  const hugeOffsetPal = api.getCatalog("palette", { offset: "9".repeat(310), limit: 10 });
+  assert.equal(hugeOffsetPal.offset, hugeOffsetPal.filtered);
+  assert.equal(hugeOffsetPal.palettes.length, 0);
+  assert.equal(hugeOffsetPal.hasMore, false);
+
+  const hugeOffsetTpl = api.searchTemplates({ offset: "9".repeat(310), limit: 10 });
+  assert.ok(hugeOffsetTpl.offset >= hugeOffsetTpl.filtered);
+  assert.equal(hugeOffsetTpl.templates.length, 0);
+  assert.equal(hugeOffsetTpl.hasMore, false);
+
+  const curatedShaders = api.getCatalog("mc_shader", { curatedOnly: true });
+  assert.equal(curatedShaders.filtered, 6);
+  assert.equal(curatedShaders.mcShaders.length, 6);
+  assert.ok(curatedShaders.mcShaders.every(s => s.curated === true));
+
+  const mcpPostfx = await handleRequest({
+    jsonrpc: "2.0",
+    id: "cat-8200-postfx",
+    method: "tools/call",
+    params: { name: "vfx_catalog", arguments: { type: "mc_postfx", family: "mc_bloom", tag: "razor", limit: 8, offset: 0 } }
+  });
+  assert.equal(mcpPostfx.result.isError, undefined, JSON.stringify(mcpPostfx.result));
+  const scPostfx = mcpPostfx.result.structuredContent;
+  assert.ok(scPostfx.assetCount >= 8200);
+  assert.equal(scPostfx.total, 600);
+  assert.ok(scPostfx.mcPostfx.length > 0 && scPostfx.mcPostfx.length <= 8);
+  assert.ok(scPostfx.mcPostfx.every(p => p.family === "mc_bloom" && p.stage === "bloom"));
+
+  const mcpAll = await handleRequest({
+    jsonrpc: "2.0",
+    id: "cat-8200-all",
+    method: "tools/call",
+    params: { name: "vfx_catalog", arguments: { type: "all" } }
+  });
+  const scAll = mcpAll.result.structuredContent;
+  assert.ok(scAll.assetCount >= 8200);
+  assert.equal(scAll.bodies.length, 14);
+  assert.equal(scAll.mcShaders.length, 6);
+  assert.equal(scAll.mcPostfx.length, 6);
+});
+
+test("Agent API createFile preserves and validates customPalettes and trimmed palette assetIds", () => {
+  const customPalettes = [
+    {
+      id: "inline_jade_pal",
+      name: "内联翠玉",
+      colors: ["#061410", "#0e2c22", "#1a4c3a", "#2b785c", "#48ac84", "#84dcba", "#e8fff6"]
+    }
+  ];
+  const base = api.createFile({ preset: "curve", name: "基础图" }).file;
+  const customGraph = structuredClone(base.graph);
+  const palNode = customGraph.nodes.find(n => n.type === "palette");
+  assert.ok(palNode, "Expected palette node in curve preset");
+  palNode.data.assetId = "inline_jade_pal";
+
+  const created = api.createFile({
+    preset: "curve",
+    name: "内联色板工程",
+    graph: customGraph,
+    customPalettes
+  });
+  assert.equal(created.ok, true, JSON.stringify(created.errors));
+  assert.deepEqual(created.file.customPalettes, customPalettes);
+  assert.notEqual(created.file.customPalettes, customPalettes, "customPalettes must be cloned");
+  assert.equal(api.validateFile(created.file).ok, true);
+
+  // Template creation also preserves and validates inline customPalettes + trimmed assetId matching
+  const paddedGraph = structuredClone(customGraph);
+  paddedGraph.nodes.find(n => n.type === "palette").data.assetId = "  inline_jade_pal  ";
+  const fromTpl = api.createFile({
+    template: "attack_crescent",
+    name: "模板内联色板",
+    graph: paddedGraph,
+    customPalettes
+  });
+  assert.equal(fromTpl.ok, true, JSON.stringify(fromTpl.errors));
+  assert.deepEqual(fromTpl.file.customPalettes, customPalettes);
+  assert.equal(api.validateFile(fromTpl.file).ok, true);
+});

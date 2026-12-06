@@ -214,16 +214,19 @@ export function prepareLayer(layer, registry) {
   const sorted = sortedTraitSlots(layer, registry);
   const anyTraitNeedsDistElem = sorted.some(({ slot }) => {
     const el = slot.elementId ? registry.get("element", slot.elementId) : baseElement;
-    return Boolean(el && (!NO_DIST_ELEMENTS.has(el.id) || el.aiGenerated));
+    const baseElId = el ? (el.baseElementId || el.id) : null;
+    return Boolean(el && (!NO_DIST_ELEMENTS.has(baseElId) || el.aiGenerated));
   });
+  const baseElId = baseElement ? (baseElement.baseElementId || baseElement.id) : null;
   const baseNeedsDist = Boolean(
-    baseElement && (!NO_DIST_ELEMENTS.has(baseElement.id) || baseElement.aiGenerated || anyTraitNeedsDistElem)
+    baseElement && (!NO_DIST_ELEMENTS.has(baseElId) || baseElement.aiGenerated || anyTraitNeedsDistElem)
   );
   const baseFieldsMask = baseElement ? (baseElement.aiGenerated ? 3 : 1) : 3;
 
   const traits = sorted.map(({ slot, def }, idx) => {
     const bound = slot.elementId ? registry.get("element", slot.elementId) : null;
     const effElem = bound || baseElement;
+    const effElemBaseId = effElem ? (effElem.baseElementId || effElem.id) : null;
     const rawBoundPal = slot.paletteId ? registry.get("palette", slot.paletteId) : null;
     const boundPal = rawBoundPal?.rgb
       ? applyPaletteDerive(rawBoundPal.rgb, slot.paletteDerive || rawBoundPal.derive)
@@ -233,10 +236,11 @@ export function prepareLayer(layer, registry) {
       tintSlot = palettes.length;
       palettes.push(boundPal);
     }
-    const isFbmErosion = def.id === "fbm_erosion" && !def.aiGenerated;
-    const isCrossFlare = def.id === "cross_flare" && !def.aiGenerated;
-    let needsFields = NEEDS_FIELDS_TRAITS.has(def.id) || Boolean(def.needsFields) || Boolean(def.aiGenerated);
-    let needsDist = true;
+    const baseId = def.baseTraitId || def.id;
+    const isFbmErosion = baseId === "fbm_erosion" && !def.aiGenerated;
+    const isCrossFlare = baseId === "cross_flare" && !def.aiGenerated;
+    let needsFields = NEEDS_FIELDS_TRAITS.has(baseId) || Boolean(def.needsFields) || Boolean(def.aiGenerated);
+    let needsDist = def.needsDist === false ? false : true;
     let fieldsMask = 3;
     if (isFbmErosion) {
       // fbm_erosion does not read surf.edgeDist/edgePoints/hotPoints itself;
@@ -244,8 +248,8 @@ export function prepareLayer(layer, registry) {
       let laterReads = false;
       let laterMask = 0;
       for (let j = idx + 1; j < sorted.length; j++) {
-        const nid = sorted[j].def.id;
-        if (NEEDS_FIELDS_TRAITS.has(nid) || sorted[j].def.aiGenerated) break;
+        const nid = sorted[j].def.baseTraitId || sorted[j].def.id;
+        if (NEEDS_FIELDS_TRAITS.has(nid) || sorted[j].def.needsFields || sorted[j].def.aiGenerated) break;
         if (READS_GEOM_TRAITS.has(nid)) {
           laterReads = true;
           if (nid === "cross_flare") laterMask |= 2;
@@ -260,8 +264,8 @@ export function prepareLayer(layer, registry) {
       needsFields = true;
       needsDist = false;
       fieldsMask = 2;
-    } else if (def.id === "edge_crackle" && !def.aiGenerated) {
-      needsDist = Boolean(effElem && (!NO_DIST_ELEMENTS.has(effElem.id) || effElem.aiGenerated));
+    } else if (baseId === "edge_crackle" && !def.aiGenerated) {
+      needsDist = Boolean(effElem && (!NO_DIST_ELEMENTS.has(effElemBaseId) || effElem.aiGenerated));
       fieldsMask = 1;
     }
     return {
@@ -299,16 +303,17 @@ export function prepareLayer(layer, registry) {
   let lastShockRingsIdx = -1;
   for (let i = 0; i < traits.length; i++) {
     const t = traits[i];
+    const baseId = t.def.baseTraitId || t.def.id;
     if (t.def.aiGenerated) hasAiTrait = true;
-    if (t.def.stateful === true && t.def.id !== "afterimage" && t.def.id !== "shock_rings") {
+    if (t.def.stateful === true && baseId !== "afterimage" && baseId !== "shock_rings") {
       hasCustomStateful = true;
     }
-    if (t.def.id === "afterimage") {
+    if (baseId === "afterimage") {
       hasAfterimage = true;
       afterimageIdx = i;
       warmupFrames += Math.max(1, Math.round(t.params.ghosts ?? 4));
     }
-    if (t.def.id === "shock_rings") {
+    if (baseId === "shock_rings") {
       hasShockRings = true;
       lastShockRingsIdx = i;
     }
@@ -320,7 +325,7 @@ export function prepareLayer(layer, registry) {
     }
   }
   const warmupFromStart = hasShockRings || hasAiTrait || hasCustomStateful;
-  const hasStateful = warmupFromStart || warmupFrames > 0 || traits.some(t => STATEFUL_TRAITS.has(t.def.id) || t.def.stateful === true);
+  const hasStateful = warmupFromStart || warmupFrames > 0 || traits.some(t => STATEFUL_TRAITS.has(t.def.baseTraitId || t.def.id) || t.def.stateful === true);
   const shockRingsOnlyWarmup = !hasAiTrait && !hasCustomStateful && !hasAfterimage && hasShockRings;
   const afterimageOnlyWarmup = !hasAiTrait && !hasCustomStateful && !hasShockRings && hasAfterimage;
 
@@ -714,10 +719,12 @@ function renderBaseShapeSingle(prep, f, project, surf, tmpSurf, registry) {
           if (lMinY < surf._lMinY) surf._lMinY = lMinY;
           if (lMaxY > surf._lMaxY) surf._lMaxY = lMaxY;
         }
+        const hx = Number.isFinite(tele.headX) ? tele.headX : cx;
+        const hy = Number.isFinite(tele.headY) ? tele.headY : cy;
         tele = {
           ...tele,
-          headX: clamp((tele.headX - cx) * sc + cx + ox, 0, W),
-          headY: clamp((tele.headY - cy) * sc + cy + oy, 0, H)
+          headX: clamp((hx - cx) * sc + cx + ox, 0, W),
+          headY: clamp((hy - cy) * sc + cy + oy, 0, H)
         };
       }
     }
@@ -770,7 +777,7 @@ export function renderBaseShape(prep, f, project, surf, tmpSurf, registry) {
 export function advanceShockRingsState(traits, layerStates, impact, headX, headY, surf) {
   for (let ti = 0; ti < traits.length; ti++) {
     const t = traits[ti];
-    if (t.def.id !== "shock_rings") continue;
+    if ((t.def.baseTraitId || t.def.id) !== "shock_rings") continue;
     const st = layerStates[t.slot.instanceId] || (layerStates[t.slot.instanceId] = {});
     if (!st.rings) { st.rings = []; st.prevImp = 0; }
     if (impact >= 0.7 && st.prevImp < 0.7) {
@@ -943,7 +950,7 @@ export function warmupLayerFrame(prep, f, project, surf, tmpSurf, layerStates, r
     const stopIdx = prep.afterimageIdx;
     for (let ti = 0; ti <= stopIdx; ti++) {
       const t = traits[ti];
-      if (ti === stopIdx && t.def.id === "afterimage") {
+      if (ti === stopIdx && (t.def.baseTraitId || t.def.id) === "afterimage") {
         const st = layerStates[t.slot.instanceId] || (layerStates[t.slot.instanceId] = {});
         if (!st.hist) st.hist = [];
         st.hist.push(surf.snapshot());

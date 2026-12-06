@@ -1831,6 +1831,59 @@ test("HTTP routes cover fs tree/move/delete/put validation, templates, generated
         const getShapesJson = JSON.parse(getShapes.body);
         assert.equal(getShapesJson.ok, true);
         assert.ok(getShapesJson.shapes.some(s => s.id === shapeId));
+
+        const assetStatsRes = await request(port, "/api/assets/stats");
+        assert.equal(assetStatsRes.status, 200);
+        const assetStatsJson = JSON.parse(assetStatsRes.body);
+        assert.equal(assetStatsJson.ok, true);
+        assert.equal(assetStatsJson.builtin, 8200);
+        assert.equal(assetStatsJson.curated, 82);
+        assert.equal(assetStatsJson.procedural, 8118);
+        assert.ok(assetStatsJson.custom >= 1, "Custom palette saved in /api/catalog should appear in /api/assets/stats");
+        assert.equal(assetStatsJson.byType.texture.builtin, 900);
+        assert.equal(assetStatsJson.byType.body.builtin, 1400);
+        assert.equal(assetStatsJson.byType.trait.builtin, 1300);
+        assert.equal(assetStatsJson.byType.element.builtin, 1100);
+        assert.equal(assetStatsJson.byType.palette.builtin, 2300);
+        assert.equal(assetStatsJson.byType.mc_shader.builtin, 600);
+        assert.equal(assetStatsJson.byType.mc_postfx.builtin, 600);
+
+        const palCustomRes = await request(port, "/api/assets?type=palette&q=srv_cat_good&limit=10");
+        assert.equal(palCustomRes.status, 200, palCustomRes.body);
+        const palCustomJson = JSON.parse(palCustomRes.body);
+        assert.equal(palCustomJson.ok, true);
+        assert.ok(palCustomJson.items.some(p => p.id === "srv_cat_good" && p.custom === true));
+
+        const bodySearchRes = await request(port, "/api/assets?type=body&family=hit_burst&q=razor&offset=0&limit=5");
+        assert.equal(bodySearchRes.status, 200, bodySearchRes.body);
+        const bodySearchJson = JSON.parse(bodySearchRes.body);
+        assert.equal(bodySearchJson.ok, true);
+        assert.equal(bodySearchJson.total, 1400);
+        assert.equal(bodySearchJson.items.length, 5);
+        assert.ok(bodySearchJson.items.every(b => b.family === "hit_burst" && b.id.includes("razor")));
+
+        const postfxCuratedRes = await request(port, "/api/assets?type=mc_postfx&curated=true");
+        assert.equal(postfxCuratedRes.status, 200, postfxCuratedRes.body);
+        const postfxCuratedJson = JSON.parse(postfxCuratedRes.body);
+        assert.equal(postfxCuratedJson.ok, true);
+        assert.equal(postfxCuratedJson.filtered, 6);
+        assert.equal(postfxCuratedJson.items.length, 6);
+        assert.ok(postfxCuratedJson.items.every(p => p.curated === true && typeof p.stage === "string"));
+
+        const zeroAssetRes = await request(port, "/api/assets?type=mc_shader&limit=0");
+        assert.equal(zeroAssetRes.status, 200);
+        const zeroAssetJson = JSON.parse(zeroAssetRes.body);
+        assert.equal(zeroAssetJson.items.length, 0);
+        assert.equal(zeroAssetJson.total, 600);
+        assert.equal(zeroAssetJson.hasMore, true, "limit=0 over non-empty assets must report hasMore=true");
+
+        assert.equal((await request(port, "/api/assets")).status, 400);
+        assert.equal((await request(port, "/api/assets?type=invalid_kind")).status, 400);
+        assert.equal((await request(port, "/api/assets?type=body&offset=-1")).status, 400);
+        assert.equal((await request(port, `/api/assets?type=palette&offset=${"9".repeat(310)}`)).status, 400);
+        assert.equal((await request(port, `/api/assets?type=palette&limit=${"9".repeat(310)}`)).status, 400);
+        assert.equal((await request(port, "/api/assets?type=body&limit=abc")).status, 400);
+        assert.equal((await request(port, "/api/assets?type=body&curated=maybe")).status, 400);
       });
     } finally {
       fs.rmSync(fullProbeDir, { recursive: true, force: true });
