@@ -120,7 +120,7 @@ function matchTemplateEntry(templates, queryRaw) {
 function safeMergeNodeData(target, patch, depth = 0) {
   if (!isPlainObject(patch) || depth > 6) return target;
   for (const key of Object.keys(patch)) {
-    if (FORBIDDEN_PATCH_KEYS.has(key)) {
+    if (key === "__proto__" || key === "constructor" || key === "prototype" || FORBIDDEN_PATCH_KEYS.has(key)) {
       throw new Error(`Forbidden property key in node patch: ${key}`);
     }
     const val = patch[key];
@@ -129,16 +129,32 @@ function safeMergeNodeData(target, patch, depth = 0) {
       delete target[key];
       continue;
     }
-    if (isPlainObject(val) && isPlainObject(target[key])) {
-      safeMergeNodeData(target[key], val, depth + 1);
+    const existing = Object.prototype.hasOwnProperty.call(target, key) ? target[key] : undefined;
+    if (isPlainObject(val) && isPlainObject(existing)) {
+      safeMergeNodeData(existing, val, depth + 1);
     } else if (isPlainObject(val)) {
       const fresh = {};
       safeMergeNodeData(fresh, val, depth + 1);
-      target[key] = fresh;
+      Object.defineProperty(target, key, {
+        value: fresh,
+        writable: true,
+        enumerable: true,
+        configurable: true
+      });
     } else if (Array.isArray(val)) {
-      target[key] = structuredClone(val);
+      Object.defineProperty(target, key, {
+        value: structuredClone(val),
+        writable: true,
+        enumerable: true,
+        configurable: true
+      });
     } else {
-      target[key] = val;
+      Object.defineProperty(target, key, {
+        value: val,
+        writable: true,
+        enumerable: true,
+        configurable: true
+      });
     }
   }
   return target;
@@ -163,9 +179,18 @@ function applyFileToStore(store, nextFile) {
   store.emit("graph");
 }
 
+// @section trim_underscores | 以线性时间裁剪文件名主干首尾下划线避免正则回溯
+function trimUnderscores(str) {
+  let start = 0;
+  let end = str.length;
+  while (start < end && str.charCodeAt(start) === 95) start++;
+  while (end > start && str.charCodeAt(end - 1) === 95) end--;
+  return (start === 0 && end === str.length) ? str : str.slice(start, end);
+}
+
 // @section sanitize_file_base | 将工程显示名称清洗为安全模板文件名主干
 function sanitizeFileBase(name) {
-  return String(name || "vfx").replace(/[\\/:*?"<>|\s]+/g, "_").replace(/^_+|_+$/g, "") || "vfx";
+  return trimUnderscores(String(name || "vfx").replace(/[\\/:*?"<>|\s]+/g, "_")) || "vfx";
 }
 
 // @section create_studio_bake_provider | 创建共享工作室 BakePool 线程池与 LRU 缓存的渲染提供器

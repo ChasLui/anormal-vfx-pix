@@ -629,10 +629,19 @@ function parseBgRgb(bg) {
   return null;
 }
 
+// @section trim_underscores | 以线性时间裁剪字符串首尾下划线避免正则回溯
+function trimUnderscores(str) {
+  let start = 0;
+  let end = str.length;
+  while (start < end && str.charCodeAt(start) === 95) start++;
+  while (end > start && str.charCodeAt(end - 1) === 95) end--;
+  return (start === 0 && end === str.length) ? str : str.slice(start, end);
+}
+
 // @section sanitize_slug | 规范化导出文件名前缀为安全小写标识符
 function sanitizeSlug(raw) {
   const s = typeof raw === "string" ? raw.trim().toLowerCase() : "";
-  const cleaned = s.replace(/[^a-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "");
+  const cleaned = trimUnderscores(s.replace(/[^a-z0-9_-]+/g, "_"));
   return cleaned || "vfx";
 }
 
