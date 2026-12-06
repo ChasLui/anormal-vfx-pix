@@ -871,14 +871,14 @@ async function callTool(name, args = {}, signal = null, onProgress = null) {
 }
 
 const SERVER_INSTRUCTIONS = [
-  "VFX Studio agent surface (16 tools). Read resource vfx://skill before authoring effects.",
+  "VFX Studio agent surface (16 tools). Read vfx://types and vfx://schema/vfx-file for exact contracts.",
   "Compose: vfx_create -> vfx_validate -> vfx_inspect (telemetry/score) -> vfx_preview (visual check) -> vfx_render (PNG/WAV/GIF/APNG/Atlas).",
   "Variants & Batch: vfx_remix (procedural variants) -> vfx_batch (multi-core matrix render + peak contact sheet).",
   "Palettes: vfx_derive_palette (deterministic 7-step derivation) or vfx_install_palette, then reference palette id in palette nodes.",
-  "Minecraft 3D export: read vfx://docs/minecraft-bridge -> vfx_export_mc3d.",
-  "Author assets: read the matching subskill -> vfx_check_asset -> vfx_install_asset.",
+  "Minecraft 3D export: vfx_export_mc3d (validates ES100/ES300 GLSL, materials, and Python 2.7 ModSDK output).",
+  "Author assets: follow vfx://types -> vfx_check_asset -> vfx_install_asset.",
   "Long generations: vfx_generate {background:true} (supports resumeThinking/resumeCode drafts), then poll, handoff thinking early ({handoff:true}), or cancel ({cancel:true}) with vfx_job.",
-  "Hard rules: white-box levels 1..6 only, color comes from palettes, deterministic PRNG, // @section anchors."
+  "Hard rules (enforced by check-repo/validate): white-box levels 1..6 only, palette-only colors, deterministic PRNG, // @section anchors."
 ].join("\n");
 
 // @section is_valid_id | 校验 JSON-RPC 2.0 标量请求 ID

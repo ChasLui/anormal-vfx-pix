@@ -1186,6 +1186,8 @@ export function validateBuiltInAssets(reg, sdkRoot) {
       midR[i] = coreR[i] = s;
       subL[i] = subR[i] = s * 0.25;
     }
+    const midLBefore = midL.slice();
+    const midRBefore = midR.slice();
     const res = fx.apply({
       midL, midR, coreL, coreR, subL, subR,
       meta: { env, impacts: [{ t: 0.04, strength: 0.9, pan: 0 }], peakSec: 0.04, durationSec: 0.1, seed: 101 },
@@ -1194,6 +1196,12 @@ export function validateBuiltInAssets(reg, sdkRoot) {
     if (fx.kind === "send") {
       if (!res || !isFiniteStereo(res.L, res.R) || !Number.isFinite(res.gain)) {
         issues.push(`Trait ${tr.id} send DSP processor must return finite { L, R, gain }`);
+      }
+      for (let i = 0; i < nAud; i++) {
+        if (midL[i] !== midLBefore[i] || midR[i] !== midRBefore[i]) {
+          issues.push(`Trait ${tr.id} send DSP processor must not mutate shared input midL/midR buffers`);
+          break;
+        }
       }
     } else if (!isFiniteStereo(coreL, coreR) || !isFiniteStereo(subL, subR)) {
       issues.push(`Trait ${tr.id} insert DSP processor produced non-finite samples in coreL/coreR/subL/subR`);

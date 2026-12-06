@@ -1200,7 +1200,7 @@ test("makeProgressNotifier emits handoff stage immediately without throttling an
   });
   const instructions = init.result.instructions;
   assert.match(instructions, /vfx_export_mc3d/);
-  assert.match(instructions, /vfx:\/\/docs\/minecraft-bridge/);
+  assert.match(instructions, /vfx:\/\/types/);
   assert.match(instructions, /resumeThinking/);
   assert.match(instructions, /resumeCode/);
   assert.match(instructions, /handoff/);

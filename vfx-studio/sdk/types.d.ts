@@ -183,6 +183,10 @@ export interface TraitAsset {
   stage: TraitStage;
   name: string;
   description: string;
+  /** Declare true if this trait maintains frame-to-frame history in ctx.state so sparse preview warms up automatically without editing pipeline.js. */
+  stateful?: boolean;
+  /** Declare true if this trait reads surf.edgeDist / edgePoints / hotPoints. */
+  needsFields?: boolean;
   params?: Record<string, TraitParamSpec>;
   apply(surf: IndexSurfaceLike, ctx: TraitApplyContext, params: Record<string, number>): void;
 }

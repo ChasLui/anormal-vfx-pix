@@ -18,7 +18,7 @@ import {
 } from "./vfx.mjs";
 import { classifyPortCheck, ensurePackageJsonEsm, tryInstallLocalCli } from "./doctor.mjs";
 import { skillSyncState, syncSkill } from "./sync-skill.mjs";
-import { checkNoAdhocAssetHtml, checkRepoFiles, checkZeroDependencies } from "../../../scripts/check-repo.mjs";
+import { checkAudioEntrySections, checkNoAdhocAssetHtml, checkRepoFiles, checkZeroDependencies } from "../../../scripts/check-repo.mjs";
 import { createRegistry } from "../assets/registry.js";
 
 const CLI_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -880,14 +880,18 @@ test("executable contract gates enforce zero-deps, no-exec, asset @section, ad-h
     assert.ok(depIssues.some(m => m.includes("dependencies")));
     assert.ok(depIssues.some(m => m.includes("package-lock.json")));
 
-    // 2. Repo linter rejects child_process execSync, missing asset @section, and ad-hoc asset HTML
+    // 2. Repo linter rejects child_process execSync, missing asset @section, audio entry missing @section, and ad-hoc asset HTML
     fs.mkdirSync(path.join(tmp, "vfx-studio", "sdk", "assets", "textures"), { recursive: true });
+    fs.mkdirSync(path.join(tmp, "vfx-studio", "sdk", "audio"), { recursive: true });
     fs.mkdirSync(path.join(tmp, "scripts"), { recursive: true });
     fs.writeFileSync(path.join(tmp, "scripts", "bad.mjs"), 'import { execSync } from "node:child_process";\nexecSync("ls");\n', "utf8");
     fs.writeFileSync(path.join(tmp, "vfx-studio", "sdk", "assets", "textures", "no_sec.js"), "export default { id: 'x', sample() { return 1; } };\n", "utf8");
+    fs.writeFileSync(path.join(tmp, "vfx-studio", "sdk", "audio", "trait_fx.js"), "export const TRAIT_AUDIO_FX = {\n  unanchored_fx: {\n    kind: 'send',\n    apply() { return { L: new Float32Array(1), R: new Float32Array(1), gain: 1 }; }\n  }\n};\n", "utf8");
     fs.writeFileSync(path.join(tmp, "vfx-studio", "sdk", "assets", "preview.html"), "<html></html>", "utf8");
     const htmlIssues = checkNoAdhocAssetHtml(tmp);
     assert.ok(htmlIssues.some(m => m.includes("preview.html")));
+    const audioSecIssues = checkAudioEntrySections(tmp);
+    assert.ok(audioSecIssues.some(m => m.includes("unanchored_fx")));
     const repoRes = checkRepoFiles(tmp);
     assert.equal(repoRes.ok, false);
     assert.ok(repoRes.issues.some(m => m.includes("exec/execSync")));

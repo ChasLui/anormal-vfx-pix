@@ -464,6 +464,34 @@ export function checkNoAdhocAssetHtml(repoRoot) {
   return issues;
 }
 
+// @section check_audio_entry_sections | 校验音频特性处理器与元素声学包每个条目均含分区锚点
+export function checkAudioEntrySections(repoRoot) {
+  const issues = [];
+  const targets = [
+    { rel: "vfx-studio/sdk/audio/trait_fx.js", entryRx: /^  ([a-z][a-z0-9_]*):\s*\{/gm },
+    { rel: "vfx-studio/sdk/audio/element_kits.js", entryRx: /^  ([a-z][a-z0-9_]*)\(\)\s*\{/gm }
+  ];
+  for (const { rel, entryRx } of targets) {
+    const fp = path.join(repoRoot, rel);
+    let src;
+    try {
+      src = fs.readFileSync(fp, "utf8");
+    } catch {
+      continue;
+    }
+    const entries = [...src.matchAll(entryRx)].map(m => ({ id: m[1], idx: m.index }));
+    for (let i = 0; i < entries.length; i++) {
+      const start = entries[i].idx;
+      const end = i + 1 < entries.length ? entries[i + 1].idx : src.length;
+      const block = src.slice(Math.max(0, start - 200), end);
+      if (!STRICT_SECTION_MARKER_RX.test(block)) {
+        issues.push(`Audio entry "${entries[i].id}" in ${rel} must include "// @section <id> | <description>" anchor marker`);
+      }
+    }
+  }
+  return issues;
+}
+
 // @section check_repo_files | 执行全仓语法、确定性、浏览器边界、Schema、链接与分区锚点校验
 export function checkRepoFiles(repoRoot = REPO_ROOT) {
   const files = [];
@@ -519,6 +547,7 @@ export function checkRepoFiles(repoRoot = REPO_ROOT) {
   issues.push(...checkZeroDependencies(repoRoot));
   issues.push(...checkNoTrackedRuntimePaths(repoRoot));
   issues.push(...checkNoAdhocAssetHtml(repoRoot));
+  issues.push(...checkAudioEntrySections(repoRoot));
   issues.push(...checkSchemaParity(repoRoot));
   const mdReport = checkMarkdownLinks(repoRoot);
   issues.push(...mdReport.issues);
