@@ -20,7 +20,7 @@
 | 场景 | 入口 |
 | :--- | :--- |
 | tool-call agent | MCP：`node vfx-studio/agent/mcp.mjs`（stdio，仓库根 `.mcp.json` 已注册） |
-| 可执行代码 agent | Code Mode：`import * as vfx from "vfx-studio/agent/api.mjs"` |
+| 可执行代码 agent | Code Mode：`import * as vfx from "./vfx-studio/agent/api.mjs"`（亦支持 `"anormal-vfx-pix/agent"`） |
 | shell agent | CLI：`node vfx-studio/sdk/cli/vfx.mjs <cmd>`（或 `npm run` 脚本） |
 
 MCP 工具（16 项）：`vfx_catalog` / `vfx_validate` / `vfx_create` / `vfx_render` / `vfx_export_mc3d` / `vfx_preview` / `vfx_inspect` / `vfx_remix` / `vfx_batch` / `vfx_derive_palette` / `vfx_check_asset` / `vfx_install_asset` / `vfx_install_palette` / `vfx_generate` / `vfx_job` / `vfx_run`。
@@ -47,12 +47,12 @@ MCP resources：`vfx://skill`、5 个子 Skill、schema、postfx 文档、`vfx:/
 
 - `vfx_preview` 返回 PNG contact sheet，`vfx_inspect` 返回视觉/音频量化质量报告（S..D 等级、覆盖率、白模 0..6 分布与告警码）；交付前必须核验。
 - `vfx_render` 默认产出 `*_front.png` / `*_back.png` / `*_sfx.wav` / `*_meta.json`，并支持 `--gif` / `--apng` / `--atlas=aseprite,godot,phaser,unity,css` / `--trim` 多格式直出。
-- 新增 CLI 子命令：`inspect` / `remix` / `batch` / `palette derive|list` / `render --gif --apng --atlas --trim`。
+- 新增 CLI 子命令：`inspect [--no-audio] [--per-frame]` / `remix` / `batch` / `palette derive|list` / `render --gif --apng --atlas --trim`。
 - 新增资产必须同步声纹：`audio.material` 指向 `sdk/audio/clip-audio.js` 的 `MATERIALS`；trait 在 `trait_fx.js` 注册；element 在 `element_kits.js` 注册。
 
 ## 4. 硬门禁
 
-- 提交或大改动前运行完整门禁 `npm run check`（依次执行 `skill:sync` → `skill:check` → `lint:syntax` → `validate:all` → `test` [121 项测试] → `pages:build -- --check`）。
+- 提交或大改动前运行完整门禁 `npm run check`（依次执行 `skill:sync` → `skill:check` → `lint:syntax` → `validate:all` → `test` [131 项测试] → `pages:build -- --check`）。
 - 改动 SDK / 资产后运行 `npm run validate:all`：必须 `ok: true`、`audioParityChecked: true`、`issues: []`。
 - Agent 层或核心/并行后端改动后运行 `npm test`（API / MCP / CLI / server / core / render 自检）。
 - 改动 `scripts/wasm-src/{noise_png,pixel,audio}.c` 后必须运行 `npm run wasm:build`（经 `zig cc -target wasm32-freestanding -O3 -msimd128 -nostdlib` 重新生成嵌入式 WASM 模块），再运行 `npm run check`。
@@ -83,7 +83,7 @@ scripts/wasm-src/          WASM SIMD128 C 源码（pixel.c / noise_png.c / audio
 
 ## 7. 工程约束
 
-- 浏览器安全边界：`vfx-studio/sdk/{assets,audio,character,core,export,preview,schema,templates}` 会被直接拷贝到浏览器 / GitHub Pages 运行，**严禁导入任何 `node:*` 模块**；Node 专用能力（`worker_threads`、文件 I/O、编码落盘）只放 `vfx-studio/sdk/node/`、`cli/`、`mc3d/`、`agent/` 或 `server.mjs`。
+- 浏览器安全边界：`vfx-studio/sdk/{assets,audio,character,core,export,preview,schema,stage,templates}`、`vfx-studio/app/` 与 `site/` 会直接运行于浏览器 / GitHub Pages，**严禁导入任何 `node:*` 模块或使用未经 `typeof Buffer !== "undefined"` 保护的 `Buffer` 引用**（由 `npm run lint:syntax` 自动门禁校验）；Node 专用能力（`worker_threads`、文件 I/O、编码落盘）只放 `vfx-studio/sdk/node/`、`cli/`、`mc3d/`、`agent/` 或 `server.mjs`。
 - 跨平台：路径一律 `node:path`；Windows 下避免 symlink 与 shell 字符串拼接。
 - 性能与回退开关：`VFX_NO_WASM=1` 可强制走纯 JS 回退路径；`VFX_WORKERS=0|N` 可关闭或限定 Node `worker_threads` 线程数。
 - 不引入 npm 依赖；Node 标准库足够。

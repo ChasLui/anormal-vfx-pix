@@ -3,6 +3,7 @@
  * (with isolated 50-step Undo/Redo history) and tracks its own dirty/saving status.
  */
 
+// @section tab_manager_class | 管理多特效工程打开标签页切换与脏状态追踪
 export class TabManager {
   constructor({ createStore, onChange = () => {} }) {
     this.createStore = createStore;

@@ -12,6 +12,7 @@ const ANG = [-55, -105, -148, -152, -70, 25, 48, 44, 15, -25];
 const LEAN = [0, -1, -2, -2, 1, 3, 3, 2, 1, 0];
 const CROUCH = [0, 0, 1, 1, 1, 2, 2, 1, 1, 0];
 
+// @section swordsman_pose | 计算像素剑士指定帧的骨骼关节与剑尖坐标
 export function swordsmanPose(frame, W, H) {
   const f = Math.max(0, Math.min(SWORDSMAN_FRAMES - 1, frame));
   const baseX = Math.round(W * 0.42), feetY = Math.round(H * 0.82);
@@ -26,6 +27,7 @@ export function swordsmanPose(frame, W, H) {
   };
 }
 
+// @section render_swordsman_frames | 渲染带描边的像素剑士挥斩序列帧缓冲
 export function renderSwordsmanFrames(W, H, count = SWORDSMAN_FRAMES) {
   const out = [];
   for (let f = 0; f < count; f++) {
@@ -83,6 +85,7 @@ export function renderSwordsmanFrames(W, H, count = SWORDSMAN_FRAMES) {
   return out;
 }
 
+// @section swordsman_default_curve | 生成贴合剑士命中帧肩部的默认斩击弧线
 /** Suggested slash arc (semicircle around the shoulder at the impact frame). */
 export function swordsmanDefaultCurve(W, H) {
   const P = swordsmanPose(5, W, H);

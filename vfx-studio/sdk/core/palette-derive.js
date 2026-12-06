@@ -219,7 +219,7 @@ export function buildDerivedPalette(basePalette, opts = {}, meta = {}) {
   const colors = derivePaletteColors(baseColors, opts);
   const rgb = hexListToRgb(colors);
   const eff = resolveDeriveOptions(opts);
-  const sig = `${safeBaseId}|${colors.join(",")}|${eff.preset || ""}|${eff.hueShift}|${eff.saturation}|${eff.temperature}|${eff.contrast}|${eff.invert ? 1 : 0}|${eff.monotonic ? 1 : 0}`;
+  const sig = `${safeBaseId}|${colors.join(",")}|${eff.preset || ""}|${eff.hueShift}|${eff.saturation}|${eff.temperature}|${eff.contrast}|${eff.lightShift}|${eff.invert ? 1 : 0}|${eff.monotonic ? 1 : 0}`;
   const id = typeof meta?.id === "string" && meta.id.trim()
     ? meta.id.trim()
     : `drv_${safeBaseId}_${fnv1aHashHex6(sig)}`;

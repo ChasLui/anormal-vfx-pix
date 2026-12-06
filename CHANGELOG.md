@@ -4,7 +4,13 @@
 
 ---
 
-## 2026-12-06
+## [v1.1.0] - 2026-12-06
+
+### 工程文档、五大子 Skill（V9）、包导出与自动化质量门禁补齐
+- **修复**：修正 `README.md` 与 `SKILL.md` 中 `vfx.mjs inspect` 误写的 `--audio` 标志（音频遥测默认开启，正确标志为 `[--no-audio] [--per-frame]`）；修正 `AGENTS.md` 与 `SKILL.md` 中的无效裸模块说明符 `"vfx-studio/agent/api.mjs"` 为 `"./vfx-studio/agent/api.mjs"`。
+- **新增（包导出映射）**：在根目录 `package.json` 增补 `"exports"`（`"."`、`./agent`、`./sdk`、`./sdk/export`、`./sdk/*`、`./package.json`），支持包名子路径直接导入且零外部依赖。
+- **升级（五大子 Skill 全面对齐 V9）**：同步升级 `texture-design`、`element-design`、`body-design`、`trait-design`、`audio-design` 至 V9 规范，补全 7 种音频材质、11 种元素、13 种特性、9 种笔触、14 种主体（含 `flagships.js` / `extra.js`）、`IndexSurface.applySymmetry()`、管线倍增器、`palette-derive`、WASM SIMD128 音频一致性与 `validate --all` / `inspect` 验收门禁，并消除 `element-design` 示例 `id: "wind"` 冲突与多处标题计数偏差；补齐 `vfx-studio/agent/README.md` 的 `remixFile` / `derivePalette` / `vfx_batch` 取消支持与导出符号文档。
+- **加固（自动化质量门禁与 CI）**：扩展 `scripts/check-repo.mjs` 新增浏览器安全边界（零 `node:*` 导入与未保护 `Buffer` 引用）、Schema ↔ `categories.js` 枚举与 `customPalettes` 一致性、Markdown 相对链接及 `// @section` 锚点覆盖率门禁；`scripts/build-pages.mjs` 纳入 `stage` 目录并将内置模板下限校验从 `14` 提升至 `26`；`.githooks/pre-commit` 统一委托 `scripts/check-repo.mjs`；`.github/workflows/ci.yml` 新增 `VFX_NO_WASM=1 VFX_WORKERS=0 npm test` 纯 JS 单线程回退测试与 YAML 校验步骤。
 
 ### 四层资产扩容、核心管线倍增器、多格式导出 SDK、质量遥测、变体矩阵与 Studio / 演练台全面升级
 - **新增（四层白模资产库与 26 套模板）**：内置资产扩容至 **23 套 7 阶色板**（新增 5 套元素色板 + 5 套高表现设计师色板 + `sdk/core/palette-derive.js` 程序化色板派生与 6 预设）、**11 种元素粒子**（新增 `wind / water / earth / blood / arcane` 及完整 DSP 三件套）、**13 种动态修饰**（新增 `chromatic_split / speed_lines / gravity_pull / pixel_dither / heat_shimmer / runic_orbit` 及 DSP 声纹）、**9 种预设笔触**（新增 `wind_vortex / water_wave / thorn_vine / rune_ribbon`）、**14 种白模主体**（新增 `meteor_strike / ice_shatter / magic_circle / tornado_vortex / holy_pillar`）及 **26 套内置模板**（22 套 2D 像素 + 4 套 MC 3D）。

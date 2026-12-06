@@ -29,6 +29,14 @@
   "bin": {
     "vfx": "vfx-studio/sdk/cli/vfx.mjs"
   },
+  "exports": {
+    ".": "./vfx-studio/agent/api.mjs",
+    "./agent": "./vfx-studio/agent/api.mjs",
+    "./sdk": "./vfx-studio/sdk/core/pipeline.js",
+    "./sdk/export": "./vfx-studio/sdk/export/index.js",
+    "./sdk/*": "./vfx-studio/sdk/*",
+    "./package.json": "./package.json"
+  },
   "scripts": {
     "start": "node vfx-studio/server.mjs",
     "doctor": "node vfx-studio/sdk/cli/vfx.mjs doctor",

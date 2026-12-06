@@ -10,6 +10,7 @@ import { hexToRgb } from "../sdk/core/math.js";
 
 const LEVEL_NAMES = ["L0 暗底", "L1 暗边", "L2 阴影", "L3 中调", "L4 主色", "L5 高光", "L6 热核"];
 
+// @section palette_modal_class | 创建与编辑七阶自定义像素色板的模态弹窗
 export class PaletteModal {
   constructor({ getRegistry, onSave, onToast }) {
     this.getRegistry = getRegistry;

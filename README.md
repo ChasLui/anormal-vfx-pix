@@ -164,7 +164,7 @@ http://127.0.0.1:4180/app/
 # 校验全套资产、音画一致性与模板
 node vfx-studio/sdk/cli/vfx.mjs validate --all
 
-# 一键执行完整工程门禁（skill:sync → skill:check → lint:syntax → validate:all → test [121 tests] → pages:build --check）
+# 一键执行完整工程门禁（skill:sync → skill:check → lint:syntax → validate:all → test [131 tests] → pages:build --check）
 npm run check
 ```
 
@@ -197,7 +197,7 @@ node vfx-studio/agent/mcp.mjs
 node vfx-studio/sdk/cli/vfx.mjs create impact out/thunder.vfx.json --name="雷霆坠击"
 node vfx-studio/sdk/cli/vfx.mjs validate --all
 node vfx-studio/sdk/cli/vfx.mjs render out/thunder.vfx.json out/thunder --gif --apng --atlas=aseprite,godot,unity,phaser,css --trim
-node vfx-studio/sdk/cli/vfx.mjs inspect out/thunder.vfx.json --audio
+node vfx-studio/sdk/cli/vfx.mjs inspect out/thunder.vfx.json [--no-audio] [--per-frame]
 node vfx-studio/sdk/cli/vfx.mjs remix out/thunder.vfx.json out/variants --count=6 --seed=42
 node vfx-studio/sdk/cli/vfx.mjs batch vfx-studio/sdk/templates out/batch --gif --atlas=godot
 node vfx-studio/sdk/cli/vfx.mjs palette list
@@ -208,7 +208,7 @@ node vfx-studio/sdk/cli/vfx.mjs palette install palette.json
 ```
 
 ```js
-// Code Mode：在任意 Node 进程中直接调用
+// Code Mode：在任意 Node 进程中直接调用（亦支持包导出 "anormal-vfx-pix/agent"）
 import * as vfx from "./vfx-studio/agent/api.mjs";
 const { file } = vfx.createFile({ preset: "impact", name: "雷霆坠击" });
 const report = vfx.inspectFile(file);
@@ -231,7 +231,7 @@ Node 批量离线渲染还可直接导入 `vfx-studio/sdk/node/parallel.mjs` 调
   - `vfx-studio/sdk/core/wasm-pixel.js`（内嵌 ~80 KB WASM，`isWasmPixelReady()`）：像素光栅化、距离场、暗边与合成热点；
   - `vfx-studio/sdk/core/wasm-noise.js`（内嵌 ~46.5 KB WASM，`getWasmNoisePng()`）：256×256 四方连续噪声、Curl Flowmap 与 CRC32；
   - `vfx-studio/sdk/audio/wasm-audio.js`（内嵌 ~107 KB WASM，`HAS_WASM_AUDIO`）：DSP 滤波、元素/修饰声纹、限幅与 PCM16 编码。
-  - 所有浏览器分发目录（`vfx-studio/sdk/{assets,audio,character,core,export,preview,schema,templates}`）严格**零 `node:*` 导入**，遇到不支持 WASM SIMD128 或设置 `VFX_NO_WASM=1` 时自动无损回退纯 JS。
+  - 所有浏览器分发目录（`vfx-studio/sdk/{assets,audio,character,core,export,preview,schema,stage,templates}`）严格**零 `node:*` 导入与未保护 `Buffer` 引用**，遇到不支持 WASM SIMD128 或设置 `VFX_NO_WASM=1` 时自动无损回退纯 JS。
 - **Node.js 持久化多核并行后端**（`vfx-studio/sdk/node/{worker-pool,render-worker,parallel}.mjs` + `sdk/core/pipeline.js` 浏览器安全钩子）：
   - 基于 `.unref()` 持久化 `worker_threads` 与 `SharedArrayBuffer` / `Atomics` 缓存行间隔独立门铃槽，主线程作为 shard 0 共同参与计算，默认启用 `min(7, cpus - 1)` 个 worker + 主线程（不阻塞进程正常退出）。
   - `vfx-studio/sdk/mc3d/exporter.js` 在导出多套 MC 3D 模板时自动调用 Worker 池并行执行 CPU 预处理，同时在主线程保留安全文件写入与符号链接边界校验。

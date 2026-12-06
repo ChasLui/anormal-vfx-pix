@@ -15,11 +15,26 @@ const metaReadout = document.getElementById("meta-readout");
 const statusPill = document.getElementById("status-pill");
 const fileListEl = document.getElementById("file-list");
 const filePicker = document.getElementById("file-picker");
+const vfxFilePicker = document.getElementById("vfx-file-picker");
+const telBar = document.getElementById("tel-bar");
+const telGradeEl = document.getElementById("tel-grade");
+const telCovEl = document.getElementById("tel-cov");
+const telPeakEl = document.getElementById("tel-peak");
+const telLoopEl = document.getElementById("tel-loop");
+const telWarnsEl = document.getElementById("tel-warns");
+const hueShiftRange = document.getElementById("sdk-hue-shift");
+const hueValEl = document.getElementById("sdk-hue-val");
+const hueStripEl = document.getElementById("sdk-hue-strip");
+const speedSel = document.getElementById("sel-speed");
+const pingPongBtn = document.getElementById("btn-pingpong");
 
 const state = {
   mode: "drop", // "drop" | "sdk"
   playing: true,
   audioOn: true,
+  speed: 1,
+  pingPong: false,
+  dir: 1,
   scale: 3,
   bg: "checker",
   frame: 0,
@@ -42,7 +57,11 @@ const state = {
   sdk: null,
   sdkRender: null,
   sdkBaked: null,
+  sdkInspection: null,
+  sdkVfxFile: null,
+  sdkVfxName: "",
   sdkKind: "curve",
+  sdkHueShift: 0,
   sdkWhitebox: false,
   sdkDry: false,
   sdkTraits: new Set(["afterimage"]),
@@ -109,6 +128,7 @@ function playSfx() {
     try {
       const src = ac.createBufferSource();
       src.buffer = state.audioBuffer;
+      src.playbackRate.value = state.speed;
       src.connect(ac.destination);
       src.onended = () => {
         try { src.disconnect(); } catch {}
@@ -233,8 +253,8 @@ function paintFrame() {
       scratchImg = new ImageData(scratchBuf, W, H);
     }
     scratchBuf.fill(0);
-    if (state.showBack && frames[f].back) alphaBlend(scratchBuf, frames[f].back);
-    if (state.showFront && frames[f].front) alphaBlend(scratchBuf, frames[f].front);
+    if (frames[f].back) alphaBlend(scratchBuf, frames[f].back);
+    if (frames[f].front) alphaBlend(scratchBuf, frames[f].front);
     ctx.putImageData(scratchImg, 0, 0);
     return;
   }
@@ -262,22 +282,113 @@ function renderFileList() {
     : `<div class="file-item"><span>等待拖入文件</span><span>-</span></div>`;
 }
 
-// @section load_dropped_files | 解析用户拖入或选择的 PNG/WAV/JSON 成品包
+// @section update_telemetry_hud | 刷新顶部实时质量遥测评级覆盖率与告警徽标
+function updateTelemetryHud(report) {
+  state.sdkInspection = report || null;
+  if (!telBar) return;
+  const visible = state.mode === "sdk" && Boolean(report);
+  telBar.classList.toggle("hidden", !visible);
+  if (!report) return;
+  const g = report.grade || "D";
+  const gCls = (g === "S" || g === "A") ? "ok" : (g === "B" ? "mid" : "err");
+  if (telGradeEl) {
+    telGradeEl.textContent = `质量 ${g} · ${report.score}`;
+    telGradeEl.className = `pill ${gCls}`;
+  }
+  const vis = report.visual || {};
+  if (telCovEl) telCovEl.textContent = `覆盖率 ${((vis.peakCoverage || 0) * 100).toFixed(1)}%`;
+  if (telPeakEl) telPeakEl.textContent = `峰值帧 F${(vis.peakFrame ?? 0) + 1}`;
+  if (telLoopEl) telLoopEl.textContent = `循环度 ${Math.round((vis.loopSeamlessScore ?? 0) * 100)}%`;
+  if (telWarnsEl) {
+    const warns = Array.isArray(report.warnings) ? report.warnings : [];
+    telWarnsEl.textContent = warns.length === 0 ? "0 告警 · 通过" : `${warns.length} 项告警`;
+    telWarnsEl.title = warns.length ? warns.map(w => `${w.code}: ${w.message}`).join("\n") : "像素与音频质量检查全部通过";
+    telWarnsEl.className = `pill ${warns.length === 0 ? "ok" : "err"}`;
+  }
+}
+
+// @section update_hue_preview | 根据当前色板与色相偏移刷新七阶派生预览条
+function updateHuePreview() {
+  if (hueValEl) {
+    hueValEl.textContent = `${state.sdkHueShift > 0 ? `+${state.sdkHueShift}` : state.sdkHueShift}°`;
+  }
+  if (!hueStripEl || !state.sdk) return;
+  const { createRegistry, registry, derivePaletteColors } = state.sdk;
+  let palId = document.getElementById("sdk-pal")?.value || "azure";
+  let baseDerive = null;
+  let activeReg = registry;
+  if (state.sdkVfxFile?.customPalettes?.length) {
+    activeReg = createRegistry(state.sdkVfxFile.customPalettes);
+  }
+  if (state.sdkVfxFile?.graph?.nodes) {
+    const pn = state.sdkVfxFile.graph.nodes.find(n => n && !n.bypass && n.type === "palette");
+    if (pn?.data?.assetId) palId = pn.data.assetId;
+    if (pn?.data?.derive && typeof pn.data.derive === "object") baseDerive = pn.data.derive;
+  }
+  const pal = activeReg.get("palette", palId) || activeReg.list("palette")[0];
+  const baseColors = pal?.colors || pal?.palette || [];
+  const effDerive = state.sdkHueShift !== 0
+    ? { ...(baseDerive || {}), hueShift: state.sdkHueShift }
+    : baseDerive;
+  const shown = effDerive ? derivePaletteColors(baseColors, effDerive) : baseColors;
+  hueStripEl.innerHTML = shown.map(c => `<span style="background:${esc(c)}"></span>`).join("");
+}
+
+// @section sync_vfx_file_banner | 同步当前载入工程文件横幅与原子控件显隐状态
+function syncVfxFileBanner() {
+  const banner = document.getElementById("sdk-vfx-banner");
+  const nameEl = document.getElementById("sdk-vfx-name");
+  const hasFile = Boolean(state.sdkVfxFile);
+  banner?.classList.toggle("hidden", !hasFile);
+  if (nameEl) nameEl.textContent = state.sdkVfxName || state.sdkVfxFile?.name || "";
+  document.getElementById("sdk-atomic-sec")?.classList.toggle("hidden", hasFile);
+  document.getElementById("sdk-pal-field")?.classList.toggle("hidden", hasFile);
+  document.getElementById("sdk-elem-field")?.classList.toggle("hidden", hasFile);
+  document.getElementById("sdk-traits-sec")?.classList.toggle("hidden", hasFile);
+}
+
+// @section open_vfx_json_object | 载入解析后的 vfx-file/1 工程对象并触发实时编译烘焙
+function openVfxJsonObject(obj, filename = "") {
+  if (!state.sdk) {
+    setStatus("实时渲染 .vfx.json 需经 HTTP 服务打开（运行 vfx.mjs preview）", "err");
+    return false;
+  }
+  state.sdkVfxFile = obj;
+  state.sdkVfxName = filename || obj.name || "effect.vfx.json";
+  syncVfxFileBanner();
+  setMode("sdk");
+  runSdkBake(true);
+  return true;
+}
+
+// @section load_dropped_files | 解析用户拖入或选择的 PNG/WAV/JSON/VFX 文件
 async function loadDroppedFiles(fileList) {
   const files = [...fileList];
   if (!files.length) return;
   let loadedMeta = null;
+  let loadedVfx = null;
+  let loadedVfxName = "";
   const errors = [];
   for (const f of files) {
     const low = f.name.toLowerCase();
     if (low.endsWith(".json")) {
       try {
-        loadedMeta = JSON.parse(await f.text());
-        state.metaName = f.name;
+        const parsed = JSON.parse(await f.text());
+        if (parsed?.format === "vfx-file/1" || low.endsWith(".vfx.json")) {
+          loadedVfx = parsed;
+          loadedVfxName = f.name;
+        } else {
+          loadedMeta = parsed;
+          state.metaName = f.name;
+        }
       } catch {
         errors.push(`${f.name} (JSON 解析失败)`);
       }
     }
+  }
+  if (loadedVfx && files.every(f => f.name.toLowerCase().endsWith(".json"))) {
+    openVfxJsonObject(loadedVfx, loadedVfxName);
+    return;
   }
   for (const f of files) {
     const low = f.name.toLowerCase();
@@ -366,17 +477,42 @@ async function tryBootSdk() {
     return;
   }
   try {
-    const [{ createRegistry }, { renderClip }, { bakeClipAudio }, wasmPixelMod, wasmAudioMod] = await Promise.all([
+    const [
+      { createRegistry },
+      { compileVfxFile },
+      { renderClip },
+      { bakeClipAudio },
+      { inspectVfxRender },
+      { derivePaletteColors },
+      exportMod,
+      wasmPixelMod,
+      wasmAudioMod
+    ] = await Promise.all([
       import("../assets/registry.js"),
+      import("../core/vfx-file.js"),
       import("../core/pipeline.js"),
       import("../audio/clip-audio.js"),
+      import("../core/inspector.js"),
+      import("../core/palette-derive.js"),
+      import("../export/index.js"),
       import("../core/wasm-pixel.js").catch(() => ({})),
       import("../audio/wasm-audio.js").catch(() => ({}))
     ]);
     const registry = createRegistry([]);
     const wasmPixel = Boolean(wasmPixelMod?.isWasmPixelReady?.());
     const wasmAudio = Boolean(wasmAudioMod?.HAS_WASM_AUDIO);
-    state.sdk = { registry, renderClip, bakeClipAudio, wasmPixel, wasmAudio };
+    state.sdk = {
+      createRegistry,
+      registry,
+      compileVfxFile,
+      renderClip,
+      bakeClipAudio,
+      inspectVfxRender,
+      derivePaletteColors,
+      exportMod,
+      wasmPixel,
+      wasmAudio
+    };
 
     const fillSel = (id, list, withNone = false) => {
       const el = document.getElementById(id);
@@ -429,7 +565,39 @@ async function tryBootSdk() {
     });
     document.getElementById("sdk-exp-png").addEventListener("click", exportSdkPng);
     document.getElementById("sdk-exp-wav").addEventListener("click", exportSdkWav);
+    document.getElementById("sdk-exp-gif")?.addEventListener("click", exportSdkGif);
+    document.getElementById("sdk-exp-apng")?.addEventListener("click", exportSdkApng);
+    document.getElementById("sdk-exp-aseprite")?.addEventListener("click", exportSdkAseprite);
+    document.getElementById("sdk-exp-godot")?.addEventListener("click", exportSdkGodot);
 
+    hueShiftRange?.addEventListener("input", () => {
+      state.sdkHueShift = parseInt(hueShiftRange.value, 10) || 0;
+      state.sdkWhitebox = false;
+      document.getElementById("sdk-whitebox")?.classList.remove("active");
+      updateHuePreview();
+      runSdkBake(false);
+    });
+    document.getElementById("sdk-open-vfx")?.addEventListener("click", () => vfxFilePicker?.click());
+    vfxFilePicker?.addEventListener("change", async () => {
+      const f = vfxFilePicker.files?.[0];
+      vfxFilePicker.value = "";
+      if (!f) return;
+      try {
+        const parsed = JSON.parse(await f.text());
+        if (parsed?.format !== "vfx-file/1") throw new Error("不是有效的 vfx-file/1 工程文件");
+        openVfxJsonObject(parsed, f.name);
+      } catch (err) {
+        setStatus(`打开 .vfx.json 失败：${err?.message || err}`, "err");
+      }
+    });
+    document.getElementById("sdk-clear-vfx")?.addEventListener("click", () => {
+      state.sdkVfxFile = null;
+      state.sdkVfxName = "";
+      syncVfxFileBanner();
+      runSdkBake(false);
+    });
+
+    syncVfxFileBanner();
     setMode("sdk");
     runSdkBake(false);
   } catch (err) {
@@ -448,59 +616,98 @@ function syncSdkAudioBuffer(autoPlay = false) {
   if (autoPlay) playSfx();
 }
 
-// @section run_sdk_bake | 按当前资产组合即时烘焙序列帧与 DSP 音效
+// @section run_sdk_bake | 按当前资产组合或工程文件即时烘焙序列帧与 DSP 音效
 function runSdkBake(autoPlay = false) {
   if (!state.sdk) return;
-  const { registry, renderClip, bakeClipAudio } = state.sdk;
-  const palId = state.sdkWhitebox ? "mono" : document.getElementById("sdk-pal").value;
-  const elemId = state.sdkWhitebox ? null : (document.getElementById("sdk-elem").value || null);
-  const traits = [...state.sdkTraits].map((tid, idx) => ({
-    instanceId: `t_${idx}`, traitId: tid, elementId: elemId, params: {}
-  }));
-
+  const { createRegistry, registry: baseRegistry, compileVfxFile, renderClip, bakeClipAudio, inspectVfxRender, derivePaletteColors } = state.sdk;
+  let activeRegistry = baseRegistry;
   let proj;
-  if (state.sdkKind === "curve") {
-    const texId = document.getElementById("sdk-tex").value;
-    proj = {
-      id: "sdk_preview", name: texId,
-      stage: { width: 128, height: 128 },
-      clip: { frameCount: 20, fps: 24 },
-      layers: [{
-        id: "l1", kind: "curve", name: texId, hidden: false, seed: 101,
-        textureId: texId, paletteId: palId, elementId: elemId,
-        frameStart: 4, frameEnd: 15, peakFrame: 9,
-        geometry: {
-          mode: "center",
-          center: [[22, 42], [46, 10], [100, 20], [108, 92]],
-          inner: [[32, 48], [50, 26], [88, 34], [94, 86]],
-          width: { start: 0.14, peak: 17, peakAt: 0.56, end: 0.08 },
-          bias: 0.2, flip: true
-        },
-        zSplit: { enabled: false, at: 0.5, backFirst: true },
-        traits
-      }]
-    };
+
+  if (state.sdkVfxFile) {
+    const embedded = Array.isArray(state.sdkVfxFile.customPalettes)
+      ? state.sdkVfxFile.customPalettes.filter(p => p && typeof p.id === "string" && p.id.trim()).map(p => {
+          if (Array.isArray(p.colors) && p.colors.length === 7) return p;
+          if (p.derive && typeof p.derive === "object") {
+            const refId = p.basePaletteId || p.baseId || "mono";
+            const bp = baseRegistry.get("palette", refId) || baseRegistry.get("palette", "mono");
+            const bc = bp?.colors || bp?.palette || ["#0d0f14", "#2a2f3a", "#4a5262", "#737d90", "#a3acbd", "#d4d9e3", "#ffffff"];
+            const { derive: _bakedDerive, ...rest } = p;
+            return { ...rest, colors: derivePaletteColors(bc, p.derive) };
+          }
+          return p;
+        })
+      : [];
+    if (embedded.length) activeRegistry = createRegistry(embedded);
+    proj = compileVfxFile(state.sdkVfxFile, activeRegistry);
+    for (const layer of proj.layers) {
+      if (state.sdkWhitebox) {
+        layer.paletteId = "mono";
+        layer.elementId = null;
+        layer.elementPaletteId = null;
+        delete layer.elementPaletteDerive;
+        delete layer.paletteTransform;
+        for (const tr of layer.traits || []) {
+          tr.elementId = null;
+          tr.paletteId = null;
+          delete tr.paletteDerive;
+        }
+      } else if (state.sdkHueShift !== 0) {
+        layer.paletteTransform = { ...(layer.paletteTransform || {}), hueShift: state.sdkHueShift };
+      }
+    }
   } else {
-    const bodyId = document.getElementById("sdk-body").value;
-    const def = registry.get("body", bodyId);
-    const fc = Math.max(12, Math.round((def?.durationSec || 1.2) * 24));
-    proj = {
-      id: "sdk_preview", name: bodyId,
-      stage: { width: 128, height: 128 },
-      clip: { frameCount: fc, fps: 24 },
-      layers: [{
-        id: "l1", kind: "body", name: bodyId, hidden: false, seed: 307,
-        bodyId, paletteId: palId, elementId: elemId,
-        frameStart: 0, offsetX: 0, offsetY: 0, scale: 1, traits
-      }]
-    };
+    const palId = state.sdkWhitebox ? "mono" : document.getElementById("sdk-pal").value;
+    const elemId = state.sdkWhitebox ? null : (document.getElementById("sdk-elem").value || null);
+    const pt = (!state.sdkWhitebox && state.sdkHueShift !== 0) ? { hueShift: state.sdkHueShift } : null;
+    const traits = [...state.sdkTraits].map((tid, idx) => ({
+      instanceId: `t_${idx}`, traitId: tid, elementId: elemId, params: {}
+    }));
+
+    if (state.sdkKind === "curve") {
+      const texId = document.getElementById("sdk-tex").value;
+      proj = {
+        id: "sdk_preview", name: texId,
+        stage: { width: 128, height: 128 },
+        clip: { frameCount: 20, fps: 24 },
+        layers: [{
+          id: "l1", kind: "curve", name: texId, hidden: false, seed: 101,
+          textureId: texId, paletteId: palId, elementId: elemId,
+          ...(pt ? { paletteTransform: pt } : {}),
+          frameStart: 4, frameEnd: 15, peakFrame: 9,
+          geometry: {
+            mode: "center",
+            center: [[22, 42], [46, 10], [100, 20], [108, 92]],
+            inner: [[32, 48], [50, 26], [88, 34], [94, 86]],
+            width: { start: 0.14, peak: 17, peakAt: 0.56, end: 0.08 },
+            bias: 0.2, flip: true
+          },
+          zSplit: { enabled: false, at: 0.5, backFirst: true },
+          traits
+        }]
+      };
+    } else {
+      const bodyId = document.getElementById("sdk-body").value;
+      const def = activeRegistry.get("body", bodyId);
+      const fc = Math.max(12, Math.round((def?.durationSec || 1.2) * 24));
+      proj = {
+        id: "sdk_preview", name: bodyId,
+        stage: { width: 128, height: 128 },
+        clip: { frameCount: fc, fps: 24 },
+        layers: [{
+          id: "l1", kind: "body", name: bodyId, hidden: false, seed: 307,
+          bodyId, paletteId: palId, elementId: elemId,
+          ...(pt ? { paletteTransform: pt } : {}),
+          frameStart: 0, offsetX: 0, offsetY: 0, scale: 1, traits
+        }]
+      };
+    }
   }
 
   try {
     const t0 = performance.now();
-    state.sdkRender = renderClip(proj, registry);
+    state.sdkRender = renderClip(proj, activeRegistry);
     const t1 = performance.now();
-    state.sdkBaked = bakeClipAudio(state.sdkRender, proj, registry);
+    state.sdkBaked = bakeClipAudio(state.sdkRender, proj, activeRegistry);
     const t2 = performance.now();
     const pxMs = t1 - t0;
     const auMs = t2 - t1;
@@ -512,16 +719,19 @@ function runSdkBake(autoPlay = false) {
     state.height = state.sdkRender.height;
     state.frameCount = state.sdkRender.frameCount;
     state.fps = state.sdkRender.fps;
-    state.frame = 0; state.accum = 0;
+    state.frame = 0; state.accum = 0; state.dir = 1;
     state.impactFrames = new Set(state.sdkRender.telemetry.filter(t => t.impact >= 0.8).map(t => t.frame));
 
     stageBox.classList.remove("hidden");
     dropEmpty.classList.add("hidden");
-    setStatus(`SDK 实时验收 · ${engineLabel} · 像素 ${pxMs.toFixed(1)} ms + 音效 ${auMs.toFixed(1)} ms`, "ok");
+    const labelPrefix = state.sdkVfxFile ? `工程 ${state.sdkVfxFile.name || state.sdkVfxName}` : "SDK 实时验收";
+    setStatus(`${labelPrefix} · ${engineLabel} · 像素 ${pxMs.toFixed(1)} ms + 音效 ${auMs.toFixed(1)} ms`, "ok");
     applyCanvasSize();
     rebuildScrubber();
     paintFrame();
     updateScrubberActive();
+    updateHuePreview();
+    updateTelemetryHud(inspectVfxRender(state.sdkRender, { audio: state.sdkBaked }));
     syncSdkAudioBuffer(autoPlay);
   } catch (err) {
     console.error("[viewer] SDK bake failed:", err);
@@ -563,7 +773,90 @@ function exportSdkWav() {
     dv.setInt16(o, sl < 0 ? sl * 32768 : sl * 32767, true);
     dv.setInt16(o + 2, sr < 0 ? sr * 32768 : sr * 32767, true);
   }
-  downloadBlob(new Blob([buf], { type: "audio/wav" }), "vfx_preview_sfx.wav");
+  downloadBlob(new Blob([buf], { type: "audio/wav" }), `${getSdkExportBase()}_sfx.wav`);
+}
+
+// @section get_sdk_export_base | 生成当前 SDK 实时预览的安全导出文件名前缀
+function getSdkExportBase() {
+  const raw = state.sdkVfxFile?.id || state.sdkVfxFile?.name || state.sdkRender?.name || "vfx_preview";
+  return String(raw).replace(/[^a-z0-9_-]+/gi, "_").replace(/^_+|_+$/g, "") || "vfx_preview";
+}
+
+// @section export_sdk_gif | 纯浏览器直出当前 SDK 组合的 GIF89a 像素动图
+function exportSdkGif() {
+  if (!state.sdkRender?.frames?.length || !state.sdk?.exportMod) return;
+  try {
+    const { composeRenderFramesRgba, encodeGifRgbaFrames } = state.sdk.exportMod;
+    const { width: W, height: H, fps } = state.sdkRender;
+    const isLoop = state.sdkVfxFile ? state.sdkVfxFile.playback?.mode === "loop" : true;
+    const rgbaFrames = composeRenderFramesRgba(state.sdkRender);
+    const bytes = encodeGifRgbaFrames(rgbaFrames, W, H, { fps, scale: 2, loop: isLoop ? 0 : false, transparentBg: true });
+    const base = getSdkExportBase();
+    downloadBlob(new Blob([bytes], { type: "image/gif" }), `${base}_anim.gif`);
+    setStatus(`已导出 ${base}_anim.gif`, "ok");
+  } catch (err) {
+    setStatus(`导出 GIF 失败：${err?.message || err}`, "err");
+  }
+}
+
+// @section export_sdk_apng | 纯浏览器直出当前 SDK 组合的全透明 APNG 动图
+function exportSdkApng() {
+  if (!state.sdkRender?.frames?.length || !state.sdk?.exportMod) return;
+  try {
+    const { composeRenderFramesRgba, encodeApngRgbaFrames } = state.sdk.exportMod;
+    const { width: W, height: H, fps } = state.sdkRender;
+    const isLoop = state.sdkVfxFile ? state.sdkVfxFile.playback?.mode === "loop" : true;
+    const rgbaFrames = composeRenderFramesRgba(state.sdkRender);
+    const bytes = encodeApngRgbaFrames(rgbaFrames, W, H, { fps, scale: 2, loop: isLoop ? 0 : 1 });
+    const base = getSdkExportBase();
+    downloadBlob(new Blob([bytes], { type: "image/png" }), `${base}_anim.png`);
+    setStatus(`已导出 ${base}_anim.png`, "ok");
+  } catch (err) {
+    setStatus(`导出 APNG 失败：${err?.message || err}`, "err");
+  }
+}
+
+// @section export_sdk_aseprite | 纯浏览器直出 Aseprite JSON 与配套紧致图集 PNG
+function exportSdkAseprite() {
+  if (!state.sdkRender?.frames?.length || !state.sdk?.exportMod) return;
+  try {
+    const { composeRenderFramesRgba, packSpriteSheet, formatAsepriteJson, encodePngRgba } = state.sdk.exportMod;
+    const { width: W, height: H, fps } = state.sdkRender;
+    const rgbaFrames = composeRenderFramesRgba(state.sdkRender);
+    const packed = packSpriteSheet(rgbaFrames, W, H, { trim: true, padding: 1 });
+    const base = getSdkExportBase();
+    const atlasName = `${base}_atlas.png`;
+    const anchor = state.sdkVfxFile?.anchor || null;
+    const jsonText = JSON.stringify(formatAsepriteJson(packed, { imageName: atlasName, fps, name: base, anchor }), null, 2);
+    const pngBytes = encodePngRgba(packed.rgba, packed.sheetWidth, packed.sheetHeight);
+    downloadBlob(new Blob([jsonText], { type: "application/json" }), `${base}_aseprite.json`);
+    setTimeout(() => downloadBlob(new Blob([pngBytes], { type: "image/png" }), atlasName), 120);
+    setStatus(`已导出 ${base}_aseprite.json + ${atlasName}`, "ok");
+  } catch (err) {
+    setStatus(`导出 Aseprite 失败：${err?.message || err}`, "err");
+  }
+}
+
+// @section export_sdk_godot | 纯浏览器直出 Godot 4 SpriteFrames 与配套图集 PNG
+function exportSdkGodot() {
+  if (!state.sdkRender?.frames?.length || !state.sdk?.exportMod) return;
+  try {
+    const { composeRenderFramesRgba, packSpriteSheet, formatGodotTres, encodePngRgba } = state.sdk.exportMod;
+    const { width: W, height: H, fps } = state.sdkRender;
+    const isLoop = state.sdkVfxFile ? state.sdkVfxFile.playback?.mode === "loop" : false;
+    const rgbaFrames = composeRenderFramesRgba(state.sdkRender);
+    const packed = packSpriteSheet(rgbaFrames, W, H, { trim: true, padding: 1 });
+    const base = getSdkExportBase();
+    const atlasName = `${base}_atlas.png`;
+    const anchor = state.sdkVfxFile?.anchor || null;
+    const tres = formatGodotTres(packed, { imageName: atlasName, fps, name: base, loop: isLoop, anchor });
+    const pngBytes = encodePngRgba(packed.rgba, packed.sheetWidth, packed.sheetHeight);
+    downloadBlob(new Blob([tres], { type: "text/plain;charset=utf-8" }), `${base}_godot.tres`);
+    setTimeout(() => downloadBlob(new Blob([pngBytes], { type: "image/png" }), atlasName), 120);
+    setStatus(`已导出 ${base}_godot.tres + ${atlasName}`, "ok");
+  } catch (err) {
+    setStatus(`导出 Godot 失败：${err?.message || err}`, "err");
+  }
 }
 
 // UI Bindings
@@ -578,6 +871,7 @@ function setMode(m) {
   const hasMedia = m === "sdk" ? Boolean(state.sdkRender) : Boolean(state.frontImg || state.backImg);
   stageBox.classList.toggle("hidden", !hasMedia);
   dropEmpty.classList.toggle("hidden", hasMedia);
+  telBar?.classList.toggle("hidden", !(m === "sdk" && state.sdkInspection));
   if (hasMedia) { paintFrame(); updateScrubberActive(); }
 }
 
@@ -614,14 +908,27 @@ document.getElementById("btn-play").addEventListener("click", e => {
   if (!state.playing) stopSfx();
 });
 document.getElementById("btn-prev").addEventListener("click", () => {
-  state.playing = false; document.getElementById("btn-play").textContent = "播放";
+  state.playing = false; stopSfx(); document.getElementById("btn-play").textContent = "播放";
   state.frame = (state.frame - 1 + state.frameCount) % state.frameCount;
   paintFrame(); updateScrubberActive();
 });
 document.getElementById("btn-next").addEventListener("click", () => {
-  state.playing = false; document.getElementById("btn-play").textContent = "播放";
+  state.playing = false; stopSfx(); document.getElementById("btn-play").textContent = "播放";
   state.frame = (state.frame + 1) % state.frameCount;
   paintFrame(); updateScrubberActive();
+});
+speedSel?.addEventListener("change", () => {
+  const rate = parseFloat(speedSel.value);
+  state.speed = Number.isFinite(rate) ? Math.max(0.25, Math.min(2, rate)) : 1;
+  if (curSrc) {
+    try { curSrc.playbackRate.value = state.speed; } catch {}
+  }
+});
+pingPongBtn?.addEventListener("click", () => {
+  state.pingPong = !state.pingPong;
+  state.dir = 1;
+  pingPongBtn.classList.toggle("active", state.pingPong);
+  pingPongBtn.setAttribute("aria-pressed", String(state.pingPong));
 });
 document.getElementById("btn-replay-sfx").addEventListener("click", () => { state.frame = 0; state.accum = 0; paintFrame(); updateScrubberActive(); playSfx(); });
 waveCanvas.addEventListener("click", () => { state.frame = 0; state.accum = 0; paintFrame(); updateScrubberActive(); playSfx(); });
@@ -640,28 +947,46 @@ document.getElementById("btn-show-back").addEventListener("click", e => { state.
 window.addEventListener("keydown", e => {
   const t = e.target;
   if (t?.tagName === "INPUT" || t?.tagName === "SELECT" || t?.tagName === "TEXTAREA" || t?.isContentEditable) return;
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.code === "Space") { e.preventDefault(); document.getElementById("btn-play").click(); }
-  else if (e.code === "ArrowLeft") document.getElementById("btn-prev").click();
-  else if (e.code === "ArrowRight") document.getElementById("btn-next").click();
+  else if (e.code === "ArrowLeft") { e.preventDefault(); document.getElementById("btn-prev").click(); }
+  else if (e.code === "ArrowRight") { e.preventDefault(); document.getElementById("btn-next").click(); }
 });
 
 // Main playback loop (dirty-frame only, zero idle allocations)
 let lastMs = performance.now();
 
-// @section tick | 驱动按帧率步进的脏帧渲染与循环音效触发
+// @section tick | 驱动按帧率倍速与往返模式步进的脏帧渲染及循环音效触发
 function tick(now) {
   const dt = Math.min(0.1, (now - lastMs) / 1000);
   lastMs = now;
   if (!document.hidden && state.playing && !stageBox.classList.contains("hidden")) {
-    const step = 1 / Math.max(1, state.fps);
+    const step = 1 / Math.max(1, state.fps * state.speed);
     state.accum += dt;
     if (state.accum >= step) {
       state.accum %= step;
-      const prev = state.frame;
-      state.frame = (state.frame + 1) % state.frameCount;
+      let wrappedStart = false;
+      if (state.pingPong && state.frameCount > 1) {
+        let dir = state.dir === -1 ? -1 : 1;
+        let nextF = state.frame + dir;
+        if (nextF >= state.frameCount - 1) {
+          nextF = state.frameCount - 1;
+          dir = -1;
+        } else if (nextF <= 0) {
+          nextF = 0;
+          dir = 1;
+          wrappedStart = true;
+        }
+        state.dir = dir;
+        state.frame = nextF;
+      } else {
+        const prev = state.frame;
+        state.frame = (state.frame + 1) % state.frameCount;
+        wrappedStart = state.frame < prev;
+      }
       paintFrame();
       updateScrubberActive();
-      if (state.frame < prev) playSfx();
+      if (wrappedStart) playSfx();
     }
   }
   requestAnimationFrame(tick);

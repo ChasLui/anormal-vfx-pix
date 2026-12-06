@@ -43,18 +43,20 @@ function allocUniqueId(existingSet, prefix) {
   return id;
 }
 
-// @section resolve_candidate_pool | 按注册表与用户覆盖解析确定性候选资产池
-function resolveCandidatePool(customList, assetType, registry, fallbackList, excludeIds = null) {
+// @section resolve_candidate_pool | 按注册表、工程自定义色板与用户覆盖解析确定性候选资产池
+function resolveCandidatePool(customList, assetType, registry, fallbackList, excludeIds = null, extraIds = null) {
   let pool;
   if (Array.isArray(customList) && customList.length > 0) {
-    pool = customList.filter(id => typeof id === "string" && id.trim());
+    pool = customList.filter(id => typeof id === "string" && id.trim()).map(id => id.trim());
   } else if (registry && typeof registry.list === "function") {
     pool = registry.list(assetType).map(a => a.id);
+    if (extraIds && extraIds.size > 0) pool.push(...extraIds);
   } else {
     pool = fallbackList.slice();
+    if (extraIds && extraIds.size > 0) pool.push(...extraIds);
   }
   if (registry && typeof registry.get === "function") {
-    pool = pool.filter(id => Boolean(registry.get(assetType, id)));
+    pool = pool.filter(id => Boolean(registry.get(assetType, id)) || Boolean(extraIds && extraIds.has(id)));
   }
   if (excludeIds) {
     const filtered = pool.filter(id => !excludeIds.has(id));
@@ -122,18 +124,31 @@ export function remixVfxFile(
   const masterRng = mulberry32(baseSeed);
 
   // @section remix_vfx_file:prepare_pools | 构建色板、元素与修饰特性的确定性洗牌候选池
+  const customPaletteIds = new Set(
+    Array.isArray(fileObj.customPalettes)
+      ? fileObj.customPalettes
+        .filter(cp => cp && typeof cp === "object" && typeof cp.id === "string" && cp.id.trim())
+        .map(cp => cp.id.trim())
+      : []
+  );
   const palPool = shuffleDeterministic(
     resolveCandidatePool(
       palettes,
       "palette",
       registry,
       ["azure", "aurum", "crimson", "jade", "amethyst", "elem_fire", "elem_ice", "elem_thunder", "elem_venom", "elem_void", "elem_holy"],
-      new Set(["mono"])
+      new Set(["mono"]),
+      customPaletteIds
     ),
     masterRng
   );
   const elPool = shuffleDeterministic(
-    resolveCandidatePool(elements, "element", registry, ["fire", "ice", "thunder", "venom", "void", "holy"]),
+    resolveCandidatePool(
+      elements,
+      "element",
+      registry,
+      ["fire", "ice", "thunder", "venom", "void", "holy", "wind", "water", "earth", "blood", "arcane"]
+    ),
     masterRng
   );
   const traitPool = shuffleDeterministic(
@@ -141,7 +156,10 @@ export function remixVfxFile(
       traits,
       "trait",
       registry,
-      ["afterimage", "edge_crackle", "fbm_erosion", "glitch_tear", "impact_frame", "cross_flare", "shock_rings"]
+      [
+        "afterimage", "edge_crackle", "fbm_erosion", "glitch_tear", "impact_frame", "cross_flare", "shock_rings",
+        "chromatic_split", "speed_lines", "gravity_pull", "pixel_dither", "heat_shimmer", "runic_orbit"
+      ]
     ),
     masterRng
   );

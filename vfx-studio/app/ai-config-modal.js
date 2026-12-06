@@ -32,6 +32,7 @@ const CLI_CANDIDATES = [
 const SVG_EYE = `<svg viewBox="0 0 16 16" width="13" height="13"><path d="M1.8 8s2.3-4 6.2-4 6.2 4 6.2 4-2.3 4-6.2 4-6.2-4-6.2-4z" fill="none" stroke="currentColor" stroke-width="1.25"/><circle cx="8" cy="8" r="1.8" fill="none" stroke="currentColor" stroke-width="1.25"/></svg>`;
 const SVG_REFRESH = `<svg viewBox="0 0 16 16" width="12" height="12"><path d="M12.5 8a4.5 4.5 0 1 1-1.3-3.2L13 6.5M13 3.2v3.3H9.7" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
+// @section format_ai_button_badge | 格式化顶栏 AI 通道按钮状态徽标与悬浮提示
 export function formatAiButtonBadge(cfg) {
   if (!cfg) return { ready: false, text: "AI 配置", title: "点击配置 AI 通道" };
   const clis = Array.isArray(cfg.detectedClis) ? cfg.detectedClis : [];
@@ -68,6 +69,7 @@ export function formatAiButtonBadge(cfg) {
   };
 }
 
+// @section ai_config_modal_class | 统一配置本机 CLI 与云端模型通道的弹窗控制器
 export class AiConfigModal {
   constructor({ fsClient, onConfigChanged, onToast }) {
     this.fsClient = fsClient;

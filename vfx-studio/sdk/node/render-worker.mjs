@@ -455,8 +455,8 @@ export function executeClipOrFramesShard(shardId, ctrl, arenaSab, cachedEntry, i
         if (pref) {
           p1F64[pOff] = 1;
           p1F64[pOff + 1] = pref.impact;
-          p1F64[pOff + 2] = pref.tele.headX ?? centerStub.cx;
-          p1F64[pOff + 3] = pref.tele.headY ?? centerStub.cy;
+          p1F64[pOff + 2] = pref.tele.headX ?? sSurf.cx;
+          p1F64[pOff + 3] = pref.tele.headY ?? sSurf.cy;
         } else {
           p1F64[pOff] = 0;
         }
@@ -464,10 +464,17 @@ export function executeClipOrFramesShard(shardId, ctrl, arenaSab, cachedEntry, i
         const base = renderBaseShape(prep, f, project, scratchSurf, tmp, registry);
         const pOff = p1LayerBase + f * 4;
         if (base) {
+          let hx = base.tele.headX;
+          let hy = base.tele.headY;
+          if (base.impact >= 0.7 && (hx == null || hy == null) && prep.shockRingsNeedsFields) {
+            const pref = renderPreparedLayerPrefix(prep, f, project, scratchSurf, tmp, dummyStates, registry, firstShockIdx);
+            hx = pref?.tele?.headX ?? scratchSurf.cx;
+            hy = pref?.tele?.headY ?? scratchSurf.cy;
+          }
           p1F64[pOff] = 1;
           p1F64[pOff + 1] = base.impact;
-          p1F64[pOff + 2] = base.tele.headX ?? centerStub.cx;
-          p1F64[pOff + 3] = base.tele.headY ?? centerStub.cy;
+          p1F64[pOff + 2] = hx ?? scratchSurf.cx;
+          p1F64[pOff + 3] = hy ?? scratchSurf.cy;
         } else {
           p1F64[pOff] = 0;
         }
@@ -601,6 +608,7 @@ function executeBatchItem(batchKind, item, opts, ctrl, arenaSab, headerI32, item
       const meta = {
         audioOnly: true,
         bakeMs: audio.bakeMs,
+        impacts: Array.isArray(audio.impacts) ? audio.impacts : [],
         wavLen: wav.byteLength,
         pcmLen: opts?.includeAudioPcm ? audio.wetL.length : 0
       };
@@ -625,6 +633,7 @@ function executeBatchItem(batchKind, item, opts, ctrl, arenaSab, headerI32, item
       frameCount: N,
       fps: res.fps,
       bakeMs: audio.bakeMs,
+      impacts: Array.isArray(audio.impacts) ? audio.impacts : [],
       telemetry: res.telemetry,
       frontPngLen: frontPng.byteLength,
       backPngLen: backPng.byteLength,
@@ -691,7 +700,7 @@ function executeBatchItem(batchKind, item, opts, ctrl, arenaSab, headerI32, item
       pipeline: "pixel",
       clip: {
         fps: compiled.clip.fps,
-        frameCount: Math.min(96, Math.max(1, compiled.clip.frameCount))
+        frameCount: Math.min(240, Math.max(1, compiled.clip.frameCount))
       },
       customPalettes: Array.isArray(fileObj.customPalettes) ? fileObj.customPalettes : []
     };

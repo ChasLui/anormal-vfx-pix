@@ -45,6 +45,27 @@
         "scale": { "type": "number", "minimum": 0.1, "maximum": 4 }
       }
     },
+    "customPalettes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "name": { "type": "string" },
+          "description": { "type": "string" },
+          "colors": {
+            "type": "array",
+            "minItems": 7,
+            "maxItems": 7,
+            "items": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" }
+          },
+          "derive": { "$ref": "#/$defs/paletteDerive" },
+          "basePaletteId": { "type": "string", "minLength": 1 },
+          "custom": { "type": "boolean" }
+        }
+      }
+    },
     "graph": {
       "type": "object",
       "required": ["nodes", "wires"],
@@ -55,7 +76,7 @@
             "type": "object",
             "required": ["id", "type", "x", "y", "data"],
             "properties": {
-              "id": { "type": "string" },
+              "id": { "type": "string", "minLength": 1 },
               "type": {
                 "type": "string",
                 "enum": [
@@ -66,7 +87,78 @@
               "x": { "type": "number" },
               "y": { "type": "number" },
               "bypass": { "type": "boolean" },
-              "data": { "type": "object" }
+              "data": {
+                "type": "object",
+                "properties": {
+                  "name": { "type": "string" },
+                  "assetId": { "type": "string", "minLength": 1 },
+                  "brushId": { "type": "string", "minLength": 1 },
+                  "seed": { "type": "number" },
+                  "frameStart": { "type": "number" },
+                  "frameEnd": { "type": "number" },
+                  "peakFrame": { "type": "number" },
+                  "frameCount": { "type": "integer", "minimum": 1, "maximum": 240 },
+                  "derive": { "$ref": "#/$defs/paletteDerive" },
+                  "paletteTransform": { "$ref": "#/$defs/paletteDerive" },
+                  "transform": { "$ref": "#/$defs/layerTransform" },
+                  "blend": { "type": "string", "enum": ["over", "max", "add", "subtract", "mask"] },
+                  "opacity": { "type": "number", "minimum": 0, "maximum": 1 },
+                  "timeOffset": { "type": "number", "minimum": -240, "maximum": 240 },
+                  "timeScale": { "type": "number", "minimum": 0.1, "maximum": 8 },
+                  "seamlessLoop": { "type": "boolean" },
+                  "geometry": {
+                    "type": "object",
+                    "properties": {
+                      "mode": { "type": "string", "enum": ["center", "dual"] },
+                      "center": { "$ref": "#/$defs/cubicPoints" },
+                      "inner": { "$ref": "#/$defs/cubicPoints" },
+                      "width": {
+                        "type": "object",
+                        "properties": {
+                          "start": { "type": "number" },
+                          "peak": { "type": "number" },
+                          "end": { "type": "number" },
+                          "peakAt": { "type": "number" }
+                        }
+                      },
+                      "bias": { "type": "number" },
+                      "flip": { "type": "boolean" }
+                    }
+                  },
+                  "curves": {
+                    "type": "array",
+                    "items": { "type": "object" }
+                  },
+                  "motion": {
+                    "type": "object",
+                    "properties": {
+                      "enabled": { "type": "boolean" },
+                      "points": { "$ref": "#/$defs/cubicPoints" },
+                      "easing": { "type": "string", "enum": ["linear", "accel", "easeOut", "easeInOut"] }
+                    }
+                  },
+                  "zSplit": {
+                    "type": "object",
+                    "properties": {
+                      "enabled": { "type": "boolean" },
+                      "at": { "type": "number" },
+                      "backFirst": { "type": "boolean" }
+                    }
+                  },
+                  "params": { "type": "object" },
+                  "shape": { "type": "string", "enum": ["orb", "arrow", "bolt", "shard"] },
+                  "path": { "type": "string", "enum": ["linear", "arc", "wave", "curve"] },
+                  "easing": { "type": "string", "enum": ["linear", "accel", "easeOut", "easeInOut"] },
+                  "pattern": { "type": "string", "enum": ["shield", "orbit", "rise", "frost", "heal"] },
+                  "offsetX": { "type": "number" },
+                  "offsetY": { "type": "number" },
+                  "scale": { "type": "number" },
+                  "chargeFrames": { "type": "number", "minimum": 0 },
+                  "holdFrames": { "type": "number", "minimum": 1 },
+                  "fadeFrames": { "type": "number", "minimum": 1 }
+                },
+                "additionalProperties": true
+              }
             }
           }
         },
@@ -76,10 +168,13 @@
             "type": "object",
             "required": ["id", "from", "to", "port"],
             "properties": {
-              "id": { "type": "string" },
-              "from": { "type": "string" },
-              "to": { "type": "string" },
-              "port": { "type": "string" }
+              "id": { "type": "string", "minLength": 1 },
+              "from": { "type": "string", "minLength": 1 },
+              "to": { "type": "string", "minLength": 1 },
+              "port": {
+                "type": "string",
+                "enum": ["texture", "palette", "element", "trait", "shader"]
+              }
             }
           }
         }
@@ -105,6 +200,45 @@
         "prompt": { "type": ["string", "null"] },
         "createdAt": { "type": "string" },
         "updatedAt": { "type": "string" }
+      }
+    }
+  },
+  "$defs": {
+    "point2D": {
+      "type": "array",
+      "items": { "type": "number" },
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "cubicPoints": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/point2D" },
+      "minItems": 4,
+      "maxItems": 4
+    },
+    "paletteDerive": {
+      "type": "object",
+      "properties": {
+        "preset": {
+          "type": ["string", "null"],
+          "enum": ["shift_warm", "shift_cool", "high_contrast", "negative", "cyber_shift", "golden_hour", null]
+        },
+        "hueShift": { "type": "number", "minimum": -360, "maximum": 360 },
+        "saturation": { "type": "number", "minimum": 0, "maximum": 4 },
+        "satScale": { "type": "number", "minimum": 0, "maximum": 4 },
+        "temperature": { "type": "number", "minimum": -1, "maximum": 1 },
+        "contrast": { "type": "number", "minimum": 0.1, "maximum": 4 },
+        "lightShift": { "type": "number", "minimum": -1, "maximum": 1 },
+        "invert": { "type": "boolean" },
+        "monotonic": { "type": "boolean" }
+      }
+    },
+    "layerTransform": {
+      "type": "object",
+      "properties": {
+        "mirrorX": { "type": "boolean" },
+        "mirrorY": { "type": "boolean" },
+        "radialSymmetry": { "type": "integer", "minimum": 1, "maximum": 16 }
       }
     }
   }

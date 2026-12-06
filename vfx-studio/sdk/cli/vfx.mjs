@@ -6,16 +6,24 @@
  *                                                                   — Check environment & auto-install adapters
  *   vfx setup [--install-cli=claude|codex|gemini]                   — Alias for `doctor --fix`
  *   vfx list                                                        — List registered assets, node types, and templates (JSON)
- *   vfx validate [file.vfx.json | --all]                            — Verify SDK audio-visual parity & .vfx.json files
+ *   vfx validate [file.vfx.json | --all] [--json]                   — Verify SDK audio-visual parity & .vfx.json files
  *   vfx create <preset> <out.vfx.json> [--name=<name>]              — Scaffold a valid vfx-file/1 graph
- *   vfx render <file.vfx.json|proj.json> <outDir> [--prefix=<p>]    — Headless render to PNG sheets + WAV + meta.json
+ *   vfx render <file.vfx.json|proj.json> <outDir> [--prefix=<p>] [--gif] [--apng] [--atlas=<fmt>] [--trim] [--fps=<n>] [--scale=<1..4>]
+ *                                                                   — Headless render to PNG sheets + WAV + meta + optional GIF/APNG/Atlas
+ *   vfx inspect <file.vfx.json> [--audio] [--no-audio] [--per-frame]
+ *                                                                   — Quality telemetry report (0..6 histogram, score, grade S..D)
+ *   vfx remix <file.vfx.json> [outDir] [--count=<1..24>] [--seed=<int>] [--palettes=...] [--elements=...] [--traits=...] [--no-vary-seed] [--no-vary-palette] [--vary-element] [--vary-trait] [--vary-symmetry] [--vary-timing] [--hue-shift=<deg>] [--prefix=<p>] [--stdout]
+ *                                                                   — Generate deterministic procedural variants
+ *   vfx batch <file|dir> <outDir> [--palettes=...] [--elements=...] [--seeds=...] [--gif] [--apng] [--atlas=<fmt>] [--trim] [--inspect] [--no-contact] [--max=<1..64>]
+ *                                                                   — Multi-core matrix batch render with peak contact sheet & manifest
  *   vfx mc <file.vfx.json|dir> <outDir> [--pack=<RP>] [--ns=<ns>]   — Export 2D flipbook particles + WAV to MC RP
  *   vfx mc3d <file.vfx.json|dir> <outDir> [--ns=<ns>] [--no-manifest]
  *                                                                   — Export 3D Mesh + ES100 GLSL + 5-Pass PostProcess RP+BP
  *   vfx check <kind> <asset.js> [--audio]                           — Static safety scan + permissioned child sandbox (Worker fallback)
  *   vfx generate <kind> "<prompt>" [--mode=fast|deep] [--audio] [--out=<file>] [--sketch=<req.json>] [--edit-kind=<k> --edit-id=<id>] [--regenerate]
  *                                                                   — Text-to-VFX through the configured AI channel
- *   vfx palette install <palette.json>                              — Install a 7-step palette into projects/.catalog.json
+ *   vfx palette <install <palette.json> | list | derive <baseId|--colors=...> [options]>
+ *                                                                   — List, deterministically derive, or install 7-step palettes
  *   vfx preview [port]                                              — Built-in zero-dependency loopback live preview server
  *   vfx mcp                                                         — Start the MCP stdio server (agent tool surface)
  */
@@ -36,7 +44,7 @@ import { TRAIT_AUDIO_FX } from "../audio/trait_fx.js";
 import { getElementKit } from "../audio/element_kits.js";
 import { encodePng, encodeWav, parseAtlasFormats, prepareProject, renderToDir } from "../node/render.mjs";
 import { batchRenderMatrix } from "../node/batch.mjs";
-import { assertPathWithinRoot, validateSafeDir, writeFileAtomic } from "../node/fs-safe.mjs";
+import { assertPathWithinRoot, readFileIfExists, validateSafeDir, writeFileAtomic } from "../node/fs-safe.mjs";
 import { runDoctor } from "./doctor.mjs";
 
 const PRESETS = [
@@ -56,17 +64,17 @@ const USAGE = [
   "  doctor [--fix] [--install-cli=claude|codex|gemini] [--port=<p>] [--json]",
   "  setup [--install-cli=claude|codex|gemini] [--port=<p>] [--json]",
   "  list",
-  "  validate [file.vfx.json | --all]",
+  "  validate [file.vfx.json | --all] [--json]",
   "  create <preset> <out.vfx.json> [--name=<name>]",
   "  render <file.vfx.json|proj.json> <outDir> [--prefix=<p>] [--gif] [--apng] [--atlas=<fmt>] [--trim] [--fps=<1..120>] [--scale=<1..4>]",
-  "  inspect <file.vfx.json> [--no-audio] [--per-frame]",
-  "  remix <file.vfx.json> [outDir] [--count=<1..24>] [--seed=<int>] [--palettes=a,b] [--elements=a,b] [--traits=a,b] [--hue-shift=<-180..180>] [--vary-symmetry] [--vary-timing] [--prefix=<p>] [--stdout]",
+  "  inspect <file.vfx.json> [--audio] [--no-audio] [--per-frame]",
+  "  remix <file.vfx.json> [outDir] [--count=<1..24>] [--seed=<int>] [--palettes=a,b] [--elements=a,b] [--traits=a,b] [--no-vary-seed] [--no-vary-palette] [--vary-element] [--vary-trait] [--vary-symmetry] [--vary-timing] [--hue-shift=<-180..180>] [--prefix=<p>] [--stdout]",
   "  batch <file|dir> <outDir> [--palettes=...] [--elements=...] [--seeds=...] [--prefix=<p>] [--gif] [--apng] [--atlas=<fmt>] [--trim] [--fps=<n>] [--scale=<1..4>] [--inspect] [--no-contact] [--max=<1..64>]",
   "  mc <file.vfx.json|dir> <outDir> [--pack=<RP>] [--ns=<ns>] [--name=<n>] [--frame=<8..128>] [--size=<num>] [--fps=<num>] [--material=<m>] [--anchor=auto|head|centroid|none] [--max-frame=count|index] [--split]",
   "  mc3d <file.vfx.json|dir> <outDir> [--ns=<ns>] [--no-manifest]",
   "  check <texture|body|trait|element> <asset.js> [--audio]",
   "  generate <body|texture|trait|element|palette> \"<prompt>\" [--mode=fast|deep] [--audio] [--out=<file>] [--sketch=<req.json>] [--edit-kind=<k> --edit-id=<id>] [--regenerate]",
-  "  palette <install <palette.json> | list | derive <baseId> [options]>",
+  "  palette <install <palette.json> | list | derive <baseId|--colors=...> [options]>",
   "  preview [port]",
   "  mcp",
   "",
@@ -96,9 +104,10 @@ const COMMAND_HELP = {
   ].join("\n"),
   validate: [
     "VFX Studio SDK CLI — validate",
-    "Usage: vfx validate [file.vfx.json | --all]",
+    "Usage: vfx validate [file.vfx.json | --all] [--json]",
     "Options:",
-    "  --all                        Validate SDK parity plus all templates and projects/*.vfx.json"
+    "  --all                        Validate SDK parity plus all templates and projects/*.vfx.json",
+    "  --json                       Explicit JSON output (default format)"
   ].join("\n"),
   create: [
     "VFX Studio SDK CLI — create",
@@ -121,9 +130,10 @@ const COMMAND_HELP = {
   ].join("\n"),
   inspect: [
     "VFX Studio SDK CLI — inspect",
-    "Usage: vfx inspect <file.vfx.json> [--no-audio] [--per-frame]",
+    "Usage: vfx inspect <file.vfx.json> [--audio] [--no-audio] [--per-frame]",
     "Computes deterministic visual/audio quality telemetry, 0..6 white-box histogram, score (0..100), and grade (S..D).",
     "Options:",
+    "  --audio                      Explicitly enable audio synthesis and acoustic telemetry (default)",
     "  --no-audio                   Skip audio synthesis and acoustic telemetry",
     "  --per-frame                  Include per-frame coverage, centroid, and bbox metrics"
   ].join("\n"),
@@ -137,6 +147,10 @@ const COMMAND_HELP = {
     "  --palettes=a,b               Comma-separated candidate palette ids",
     "  --elements=a,b               Comma-separated candidate element ids (enables element variation)",
     "  --traits=a,b                 Comma-separated candidate trait ids (enables trait variation)",
+    "  --no-vary-seed               Keep original layer seeds across variants",
+    "  --no-vary-palette            Keep original palette assignments across variants",
+    "  --vary-element               Enable element variation across registry candidates",
+    "  --vary-trait                 Enable trait variation across registry candidates",
     "  --hue-shift=<-180..180>      Progressive hue shift per variant in degrees",
     "  --vary-symmetry              Vary mirror / radial symmetry transforms",
     "  --vary-timing                Vary layer timeScale and timeOffset",
@@ -209,7 +223,8 @@ const COMMAND_HELP = {
     "Usage:",
     "  vfx palette install <palette.json>",
     "  vfx palette list",
-    "  vfx palette derive <baseId> [--id=<id>] [--name=<name>] [--hue=<deg>] [--sat=<n>] [--temp=<n>] [--contrast=<n>] [--invert] [--preset=<name>] [--out=<file>] [--install]",
+    "  vfx palette derive <baseId> [--id=<id>] [--name=<name>] [--description=<text>] [--hue=<deg>] [--sat=<n>] [--temp=<n>] [--contrast=<n>] [--light-shift=<-1..1>] [--invert] [--no-monotonic] [--preset=<name>] [--out=<file>] [--install]",
+    "  vfx palette derive --colors=#c0,#c1,#c2,#c3,#c4,#c5,#c6 [options]",
     `Derive presets: ${Object.keys(PALETTE_DERIVE_PRESETS).join(" | ")}`
   ].join("\n"),
   preview: [
@@ -228,30 +243,31 @@ const COMMAND_FLAGS = {
   doctor: new Set(["fix", "json", "install-cli", "port", "install", "y"]),
   setup: new Set(["fix", "json", "install-cli", "port", "install", "y"]),
   list: new Set(),
-  validate: new Set(["all"]),
+  validate: new Set(["all", "json"]),
   create: new Set(["name"]),
   render: new Set(["prefix", "gif", "apng", "atlas", "trim", "fps", "scale"]),
-  inspect: new Set(["no-audio", "per-frame"]),
-  remix: new Set(["count", "seed", "palettes", "elements", "traits", "hue-shift", "vary-symmetry", "vary-timing", "prefix", "stdout"]),
+  inspect: new Set(["audio", "no-audio", "per-frame"]),
+  remix: new Set(["count", "seed", "palettes", "elements", "traits", "no-vary-seed", "no-vary-palette", "vary-element", "vary-trait", "hue-shift", "vary-symmetry", "vary-timing", "prefix", "stdout"]),
   batch: new Set(["palettes", "elements", "seeds", "prefix", "gif", "apng", "atlas", "trim", "fps", "scale", "inspect", "no-contact", "max"]),
   mc: new Set(["pack", "ns", "name", "frame", "size", "fps", "material", "anchor", "max-frame", "split"]),
   mc3d: new Set(["ns", "no-manifest"]),
   check: new Set(["audio"]),
   generate: new Set(["mode", "audio", "out", "sketch", "edit-kind", "edit-id", "regenerate"]),
-  palette: new Set(["id", "name", "hue", "sat", "temp", "contrast", "invert", "preset", "out", "install"]),
+  palette: new Set(["id", "name", "description", "colors", "hue", "sat", "temp", "contrast", "light-shift", "invert", "no-monotonic", "preset", "out", "install"]),
   preview: new Set(),
   mcp: new Set(),
   help: new Set()
 };
 const VALUE_FLAGS = new Set([
-  "name", "prefix", "mode", "out", "sketch", "edit-kind", "edit-id", "install-cli", "port",
+  "name", "description", "colors", "prefix", "mode", "out", "sketch", "edit-kind", "edit-id", "install-cli", "port",
   "pack", "ns", "frame", "size", "fps", "material", "anchor", "max-frame",
   "atlas", "scale", "count", "seed", "palettes", "elements", "traits", "hue-shift", "seeds", "max",
-  "id", "hue", "sat", "temp", "contrast", "preset"
+  "id", "hue", "sat", "temp", "contrast", "light-shift", "preset"
 ]);
 const BOOLEAN_FLAGS = new Set([
   "all", "audio", "fix", "json", "install", "regenerate", "y", "help", "split", "no-manifest",
-  "gif", "apng", "trim", "no-audio", "per-frame", "vary-symmetry", "vary-timing", "stdout", "inspect", "no-contact", "invert"
+  "gif", "apng", "trim", "no-audio", "per-frame", "no-vary-seed", "no-vary-palette", "vary-element", "vary-trait",
+  "vary-symmetry", "vary-timing", "stdout", "inspect", "no-contact", "invert", "no-monotonic"
 ]);
 
 // @section parse_args | 解析 CLI 位置参数与长短选项并防止布尔选项吞噬参数
@@ -621,7 +637,7 @@ function mergeSoundDefinition(root, ns, name, durationSec) {
     }
   } finally {
     try {
-      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      fs.rmSync(tmp, { force: true });
     } catch {}
   }
   return { key, path: "sounds/sound_definitions.json", durationSec, warnings };
@@ -723,9 +739,10 @@ function convertVfxToMc({ srcFile, root, opts, customPalettes, extraAssets }) {
 // @section load_catalog_palettes | 严格校验并加载项目目录中的自定义七阶色板
 export function loadCatalogPalettes(sdkRoot) {
   const catalogPath = path.join(sdkRoot, "..", "projects", ".catalog.json");
-  if (!fs.existsSync(catalogPath)) return [];
+  const raw = readFileIfExists(catalogPath, "utf8");
+  if (raw === null) return [];
   try {
-    const parsed = JSON.parse(fs.readFileSync(catalogPath, "utf8"));
+    const parsed = JSON.parse(raw);
     return Array.isArray(parsed?.customPalettes)
       ? parsed.customPalettes.filter(p =>
         Boolean(
@@ -967,18 +984,40 @@ async function runCli(argv) {
     const issues = [];
     const bodyIds = reg.list("body").map(b => b.id);
     const texIds = reg.list("texture").map(t => t.id);
+    const elementIds = reg.list("element").map(e => e.id);
     const traitDir = path.join(sdkRoot, "assets", "traits");
     for (const file of fs.readdirSync(traitDir).filter(f => f.endsWith(".js"))) {
       const src = fs.readFileSync(path.join(traitDir, file), "utf8");
-      for (const bid of [...bodyIds, ...texIds]) {
+      for (const bid of [...bodyIds, ...texIds, ...elementIds]) {
         if (src.includes(`"${bid}"`) || src.includes(`'${bid}'`)) issues.push(`Trait ${file} references asset ID ${bid}`);
       }
       if (src.includes("Math.random")) issues.push(`Trait ${file} uses non-deterministic Math.random`);
+    }
+    const HEX_LITERAL_RE = /#[0-9a-f]{6}\b/i;
+    for (const sub of ["bodies", "textures", "traits"]) {
+      const subDir = path.join(sdkRoot, "assets", sub);
+      for (const file of fs.readdirSync(subDir).filter(f => f.endsWith(".js"))) {
+        const src = fs.readFileSync(path.join(subDir, file), "utf8");
+        if (HEX_LITERAL_RE.test(src)) {
+          issues.push(`Asset ${sub}/${file} contains hardcoded hex color literal (colors belong in palettes only)`);
+        }
+      }
     }
     const lum = hex => {
       const h = hex.replace("#", "");
       return 0.2126 * parseInt(h.slice(0, 2), 16) + 0.7152 * parseInt(h.slice(2, 4), 16) + 0.0722 * parseInt(h.slice(4, 6), 16);
     };
+    for (const pal of reg.list("palette")) {
+      const colors = pal.palette || pal.colors || [];
+      if (colors.length !== 7 || !colors.every(c => typeof c === "string" && HEX_COLOR_RE.test(c))) {
+        issues.push(`Palette ${pal.id} must define 7 valid #rrggbb colors`);
+        continue;
+      }
+      const ls = colors.map(lum);
+      for (let i = 1; i < ls.length; i++) {
+        if (ls[i] < ls[i - 1] - 2) issues.push(`Palette ${pal.id} ramp not monotonic at index ${i}`);
+      }
+    }
     for (const el of reg.list("element")) {
       const ls = el.palette.map(lum);
       for (let i = 1; i < ls.length; i++) if (ls[i] < ls[i - 1] - 2) issues.push(`Element ${el.id} ramp not monotonic at index ${i}`);
@@ -1038,6 +1077,7 @@ async function runCli(argv) {
       checkedBodies: reg.list("body").length,
       checkedTraits: reg.list("trait").length,
       checkedElements: reg.list("element").length,
+      checkedPalettes: reg.list("palette").length,
       checkedVfxFiles: checkedFiles,
       audioParityChecked: true,
       issues
@@ -1060,7 +1100,8 @@ async function runCli(argv) {
       failJson(`Invalid preset "${preset}". Expected one of: ${PRESETS.join(", ")}`);
       return;
     }
-    const reg = createRegistry(loadCatalogPalettes(sdkRoot));
+    const extraAssets = await loadOptionalGeneratedAssets();
+    const reg = createRegistry(loadCatalogPalettes(sdkRoot), extraAssets);
     const file = createVfxFile(preset, { preset, name: typeof flags.name === "string" ? flags.name : "新建特效", source: "agent" });
     const check = validateVfxFile(file, reg);
     if (!check.ok) {
@@ -1069,9 +1110,7 @@ async function runCli(argv) {
       return;
     }
     try {
-      const out = path.resolve(outFile);
-      fs.mkdirSync(path.dirname(out), { recursive: true });
-      fs.writeFileSync(out, JSON.stringify(file, null, 2) + "\n", "utf8");
+      const out = writeFileAtomic(path.resolve(outFile), JSON.stringify(file, null, 2) + "\n", "utf8");
       console.log(JSON.stringify({ ok: true, path: out, name: file.name, preset, nodes: file.graph.nodes.length }, null, 2));
     } catch (err) {
       failJson(`Failed to write ${outFile}: ${err.message}`);
@@ -1205,10 +1244,10 @@ async function runCli(argv) {
         palettes,
         elements,
         traits,
-        varySeed: true,
-        varyPalette: true,
-        varyElement: Boolean(elements && elements.length > 0),
-        varyTrait: Boolean(traits && traits.length > 0),
+        varySeed: !flags["no-vary-seed"],
+        varyPalette: !flags["no-vary-palette"],
+        varyElement: Boolean(flags["vary-element"] || (elements && elements.length > 0)),
+        varyTrait: Boolean(flags["vary-trait"] || (traits && traits.length > 0)),
         varySymmetry: Boolean(flags["vary-symmetry"]),
         varyTiming: Boolean(flags["vary-timing"]),
         hueShift
@@ -1520,7 +1559,15 @@ async function runCli(argv) {
     }
     try {
       const extraAssets = await loadOptionalGeneratedAssets();
-      const reg = createRegistry(loadCatalogPalettes(sdkRoot), extraAssets);
+      const inlinePalettes = fileObjs.flatMap(f => (Array.isArray(f?.customPalettes) ? f.customPalettes : []));
+      const reg = createRegistry([...inlinePalettes, ...loadCatalogPalettes(sdkRoot)], extraAssets);
+      for (let i = 0; i < fileObjs.length; i++) {
+        const check = validateVfxFile(fileObjs[i], reg);
+        if (!check.ok) {
+          failJson(`Invalid VFX file "${files[i]}": ${check.errors.join("; ")}`);
+          return;
+        }
+      }
       const res = exportVfxToMc3d(fileObjs, reg, {
         outDir: path.resolve(outArg),
         namespace: nsRes.value,
@@ -1645,7 +1692,12 @@ async function runCli(argv) {
     }
   } else if (cmd === "palette") {
     const action = rest[1];
+    const providedFlags = Object.keys(flags).filter(k => k !== "help");
     if (action === "list") {
+      if (providedFlags.length > 0) {
+        failJson(`Option --${providedFlags[0]} is only supported by 'palette derive', not 'palette list'`);
+        return;
+      }
       const reg = createRegistry(loadCatalogPalettes(sdkRoot));
       const palettes = reg.list("palette").map(p => ({
         id: p.id,
@@ -1660,18 +1712,33 @@ async function runCli(argv) {
         palettes
       }, null, 2));
     } else if (action === "derive") {
-      const baseId = rest[2];
-      if (!baseId) {
-        console.error(COMMAND_HELP.palette);
-        process.exitCode = 1;
+      const baseId = rest[2] || "";
+      const hasColorsFlag = flags.colors !== undefined;
+      if ((!baseId && !hasColorsFlag) || (baseId && hasColorsFlag)) {
+        if (baseId && hasColorsFlag) {
+          failJson("Provide either <baseId> or --colors, not both");
+        } else {
+          console.error(COMMAND_HELP.palette);
+          process.exitCode = 1;
+        }
         return;
       }
       try {
         const reg = createRegistry(loadCatalogPalettes(sdkRoot));
-        const basePal = reg.get("palette", baseId);
-        if (!basePal) {
-          failJson(`Unknown base palette "${baseId}". Run \`vfx palette list\` to inspect available palettes`);
-          return;
+        let baseObj = null;
+        if (hasColorsFlag) {
+          const parsedColors = parseCliCsv(flags.colors, "colors");
+          if (parsedColors.length !== 7 || !parsedColors.every(c => HEX_COLOR_RE.test(c))) {
+            failJson("Option --colors must be 7 comma-separated #rrggbb hex colors");
+            return;
+          }
+          baseObj = parsedColors;
+        } else {
+          baseObj = reg.get("palette", baseId);
+          if (!baseObj) {
+            failJson(`Unknown base palette "${baseId}". Run \`vfx palette list\` to inspect available palettes`);
+            return;
+          }
         }
         if (flags.preset !== undefined && !Object.prototype.hasOwnProperty.call(PALETTE_DERIVE_PRESETS, flags.preset)) {
           failJson(`Unknown --preset "${flags.preset}". Expected one of: ${Object.keys(PALETTE_DERIVE_PRESETS).join(", ")}`);
@@ -1692,19 +1759,23 @@ async function runCli(argv) {
         const saturation = flags.sat !== undefined ? parseCliNumRange(flags.sat, "sat", 0, 4) : 1;
         const temperature = flags.temp !== undefined ? parseCliNumRange(flags.temp, "temp", -1, 1) : 0;
         const contrast = flags.contrast !== undefined ? parseCliNumRange(flags.contrast, "contrast", 0.1, 4) : 1;
+        const lightShift = flags["light-shift"] !== undefined ? parseCliNumRange(flags["light-shift"], "light-shift", -1, 1) : 0;
         const derived = buildDerivedPalette(
-          basePal,
+          baseObj,
           {
             preset: typeof flags.preset === "string" ? flags.preset : undefined,
             hueShift,
             saturation,
             temperature,
             contrast,
-            invert: Boolean(flags.invert)
+            lightShift,
+            invert: Boolean(flags.invert),
+            monotonic: !flags["no-monotonic"]
           },
           {
             id: typeof flags.id === "string" ? flags.id : undefined,
-            name: typeof flags.name === "string" ? flags.name : undefined
+            name: typeof flags.name === "string" ? flags.name : undefined,
+            description: typeof flags.description === "string" ? flags.description : undefined
           }
         );
         const paletteOut = {
@@ -1729,7 +1800,7 @@ async function runCli(argv) {
         }
         console.log(JSON.stringify({
           ok: true,
-          baseId,
+          baseId: baseId || null,
           palette: paletteOut,
           ...(writtenTo ? { writtenTo } : {}),
           ...(installed ? { installed: true } : {})
@@ -1738,6 +1809,10 @@ async function runCli(argv) {
         failJson(err.message);
       }
     } else if (action === "install") {
+      if (providedFlags.length > 0) {
+        failJson(`Option --${providedFlags[0]} is only supported by 'palette derive', not 'palette install'`);
+        return;
+      }
       const file = rest[2];
       if (!file) {
         console.error(COMMAND_HELP.palette);

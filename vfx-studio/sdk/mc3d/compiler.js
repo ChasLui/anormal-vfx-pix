@@ -347,20 +347,30 @@ export function compileMc3dScene(fileObj, registry, renderRes = null) {
       shaderParams.elevation = 0.05;
     }
 
+    // @section compile_mc3d_scene:layer_timing | 计算图层时间窗并应用偏移缩放与无缝循环映射
     const d = (n.data && typeof n.data === "object") ? n.data : {};
+    const timeOffset = Number.isFinite(d.timeOffset) ? clamp(d.timeOffset, -240, 240) : 0;
+    const timeScale = Number.isFinite(d.timeScale) && d.timeScale > 0 ? clamp(d.timeScale, 0.1, 8) : 1;
+    const seamlessLoop = d.seamlessLoop === true;
+    const hasTimingRemap = timeOffset !== 0 || timeScale !== 1;
+
     let frameStart = safeNum(d.frameStart, 0);
     let frameEnd = safeNum(d.frameEnd, Math.max(12, frameCount - 1));
     let peakFrame = safeNum(d.peakFrame, Math.round((frameStart + frameEnd) * 0.5));
+    let timingPad = 0;
+    let expandForTiming = true;
 
     if (n.type === "ribbon" || n.type === "curve") {
       frameStart = safeNum(d.frameStart, 5);
       frameEnd = safeNum(d.frameEnd, 15);
       peakFrame = safeNum(d.peakFrame, 10);
+      timingPad = 3;
       frameCount = Math.max(frameCount, Math.round(frameEnd) + 3);
     } else if (n.type === "projectile") {
       frameStart = safeNum(d.frameStart, PROJECTILE_DEFAULTS.frameStart);
       frameEnd = safeNum(d.frameEnd, PROJECTILE_DEFAULTS.frameEnd);
       peakFrame = frameEnd;
+      timingPad = 4;
       frameCount = Math.max(frameCount, Math.round(frameEnd) + 4);
     } else if (n.type === "beam") {
       frameStart = safeNum(d.frameStart, BEAM_DEFAULTS.frameStart);
@@ -370,11 +380,13 @@ export function compileMc3dScene(fileObj, registry, renderRes = null) {
       const tot = chargeFrames + holdFrames + fadeFrames;
       frameEnd = frameStart + tot;
       peakFrame = frameStart + chargeFrames;
+      timingPad = 2;
       frameCount = Math.max(frameCount, Math.round(frameEnd) + 2);
     } else if (n.type === "emitter") {
       frameStart = 0;
       frameEnd = frameCount - 1;
       peakFrame = Math.floor(frameCount * 0.5);
+      expandForTiming = false;
     } else if (n.type === "body") {
       const bdef = registry?.get?.("body", d.assetId || "hit_burst");
       const durSec = Number.isFinite(bdef?.durationSec) && bdef.durationSec > 0 ? bdef.durationSec : 0.8;
@@ -382,6 +394,7 @@ export function compileMc3dScene(fileObj, registry, renderRes = null) {
       frameStart = safeNum(d.frameStart, 0);
       frameEnd = frameStart + bFrames;
       peakFrame = frameStart + Math.round(bFrames * 0.35);
+      timingPad = 0;
       frameCount = Math.max(frameCount, Math.round(frameStart) + bFrames);
     } else if (n.type === "custom_shape") {
       const curves = Array.isArray(d.curves) ? d.curves.filter(c => c && typeof c === "object") : [];
@@ -391,8 +404,29 @@ export function compileMc3dScene(fileObj, registry, renderRes = null) {
       frameStart = curves.length ? Math.min(...curves.map(c => safeNum(c.frameStart, 0))) : 0;
       frameEnd = curves.length ? Math.max(...curves.map(c => safeNum(c.frameEnd, 12))) : Math.max(0, frameCount - 1);
       peakFrame = curves.length ? safeNum(curves[0].peakFrame, Math.round((frameStart + frameEnd) * 0.5)) : Math.round(frameEnd * 0.5);
+      timingPad = 3;
+      expandForTiming = curves.length > 0;
       for (const c of curves) {
         frameCount = Math.max(frameCount, Math.round(safeNum(c.frameEnd, 12)) + 3);
+      }
+    }
+
+    if (hasTimingRemap) {
+      const rawStart = frameStart;
+      const rawEnd = frameEnd;
+      const rawPeak = peakFrame;
+      const span = Math.max(0, rawEnd - rawStart);
+      const peakSpan = Math.max(0, rawPeak - rawStart);
+      if (expandForTiming) {
+        const effBound = rawStart + timeOffset + span / timeScale + timingPad;
+        frameCount = Math.max(frameCount, Math.round(effBound));
+      }
+      if (n.type !== "emitter") {
+        frameStart = Math.max(0, Math.round(rawStart + timeOffset));
+        frameEnd = Math.max(frameStart, Math.round(rawStart + timeOffset + span / timeScale));
+        peakFrame = Math.max(frameStart, Math.min(frameEnd, Math.round(rawStart + timeOffset + peakSpan / timeScale)));
+      } else {
+        peakFrame = Math.round(timeOffset + peakSpan / timeScale);
       }
     }
 
@@ -428,14 +462,33 @@ export function compileMc3dScene(fileObj, registry, renderRes = null) {
       frameStart,
       frameEnd,
       peakFrame,
+      timeOffset,
+      timeScale,
+      seamlessLoop,
       data: d
     });
   }
 
+  // @section compile_mc3d_scene:finalize_timing | 归一化总帧数上限与循环图层峰值帧
   if (Array.isArray(renderRes?.frames) && renderRes.frames.length > 0) {
     frameCount = Math.max(1, Math.round(renderRes.frames.length));
   } else {
-    frameCount = Math.round(clamp(frameCount, 1, 96));
+    frameCount = Math.round(clamp(frameCount, 1, 240));
+  }
+  for (const l of layers) {
+    if (l.seamlessLoop) {
+      l.frameStart = 0;
+      l.frameEnd = Math.max(0, frameCount - 1);
+      l.peakFrame = ((Math.round(safeNum(l.peakFrame, 0)) % frameCount) + frameCount) % frameCount;
+    } else if (l.kind === "emitter") {
+      l.frameStart = 0;
+      l.frameEnd = Math.max(0, frameCount - 1);
+      if (l.timeOffset !== 0 || l.timeScale !== 1) {
+        l.peakFrame = ((Math.round(safeNum(l.peakFrame, 0)) % frameCount) + frameCount) % frameCount;
+      } else {
+        l.peakFrame = Math.floor(frameCount * 0.5);
+      }
+    }
   }
   const durationSec = +(frameCount / fps).toFixed(4);
   const postfx = extractPostFxConfig(nodes, registry, hasInk);

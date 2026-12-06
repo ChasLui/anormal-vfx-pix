@@ -9,6 +9,7 @@ import {
   composeRenderFramesRgba,
   encodeApngRgbaFrames,
   encodePngRgba,
+  normalizeAnchor,
   packSpriteSheet,
   formatAsepriteJson,
   formatGodotTres,
@@ -594,6 +595,65 @@ test("GIF89a handles all-transparent frames without throwing", () => {
   assert.equal(decoded.frames.length, 2);
   assert.equal(decoded.frames[0].gce.delayCs, 2);
   assert.equal(decoded.frames[0].indices.every(v => v === 0), true);
+});
+
+// @section test_anchor_and_loop_semantics | 校验 normalizeAnchor 五大引擎双倍缩放换算与 GIF/APNG 循环语义
+test("normalizeAnchor maps vfx.json ground anchor accurately across all 5 engines at scale=1 and scale=2, plus GIF/APNG loop flags", () => {
+  const groundAnchor = { type: "ground", offset: [16, -32], scale: 1 };
+  // On 128x128: base=(0.5, 0.85), offset=[+16, -32] => x=0.5 + 0.125 = 0.625, y=0.85 - 0.25 = 0.6
+  assert.deepEqual(normalizeAnchor(groundAnchor, { w: 128, h: 128 }), { x: 0.625, y: 0.6 });
+  assert.deepEqual(normalizeAnchor({ type: "caster_to_target", offset: [0, 0] }, { w: 128, h: 128 }), { x: 0.15, y: 0.5 });
+  assert.deepEqual(normalizeAnchor({ x: 0.25, y: 0.75 }), { x: 0.25, y: 0.75 });
+  assert.deepEqual(normalizeAnchor(null), { x: 0.5, y: 0.5 });
+
+  const W = 128;
+  const H = 128;
+  const f0 = makeRgbaFrame(W, H, (x, y) => (x >= 48 && x <= 79 && y >= 48 && y <= 79 ? [255, 160, 40, 255] : [0, 0, 0, 0]));
+  const f1 = makeRgbaFrame(W, H, (x, y) => (x >= 40 && x <= 87 && y >= 40 && y <= 87 ? [80, 220, 255, 255] : [0, 0, 0, 0]));
+
+  for (const scale of [1, 2]) {
+    const packed = packSpriteSheet([f0, f1], W, H, { cols: 2, trim: false, padding: 0, scale });
+    const out = buildEngineExports(packed, {
+      formats: ["aseprite", "godot", "phaser", "unity", "css"],
+      imageName: "anchor_demo.png",
+      fps: 24,
+      name: "anchor_demo",
+      loop: true,
+      anchor: groundAnchor
+    });
+
+    assert.deepEqual(out.aseprite.meta.anchor, { x: 0.625, y: 0.6 }, `aseprite anchor mismatch at scale=${scale}`);
+    assert.match(out.godot, /metadata\/vfx_anchor = Vector2\(0\.625, 0\.6\)/, `godot anchor mismatch at scale=${scale}`);
+    assert.deepEqual(out.phaser.meta.anchor, { x: 0.625, y: 0.6 }, `phaser meta anchor mismatch at scale=${scale}`);
+    assert.deepEqual(out.phaser.textures[0].frames[0].anchor, { x: 0.625, y: 0.6 }, `phaser frame anchor mismatch at scale=${scale}`);
+    assert.deepEqual(out.unity.anchor, { x: 0.625, y: 0.6 }, `unity anchor mismatch at scale=${scale}`);
+    assert.deepEqual(out.unity.sprites[0].pivot, { x: 0.625, y: 0.4 }, `unity pivot mismatch at scale=${scale}`);
+    assert.match(out.css, /transform-origin:\s*62\.5% 60%;/, `css transform-origin mismatch at scale=${scale}`);
+  }
+
+  // GIF loop: false (no NETSCAPE2.0) vs loop: 0 & loop: true (NETSCAPE2.0 infinite loop=0)
+  const smallA = makeRgbaFrame(8, 8, (x, y) => (x === 3 && y === 3 ? [255, 40, 40, 255] : [0, 0, 0, 0]));
+  const smallB = makeRgbaFrame(8, 8, (x, y) => (x === 4 && y === 4 ? [40, 200, 255, 255] : [0, 0, 0, 0]));
+
+  const gifOnce = decodeGif89a(encodeGifRgbaFrames([smallA, smallB], 8, 8, { fps: 20, loop: false }));
+  assert.equal(gifOnce.netscapeLoop, null, "GIF loop:false must omit NETSCAPE2.0 extension");
+
+  const gifInf = decodeGif89a(encodeGifRgbaFrames([smallA, smallB], 8, 8, { fps: 20, loop: 0 }));
+  assert.equal(gifInf.netscapeLoop, 0, "GIF loop:0 must emit NETSCAPE2.0 loop=0");
+
+  const gifBoolTrue = decodeGif89a(encodeGifRgbaFrames([smallA, smallB], 8, 8, { fps: 20, loop: true }));
+  assert.equal(gifBoolTrue.netscapeLoop, 0, "GIF loop:true must emit NETSCAPE2.0 loop=0");
+
+  // APNG loop: 1 & loop: false (acTL numPlays=1) vs loop: 0 (acTL numPlays=0)
+  const readActlNumPlays = apngBytes => {
+    const actl = parsePngChunks(apngBytes).find(c => c.type === "acTL");
+    assert.ok(actl, "APNG must contain acTL chunk");
+    const dv = new DataView(actl.data.buffer, actl.data.byteOffset, actl.data.byteLength);
+    return dv.getUint32(4, false);
+  };
+  assert.equal(readActlNumPlays(encodeApngRgbaFrames([smallA, smallB], 8, 8, { fps: 20, loop: 1 })), 1);
+  assert.equal(readActlNumPlays(encodeApngRgbaFrames([smallA, smallB], 8, 8, { fps: 20, loop: false })), 1);
+  assert.equal(readActlNumPlays(encodeApngRgbaFrames([smallA, smallB], 8, 8, { fps: 20, loop: 0 })), 0);
 });
 
 // @section test_browser_safety_boundary | 静态断言 sdk/export 模块零 node 导入、零 Buffer、零 Math.random

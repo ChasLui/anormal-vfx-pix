@@ -41,6 +41,7 @@ const SKILL_LABEL = {
 const SVG_SPARK = `<svg viewBox="0 0 16 16" width="13" height="13"><path d="M8 1.8l1.5 3.7 3.7 1.5-3.7 1.5L8 12.2 6.5 8.5 2.8 7l3.7-1.5z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>`;
 const SVG_GEAR = `<svg viewBox="0 0 16 16" width="13" height="13"><circle cx="8" cy="8" r="2.3" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="M8 2.2v1.5M8 12.3v1.5M2.2 8h1.5M12.3 8h1.5M3.9 3.9l1.1 1.1M11 11l1.1 1.1M12.1 3.9L11 5M5 11l-1.1 1.1" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg>`;
 
+// @section gen_popover_class | 画布右键文生特效与局部改写浮动弹层控制器
 export class GenPopover {
   constructor({ fsClient, onGenerated, onOpenAiSettings, onToast }) {
     this.fsClient = fsClient;

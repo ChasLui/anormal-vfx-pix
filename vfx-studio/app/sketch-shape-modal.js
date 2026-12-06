@@ -25,6 +25,7 @@ import { AiTracePanel } from "./ai-trace-panel.js";
 import { esc, safeHex } from "./html.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
+// @section svg_el | 创建带属性映射的 SVG 绘图矢量节点
 function svgEl(tag, attrs = {}) {
   const el = document.createElementNS(SVG_NS, tag);
   for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
@@ -46,6 +47,7 @@ const FITTED_LABELS = {
   raw: "原始笔迹"
 };
 
+// @section sketch_shape_modal_class | 多曲线与椭圆分镜画板及蓝图文生特效弹窗
 export class SketchShapeModal {
   constructor({
     getRegistry,

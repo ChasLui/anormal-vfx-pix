@@ -655,14 +655,30 @@ export function validateMc3dExport(exportResult) {
     errors.push(...checkGlslFile(f.ppCompose, "pp_compose", baseRoot, realBaseRoot));
     checks.glslFilesChecked += 7;
 
-    // Cross-check framesPng width/height against fragment VFX_FRAME_COUNT
+    // @section validate_mc3d_export:frame_timing | 校验帧数范围（1..240）、帧率与条带图帧数一致性
+    // Cross-check framesPng width/height against fragment VFX_FRAME_COUNT (1..240)
     if (framesMeta.width > 0 && framesMeta.height > 0 && fragMeta.readOk) {
       const pngFrames = framesMeta.width / framesMeta.height;
       if (!Number.isFinite(fragMeta.frameCount)) {
         errors.push(`[${slug}] Entity fragment shader missing VFX_FRAME_COUNT declaration`);
-      } else if (Math.abs(pngFrames - fragMeta.frameCount) > 1e-6) {
-        errors.push(`[${slug}] framesPng frame count mismatch: PNG ${framesMeta.width}/${framesMeta.height} (${pngFrames}) != VFX_FRAME_COUNT (${fragMeta.frameCount})`);
+      } else {
+        if (!Number.isInteger(fragMeta.frameCount) || fragMeta.frameCount < 1 || fragMeta.frameCount > 240) {
+          errors.push(`[${slug}] Entity fragment shader VFX_FRAME_COUNT (${fragMeta.frameCount}) must be an integer in 1..240`);
+        }
+        if (Math.abs(pngFrames - fragMeta.frameCount) > 1e-6) {
+          errors.push(`[${slug}] framesPng frame count mismatch: PNG ${framesMeta.width}/${framesMeta.height} (${pngFrames}) != VFX_FRAME_COUNT (${fragMeta.frameCount})`);
+        }
       }
+    }
+    if (eff.frameCount !== undefined) {
+      if (!Number.isInteger(eff.frameCount) || eff.frameCount < 1 || eff.frameCount > 240) {
+        errors.push(`[${slug}] Exported frameCount (${eff.frameCount}) must be an integer in 1..240`);
+      } else if (Number.isFinite(fragMeta.frameCount) && eff.frameCount !== fragMeta.frameCount) {
+        errors.push(`[${slug}] Exported frameCount (${eff.frameCount}) does not match VFX_FRAME_COUNT (${fragMeta.frameCount})`);
+      }
+    }
+    if (eff.fps !== undefined && (!Number.isFinite(eff.fps) || eff.fps < 1 || eff.fps > 60)) {
+      errors.push(`[${slug}] Exported fps (${eff.fps}) must be in 1..60`);
     }
 
     // Check entity.material contract
@@ -690,6 +706,51 @@ export function validateMc3dExport(exportResult) {
       }
       if (eff.isDualInk && !bodyDef.defines.includes("VFX_PASS_INK")) {
         errors.push(`[${slug}] Ink-gold body material must also define VFX_PASS_INK`);
+      }
+    }
+
+    // @section validate_mc3d_export:secondary_layers | 校验多图层次级实体材质与宏定义契约
+    if (Array.isArray(eff.layers) && eff.layers.length > 1) {
+      const limit = Math.min(eff.layers.length, 16);
+      for (let li = 1; li < limit; li++) {
+        const layer = eff.layers[li];
+        if (!layer || typeof layer !== "object") {
+          errors.push(`[${slug}] Invalid secondary layer metadata at index ${li}`);
+          continue;
+        }
+        const layerDefine = `VFX_LAYER_${li}`;
+        if (layer.materialKey) {
+          const lMat = entMatsObj[layer.materialKey];
+          if (!lMat) {
+            errors.push(`[${slug}] entity.material missing secondary layer key: ${layer.materialKey}`);
+          } else {
+            if (lMat.alphaSrc !== "One" || lMat.alphaDst !== "Zero") {
+              errors.push(`[${slug}] Secondary additive material (${layer.materialKey}) must set alphaSrc=One, alphaDst=Zero (K-85)`);
+            }
+            if (!Array.isArray(lMat.states) || !lMat.states.includes("DisableDepthWrite")) {
+              errors.push(`[${slug}] Secondary additive material (${layer.materialKey}) must include DisableDepthWrite`);
+            }
+            if (!Array.isArray(lMat.defines) || !lMat.defines.includes(layerDefine)) {
+              errors.push(`[${slug}] Secondary additive material (${layer.materialKey}) must define ${layerDefine}`);
+            }
+          }
+        }
+        if (layer.bodyMaterialKey) {
+          const lBody = entMatsObj[layer.bodyMaterialKey];
+          if (!lBody) {
+            errors.push(`[${slug}] entity.material missing secondary body key: ${layer.bodyMaterialKey}`);
+          } else {
+            if (!Array.isArray(lBody.defines) || !lBody.defines.includes("VFX_PASS_BODY") || !lBody.defines.includes(layerDefine)) {
+              errors.push(`[${slug}] Secondary body material (${layer.bodyMaterialKey}) must define VFX_PASS_BODY and ${layerDefine}`);
+            }
+            if (lBody.alphaSrc !== "Zero" || lBody.alphaDst !== "One") {
+              errors.push(`[${slug}] Secondary body material (${layer.bodyMaterialKey}) must preserve framebuffer alpha (alphaSrc=Zero, alphaDst=One)`);
+            }
+            if (layer.isDualInk && (!Array.isArray(lBody.defines) || !lBody.defines.includes("VFX_PASS_INK"))) {
+              errors.push(`[${slug}] Secondary ink-gold body material (${layer.bodyMaterialKey}) must define VFX_PASS_INK`);
+            }
+          }
+        }
       }
     }
 

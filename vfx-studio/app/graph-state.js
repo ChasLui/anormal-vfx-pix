@@ -45,11 +45,15 @@ export function makeCurveLayerData(name = "主运动曲线", W = 128, H = 128, o
   };
 }
 
-// @section resolve_element_palette | 解析元素节点上游绑定的独立色板标识
+// @section resolve_element_palette | 解析元素节点上游绑定的独立色板标识与派生参数
 function resolveElementPalette(graph, byId, elemNodeId) {
   const pw = graph.wires.find(x => x.to === elemNodeId && x.port === "palette");
   const pn = pw ? byId.get(pw.from) : null;
-  return (pn && !pn.bypass && pn.type === "palette") ? (pn.data?.assetId || null) : null;
+  if (!pn || pn.bypass || pn.type !== "palette") return { id: null, derive: null };
+  const derive = (pn.data?.derive && typeof pn.data.derive === "object" && !Array.isArray(pn.data.derive))
+    ? pn.data.derive
+    : null;
+  return { id: pn.data?.assetId || null, derive };
 }
 
 // @section collect_layer_inputs | 收集单图层节点全部上游纹理色板元素与特性输入
@@ -61,6 +65,7 @@ function collectLayerInputs(graph, byId, targetId) {
   let paletteDerive = null;
   let elementId = null;
   let elementPaletteId = null;
+  let elementPaletteDerive = null;
   const traits = [];
   for (const w of incoming) {
     const src = byId.get(w.from);
@@ -75,21 +80,25 @@ function collectLayerInputs(graph, byId, targetId) {
         : null;
     } else if (w.port === "element" && src.type === "element") {
       elementId = src.data?.assetId || null;
-      elementPaletteId = resolveElementPalette(graph, byId, src.id);
+      const ep = resolveElementPalette(graph, byId, src.id);
+      elementPaletteId = ep.id;
+      elementPaletteDerive = ep.derive;
     } else if (w.port === "trait" && src.type === "trait") {
       const ew = graph.wires.find(x => x.to === src.id && x.port === "element");
       const en = ew ? byId.get(ew.from) : null;
       const validEl = en && !en.bypass && en.type === "element";
+      const tp = validEl ? resolveElementPalette(graph, byId, en.id) : { id: null, derive: null };
       traits.push({
         instanceId: src.id,
         traitId: src.data?.assetId,
         elementId: validEl ? en.data?.assetId : null,
-        paletteId: validEl ? resolveElementPalette(graph, byId, en.id) : null,
+        paletteId: tp.id,
+        ...(tp.derive ? { paletteDerive: tp.derive } : {}),
         params: { ...(src.data?.params || {}) }
       });
     }
   }
-  return { hasTexture, textureId, paletteId, paletteDerive, elementId, elementPaletteId, traits };
+  return { hasTexture, textureId, paletteId, paletteDerive, elementId, elementPaletteId, elementPaletteDerive, traits };
 }
 
 // @section pick_standalone_extras | 为单节点预览提取可选对称融合时间与色板派生参数
@@ -135,6 +144,7 @@ export function compileStandaloneCurveNode(graph, curveNode) {
   const inp = collectLayerInputs(graph, byId, curveNode.id);
   const d = curveNode.data || {};
   const extras = pickStandaloneExtras(d, inp.paletteDerive);
+  if (inp.elementPaletteDerive) extras.elementPaletteDerive = inp.elementPaletteDerive;
   const fps = 24;
   const frameCount = Math.max(20, (d.frameEnd ?? 15) + 3);
   return {
@@ -170,6 +180,7 @@ export function compileStandaloneBodyNode(graph, bodyNode, registry) {
   const bodyId = bodyNode.data?.assetId || "hit_burst";
   const def = registry?.get("body", bodyId);
   const extras = pickStandaloneExtras(bodyNode.data, inp.paletteDerive);
+  if (inp.elementPaletteDerive) extras.elementPaletteDerive = inp.elementPaletteDerive;
   const fps = 24;
   const frameCount = Math.max(12, Math.round((def?.durationSec || 1.0) * fps));
   return {
@@ -198,6 +209,7 @@ export function compileStandaloneBodyNode(graph, bodyNode, registry) {
   };
 }
 
+// @section graph_store_class | 管理单文件节点图状态历史记录与连线操作
 export class GraphStore {
   constructor(fileObj, onMutate = () => {}) {
     this.file = fileObj;
@@ -240,6 +252,10 @@ export class GraphStore {
 
   _snapshot() {
     return JSON.stringify({
+      name: this.file.name,
+      pipeline: this.file.pipeline,
+      elements: this.file.elements,
+      customPalettes: this.file.customPalettes,
       graph: this.file.graph,
       stage: this.file.stage,
       playback: this.file.playback,
@@ -276,6 +292,12 @@ export class GraphStore {
     if (!this._undo.length) return false;
     this._redo.push(this._snapshot());
     const prev = JSON.parse(this._undo.pop());
+    if (prev.name !== undefined) this.file.name = prev.name;
+    if (prev.pipeline !== undefined) this.file.pipeline = prev.pipeline;
+    if (prev.elements !== undefined) this.file.elements = prev.elements;
+    else delete this.file.elements;
+    if (prev.customPalettes !== undefined) this.file.customPalettes = prev.customPalettes;
+    else delete this.file.customPalettes;
     this.file.graph = prev.graph;
     this.file.stage = prev.stage;
     this.file.playback = prev.playback;
@@ -289,6 +311,12 @@ export class GraphStore {
     if (!this._redo.length) return false;
     this._undo.push(this._snapshot());
     const next = JSON.parse(this._redo.pop());
+    if (next.name !== undefined) this.file.name = next.name;
+    if (next.pipeline !== undefined) this.file.pipeline = next.pipeline;
+    if (next.elements !== undefined) this.file.elements = next.elements;
+    else delete this.file.elements;
+    if (next.customPalettes !== undefined) this.file.customPalettes = next.customPalettes;
+    else delete this.file.customPalettes;
     this.file.graph = next.graph;
     this.file.stage = next.stage;
     this.file.playback = next.playback;
@@ -365,6 +393,9 @@ export class GraphStore {
       if (def?.params) for (const [k, s] of Object.entries(def.params)) params[k] = s.value;
       node.data = { assetId, params };
     } else if (type === "mc_shader" || type === "mc_postfx") {
+      if (type === "mc_shader" && (this.file.pipeline || "pixel") !== "mc3d") {
+        this.file.pipeline = "mc3d";
+      }
       const def = registry?.get(type, assetId);
       const params = {};
       if (def?.params) for (const [k, s] of Object.entries(def.params)) params[k] = s.value;
@@ -418,6 +449,16 @@ export class GraphStore {
     return n.bypass;
   }
 
+  // @section toggle_bypass_nodes | 批量切换多选节点旁路状态并合并为单次撤销步
+  toggleBypassNodes(nodeIds) {
+    const list = [...nodeIds].map(id => this.getNode(id)).filter(Boolean);
+    if (!list.length) return false;
+    this.pushHistory();
+    for (const n of list) n.bypass = !n.bypass;
+    this.emit("wires");
+    return true;
+  }
+
   removeNodes(nodeIds) {
     const del = new Set(nodeIds);
     if (!del.size) return;
@@ -453,8 +494,8 @@ export class GraphStore {
     this.emit("wires");
   }
 
-  updateStage(patch) {
-    this.pushHistory();
+  updateStage(patch, { recordHistory = true } = {}) {
+    if (recordHistory) this.pushHistory();
     this.file.stage = { ...(this.file.stage || {}), ...patch };
     this.emit("stage");
   }

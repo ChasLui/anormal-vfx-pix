@@ -27,7 +27,28 @@
           "cycles": 1,
           "size": 2.2,
           "center": [64, 86],
-          "seed": 443
+          "seed": 443,
+          "seamlessLoop": true
+        }
+      },
+      {
+        "id": "n_emit_aura",
+        "type": "emitter",
+        "x": 360,
+        "y": 260,
+        "bypass": false,
+        "data": {
+          "name": "寒霜冰雾护环",
+          "pattern": "shield",
+          "count": 8,
+          "radius": 25,
+          "squash": 0.8,
+          "cycles": 1,
+          "size": 2.2,
+          "center": [64, 68],
+          "seed": 447,
+          "opacity": 0.85,
+          "seamlessLoop": true
         }
       },
       {
@@ -45,14 +66,16 @@
           "cycles": 1,
           "size": 2.6,
           "center": [64, 66],
-          "seed": 449
+          "seed": 449,
+          "seamlessLoop": true
         }
       }
     ],
     "wires": [
       { "id": "w_1", "from": "n_pal_1", "to": "n_emit_ring", "port": "palette" },
       { "id": "w_2", "from": "n_pal_1", "to": "n_emit_crys", "port": "palette" },
-      { "id": "w_3", "from": "n_el_1", "to": "n_emit_crys", "port": "element" }
+      { "id": "w_3", "from": "n_el_1", "to": "n_emit_crys", "port": "element" },
+      { "id": "w_4", "from": "n_pal_1", "to": "n_emit_aura", "port": "palette" }
     ]
   },
   "stage": { "scene": "plains", "actor": "swordsman", "target": "dummy", "zoom": 2, "triggerFrame": 0 },

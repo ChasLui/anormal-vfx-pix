@@ -27,6 +27,11 @@ const STAGE_CAMERA_MODES = new Set(["third", "first", "top", "free"]);
 const STAGE_MC_ENVS = new Set(["day_plains", "dusk_ruins", "night_arena", "dark_lab"]);
 const STAGE_DEBUG_PASSES = new Set(["final", "mesh_only", "bloom_extract", "depth"]);
 const META_SOURCE_IDS = new Set(["user", "template", "text", "agent"]);
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+const PROJECTILE_SHAPES = new Set(["orb", "arrow", "bolt", "shard"]);
+const PROJECTILE_PATHS = new Set(["linear", "arc", "wave", "curve"]);
+const PROJECTILE_EASINGS = new Set(["linear", "accel", "easeOut", "easeInOut"]);
+const EMITTER_PATTERNS = new Set(["shield", "orbit", "rise", "frost", "heal"]);
 const isCubicPointList = value => Array.isArray(value) && value.length === 4 && value.every(p => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite));
 const isValidWidthSpec = w => !!w && typeof w === "object" && !Array.isArray(w)
   && ["start", "peak", "end", "peakAt"].every(k => w[k] === undefined || Number.isFinite(w[k]));
@@ -375,19 +380,30 @@ export function createVfxFile(presetOrOpts = "curve", maybeOpts = {}) {
   };
 }
 
+// @section canonicalize_derive_input | 将色板派生参数中的 satScale 统一规范为 saturation
+function canonicalizeDeriveInput(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out = { ...raw };
+  if (out.saturation === undefined && out.satScale !== undefined) {
+    out.saturation = out.satScale;
+  }
+  delete out.satScale;
+  return out;
+}
+
 // @section normalize_palette_derive | 过滤并规范化非默认色板派生变换对象
 function normalizePaletteDerive(raw) {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const src = canonicalizeDeriveInput(raw);
+  if (!src) return null;
   const out = {};
-  if (typeof raw.preset === "string" && PALETTE_DERIVE_PRESET_IDS.has(raw.preset)) out.preset = raw.preset;
-  if (Number.isFinite(raw.hueShift) && raw.hueShift !== 0) out.hueShift = raw.hueShift;
-  if (Number.isFinite(raw.saturation) && raw.saturation !== 1) out.saturation = raw.saturation;
-  else if (Number.isFinite(raw.satScale) && raw.satScale !== 1) out.saturation = raw.satScale;
-  if (Number.isFinite(raw.temperature) && raw.temperature !== 0) out.temperature = raw.temperature;
-  if (Number.isFinite(raw.contrast) && raw.contrast !== 1) out.contrast = raw.contrast;
-  if (Number.isFinite(raw.lightShift) && raw.lightShift !== 0) out.lightShift = raw.lightShift;
-  if (raw.invert === true) out.invert = true;
-  if (raw.monotonic === false) out.monotonic = false;
+  if (typeof src.preset === "string" && PALETTE_DERIVE_PRESET_IDS.has(src.preset)) out.preset = src.preset;
+  if (Number.isFinite(src.hueShift) && src.hueShift !== 0) out.hueShift = src.hueShift;
+  if (Number.isFinite(src.saturation) && src.saturation !== 1) out.saturation = src.saturation;
+  if (Number.isFinite(src.temperature) && src.temperature !== 0) out.temperature = src.temperature;
+  if (Number.isFinite(src.contrast) && src.contrast !== 1) out.contrast = src.contrast;
+  if (Number.isFinite(src.lightShift) && src.lightShift !== 0) out.lightShift = src.lightShift;
+  if (src.invert === true) out.invert = true;
+  if (src.monotonic === false) out.monotonic = false;
   return Object.keys(out).length > 0 ? out : null;
 }
 
@@ -420,9 +436,11 @@ function extractOptionalLayerExtras(d, wiredPaletteDerive) {
       extras.seamlessLoop = true;
     }
   }
-  const mergedDerive = (wiredPaletteDerive && d?.paletteTransform && typeof d.paletteTransform === "object" && !Array.isArray(d.paletteTransform))
-    ? { ...wiredPaletteDerive, ...d.paletteTransform }
-    : (d?.paletteTransform || wiredPaletteDerive);
+  const canonWired = canonicalizeDeriveInput(wiredPaletteDerive);
+  const canonLayer = canonicalizeDeriveInput(d?.paletteTransform);
+  const mergedDerive = (canonWired && canonLayer)
+    ? { ...canonWired, ...canonLayer }
+    : (canonLayer || canonWired);
   const normDerive = normalizePaletteDerive(mergedDerive);
   if (normDerive) extras.paletteTransform = normDerive;
   return extras;
@@ -529,18 +547,20 @@ export function compileVfxFile(fileObj, registry) {
         const en = ew ? byId.get(ew.from) : null;
         const validEl = en && !en.bypass && en.type === "element";
         const tp = validEl ? resolveElPal(en.id) : { id: null, derive: null };
+        const normTraitDerive = normalizePaletteDerive(tp.derive);
         traits.push({
           instanceId: src.id,
           traitId: src.data?.assetId,
           elementId: validEl ? en.data?.assetId : null,
           paletteId: tp.id,
-          ...(tp.derive ? { paletteDerive: tp.derive } : {}),
+          ...(normTraitDerive ? { paletteDerive: normTraitDerive } : {}),
           params: { ...(src.data?.params || {}) }
         });
       }
     }
     const extras = extractOptionalLayerExtras(n.data, paletteDerive);
-    if (elementPaletteDerive) extras.elementPaletteDerive = elementPaletteDerive;
+    const normElDerive = normalizePaletteDerive(elementPaletteDerive);
+    if (normElDerive) extras.elementPaletteDerive = normElDerive;
     if (n.type === "custom_shape") {
       const d = n.data || {};
       const curves = Array.isArray(d.curves) ? d.curves.filter(c => c && typeof c === "object") : [];
@@ -627,11 +647,26 @@ export function compileVfxFile(fileObj, registry) {
       });
     }
   }
+  const finalFrameCount = Math.max(1, Math.min(240, Math.round(frameCount)));
+  const rawMode = fileObj.playback?.mode;
+  const playbackMode = (rawMode === "oneshot" || rawMode === "loop" || rawMode === "travel") ? rawMode : "oneshot";
+  const playback = { fps, frames: finalFrameCount, mode: playbackMode };
+  const anchor = (fileObj.anchor && typeof fileObj.anchor === "object" && !Array.isArray(fileObj.anchor))
+    ? {
+        type: typeof fileObj.anchor.type === "string" ? fileObj.anchor.type : "weapon",
+        offset: Array.isArray(fileObj.anchor.offset) && fileObj.anchor.offset.length === 2
+          ? [safeNum(fileObj.anchor.offset[0], 0), safeNum(fileObj.anchor.offset[1], 0)]
+          : [0, 0],
+        scale: safeNum(fileObj.anchor.scale, 1)
+      }
+    : undefined;
   return {
     id: fileObj.id,
     name: fileObj.name,
     stage: { width: 128, height: 128 },
-    clip: { frameCount: Math.max(1, Math.min(240, Math.round(frameCount))), fps },
+    clip: { frameCount: finalFrameCount, fps },
+    playback,
+    ...(anchor ? { anchor } : {}),
     layers
   };
 }
@@ -651,6 +686,12 @@ export function validateVfxFile(obj, registry = null) {
   }
   if (typeof obj.name !== "string" || !obj.name.trim()) {
     errors.push("name 必须为非空字符串");
+  }
+  if (obj.category !== undefined && typeof obj.category !== "string") {
+    errors.push("category 必须为字符串");
+  }
+  if (obj.subtype !== undefined && typeof obj.subtype !== "string") {
+    errors.push("subtype 必须为字符串");
   }
   if (typeof obj.pipeline !== "string" || !PIPELINE_MODES.includes(obj.pipeline)) {
     errors.push(`仅支持 ${PIPELINE_MODES.join(" / ")} 管线，当前为 "${obj.pipeline}"`);
@@ -715,8 +756,19 @@ export function validateVfxFile(obj, registry = null) {
   if (obj.meta !== undefined) {
     if (!obj.meta || typeof obj.meta !== "object" || Array.isArray(obj.meta)) {
       errors.push("meta 必须为对象");
-    } else if (obj.meta.source !== undefined && !META_SOURCE_IDS.has(obj.meta.source)) {
-      errors.push(`无效 meta.source: "${obj.meta.source}"`);
+    } else {
+      if (obj.meta.source !== undefined && !META_SOURCE_IDS.has(obj.meta.source)) {
+        errors.push(`无效 meta.source: "${obj.meta.source}"`);
+      }
+      if (obj.meta.prompt !== undefined && obj.meta.prompt !== null && typeof obj.meta.prompt !== "string") {
+        errors.push("meta.prompt 必须为字符串或 null");
+      }
+      if (obj.meta.createdAt !== undefined && typeof obj.meta.createdAt !== "string") {
+        errors.push("meta.createdAt 必须为字符串");
+      }
+      if (obj.meta.updatedAt !== undefined && typeof obj.meta.updatedAt !== "string") {
+        errors.push("meta.updatedAt 必须为字符串");
+      }
     }
   }
   const customPaletteIds = new Set();
@@ -724,9 +776,36 @@ export function validateVfxFile(obj, registry = null) {
     if (!Array.isArray(obj.customPalettes)) {
       errors.push("customPalettes 必须为数组");
     } else {
-      for (const cp of obj.customPalettes) {
-        if (cp && typeof cp === "object" && typeof cp.id === "string" && cp.id.trim()) {
+      for (let i = 0; i < obj.customPalettes.length; i++) {
+        const cp = obj.customPalettes[i];
+        const label = `customPalettes[${i}]`;
+        if (!cp || typeof cp !== "object" || Array.isArray(cp)) {
+          errors.push(`${label} 必须为对象`);
+          continue;
+        }
+        if (typeof cp.id !== "string" || !cp.id.trim()) {
+          errors.push(`${label}.id 必须为非空字符串`);
+        } else {
           customPaletteIds.add(cp.id.trim());
+        }
+        if (cp.name !== undefined && typeof cp.name !== "string") {
+          errors.push(`${label}.name 必须为字符串`);
+        }
+        if (cp.description !== undefined && typeof cp.description !== "string") {
+          errors.push(`${label}.description 必须为字符串`);
+        }
+        const hasColors = cp.colors !== undefined;
+        const hasDerive = cp.derive !== undefined;
+        if (!hasColors && !hasDerive) {
+          errors.push(`${label} 必须包含 7 色 colors 数组或 derive 派生配置`);
+        }
+        if (hasColors) {
+          if (!Array.isArray(cp.colors) || cp.colors.length !== 7 || cp.colors.some(c => typeof c !== "string" || !HEX_COLOR_RE.test(c))) {
+            errors.push(`${label}.colors 必须为 7 个 #RRGGBB 色值数组`);
+          }
+        }
+        if (hasDerive) {
+          validatePaletteDeriveObj(cp.derive, `${label}.derive`, errors);
         }
       }
     }
@@ -747,6 +826,9 @@ export function validateVfxFile(obj, registry = null) {
       if (!PIXEL_NODE_TYPES.has(n.type)) {
         errors.push(`节点 "${n.id}" 类型 "${n.type}" 不受支持`);
       }
+      if (obj.pipeline === "pixel" && n.type === "mc_shader") {
+        errors.push(`pixel 管线不支持 mc_shader 节点 "${n.id}"，请将 pipeline 设为 "mc3d"`);
+      }
       if (!Number.isFinite(n.x) || !Number.isFinite(n.y)) {
         errors.push(`节点 "${n.id}" 缺少有限数字坐标 x / y`);
       }
@@ -756,10 +838,34 @@ export function validateVfxFile(obj, registry = null) {
       if (n.bypass !== undefined && typeof n.bypass !== "boolean") {
         errors.push(`节点 "${n.id}" 的 bypass 必须为布尔值`);
       }
+      if (n.type === "palette" && n.data && typeof n.data === "object" && !Array.isArray(n.data)) {
+        if (typeof n.data.assetId !== "string" || !n.data.assetId.trim()) {
+          errors.push(`palette 节点 "${n.id}" 的 data.assetId 必须为非空字符串`);
+        }
+      }
       if (n.type === "ribbon" || n.type === "curve") {
         const geometry = n.data?.geometry;
         if (!isValidRibbonGeometry(geometry)) {
           errors.push(`节点 "${n.id}" 缺少有效的 ribbon geometry.center / width`);
+        }
+        if (Number.isFinite(n.data?.frameStart) && Number.isFinite(n.data?.frameEnd) && n.data.frameStart > n.data.frameEnd) {
+          errors.push(`节点 "${n.id}" 的 frameStart (${n.data.frameStart}) 不能大于 frameEnd (${n.data.frameEnd})`);
+        }
+      }
+      if (n.type === "projectile" && n.data && typeof n.data === "object" && !Array.isArray(n.data)) {
+        if (n.data.shape !== undefined && (typeof n.data.shape !== "string" || !PROJECTILE_SHAPES.has(n.data.shape))) {
+          errors.push(`projectile 节点 "${n.id}" 的 shape 无效: "${n.data.shape}"`);
+        }
+        if (n.data.path !== undefined && (typeof n.data.path !== "string" || !PROJECTILE_PATHS.has(n.data.path))) {
+          errors.push(`projectile 节点 "${n.id}" 的 path 无效: "${n.data.path}"`);
+        }
+        if (n.data.easing !== undefined && (typeof n.data.easing !== "string" || !PROJECTILE_EASINGS.has(n.data.easing))) {
+          errors.push(`projectile 节点 "${n.id}" 的 easing 无效: "${n.data.easing}"`);
+        }
+      }
+      if (n.type === "emitter" && n.data && typeof n.data === "object" && !Array.isArray(n.data)) {
+        if (n.data.pattern !== undefined && (typeof n.data.pattern !== "string" || !EMITTER_PATTERNS.has(n.data.pattern))) {
+          errors.push(`emitter 节点 "${n.id}" 的 pattern 无效: "${n.data.pattern}"`);
         }
       }
       if (n.type === "custom_shape" && n.data?.curves !== undefined) {
@@ -832,6 +938,9 @@ export function validateVfxFile(obj, registry = null) {
       if (w.from === w.to) {
         errors.push(`连线 "${w.id}" 不能自环连接到同一节点 "${w.from}"`);
         continue;
+      }
+      if (obj.pipeline === "pixel" && w.port === "shader") {
+        errors.push(`pixel 管线不支持 shader 连线 "${w.id}"，请将 pipeline 设为 "mc3d"`);
       }
       const fromNode = nodesById.get(w.from);
       const toNode = nodesById.get(w.to);

@@ -4,6 +4,7 @@
  * Zero-emoji, minimal neutral dark IDE aesthetic.
  */
 
+// @section ai_trace_panel_class | 展示文生特效实时步骤日志与人工接管控制面板
 export class AiTracePanel {
   constructor({ container, onCancel = null, onHandoff = null, onResume = null, onResize = null }) {
     this.container = container;

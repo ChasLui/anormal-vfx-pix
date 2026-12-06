@@ -158,6 +158,8 @@ float vfxDecodeBloomMarker(float a) {
 
 // Hue-preserving safe-add + asymptotic Reinhard soft-shoulder composition (K-01 / K-47)
 vec3 vfxSoftShoulderAdd(vec3 baseCol, vec3 bloomCol, float shoulder) {
+  float bloomPeak = max(bloomCol.r, max(bloomCol.g, bloomCol.b));
+  if (bloomPeak <= 0.0001) return clamp(baseCol, 0.0, 1.0);
   vec3 hdr = baseCol + bloomCol * (vec3(1.0) - baseCol * 0.58);
   float mx = max(hdr.r, max(hdr.g, hdr.b));
   float sh = clamp(shoulder, 0.35, 0.92);
@@ -197,17 +199,116 @@ function buildPaletteRampGlsl(palette) {
 }`;
 }
 
+// @section build_scene_palette_ramp_glsl | 按场景图层生成单层或分层色板插值 GLSL 代码
+function buildScenePaletteRampGlsl(scene) {
+  const layers = Array.isArray(scene?.layers) ? scene.layers : [];
+  if (layers.length <= 1) return buildPaletteRampGlsl(scene?.palette);
+  const baseCode = buildPaletteRampGlsl(layers[0]?.palette || scene?.palette);
+  const extraBranches = [];
+  const limit = Math.min(layers.length, 16);
+  for (let i = 1; i < limit; i++) {
+    const code = buildPaletteRampGlsl(layers[i]?.palette || scene?.palette);
+    if (code !== baseCode) {
+      extraBranches.push({ idx: i, code });
+    }
+  }
+  if (extraBranches.length === 0) return baseCode;
+  const parts = extraBranches.map((b, bi) =>
+    `${bi === 0 ? "#ifdef" : "#elif defined("} VFX_LAYER_${b.idx}${bi === 0 ? "" : ")"}\n${b.code}`
+  );
+  return `${parts.join("\n")}\n#else\n${baseCode}\n#endif`;
+}
+
+// @section build_layer_vertex_consts_glsl | 生成单层或分层顶点几何参数常量块
+function buildLayerVertexConstsGlsl(scene) {
+  const layers = Array.isArray(scene?.layers) ? scene.layers : [];
+  const frameCount = Math.max(1, Number.isFinite(scene?.frameCount) ? Math.round(scene.frameCount) : 20);
+  const primary = layers[0];
+  const baseScale = Math.max(0.25, safeNumF(primary?.mcShader?.params?.scaleBlocks, 3.2));
+
+  const formatLayerBlock = (layer, idx) => {
+    const params = layer?.mcShader?.params || {};
+    const tiltPitchRad = (safeNumF(params.tiltPitch, 0) * Math.PI) / 180;
+    const tiltRollRad = (safeNumF(params.tiltRoll, 0) * Math.PI) / 180;
+    const elevation = safeNumF(params.elevation, 1.0);
+    const curvature = safeNumF(params.curvature, 0.55);
+    const extrudeDepth = safeNumF(params.extrudeDepth, 0.18);
+    const layerScale = Math.max(0.25, safeNumF(params.scaleBlocks, baseScale));
+    const scaleMul = idx === 0 ? 1.0 : Math.max(0.1, Math.min(8.0, layerScale / baseScale));
+    const meshOverride = idx === 0 ? -1.0 : (MESH_MODE_IDS[layer?.meshMode] ?? 0);
+    const fStart = Math.max(0, safeNumF(layer?.frameStart, 0));
+    const fEnd = Math.max(fStart, safeNumF(layer?.frameEnd, frameCount - 1));
+    const useWindow = idx > 0 && !layer?.seamlessLoop && (fStart > 0 || fEnd < frameCount - 1);
+    const startNorm = Math.max(0, Math.min(1, fStart / frameCount));
+    const endNorm = Math.max(startNorm, Math.min(1, (fEnd + 1) / frameCount));
+    return [
+      `const float VFX_TILT_CP = ${fmtF(Math.cos(tiltPitchRad))};`,
+      `const float VFX_TILT_SP = ${fmtF(Math.sin(tiltPitchRad))};`,
+      `const float VFX_TILT_CR = ${fmtF(Math.cos(tiltRollRad))};`,
+      `const float VFX_TILT_SR = ${fmtF(Math.sin(tiltRollRad))};`,
+      `const float VFX_ELEVATION = ${fmtF(elevation)};`,
+      `const float VFX_CURVATURE = ${fmtF(curvature)};`,
+      `const float VFX_EXTRUDE = ${fmtF(extrudeDepth)};`,
+      `const float VFX_SCALE_MUL = ${fmtF(scaleMul)};`,
+      `const float VFX_LAYER_MESH_MODE = ${fmtF(meshOverride)};`,
+      `const float VFX_USE_WINDOW = ${useWindow ? "1.0" : "0.0"};`,
+      `const float VFX_WIN_START = ${fmtF(startNorm)};`,
+      `const float VFX_WIN_END = ${fmtF(endNorm)};`
+    ].join("\n");
+  };
+
+  if (layers.length <= 1) return formatLayerBlock(primary, 0);
+  const limit = Math.min(layers.length, 16);
+  const blocks = [];
+  for (let i = 1; i < limit; i++) {
+    const dir = i === 1 ? `#ifdef VFX_LAYER_${i}` : `#elif defined(VFX_LAYER_${i})`;
+    blocks.push(`${dir}\n${formatLayerBlock(layers[i], i)}`);
+  }
+  blocks.push(`#else\n${formatLayerBlock(primary, 0)}\n#endif`);
+  return blocks.join("\n");
+}
+
+// @section build_layer_fragment_consts_glsl | 生成单层或分层片元材质参数常量块
+function buildLayerFragmentConstsGlsl(scene) {
+  const layers = Array.isArray(scene?.layers) ? scene.layers : [];
+  const primary = layers[0];
+  const baseGlow = Math.max(0.05, safeNumF(primary?.mcShader?.params?.glowWeight, 0.85));
+
+  const formatLayerBlock = (layer, idx) => {
+    const params = layer?.mcShader?.params || {};
+    const fresnelPower = safeNumF(params.fresnelPower, 2.2);
+    const noiseSpeed = safeNumF(params.noiseSpeed, 1.4);
+    const flowStrength = safeNumF(params.flowStrength, 0.35);
+    const dissolveSharp = safeNumF(params.dissolveSharp, 0.65);
+    const layerGlow = Math.max(0.0, safeNumF(params.glowWeight, baseGlow));
+    const glowMul = idx === 0 ? 1.0 : Math.max(0.0, Math.min(4.0, layerGlow / baseGlow));
+    const shaderOverride = idx === 0 ? -1.0 : (SHADER_MODE_IDS[layer?.mcShader?.shaderKind] ?? 0);
+    return [
+      `const float VFX_FRESNEL_POW = ${fmtF(fresnelPower)};`,
+      `const float VFX_NOISE_SPEED = ${fmtF(noiseSpeed)};`,
+      `const float VFX_FLOW_STR = ${fmtF(flowStrength)};`,
+      `const float VFX_DISSOLVE_SHARP = ${fmtF(dissolveSharp)};`,
+      `const float VFX_GLOW_MUL = ${fmtF(glowMul)};`,
+      `const float VFX_LAYER_SHADER_MODE = ${fmtF(shaderOverride)};`
+    ].join("\n");
+  };
+
+  if (layers.length <= 1) return formatLayerBlock(primary, 0);
+  const limit = Math.min(layers.length, 16);
+  const blocks = [];
+  for (let i = 1; i < limit; i++) {
+    const dir = i === 1 ? `#ifdef VFX_LAYER_${i}` : `#elif defined(VFX_LAYER_${i})`;
+    blocks.push(`${dir}\n${formatLayerBlock(layers[i], i)}`);
+  }
+  blocks.push(`#else\n${formatLayerBlock(primary, 0)}\n#endif`);
+  return blocks.join("\n");
+}
+
 // @section generate_entity_vertex | 生成实体参数化 3D 顶点着色器
 export function generateEntityVertex(ns, slug, scene = {}) {
   const safeNs = sanitizeGlslIdent(ns, "pixvfx");
   const safeSlug = sanitizeGlslIdent(slug, "effect");
-  const primary = scene?.layers?.[0];
-  const params = primary?.mcShader?.params || {};
-  const tiltPitchRad = ((Number.isFinite(params.tiltPitch) ? params.tiltPitch : 0) * Math.PI) / 180;
-  const tiltRollRad = ((Number.isFinite(params.tiltRoll) ? params.tiltRoll : 0) * Math.PI) / 180;
-  const elevation = Number.isFinite(params.elevation) ? params.elevation : 1.0;
-  const curvature = Number.isFinite(params.curvature) ? params.curvature : 0.55;
-  const extrudeDepth = Number.isFinite(params.extrudeDepth) ? params.extrudeDepth : 0.18;
+  const layerConsts = buildLayerVertexConstsGlsl(scene);
 
   return `// __multiversion__
 // Parametric 3D Curved Voxel-Extruded Pixel-Art Vertex Shader for ${safeNs}:${safeSlug}
@@ -231,6 +332,8 @@ varying vec4 vMeta;      // (kind, zfOrEdge, ageNorm, slotNorm)
 varying vec3 vWorldNorm;
 varying vec3 vViewDir;
 
+${layerConsts}
+
 // Convert world-space delta to actor-local coordinates via WORLD columns (K-12)
 vec3 vfxToLocal(vec3 worldDelta) {
   vec3 colX = WORLD[0].xyz;
@@ -243,10 +346,10 @@ vec3 vfxToLocal(vec3 worldDelta) {
 }
 
 vec3 vfxApplyTilt(vec3 p) {
-  float cp = ${fmtF(Math.cos(tiltPitchRad))};
-  float sp = ${fmtF(Math.sin(tiltPitchRad))};
-  float cr = ${fmtF(Math.cos(tiltRollRad))};
-  float sr = ${fmtF(Math.sin(tiltRollRad))};
+  float cp = VFX_TILT_CP;
+  float sp = VFX_TILT_SP;
+  float cr = VFX_TILT_CR;
+  float sr = VFX_TILT_SR;
   vec3 a = vec3(p.x, p.y * cp - p.z * sp, p.y * sp + p.z * cp);
   return vec3(a.x * cr - a.y * sr, a.x * sr + a.y * cr, a.z);
 }
@@ -255,7 +358,8 @@ void main() {
   // Visibility gate: default uninitialized EXTRA_ACTOR_UNIFORM slots are (1,1,1,1) (R16)
   float tagDelta = abs(EXTRA_ACTOR_UNIFORM4.z - VFX_TAG);
   float power = EXTRA_ACTOR_UNIFORM1.y;
-  if (tagDelta >= 0.5 || power <= 0.001) {
+  float age = clamp(EXTRA_ACTOR_UNIFORM1.x, 0.0, 1.0);
+  if (tagDelta >= 0.5 || power <= 0.001 || (VFX_USE_WINDOW > 0.5 && (age < VFX_WIN_START || age > VFX_WIN_END))) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     vUv = vec2(0.0);
     vMeta = vec4(0.0);
@@ -264,9 +368,8 @@ void main() {
     return;
   }
 
-  float age = clamp(EXTRA_ACTOR_UNIFORM1.x, 0.0, 1.0);
-  float scale = max(EXTRA_ACTOR_UNIFORM1.z, 0.25);
-  float meshMode = floor(EXTRA_ACTOR_UNIFORM4.w + 0.5);
+  float scale = max(EXTRA_ACTOR_UNIFORM1.z, 0.25) * VFX_SCALE_MUL;
+  float meshMode = VFX_LAYER_MESH_MODE >= -0.5 ? VFX_LAYER_MESH_MODE : floor(EXTRA_ACTOR_UNIFORM4.w + 0.5);
 
   vec3 fwd = vfxSafeNorm3(EXTRA_ACTOR_UNIFORM2.xyz + vec3(0.0, 0.0, 0.0001));
   vec3 rgt = vfxSafeNorm3(EXTRA_ACTOR_UNIFORM3.xyz + vec3(0.0001, 0.0, 0.0));
@@ -292,15 +395,45 @@ void main() {
     // Kind 0: 16x16 x 5-slice curved 3D pixel-art voxel volume
     float zf = clamp(slot / 4.0, 0.0, 1.0) * 2.0 - 1.0;
     float halfSz = scale * 0.56;
-    float curv = ${fmtF(curvature)};
-    float sliceOff = zf * scale * ${fmtF(extrudeDepth)} * 0.5;
+    float curv = VFX_CURVATURE;
+    float thick = scale * VFX_EXTRUDE;
+    float sliceOff = zf * thick * 0.5;
     float nx = s * 2.0 - 1.0;
     float ny = 1.0 - 2.0 * w; // w=0 top (+Y), w=1 bottom (-Y)
     edgeVal = zf;
 
-    if (abs(meshMode - 4.0) < 0.5 || abs(meshMode - 3.0) < 0.5) {
+    if (abs(meshMode - 1.0) < 0.5) {
+      // cylinder: 3 crossed volumetric planes (0/60/120 deg) around vertical Y axis
+      float pAng = (slot < 1.5) ? 0.0 : ((slot < 2.5 || slot > 3.5) ? 1.0471976 : 2.0943951);
+      float offN = (slot < 0.5) ? (-thick * 0.22) : ((slot < 1.5 || slot > 3.5) ? (thick * 0.22) : 0.0);
+      float ca = cos(pAng);
+      float sa = sin(pAng);
+      localDelta = vec3(nx * halfSz * ca - offN * sa, ny * halfSz, nx * halfSz * sa + offN * ca);
+      localNorm = vfxSafeNorm3(vec3(-sa, 0.0, ca));
+      edgeVal = (slot < 0.5) ? -0.6 : 0.95;
+    } else if (abs(meshMode - 6.0) < 0.5) {
+      // beam3d: 3 crossed volumetric planes (0/60/120 deg) around beam X axis (matches mesh-builder.js)
+      float pAng = (slot < 1.5) ? 0.0 : ((slot < 2.5 || slot > 3.5) ? 1.0471976 : 2.0943951);
+      float offN = (slot < 0.5) ? (-thick * 0.22) : ((slot < 1.5 || slot > 3.5) ? (thick * 0.22) : 0.0);
+      float ca = cos(pAng);
+      float sa = sin(pAng);
+      localDelta = vec3(nx * halfSz, ny * halfSz * ca - offN * sa, ny * halfSz * sa + offN * ca);
+      localNorm = vfxSafeNorm3(vec3(0.0, -sa, ca));
+      edgeVal = (slot < 0.5) ? -0.6 : 0.95;
+    } else if (abs(meshMode - 7.0) < 0.5) {
+      // projectile3d: 3 crossed volumetric planes (0/60/120 deg) along travel axis with subtle taper & arc lift
+      float pAng = (slot < 1.5) ? 0.0 : ((slot < 2.5 || slot > 3.5) ? 1.0471976 : 2.0943951);
+      float offN = (slot < 0.5) ? (-thick * 0.22) : ((slot < 1.5 || slot > 3.5) ? (thick * 0.22) : 0.0);
+      float ca = cos(pAng);
+      float sa = sin(pAng);
+      float taper = 0.85 + 0.15 * s;
+      float arcLift = (1.0 - nx * nx) * scale * 0.05 * curv;
+      localDelta = vec3(nx * halfSz, (ny * halfSz * taper) * ca - offN * sa + arcLift, (ny * halfSz * taper) * sa + offN * ca);
+      localNorm = vfxSafeNorm3(vec3(0.0, -sa, ca));
+      edgeVal = (slot < 0.5) ? -0.6 : 0.95;
+    } else if (abs(meshMode - 4.0) < 0.5 || abs(meshMode - 3.0) < 0.5) {
       float r2 = clamp(nx * nx + ny * ny, 0.0, 1.0);
-      float domeLift = (1.0 - r2) * scale * 0.16 * curv;
+      float domeLift = (1.0 - r2) * scale * (abs(meshMode - 3.0) < 0.5 ? 0.38 : 0.12) * curv;
       localDelta = vec3(nx * halfSz, 0.06 + domeLift + sliceOff, -ny * halfSz);
       localNorm = vfxSafeNorm3(vec3(nx * 0.35 * curv, 1.0, -ny * 0.35 * curv));
     } else if (abs(meshMode - 2.0) < 0.5 || abs(meshMode - 8.0) < 0.5) {
@@ -356,7 +489,7 @@ void main() {
   }
 
   localDelta = vfxApplyTilt(localDelta);
-  vec3 worldDelta = rgt * localDelta.x + upAxis * (localDelta.y + ${fmtF(elevation)}) + fwd * localDelta.z;
+  vec3 worldDelta = rgt * localDelta.x + upAxis * (localDelta.y + VFX_ELEVATION) + fwd * localDelta.z;
   vec3 worldNorm = vfxSafeNorm3(rgt * localNorm.x + upAxis * localNorm.y + fwd * localNorm.z);
 
   vec3 modelPos = vfxToLocal(worldDelta);
@@ -374,14 +507,9 @@ void main() {
 export function generateEntityFragment(ns, slug, scene = {}) {
   const safeNs = sanitizeGlslIdent(ns, "pixvfx");
   const safeSlug = sanitizeGlslIdent(slug, "effect");
-  const primary = scene?.layers?.[0];
-  const params = primary?.mcShader?.params || {};
-  const fresnelPower = Number.isFinite(params.fresnelPower) ? params.fresnelPower : 2.2;
-  const noiseSpeed = Number.isFinite(params.noiseSpeed) ? params.noiseSpeed : 1.4;
-  const flowStrength = Number.isFinite(params.flowStrength) ? params.flowStrength : 0.35;
-  const dissolveSharp = Number.isFinite(params.dissolveSharp) ? params.dissolveSharp : 0.65;
   const frameCount = Math.max(1, Number.isFinite(scene?.frameCount) ? Math.round(scene.frameCount) : 20);
-  const paletteRampCode = buildPaletteRampGlsl(scene?.palette);
+  const paletteRampCode = buildScenePaletteRampGlsl(scene);
+  const layerFragConsts = buildLayerFragmentConstsGlsl(scene);
 
   return `// __multiversion__
 // Faithful Dual-Pass 3D Pixel-Art Volume Fragment Shader for ${safeNs}:${safeSlug}
@@ -409,6 +537,7 @@ varying vec3 vWorldNorm;
 varying vec3 vViewDir;
 
 const float VFX_FRAME_COUNT = ${fmtF(frameCount)};
+${layerFragConsts}
 
 ${paletteRampCode}
 
@@ -420,14 +549,14 @@ void main() {
   float age = clamp(vMeta.z, 0.0, 0.999);
   float power = EXTRA_ACTOR_UNIFORM1.y;
   float tSec = EXTRA_ACTOR_UNIFORM1.w;
-  float shaderMode = floor(EXTRA_ACTOR_UNIFORM2.w + 0.5);
-  float glowWeight = clamp(EXTRA_ACTOR_UNIFORM3.w, 0.0, 1.0);
+  float shaderMode = VFX_LAYER_SHADER_MODE >= -0.5 ? VFX_LAYER_SHADER_MODE : floor(EXTRA_ACTOR_UNIFORM2.w + 0.5);
+  float glowWeight = clamp(EXTRA_ACTOR_UNIFORM3.w * VFX_GLOW_MUL, 0.0, 1.0);
   if (power <= 0.001) discard;
 
   vec3 N = vfxSafeNorm3(vWorldNorm);
   vec3 V = vfxSafeNorm3(vViewDir);
   float ndv = abs(dot(N, V));
-  float fresnel = vfxSafePow(1.0 - ndv, ${fmtF(fresnelPower)});
+  float fresnel = vfxSafePow(1.0 - ndv, VFX_FRESNEL_POW);
 
   vec2 localUv = vUv;
   if (abs(shaderMode - 2.0) < 0.5) {
@@ -443,8 +572,8 @@ void main() {
 
   float lum = dot(tex.rgb, vec3(0.299, 0.587, 0.114));
   // 2-Phase Ping-Pong Curl Flowmap UV Advection (zero rigid scroll / loop pop)
-  vec2 flowVec = (VFX_TEX2D(TEXTURE_2, fract(vUv * 1.85)).rg * 2.0 - 1.0) * (${fmtF(flowStrength)} * 0.30);
-  float fT = tSec * ${fmtF(noiseSpeed)} * 0.45;
+  vec2 flowVec = (VFX_TEX2D(TEXTURE_2, fract(vUv * 1.85)).rg * 2.0 - 1.0) * (VFX_FLOW_STR * 0.30);
+  float fT = tSec * VFX_NOISE_SPEED * 0.45;
   float p0 = fract(fT);
   float p1 = fract(fT + 0.5);
   float fBlend = abs(p0 * 2.0 - 1.0);
@@ -473,6 +602,20 @@ void main() {
         vec3 hx = vfxHexGrid(vUv * vec2(14.0, 14.0));
         float hexLine = smoothstep(0.09, 0.02, hx.x);
         bodyCol = mix(bodyCol, vfxPaletteRamp(0.75), hexLine * 0.32);
+      } else if (abs(shaderMode - 4.0) < 0.5) {
+        // mc_magic_sigil: procedural concentric magic rings, rotating rune ticks & hexagram accent
+        vec2 sigP = (vUv - vec2(0.5)) * 2.0;
+        float sigR = length(sigP);
+        vec2 safeSigP = sigR > 0.0001 ? sigP : vec2(1.0, 0.0);
+        float sigA = atan(safeSigP.y, safeSigP.x);
+        float g1 = smoothstep(0.0, 0.22, age);
+        float g2 = smoothstep(0.10, 0.42, age);
+        float rOuter = exp(-abs(sigR - 0.86 * g1) * 26.0);
+        float rInner = exp(-abs(sigR - 0.46 * g2) * 24.0);
+        float runes = step(0.45, sin(sigA * 12.0 + tSec * 1.4)) * smoothstep(0.09, 0.02, abs(sigR - 0.68 * g2));
+        float star = smoothstep(0.06, 0.015, abs(sigR - (0.54 + 0.12 * cos(sigA * 6.0 - tSec * 0.9)) * g2));
+        float sigMask = clamp((rOuter + rInner * 0.8 + runes * 0.68 + star * 0.72) * smoothstep(1.02, 0.90, sigR), 0.0, 1.0);
+        bodyCol = mix(bodyCol, vfxPaletteRamp(0.80), sigMask * 0.42);
       } else if (abs(shaderMode - 0.0) < 0.5) {
         bodyCol += vfxPaletteRamp(0.72) * fresnel * smoothstep(0.38, 0.85, lum) * 0.16;
       }
@@ -485,7 +628,7 @@ void main() {
   // PASS 2: Selective hot-core energy shimmer + hot dissolve erosion rim + K-85 bloom markers
   if (zf < 0.35 && abs(zf) > 0.25) discard;
   float hotCore = smoothstep(0.46, 0.90, lum) * tex.a;
-  float erodeEdge = smoothstep(0.18, 0.36, tex.a) * (1.0 - smoothstep(0.36, 0.78, tex.a)) * smoothstep(0.42, 0.82, n2.b) * ${fmtF(dissolveSharp)};
+  float erodeEdge = smoothstep(0.18, 0.36, tex.a) * (1.0 - smoothstep(0.36, 0.78, tex.a)) * smoothstep(0.42, 0.82, n2.b) * VFX_DISSOLVE_SHARP;
 
   if (abs(shaderMode - 1.0) < 0.5) {
     float goldVein = exp(-abs(n1.g - 0.56) * 16.0) * smoothstep(0.22, 0.72, lum) * tex.a;
@@ -494,6 +637,29 @@ void main() {
     if (gm < 0.04) discard;
     vec3 gCol = mix(vec3(0.95, 0.62, 0.14), vec3(1.0, 0.94, 0.72), gm) * gm * 0.36;
     gl_FragColor = vec4(gCol, vfxEncodeBloomMarker(clamp(gm * glowWeight, 0.0, 0.92)));
+    return;
+  }
+
+  if (abs(shaderMode - 4.0) < 0.5) {
+    // mc_magic_sigil Pass 2: luminous concentric rings & rotating rune pulse bloom markers
+    vec2 sigP = (vUv - vec2(0.5)) * 2.0;
+    float sigR = length(sigP);
+    vec2 safeSigP = sigR > 0.0001 ? sigP : vec2(1.0, 0.0);
+    float sigA = atan(safeSigP.y, safeSigP.x);
+    float g1 = smoothstep(0.0, 0.22, age);
+    float g2 = smoothstep(0.10, 0.42, age);
+    float rOuter = exp(-abs(sigR - 0.86 * g1) * 26.0);
+    float rMid = exp(-abs(sigR - 0.62 * g2) * 24.0);
+    float rInner = exp(-abs(sigR - 0.36 * g1) * 26.0);
+    float runes = step(0.45, sin(sigA * 12.0 + tSec * 1.4)) * smoothstep(0.09, 0.02, abs(sigR - 0.74 * g2));
+    float pulse = 0.72 + 0.28 * sin(tSec * 3.2 - sigR * 8.0);
+    float sigHot = clamp((rOuter + rMid * 0.8 + rInner * 0.78 + runes * 0.72) * smoothstep(1.02, 0.90, sigR) * pulse * tex.a, 0.0, 1.0);
+    float sm = clamp(hotCore * 0.70 + erodeEdge * 0.45 + sigHot * 0.82, 0.0, 0.94);
+    if (sm < 0.04) discard;
+    vec3 sigRgb = (tex.rgb * hotCore * 0.20) + vfxPaletteRamp(clamp(0.45 + sigHot * 0.48, 0.0, 0.96)) * (sigHot * 0.32 + erodeEdge * 0.18);
+    float mxS = max(sigRgb.r, max(sigRgb.g, sigRgb.b));
+    if (mxS > 0.44) sigRgb *= 0.44 / mxS;
+    gl_FragColor = vec4(sigRgb, vfxEncodeBloomMarker(clamp(sm * glowWeight, 0.0, 0.92)));
     return;
   }
 
@@ -818,6 +984,8 @@ void main() {
 }
 `;
 
+  // @section generate_post_process_shaders:pp_compose | 合成最终画面并按泛光开关守卫软肩压缩
+  const bloomEnabled = Boolean(bloom.enabled);
   const ppCompose = `// __multiversion__
 // Post-Process Pass 4 (1.0x scale): Combine Pass 0 scene (TEXTURE_3) + Pass 3 bloom (TEXTURE_0) with soft-shoulder (K-47)
 #include "fragmentVersionSimple.h"
@@ -831,8 +999,11 @@ varying vec2 uv;
 
 void main() {
   vec3 sceneCol = VFX_TEX2D(TEXTURE_3, uv).rgb;
-  vec3 bloomCol = VFX_TEX2D(TEXTURE_0, uv).rgb * (${fmtF(bloom.enabled ? safeNumF(bloom.gain, 1.5) : 0.0)} * 0.34);
-  vec3 finalCol = vfxSoftShoulderAdd(sceneCol, bloomCol, ${fmtF(safeNumF(bloom.softShoulder, 0.72))});
+  ${bloomEnabled
+    ? `vec3 bloomCol = VFX_TEX2D(TEXTURE_0, uv).rgb * (${fmtF(safeNumF(bloom.gain, 1.5))} * 0.34);
+  vec3 finalCol = vfxSoftShoulderAdd(sceneCol, bloomCol, ${fmtF(safeNumF(bloom.softShoulder, 0.72))});`
+    : `vec3 bloomCol = VFX_TEX2D(TEXTURE_0, uv).rgb * 0.0;
+  vec3 finalCol = clamp(sceneCol + bloomCol, 0.0, 1.0);`}
   gl_FragColor = vec4(finalCol, 1.0);
 }
 `;

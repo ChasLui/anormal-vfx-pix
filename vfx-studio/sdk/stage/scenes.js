@@ -22,6 +22,7 @@ const stars = Array.from({ length: 42 }, (_, i) => ({
   ph: i * 0.9
 }));
 
+// @section draw_stage_backdrop | 绘制游戏预览面板的程序化像素风舞台背景
 /**
  * Draw compact stage backdrop onto any canvas context (e.g. 160x160 or 320x180).
  */

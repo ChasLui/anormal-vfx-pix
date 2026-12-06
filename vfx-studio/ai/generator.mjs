@@ -14,6 +14,8 @@ import { createHash, randomInt, randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { indexModuleSections, formatOutline, extractFocusedContext, parseAndApplyPatches } from "./code-indexer.mjs";
 import { withFileLock } from "../sdk/node/catalog-lock.mjs";
+import { createRegistry } from "../sdk/assets/registry.js";
+import { MATERIALS } from "../sdk/audio/clip-audio.js";
 
 const IS_WIN = process.platform === "win32";
 const AI_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -25,6 +27,12 @@ const MANIFEST_PATH = path.join(GENERATED_DIR, "manifest.json");
 const CONFIG_PATH = path.join(PROJECTS_DIR, ".ai-config.json");
 const SDK_CORE_DIR = path.join(STUDIO_DIR, "sdk", "core");
 const SUBSKILLS_DIR = path.resolve(STUDIO_DIR, "../.agents/skills/craft-pixel-vfx-composable/subskills");
+const MATERIAL_IDS = Object.keys(MATERIALS);
+const ELEMENT_KIT_IDS = [...new Set(createRegistry().list("element").map(e => e.audioKit || e.id))];
+const PROJECTILE_SHAPES = new Set(["orb", "arrow", "bolt", "shard"]);
+const PROJECTILE_PATHS = new Set(["linear", "arc", "wave", "curve"]);
+const PROJECTILE_EASINGS = new Set(["linear", "accel", "easeOut", "easeInOut"]);
+const EMITTER_PATTERNS = new Set(["shield", "orbit", "rise", "frost", "heal"]);
 
 const ALLOWED_IMPORTS = new Set(["math.js", "bezier.js", "timeline.js", "ribbon.js", "index-surface.js"]);
 const ALLOWED_IMPORT_SPEC_RX = /^(?:\/sdk\/core\/|\.\.\/\.\.\/sdk\/core\/|\.\.\/\.\.\/core\/)(math|bezier|timeline|ribbon|index-surface)\.js$/;
@@ -38,10 +46,13 @@ const SANDBOX_PERMISSION_FLAG = process.allowedNodeEnvironmentFlags?.has("--perm
   ? "--permission"
   : (process.allowedNodeEnvironmentFlags?.has("--experimental-permission") ? "--experimental-permission" : "");
 
+export const MAX_RESUME_THINKING = 64 * 1024;
+export const MAX_RESUME_CODE = 128 * 1024;
+
 const MAX_STREAM_BUF_CHARS = 256 * 1024;
 const MAX_STREAM_CONTENT_CHARS = 512 * 1024;
-const MAX_THINKING_BUFFER_CHARS = 16000;
-const MAX_RESUME_CODE_CHARS = 28000;
+const MAX_THINKING_BUFFER_CHARS = MAX_RESUME_THINKING;
+const MAX_RESUME_CODE_CHARS = MAX_RESUME_CODE;
 const MAX_GENERATED_ASSET_BYTES = 512 * 1024;
 const MAX_GENERATED_CACHE_ENTRIES = 256;
 const REQUIRED_ASSET_METHOD = { body: "draw", texture: "sample", trait: "apply", element: "decorate" };
@@ -604,10 +615,18 @@ export function runSandboxTest(code, kind, timeoutMs = 2500, customAudio = false
   return runSandboxWorker(code, kind, timeoutMs, customAudio, signal);
 }
 
+// @section run_sandbox_worker | 降级使用隔离工作线程执行候选插件沙箱验证
 function runSandboxWorker(code, kind, timeoutMs, customAudio, signal) {
   return new Promise(resolve => {
     const worker = new Worker(SANDBOX_WORKER, {
-      workerData: { code, kind, sdkCoreDir: SDK_CORE_DIR, customAudio },
+      workerData: {
+        code,
+        kind,
+        sdkCoreDir: SDK_CORE_DIR,
+        customAudio,
+        validAudioMaterials: MATERIAL_IDS,
+        validElementKits: ELEMENT_KIT_IDS
+      },
       resourceLimits: { maxOldGenerationSizeMb: 512, maxYoungGenerationSizeMb: 64 },
       execArgv: [],
       stdout: true,
@@ -649,6 +668,7 @@ function killProcessHard(child) {
   }
 }
 
+// @section run_sandbox_child | 启动权限受限的独立子进程执行插件沙箱渲染验证
 function runSandboxChild(code, kind, timeoutMs, customAudio, signal) {
   return new Promise(resolve => {
     const nonce = randomUUID();
@@ -717,7 +737,15 @@ function runSandboxChild(code, kind, timeoutMs, customAudio, signal) {
       }
       finish({ ok: false, error: stderr.trim() || `Sandbox child exited with code ${exitCode}` });
     });
-    child.stdin.end(JSON.stringify({ code, kind, sdkCoreDir: SDK_CORE_DIR, customAudio, nonce }));
+    child.stdin.end(JSON.stringify({
+      code,
+      kind,
+      sdkCoreDir: SDK_CORE_DIR,
+      customAudio,
+      validAudioMaterials: MATERIAL_IDS,
+      validElementKits: ELEMENT_KIT_IDS,
+      nonce
+    }));
   });
 }
 
@@ -786,6 +814,95 @@ function formatSketchBlueprint(sketchContext) {
   return lines.join("\n");
 }
 
+// @section rec709_lum | 计算十六进制色值的 Rec.709 相对亮度
+function rec709Lum(hex) {
+  const h = hex.replace("#", "");
+  return 0.2126 * parseInt(h.slice(0, 2), 16) + 0.7152 * parseInt(h.slice(2, 4), 16) + 0.0722 * parseInt(h.slice(4, 6), 16);
+}
+
+// @section validate_generated_json_payload | 校验生成的色板与投射物发射器配置结构及数值边界
+function validateGeneratedJsonPayload(resolvedKind, obj, uniqueId) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+    throw new Error("Expected a JSON object");
+  }
+  if (resolvedKind === "palette") {
+    if (typeof obj.name !== "string" || !obj.name.trim()) {
+      throw new Error("palette name must be a non-empty string");
+    }
+    if (!Array.isArray(obj.colors) || obj.colors.length !== 7 || !obj.colors.every(c => typeof c === "string" && /^#[0-9a-f]{6}$/i.test(c))) {
+      throw new Error("colors must be an array of exactly 7 #rrggbb hex strings");
+    }
+    const lums = obj.colors.map(rec709Lum);
+    for (let i = 1; i < lums.length; i++) {
+      if (lums[i] < lums[i - 1] - 2) {
+        throw new Error(`palette colors must be Rec.709 luminance-monotonic (index ${i}: ${lums[i].toFixed(1)} < ${lums[i - 1].toFixed(1)})`);
+      }
+    }
+    obj.name = obj.name.trim();
+    obj.colors = obj.colors.map(c => c.toLowerCase());
+    obj.id = uniqueId;
+    obj.type = "palette";
+    obj.custom = true;
+    obj.aiGenerated = true;
+    return obj;
+  }
+  if (resolvedKind === "projectile_cfg") {
+    if (obj.name !== undefined && (typeof obj.name !== "string" || !obj.name.trim())) {
+      throw new Error("projectile_cfg name must be a non-empty string");
+    }
+    if (typeof obj.shape !== "string" || !PROJECTILE_SHAPES.has(obj.shape)) {
+      throw new Error(`projectile_cfg shape must be one of: ${[...PROJECTILE_SHAPES].join(", ")}`);
+    }
+    if (typeof obj.path !== "string" || !PROJECTILE_PATHS.has(obj.path)) {
+      throw new Error(`projectile_cfg path must be one of: ${[...PROJECTILE_PATHS].join(", ")}`);
+    }
+    if (obj.easing !== undefined && (typeof obj.easing !== "string" || !PROJECTILE_EASINGS.has(obj.easing))) {
+      throw new Error(`projectile_cfg easing must be one of: ${[...PROJECTILE_EASINGS].join(", ")}`);
+    }
+    const checkNum = (key, min, max, intOnly = false) => {
+      if (obj[key] === undefined) return;
+      const v = obj[key];
+      if (typeof v !== "number" || !Number.isFinite(v) || (intOnly && !Number.isInteger(v)) || v < min || v > max) {
+        throw new Error(`projectile_cfg ${key} must be ${intOnly ? "an integer" : "a number"} in ${min}..${max}`);
+      }
+    };
+    checkNum("arcHeight", -80, 80);
+    checkNum("waveAmp", 0, 64);
+    checkNum("waveCycles", 0, 16);
+    checkNum("frameStart", 0, 239, true);
+    checkNum("frameEnd", 1, 240, true);
+    checkNum("headRadius", 1, 32);
+    checkNum("trailLen", 0, 1);
+    if (obj.frameStart !== undefined && obj.frameEnd !== undefined && obj.frameEnd <= obj.frameStart) {
+      throw new Error("projectile_cfg frameEnd must be greater than frameStart");
+    }
+    return obj;
+  }
+  if (resolvedKind === "emitter_cfg") {
+    if (obj.name !== undefined && (typeof obj.name !== "string" || !obj.name.trim())) {
+      throw new Error("emitter_cfg name must be a non-empty string");
+    }
+    if (typeof obj.pattern !== "string" || !EMITTER_PATTERNS.has(obj.pattern)) {
+      throw new Error(`emitter_cfg pattern must be one of: ${[...EMITTER_PATTERNS].join(", ")}`);
+    }
+    const checkNum = (key, min, max, intOnly = false) => {
+      if (obj[key] === undefined) return;
+      const v = obj[key];
+      if (typeof v !== "number" || !Number.isFinite(v) || (intOnly && !Number.isInteger(v)) || v < min || v > max) {
+        throw new Error(`emitter_cfg ${key} must be ${intOnly ? "an integer" : "a number"} in ${min}..${max}`);
+      }
+    };
+    checkNum("count", 1, 64, true);
+    checkNum("radius", 2, 64);
+    checkNum("squash", 0.05, 2);
+    checkNum("cycles", 1, 12, true);
+    checkNum("size", 0.5, 16);
+    return obj;
+  }
+  return obj;
+}
+
+// @section build_prompt_for_target | 为指定资产类型组装系统规范、参考实现与用户提示词
 function buildPromptForTarget(targetKind, userPrompt, uniqueId, { mode = "fast", existingCode = "", customAudio = false, sketchContext = null } = {}) {
   if (targetKind === "palette") {
     return {
@@ -854,8 +971,9 @@ Rules:
 - surf.line(x0, y0, x1, y1, lv): 1px line (use for thin wind streaks/sparks ONLY, NEVER main shapes)
 - surf.addLight(x, y, r, amount): local Bayer pixel glow (4 args, amount ~0.2..0.8)
 - surf.addDarkRim(minNeighborLv=2): adds crisp 1px lv=1 outline around all drawn pixels — MUST be called AT THE VERY END of draw() after all shapes are drawn!
+- surf.applySymmetry({ mirrorX, mirrorY, radialSymmetry }): applies horizontal/vertical mirror and/or N-fold rotational symmetry (2..16) across the white-box grid and light buffer
 - surf.level (Uint8Array), surf.edgeDist (Uint8Array, 0=inside, 1..10=distance outside), surf.flowX/Y (Float32Array)
-Math imports from "/sdk/core/math.js": clamp, lerp, smoothstep (supports both 1-arg smoothstep(t) and 3-arg smoothstep(a,b,x)), easeOutCubic, easeInOutCubic, fbm2, hash2, mulberry32`;
+Math imports from "/sdk/core/math.js": clamp, lerp, smoothstep (supports both 1-arg smoothstep(t) and 3-arg smoothstep(a,b,x)), easeOutCubic, easeInOutCubic, fbm2, noise2, hash2, mulberry32, BAYER4`;
 
   const GOLDEN_BODY_REF = `// GOLDEN REFERENCE (AAA pixel VFX quality — multi-phase timing, volumetric tapered arcs, FBM jagged rift, dark core + hot rim, @section anchors, addDarkRim at END):
 import { clamp, lerp, smoothstep, fbm2 } from "/sdk/core/math.js";
@@ -981,7 +1099,7 @@ export default {
   archetype: "detached", // "detached" | "impact"
   durationSec: ${sketchDuration},
   description: "一句话视觉特征描述",
-  audio: { material: "arc" }, // steel | air | arc | flame | glass | gravity | blast
+  audio: { material: "arc" }, // ${MATERIAL_IDS.join(" | ")}
   draw(surf, t) {
     const W = surf.w, H = surf.h, cx = W * 0.5, cy = H * 0.5;
     const p = clamp(t / this.durationSec, 0, 1);
@@ -1003,7 +1121,7 @@ export default {
   name: "中文名(2-6字)",
   description: "一句话笔触描述",
   darkRim: true,
-  audio: { material: "steel" }, // steel | air | arc | flame | glass
+  audio: { material: "steel" }, // ${MATERIAL_IDS.join(" | ")}
   timeline: (life, revealFrac) => standardTimeline(life, revealFrac, { headPow: 2.4, hold: 0.12, thinOut: 0.48 }),
   sample({ s, v, rel, cross, life, erode, reveal, seed }) {
     // Return 0..6 white-box level
@@ -1039,7 +1157,7 @@ export default {
   id: "${uniqueId}",
   type: "element",
   name: "中文名(1-3字)",
-  audioKit: "fire", // fire | ice | thunder | venom | void | holy
+  audioKit: "fire", // ${ELEMENT_KIT_IDS.join(" | ")}
   description: "一句话物理微粒描述",
   palette: ["#100818", "#2a1640", "#4f2c78", "#834db8", "#b980e8", "#e3c4ff", "#ffffff"],
   motion: { rise: -0.8, jitter: 1.4, breakup: 0.4, hollowCore: false },
@@ -1100,7 +1218,7 @@ ${INDEX_SURFACE_API}
 ${spec.reference ? `\n---\n${spec.reference}\n---` : ""}${deepAddon}${audioAddon}
 STRICT RULES:
 1. Output ONLY raw JavaScript code inside a single \`\`\`js ... \`\`\` block. No explanation text.
-2. Only import from "/sdk/core/math.js", "/sdk/core/bezier.js", or "/sdk/core/timeline.js".
+2. Only import from "/sdk/core/math.js", "/sdk/core/bezier.js", "/sdk/core/timeline.js", "/sdk/core/ribbon.js", or "/sdk/core/index-surface.js".
 3. NEVER use Math.random(), eval(), Function(), fetch(), window, document, or process. Use ctx.rng or mulberry32().
 4. Write ONLY white-box semantic levels 1..6 (never hardcode RGB colors).
 5. VISUAL QUALITY BAR: NEVER draw flat 1px stick lines or crude ovals! Use surf.poly(), surf.quadRibbon(), surf.ring(), and surf.glint() for dense, gap-free silhouettes, multi-phase timing, FBM organic breakup, and ALWAYS call surf.addDarkRim(2) AT THE VERY END of draw().
@@ -1124,29 +1242,50 @@ export function isReasoningModelName(modelName) {
 }
 
 // @section append_thinking_cap | 有界追加思考或代码缓存避免内存膨胀
-function appendThinkingCap(prev, chunk, maxChars = 12000) {
+function appendThinkingCap(prev, chunk, maxChars = MAX_RESUME_THINKING) {
   if (!chunk) return prev;
   const merged = prev + chunk;
   return merged.length > maxChars ? merged.slice(-maxChars) : merged;
 }
 
-// @section build_thinking_handoff_message | 构建零浪费思考接力提示词保留已有方案
-export function buildThinkingHandoffMessage(thinkingText) {
+// @section build_thinking_handoff_message | 构建零浪费思考与代码草稿接力提示词
+export function buildThinkingHandoffMessage(thinkingText, resumeCode = "") {
   const clean = String(thinkingText || "").trim();
-  if (!clean) {
+  const cleanCode = String(resumeCode || "").trim();
+  if (!clean && !cleanCode) {
     return "Skip extended thinking completely and immediately output ONLY the exact runnable response requested in the system prompt (a single closed ```js ... ``` or ```json ... ``` code block, or <<<SEARCH ... === ... >>> patch blocks when editing).";
   }
-  const excerpt = clean.length > 4800
-    ? `${clean.slice(0, 1600)}\n...\n${clean.slice(-3200)}`
-    : clean;
-  return [
-    "You have ALREADY finished designing the full visual choreography and math below. Do NOT rethink, restart, or repeat any analysis.",
-    "Immediately translate your finalized design notes into the exact runnable output requested in the system prompt (a single closed ```js ... ``` or ```json ... ``` code block, or <<<SEARCH ... === ... >>> patch blocks when editing):",
-    "",
-    "<finalized_design_notes>",
-    excerpt,
-    "</finalized_design_notes>"
-  ].join("\n");
+  const parts = [];
+  if (clean) {
+    const excerpt = clean.length > 16000
+      ? `${clean.slice(0, 5000)}\n...\n${clean.slice(-11000)}`
+      : clean;
+    parts.push(
+      "You have ALREADY finished designing the full visual choreography and math below. Do NOT rethink, restart, or repeat any analysis.",
+      "Immediately translate your finalized design notes into the exact runnable output requested in the system prompt (a single closed ```js ... ``` or ```json ... ``` code block, or <<<SEARCH ... === ... >>> patch blocks when editing):",
+      "",
+      "<finalized_design_notes>",
+      excerpt,
+      "</finalized_design_notes>"
+    );
+  } else {
+    parts.push(
+      "Skip extended thinking and continue directly from the partial code draft below to output ONLY the complete runnable response requested in the system prompt (a single closed ```js ... ``` or ```json ... ``` code block, or <<<SEARCH ... === ... >>> patch blocks when editing)."
+    );
+  }
+  if (cleanCode) {
+    const codeExcerpt = cleanCode.length > 32000
+      ? `${cleanCode.slice(0, 12000)}\n// ...\n${cleanCode.slice(-20000)}`
+      : cleanCode;
+    parts.push(
+      "",
+      "Here is the partial code draft already written so far. Reuse its valid parts and finish/repair it into the complete runnable output:",
+      "<partial_code_draft>",
+      codeExcerpt,
+      "</partial_code_draft>"
+    );
+  }
+  return parts.join("\n");
 }
 
 // @section should_trigger_thinking_handoff | 判断纯思考阶段是否触发自动代码接力
@@ -3413,6 +3552,7 @@ function makeProgressEmitter(onProgress, cfg, mode, runTrace = null, secrets = [
   };
 }
 
+// @section run_surgical_edit | 执行聚焦区块定位与补丁式增量编辑生成流程
 async function runSurgicalEdit({
   cfg,
   kind,
@@ -3429,16 +3569,18 @@ async function runSurgicalEdit({
   handoffSignal = null
 }) {
   const secrets = collectConfigSecrets(cfg, mode);
-  const initialThinking = sanitizeErrorText(String(resumeThinking || "").trim(), secrets).slice(0, MAX_THINKING_BUFFER_CHARS);
+  const initialThinking = sanitizeErrorText(String(resumeThinking || "").trim(), secrets).slice(0, MAX_RESUME_THINKING);
+  const initialCode = sanitizeErrorText(String(resumeCode || "").trim(), secrets).slice(0, MAX_RESUME_CODE);
+  const hasResume = Boolean(initialThinking || initialCode);
   const runTrace = {
     thinkingText: initialThinking,
-    partialCode: sanitizeErrorText(String(resumeCode || "").trim(), secrets).slice(0, MAX_RESUME_CODE_CHARS),
+    partialCode: initialCode,
     model: activeModelLabel(cfg, mode),
     mode,
     targetKind: kind
   };
   const buildResumeDraft = () => (
-    runTrace.thinkingText.trim()
+    (runTrace.thinkingText.trim() || runTrace.partialCode.trim())
       ? {
           thinkingText: sanitizeErrorText(runTrace.thinkingText.trim(), secrets),
           partialCode: sanitizeErrorText(runTrace.partialCode.trim(), secrets),
@@ -3485,8 +3627,8 @@ async function runSurgicalEdit({
 - surf.poly(pts, lvOrFn, fx, fy): scanline polygon fill
 - surf.quadRibbon(p0,p1,p2, w0,w1,w2, lvEdge,lvMid,lvCore, fx,fy): dense gap-free Bezier ribbon
 - surf.ring(cx,cy,rx,ry, width, lvCore,lvMid,lvEdge, wobbleFn): dense gap-free elliptical shockwave ring
-- surf.glint(cx,cy,ax,ay), surf.addLight(x,y,r,amount), surf.addDarkRim(minLv=2) (call at END of draw)
-Math: clamp, lerp, smoothstep(t or a,b,x), easeOutCubic, easeInOutCubic, fbm2, hash2, mulberry32. NEVER use Math.random().`;
+- surf.glint(cx,cy,ax,ay), surf.addLight(x,y,r,amount), surf.applySymmetry({mirrorX,mirrorY,radialSymmetry}), surf.addDarkRim(minLv=2) (call at END of draw)
+Math: clamp, lerp, smoothstep(t or a,b,x), easeOutCubic, easeInOutCubic, fbm2, noise2, hash2, mulberry32, BAYER4. NEVER use Math.random().`;
 
   const audioNote = needAudio
     ? `\nAUDIO DSP RULES (when editing/adding audioFx(L, R, ctx)):
@@ -3517,10 +3659,10 @@ replacement lines
   const baseEditContent = `以下是已精准定位的相关代码片段（总计 ${lineCount} 行，无关段落已折叠保留原样）：\n\`\`\`js\n${focusedSource}\n\`\`\`\n\n${sketchRef ? `当前画板多曲线参考蓝图：\n${sketchRef}\n\n` : ""}用户修改意见：${prompt}\n请输出精准的 <<<SEARCH ... === ... >>> 补丁块完成修改。`;
   const messages = [{
     role: "user",
-    content: initialThinking ? `${baseEditContent}\n\n${buildThinkingHandoffMessage(initialThinking)}` : baseEditContent
+    content: hasResume ? `${baseEditContent}\n\n${buildThinkingHandoffMessage(initialThinking, initialCode)}` : baseEditContent
   }];
-  if (initialThinking) {
-    emit({ stage: "handoff", chars: initialThinking.length, handoffReason: "resume" });
+  if (hasResume) {
+    emit({ stage: "handoff", chars: initialThinking.length + initialCode.length, handoffReason: "resume" });
   }
 
   let lastError = "";
@@ -3534,8 +3676,8 @@ replacement lines
         mode,
         onProgress: ev => emit({ ...ev, attempt }),
         signal,
-        handoffSignal: initialThinking ? null : handoffSignal,
-        forceDisableThinking: Boolean(initialThinking) || attempt > 1
+        handoffSignal: hasResume ? null : handoffSignal,
+        forceDisableThinking: hasResume || attempt > 1
       });
       llmMs += Date.now() - tLlm;
     } catch (err) {
@@ -3626,6 +3768,7 @@ replacement lines
   return { ok: false, error: lastError || "Surgical edit failed after 3 attempts", resumeDraft: buildResumeDraft() };
 }
 
+// @section generate_vfx_asset | 执行完整文生特效、沙箱验收、失败重试与资产持久化管线
 /**
  * Full Text-to-VFX pipeline (create new or AI-edit existing asset) with fast/deep mode & curve blueprints.
  */
@@ -3649,16 +3792,18 @@ export async function generateVfxAsset({
   const isEdit = Boolean(editAsset?.kind && editAsset?.id);
   const resolvedKind = isEdit ? editAsset.kind : targetKind;
   const uniqueId = isEdit ? editAsset.id : `ai_${resolvedKind}_${Date.now().toString(36)}`;
-  const initialThinking = sanitizeErrorText(String(resumeThinking || "").trim(), secrets).slice(0, MAX_THINKING_BUFFER_CHARS);
+  const initialThinking = sanitizeErrorText(String(resumeThinking || "").trim(), secrets).slice(0, MAX_RESUME_THINKING);
+  const initialCode = sanitizeErrorText(String(resumeCode || "").trim(), secrets).slice(0, MAX_RESUME_CODE);
+  const hasResume = Boolean(initialThinking || initialCode);
   const runTrace = {
     thinkingText: initialThinking,
-    partialCode: sanitizeErrorText(String(resumeCode || "").trim(), secrets).slice(0, MAX_RESUME_CODE_CHARS),
+    partialCode: initialCode,
     model: activeModelLabel(cfg, mode),
     mode,
     targetKind: resolvedKind
   };
   const buildResumeDraft = () => (
-    runTrace.thinkingText.trim()
+    (runTrace.thinkingText.trim() || runTrace.partialCode.trim())
       ? {
           thinkingText: sanitizeErrorText(runTrace.thinkingText.trim(), secrets),
           partialCode: sanitizeErrorText(runTrace.partialCode.trim(), secrets),
@@ -3703,10 +3848,10 @@ export async function generateVfxAsset({
 
   const messages = [{
     role: "user",
-    content: initialThinking ? `${built.user}\n\n${buildThinkingHandoffMessage(initialThinking)}` : built.user
+    content: hasResume ? `${built.user}\n\n${buildThinkingHandoffMessage(initialThinking, initialCode)}` : built.user
   }];
-  if (initialThinking) {
-    emit({ stage: "handoff", chars: initialThinking.length, handoffReason: "resume" });
+  if (hasResume) {
+    emit({ stage: "handoff", chars: initialThinking.length + initialCode.length, handoffReason: "resume" });
   }
   let lastError = "";
 
@@ -3720,8 +3865,8 @@ export async function generateVfxAsset({
         mode,
         onProgress: ev => emit({ ...ev, attempt }),
         signal,
-        handoffSignal: initialThinking ? null : handoffSignal,
-        forceDisableThinking: Boolean(initialThinking) || attempt > 1
+        handoffSignal: hasResume ? null : handoffSignal,
+        forceDisableThinking: hasResume || attempt > 1
       });
       llmMs += Date.now() - tLlm;
     } catch (err) {
@@ -3749,24 +3894,7 @@ export async function generateVfxAsset({
 
     if (built.isJson) {
       try {
-        const obj = JSON.parse(extracted);
-        if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
-          throw new Error("Expected a JSON object");
-        }
-        if (resolvedKind === "palette") {
-          if (typeof obj.name !== "string" || !obj.name.trim()) {
-            throw new Error("palette name must be a non-empty string");
-          }
-          if (!Array.isArray(obj.colors) || obj.colors.length !== 7 || !obj.colors.every(c => typeof c === "string" && /^#[0-9a-f]{6}$/i.test(c))) {
-            throw new Error("colors must be an array of exactly 7 #rrggbb hex strings");
-          }
-          obj.name = obj.name.trim();
-          obj.colors = obj.colors.map(c => c.toLowerCase());
-          obj.id = uniqueId;
-          obj.type = "palette";
-          obj.custom = true;
-          obj.aiGenerated = true;
-        }
+        const obj = validateGeneratedJsonPayload(resolvedKind, JSON.parse(extracted), uniqueId);
         return {
           ok: true,
           isJson: true,

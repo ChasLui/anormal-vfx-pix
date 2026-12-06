@@ -3,6 +3,7 @@
  * Includes per-file 1-second debounced autosave & manual saveNow().
  */
 
+// @section project_fs_class | 封装本地项目目录文件读写与生成接口通信客户端
 export class ProjectFS {
   constructor({ onStatus = () => {}, onError = () => {} } = {}) {
     this.onStatus = onStatus;

@@ -10,7 +10,9 @@ import { pathToFileURL } from "node:url";
 const ALLOWED_IMPORTS = new Set(["math.js", "bezier.js", "timeline.js", "ribbon.js", "index-surface.js"]);
 const VALID_KINDS = new Set(["body", "texture", "trait", "element"]);
 const ASSET_ID_RX = /^[a-z0-9_-]{1,64}$/i;
+const HEX_COLOR_RX = /^#[0-9a-f]{6}$/i;
 
+// @section rewrite_imports_for_sandbox | 将白名单核心模块路径改写为沙箱内绝对文件地址
 function rewriteImportsForSandbox(src, sdkCoreDir) {
   const baseUrl = pathToFileURL(sdkCoreDir + path.sep).href;
   return src.replace(
@@ -19,12 +21,53 @@ function rewriteImportsForSandbox(src, sdkCoreDir) {
   );
 }
 
-export async function runSandbox({ code, kind, sdkCoreDir, customAudio = false }) {
+// @section rec709_lum | 计算十六进制色值的 Rec.709 感知亮度
+function rec709Lum(hex) {
+  const h = hex.replace("#", "");
+  return 0.2126 * parseInt(h.slice(0, 2), 16) + 0.7152 * parseInt(h.slice(2, 4), 16) + 0.0722 * parseInt(h.slice(4, 6), 16);
+}
+
+// @section validate_monotonic_palette | 校验七阶十六进制色板及 Rec.709 亮度单调递增
+function validateMonotonicPalette(colors, label) {
+  if (!Array.isArray(colors) || colors.length !== 7 || !colors.every(c => typeof c === "string" && HEX_COLOR_RX.test(c))) {
+    throw new Error(`${label} must be an array of 7 #rrggbb hex color strings`);
+  }
+  const lums = colors.map(rec709Lum);
+  for (let i = 1; i < lums.length; i++) {
+    if (lums[i] < lums[i - 1] - 2) {
+      throw new Error(`${label} is not Rec.709 luminance-monotonic at index ${i} (${lums[i].toFixed(1)} < ${lums[i - 1].toFixed(1)})`);
+    }
+  }
+}
+
+// @section run_sandbox | 在隔离环境中加载候选模块并执行五帧渲染与声纹契约验收
+export async function runSandbox({
+  code,
+  kind,
+  sdkCoreDir,
+  customAudio = false,
+  validAudioMaterials = null,
+  validElementKits = null
+}) {
   if (!VALID_KINDS.has(kind)) {
     throw new Error(`Unsupported sandbox kind: ${kind}`);
   }
   const { IndexSurface } = await import(pathToFileURL(path.join(sdkCoreDir, "index-surface.js")).href);
   const { mulberry32 } = await import(pathToFileURL(path.join(sdkCoreDir, "math.js")).href);
+  let audioMaterialSet = Array.isArray(validAudioMaterials) ? new Set(validAudioMaterials) : null;
+  let elementKitSet = Array.isArray(validElementKits) ? new Set(validElementKits) : null;
+  let elementKitLookup = null;
+  if (!audioMaterialSet || !elementKitSet) {
+    const sdkAudioDir = path.resolve(sdkCoreDir, "..", "audio");
+    if (!audioMaterialSet) {
+      const { MATERIALS } = await import(pathToFileURL(path.join(sdkAudioDir, "clip-audio.js")).href);
+      audioMaterialSet = new Set(Object.keys(MATERIALS));
+    }
+    if (!elementKitSet) {
+      const { getElementKit } = await import(pathToFileURL(path.join(sdkAudioDir, "element_kits.js")).href);
+      elementKitLookup = getElementKit;
+    }
+  }
 
   const rewritten = rewriteImportsForSandbox(String(code || ""), sdkCoreDir);
   const dataUrl = `data:text/javascript;base64,${Buffer.from(rewritten, "utf8").toString("base64")}`;
@@ -59,6 +102,17 @@ export async function runSandbox({ code, kind, sdkCoreDir, customAudio = false }
 
   if (kind === "body") {
     if (typeof asset.draw !== "function") throw new Error("body asset must implement `draw(surf, t)`");
+    if (asset.audio !== undefined) {
+      if (!asset.audio || typeof asset.audio !== "object" || Array.isArray(asset.audio)) {
+        throw new Error("body `audio` must be an object");
+      }
+      if (
+        asset.audio.material !== undefined
+        && (typeof asset.audio.material !== "string" || !audioMaterialSet.has(asset.audio.material))
+      ) {
+        throw new Error(`Invalid body audio.material "${asset.audio.material}"; expected one of: ${[...audioMaterialSet].join(", ")}`);
+      }
+    }
     const rawDur = Number(asset.durationSec);
     const dur = Number.isFinite(rawDur) && rawDur > 0 ? Math.max(0.2, Math.min(30, rawDur)) : 0.8;
     const snapshots = [];
@@ -122,6 +176,17 @@ export async function runSandbox({ code, kind, sdkCoreDir, customAudio = false }
   } else if (kind === "texture") {
     if (typeof asset.sample !== "function") throw new Error("texture asset must implement `sample(ctx)`");
     if (typeof asset.timeline !== "function") throw new Error("texture asset must implement `timeline(life, revealFrac)`");
+    if (asset.audio !== undefined) {
+      if (!asset.audio || typeof asset.audio !== "object" || Array.isArray(asset.audio)) {
+        throw new Error("texture `audio` must be an object");
+      }
+      if (
+        asset.audio.material !== undefined
+        && (typeof asset.audio.material !== "string" || !audioMaterialSet.has(asset.audio.material))
+      ) {
+        throw new Error(`Invalid texture audio.material "${asset.audio.material}"; expected one of: ${[...audioMaterialSet].join(", ")}`);
+      }
+    }
     const tl = asset.timeline(0.45, 0.5);
     if (!tl || typeof tl !== "object") throw new Error("timeline() must return an object");
     let hits = 0;
@@ -164,6 +229,12 @@ export async function runSandbox({ code, kind, sdkCoreDir, customAudio = false }
     if (maxDiff < 12) throw new Error(`trait apply() had almost no visual effect (changed only ${maxDiff} pixels)`);
   } else if (kind === "element") {
     if (typeof asset.decorate !== "function") throw new Error("element asset must implement `decorate(surf, pts, ctx)`");
+    const kitId = asset.audioKit !== undefined ? asset.audioKit : asset.id;
+    const hasKit = typeof kitId === "string" && (elementKitSet ? elementKitSet.has(kitId) : Boolean(elementKitLookup?.(kitId)));
+    if (!hasKit) {
+      throw new Error(`Invalid element audioKit "${kitId}"; must match a registered acoustic kit in sdk/audio/element_kits.js`);
+    }
+    validateMonotonicPalette(asset.palette, "element.palette");
     let added = 0;
     for (let f = 0; f < 2; f++) {
       surf.clear();

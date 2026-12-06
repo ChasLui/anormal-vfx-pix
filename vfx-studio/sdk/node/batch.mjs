@@ -502,9 +502,9 @@ export function batchRenderMatrix({
 
     let atlasInfo = null;
     if (gif || apng || trim || atlasFormats.length > 0) {
-      const events = collectImpactEvents(r.telemetry, [], exportFps);
+      const events = collectImpactEvents(r.telemetry, Array.isArray(r.impacts) ? r.impacts : [], exportFps);
       const loop = Boolean(
-        job.fileObj?.playback?.mode === "loop"
+        job.file?.playback?.mode === "loop"
         || job.project?.playback?.mode === "loop"
         || (Array.isArray(job.project?.layers) && job.project.layers.some(l => l && !l.hidden && (l.seamlessLoop || l.kind === "emitter")))
       );
@@ -516,7 +516,7 @@ export function batchRenderMatrix({
         height: r.height,
         fps: exportFps,
         loop,
-        anchor: job.fileObj?.anchor || job.project?.anchor || null,
+        anchor: job.file?.anchor || job.project?.anchor || null,
         events,
         gif: Boolean(gif),
         apng: Boolean(apng),
@@ -537,11 +537,17 @@ export function batchRenderMatrix({
     let inspectReport = null;
     if (inspect) {
       const audioStub = r.wetL && r.wetR
-        ? { wetL: r.wetL, wetR: r.wetR, sr: 44100, durationSec: r.wetL.length / 44100, impacts: [] }
+        ? {
+          wetL: r.wetL,
+          wetR: r.wetR,
+          sr: 44100,
+          durationSec: r.wetL.length / 44100,
+          impacts: Array.isArray(r.impacts) ? r.impacts : []
+        }
         : null;
       const fullReport = inspectVfxRender(
         { width: r.width, height: r.height, frameCount: r.frameCount, fps: exportFps, frames: r.frames, telemetry: r.telemetry, name: job.slug },
-        { audio: audioStub, project: job.project, registry: reg, perFrame: false }
+        { audio: audioStub, project: { ...job.project, playback: job.file?.playback || job.project?.playback || null }, registry: reg, perFrame: false }
       );
       inspectReport = {
         ok: fullReport.ok,

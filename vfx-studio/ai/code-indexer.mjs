@@ -9,6 +9,7 @@
  *    with exact match first and line-trimmed indentation-tolerant fallback.
  */
 
+// @section scan_line_braces | 忽略注释与字符串扫描单行花括号净深度变化
 function scanLineBraces(line, state) {
   let delta = 0;
   let hasOpen = false;
@@ -72,6 +73,7 @@ function scanLineBraces(line, state) {
   return { delta, hasOpen };
 }
 
+// @section find_block_end | 追踪代码块闭合花括号并返回结束行索引
 function findBlockEnd(lines, startIdx) {
   let depth = 0;
   let seenOpen = false;
@@ -87,6 +89,7 @@ function findBlockEnd(lines, startIdx) {
 
 const AT_SECTION_RX = /^\s*\/\/\s*@section\s+([a-zA-Z0-9_.:-]+)(?:\s*\|\s*(.+?))?\s*$/;
 
+// @section split_method_subsections | 按锚点注释或长度切分方法内部语义子区段
 function splitMethodSubsections(lines, methodName, startIdx, endIdx) {
   // Priority 1: Explicit `// @section <id> | <brief description>` anchors
   const atMarkers = [];
@@ -198,6 +201,7 @@ function splitMethodSubsections(lines, methodName, startIdx, endIdx) {
   }];
 }
 
+// @section index_module_sections | 解析生成模块源码为不重叠的语义区块列表
 /**
  * Parse a generated ESM VFX file into non-overlapping semantic sections (1-based inclusive line numbers).
  */
@@ -326,6 +330,7 @@ export function indexModuleSections(source) {
   return sections;
 }
 
+// @section format_outline | 将区块列表格式化为供定位模型阅读的紧凑大纲
 /**
  * Format compact structural outline (~30-50 lines) for Pass A LLM locator.
  */
@@ -336,6 +341,7 @@ export function formatOutline(sections) {
     .join("\n");
 }
 
+// @section extract_focused_context | 仅提取选中区块并折叠无关代码段落以节省上下文
 /**
  * Build focused source context containing ONLY selected sections (+ imports & meta),
  * collapsing all unselected sections into 1-line placeholders.
@@ -382,6 +388,7 @@ export function extractFocusedContext(source, sections, selectedIds = []) {
   return out.join("\n");
 }
 
+// @section extract_line_window | 提取指定行号上下邻域代码用于精准排错修复
 /**
  * Extract ±radius lines around a 1-based line number for focused error repair.
  */
@@ -394,6 +401,7 @@ export function extractLineWindow(source, centerLine, radius = 25) {
   return lines.slice(a - 1, b).map((l, idx) => `${a + idx}: ${l}`).join("\n");
 }
 
+// @section parse_and_apply_patches | 解析并确定性应用搜索替换增量补丁块
 /**
  * Parse `<<<SEARCH ... === ... >>>` patch blocks from LLM output and apply them to `source`.
  * Supports exact substring match first, then LF-normalized match, then line-trimmed indentation-tolerant match.

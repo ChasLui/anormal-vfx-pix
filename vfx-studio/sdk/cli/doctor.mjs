@@ -13,6 +13,12 @@ import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createRegistry } from "../assets/registry.js";
+import { isWasmPixelReady } from "../core/wasm-pixel.js";
+import { getWasmNoisePng } from "../core/wasm-noise.js";
+import { HAS_WASM_AUDIO } from "../audio/wasm-audio.js";
+import * as exportSdk from "../export/index.js";
+import { getWorkerPoolInfo } from "../node/worker-pool.mjs";
+import { readFileIfExists } from "../node/fs-safe.mjs";
 import { skillSyncState, syncSkill } from "./sync-skill.mjs";
 
 const IS_WIN = process.platform === "win32";
@@ -261,20 +267,20 @@ function writeJsonAtomic(filePath, data) {
     }
   } finally {
     try {
-      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      fs.rmSync(tmp, { force: true });
     } catch {}
   }
 }
 
 // @section ensure_package_esm | 安全检查与修复仓库 package.json 的 ESM 声明，不覆盖无关或损坏配置
 export function ensurePackageJsonEsm({ pkgPath, hasStudioServer, fix = false }) {
-  const exists = fs.existsSync(pkgPath);
+  const rawText = readFileIfExists(pkgPath, "utf8");
   let parsed = null;
   let parseError = "";
 
-  if (exists) {
+  if (rawText !== null) {
     try {
-      const raw = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+      const raw = JSON.parse(rawText);
       if (raw && typeof raw === "object" && !Array.isArray(raw)) {
         parsed = raw;
       } else {
@@ -441,6 +447,109 @@ export async function runDoctor(argv = []) {
     add("sdk_registry", "核心引擎资产库", "FAIL", `加载失败: ${err.message}`);
   }
 
+  // 4b. V9 Runtime Checks: Templates, Export SDK, WASM SIMD128, Worker Pool, Git Hooks
+  try {
+    const tplDir = path.join(sdkRoot, "templates");
+    const tplCount = fs.readdirSync(tplDir).filter(f => f.endsWith(".vfx.json")).length;
+    if (tplCount >= 26) {
+      add("templates", "内置特效模板", "OK", `${tplCount} 套内置模板就绪 (2D + MC3D)`);
+    } else {
+      add("templates", "内置特效模板", "WARN", `检测到 ${tplCount} 套模板（预期 >= 26 套）`, "请确认 vfx-studio/sdk/templates/ 目录完整");
+    }
+  } catch (err) {
+    add("templates", "内置特效模板", "FAIL", `读取模板目录失败: ${err.message}`);
+  }
+
+  const requiredExportFns = [
+    "encodeGifRgbaFrames",
+    "encodeApngRgbaFrames",
+    "encodePngRgba",
+    "packSpriteSheet",
+    "buildEngineExports",
+    "normalizeAnchor",
+    "composeRenderFramesRgba"
+  ];
+  const missingExportFns = requiredExportFns.filter(fn => typeof exportSdk?.[fn] !== "function");
+  if (!missingExportFns.length) {
+    add("sdk_export", "浏览器安全导出 SDK", "OK", "sdk/export/ 完整就绪 (GIF89a / APNG / PNG / 5 引擎 Atlas)");
+  } else {
+    add("sdk_export", "浏览器安全导出 SDK", "FAIL", `sdk/export/ 缺少导出函数: ${missingExportFns.join(", ")}`);
+  }
+
+  const rawNoWasm = String(process.env.VFX_NO_WASM || "").trim();
+  const wasmDisabled = rawNoWasm === "1" || rawNoWasm.toLowerCase() === "true";
+  const wasmPixelOk = isWasmPixelReady();
+  const wasmNoiseOk = Boolean(getWasmNoisePng());
+  const wasmAudioOk = Boolean(HAS_WASM_AUDIO);
+  const wasmReadyCount = [wasmPixelOk, wasmNoiseOk, wasmAudioOk].filter(Boolean).length;
+  if (wasmDisabled) {
+    add("wasm_simd", "WASM SIMD128 加速核", "OK", `VFX_NO_WASM=${rawNoWasm} 已主动关闭，当前使用纯 JS 确定性回退路径`);
+  } else if (wasmReadyCount === 3) {
+    add("wasm_simd", "WASM SIMD128 加速核", "OK", "3/3 加速核就绪 (wasm-pixel / wasm-noise / wasm-audio)");
+  } else {
+    const missing = [
+      !wasmPixelOk ? "wasm-pixel" : null,
+      !wasmNoiseOk ? "wasm-noise" : null,
+      !wasmAudioOk ? "wasm-audio" : null
+    ].filter(Boolean);
+    add(
+      "wasm_simd",
+      "WASM SIMD128 加速核",
+      "WARN",
+      `${wasmReadyCount}/3 加速核就绪（未启用: ${missing.join(", ")}，已自动回退纯 JS）`,
+      "可使用 Node >= 20 标准环境或清除 VFX_NO_WASM 环境变量启用 SIMD128 加速"
+    );
+  }
+
+  const poolInfo = getWorkerPoolInfo();
+  const workersEnv = process.env.VFX_WORKERS;
+  if (poolInfo.configuredWorkers > 0) {
+    add(
+      "worker_pool",
+      "Node 多核并行池",
+      "OK",
+      `就绪 (configuredWorkers=${poolInfo.configuredWorkers}, threads=${poolInfo.configuredWorkers + 1}${workersEnv !== undefined ? `, VFX_WORKERS=${workersEnv}` : ""})`
+    );
+  } else {
+    add(
+      "worker_pool",
+      "Node 多核并行池",
+      "OK",
+      `单线程串行模式 (VFX_WORKERS=${workersEnv ?? "0"} 或非主线程，确定性串行回退)`
+    );
+  }
+
+  if (hasStudioServer && fs.existsSync(path.join(repoRoot, ".githooks"))) {
+    try {
+      const hooksPath = execFileSync("git", ["config", "--get", "core.hooksPath"], {
+        cwd: repoRoot,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+        timeout: 3000,
+        windowsHide: true
+      }).trim();
+      if (hooksPath === ".githooks") {
+        add("git_hooks", "Git 提交前钩子", "OK", "core.hooksPath = .githooks");
+      } else {
+        add(
+          "git_hooks",
+          "Git 提交前钩子",
+          "WARN",
+          `core.hooksPath=${hooksPath || "(未配置)"}，未指向 .githooks`,
+          "建议运行: git config core.hooksPath .githooks"
+        );
+      }
+    } catch {
+      add(
+        "git_hooks",
+        "Git 提交前钩子",
+        "WARN",
+        "git core.hooksPath 未配置（可选本地质量钩子未启用）",
+        "建议运行: git config core.hooksPath .githooks"
+      );
+    }
+  }
+
   const subskillsDir = path.join(repoRoot, ".agents", "skills", "craft-pixel-vfx-composable", "subskills");
   const requiredSkills = ["body-design", "texture-design", "trait-design", "element-design", "audio-design"];
   const missingSkills = requiredSkills.filter(s => !fs.existsSync(path.join(subskillsDir, s, "SKILL.md")));
@@ -521,11 +630,15 @@ export async function runDoctor(argv = []) {
 
   // 6. AI Generation Channel (Local CLI + OpenAI/Anthropic-compatible HTTP API)
   if (opts.installCli) {
-    const res = tryInstallLocalCli(opts.installCli, { quiet: opts.json });
-    if (!res.ok) {
-      add("ai_cli_install", `安装 ${opts.installCli} CLI`, "WARN", res.error || `安装失败 (退出码 ${res.status})`);
+    if (!Object.prototype.hasOwnProperty.call(CLI_NPM_PACKAGES, opts.installCli)) {
+      add("ai_cli_install", `安装 ${opts.installCli} CLI`, "FAIL", `不支持的 CLI 名称 "${opts.installCli}"，可选: claude | codex | gemini`);
     } else {
-      add("ai_cli_install", `安装 ${opts.installCli} CLI`, "FIXED", `已全局安装 ${res.pkg}，请按提示完成登录`);
+      const res = tryInstallLocalCli(opts.installCli, { quiet: opts.json });
+      if (!res.ok) {
+        add("ai_cli_install", `安装 ${opts.installCli} CLI`, "WARN", res.error || `安装失败 (退出码 ${res.status})`);
+      } else {
+        add("ai_cli_install", `安装 ${opts.installCli} CLI`, "FIXED", `已全局安装 ${res.pkg}，请按提示完成登录`);
+      }
     }
   }
 
@@ -540,9 +653,10 @@ export async function runDoctor(argv = []) {
   let anthropicModel = "";
   let aiConfigError = "";
   const aiCfgPath = path.join(studioDir, "projects", ".ai-config.json");
-  if (fs.existsSync(aiCfgPath)) {
+  const aiCfgRaw = readFileIfExists(aiCfgPath, "utf8");
+  if (aiCfgRaw !== null) {
     try {
-      const cfg = JSON.parse(fs.readFileSync(aiCfgPath, "utf8"));
+      const cfg = JSON.parse(aiCfgRaw);
       hasOpenAiKey = Boolean(cfg?.apiKey && String(cfg.apiKey).trim());
       hasAnthropicKey = Boolean(cfg?.anthropicApiKey && String(cfg.anthropicApiKey).trim());
       aiProvider = cfg?.provider || "";

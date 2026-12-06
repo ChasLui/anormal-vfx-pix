@@ -6,6 +6,16 @@
 
 const VALID_ENGINE_FORMATS = new Set(["aseprite", "godot", "phaser", "unity", "css"]);
 
+const ANCHOR_TYPE_BASE = {
+  center: { x: 0.5, y: 0.5 },
+  weapon: { x: 0.5, y: 0.5 },
+  caster: { x: 0.5, y: 0.5 },
+  target: { x: 0.5, y: 0.5 },
+  body: { x: 0.5, y: 0.5 },
+  ground: { x: 0.5, y: 0.85 },
+  caster_to_target: { x: 0.15, y: 0.5 }
+};
+
 // @section pad_frame_index | 将帧索引格式化为四位补零字符串
 function padFrameIndex(index) {
   const s = String(index);
@@ -23,10 +33,40 @@ function escapeStringLit(raw) {
   return String(raw).replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\r?\n/g, " ");
 }
 
-// @section normalize_anchor | 规范化归一化锚点坐标默认居中
-function normalizeAnchor(anchor) {
-  if (anchor && typeof anchor === "object" && Number.isFinite(anchor.x) && Number.isFinite(anchor.y)) {
+// @section unscaled_source_size | 计算图集打包前的逻辑画布尺寸用于锚点换算
+function resolveAnchorSourceSize(packed) {
+  const raw = packed?.sourceSize || packed?.frames?.[0]?.sourceSize || null;
+  if (!raw) return null;
+  const sc = Number.isFinite(packed?.scale) && packed.scale > 0 ? packed.scale : 1;
+  const w = Number.isFinite(raw.w) && raw.w > 0 ? raw.w / sc : 128;
+  const h = Number.isFinite(raw.h) && raw.h > 0 ? raw.h / sc : 128;
+  return { w, h };
+}
+
+// @section normalize_anchor | 规范化归一化锚点或工程锚点对象为合法二维坐标
+export function normalizeAnchor(anchor, sourceSize = null) {
+  if (!anchor || typeof anchor !== "object") {
+    return { x: 0.5, y: 0.5 };
+  }
+  if (Number.isFinite(anchor.x) && Number.isFinite(anchor.y)) {
     return { x: Number(anchor.x), y: Number(anchor.y) };
+  }
+  if (typeof anchor.type === "string" && Object.prototype.hasOwnProperty.call(ANCHOR_TYPE_BASE, anchor.type)) {
+    const base = ANCHOR_TYPE_BASE[anchor.type];
+    const w = Number.isFinite(sourceSize?.w) && sourceSize.w > 0
+      ? sourceSize.w
+      : (Number.isFinite(sourceSize?.width) && sourceSize.width > 0 ? sourceSize.width : 128);
+    const h = Number.isFinite(sourceSize?.h) && sourceSize.h > 0
+      ? sourceSize.h
+      : (Number.isFinite(sourceSize?.height) && sourceSize.height > 0 ? sourceSize.height : 128);
+    const dx = Array.isArray(anchor.offset) && Number.isFinite(anchor.offset[0]) ? anchor.offset[0] : 0;
+    const dy = Array.isArray(anchor.offset) && Number.isFinite(anchor.offset[1]) ? anchor.offset[1] : 0;
+    const x = Math.max(0, Math.min(1, base.x + dx / w));
+    const y = Math.max(0, Math.min(1, base.y + dy / h));
+    return {
+      x: Number(x.toFixed(6)),
+      y: Number(y.toFixed(6))
+    };
   }
   return { x: 0.5, y: 0.5 };
 }
@@ -284,7 +324,7 @@ export function formatAsepriteJson(
   const img = imageName || `${safeName}.png`;
   const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 24;
   const duration = Math.max(1, Math.round(1000 / safeFps));
-  const normAnchor = normalizeAnchor(anchor);
+  const normAnchor = normalizeAnchor(anchor, resolveAnchorSourceSize(packed));
   const normEvents = normalizeEvents(events);
 
   const frames = {};
@@ -354,7 +394,7 @@ export function formatGodotTres(
   const img = imageName || `${safeName}.png`;
   const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 24;
   const texPath = resourcePath || `res://${img}`;
-  const normAnchor = normalizeAnchor(anchor);
+  const normAnchor = normalizeAnchor(anchor, resolveAnchorSourceSize(packed));
   const normEvents = normalizeEvents(events);
   const loadSteps = packed.frames.length + 2;
 
@@ -404,7 +444,7 @@ export function formatPhaserAtlas(
   const safeName = sanitizeIdent(name, "vfx");
   const img = imageName || `${safeName}.png`;
   const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 24;
-  const normAnchor = normalizeAnchor(anchor);
+  const normAnchor = normalizeAnchor(anchor, resolveAnchorSourceSize(packed));
   const normEvents = normalizeEvents(events);
 
   const frames = packed.frames.map(f => ({
@@ -460,7 +500,7 @@ export function formatUnityAtlas(
   const img = imageName || `${safeName}.png`;
   const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 24;
   const ppu = Number.isFinite(pixelsPerUnit) && pixelsPerUnit > 0 ? pixelsPerUnit : 32;
-  const normAnchor = normalizeAnchor(anchor);
+  const normAnchor = normalizeAnchor(anchor, resolveAnchorSourceSize(packed));
   const normEvents = normalizeEvents(events);
   const firstSrc = packed.frames[0].sourceSize;
 
@@ -536,7 +576,7 @@ export function formatCssKeyframes(
   const srcW = packed.frames[0].sourceSize.w;
   const srcH = packed.frames[0].sourceSize.h;
   const anyTrimmed = Boolean(packed.trimmed) || packed.frames.some(f => f.trimmed);
-  const normAnchor = normalizeAnchor(anchor);
+  const normAnchor = normalizeAnchor(anchor, resolveAnchorSourceSize(packed));
   const normEvents = normalizeEvents(events);
   const isSimpleStrip = Boolean(loop) && N > 1 && !anyTrimmed && packed.rows === 1 && (packed.padding || 0) === 0;
 

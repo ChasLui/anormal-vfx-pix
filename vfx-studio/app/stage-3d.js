@@ -6,6 +6,7 @@
 import { clamp } from "../sdk/core/math.js";
 // Lazy-loaded SDK dependencies (loaded on demand when entering 3D mode)
 let _depsPromise = null;
+// @section load_stage3d_deps | 惰性加载三维噪声烘焙与网格构建依赖模块
 export async function loadStage3DDeps() {
   if (!_depsPromise) {
     _depsPromise = Promise.all([
@@ -67,6 +68,7 @@ const ENV_PRESETS = {
 // =========================================================================
 // Minimal 4x4 Column-Major Matrix Helpers
 // =========================================================================
+// @section mat4_perspective | 生成右手系透视投影四阶矩阵
 function mat4Perspective(fovRad, aspect, near, far) {
   const f = 1.0 / Math.tan(fovRad * 0.5);
   const nf = 1.0 / (near - far);
@@ -78,6 +80,7 @@ function mat4Perspective(fovRad, aspect, near, far) {
   ]);
 }
 
+// @section mat4_look_at | 按相机位置目标与上方向构建视图矩阵
 function mat4LookAt(eye, target, up) {
   let zx = eye[0] - target[0], zy = eye[1] - target[1], zz = eye[2] - target[2];
   let zl = Math.hypot(zx, zy, zz) || 1;
@@ -104,6 +107,7 @@ function mat4LookAt(eye, target, up) {
   ]);
 }
 
+// @section mat4_mul | 计算两个列主序四阶矩阵乘积
 function mat4Mul(a, b) {
   const out = new Float32Array(16);
   for (let c = 0; c < 4; c++) {
@@ -118,6 +122,7 @@ function mat4Mul(a, b) {
   return out;
 }
 
+// @section mat4_translate | 生成三维平移变换四阶矩阵
 function mat4Translate(tx, ty, tz) {
   return new Float32Array([
     1, 0, 0, 0,
@@ -127,6 +132,7 @@ function mat4Translate(tx, ty, tz) {
   ]);
 }
 
+// @section transform_point_view | 将世界坐标点变换至相机视图空间
 function transformPointView(viewMat, p) {
   const x = p[0], y = p[1], z = p[2];
   return [
@@ -136,6 +142,7 @@ function transformPointView(viewMat, p) {
   ];
 }
 
+// @section transform_dir_view | 将世界方向向量变换至相机视图空间
 function transformDirView(viewMat, d) {
   const x = d[0], y = d[1], z = d[2];
   return [
@@ -148,6 +155,7 @@ function transformDirView(viewMat, d) {
 // =========================================================================
 // Procedural MC Voxel World Geometry Builder
 // =========================================================================
+// @section build_voxel_arena_geometry | 构建 MC 风格体素竞技场静态测试几何
 function buildVoxelArenaGeometry() {
   const pos = [];
   const norm = [];
@@ -216,6 +224,7 @@ function buildVoxelArenaGeometry() {
   };
 }
 
+// @section build_dummy_geometry | 构建标准人形体素训练木桩几何体
 function buildDummyGeometry() {
   const pos = [];
   const norm = [];
@@ -260,6 +269,7 @@ function buildDummyGeometry() {
   };
 }
 
+// @section build_fp_arm_geometry | 构建第一人称视口豁免测试手臂几何体
 function buildFirstPersonArmGeometry() {
   const pos = [];
   const norm = [];
@@ -610,6 +620,17 @@ void main() {
         vec3 hx = vHexGrid(vUv * vec2(14.0, 14.0));
         float hexLine = smoothstep(0.09, 0.02, hx.x);
         bodyCol = mix(bodyCol, vPaletteRamp(0.75), hexLine * 0.32);
+      } else if (abs(uShaderMode - 4.0) < 0.5) {
+        // mc_magic_sigil: procedural concentric arcane ring & rotating rune accent on pixel volume
+        vec2 sp = (vUv - vec2(0.5)) * 2.0;
+        float sr = length(sp);
+        float sa = sr > 0.0001 ? atan(sp.y, sp.x) : 0.0;
+        float ringA = exp(-abs(sr - 0.78) * 26.0);
+        float ringB = exp(-abs(sr - 0.48) * 24.0);
+        float runes = step(0.45, sin(sa * 12.0 + uTime * 1.4)) * smoothstep(0.08, 0.02, abs(sr - 0.63));
+        float star = smoothstep(0.06, 0.015, abs(sr - (0.56 + 0.11 * cos(sa * 6.0 - uTime * 0.9))));
+        float sigilMask = clamp((ringA * 0.72 + ringB * 0.55 + runes * 0.62 + star * 0.58) * smoothstep(0.98, 0.86, sr), 0.0, 1.0);
+        bodyCol = mix(bodyCol, vPaletteRamp(0.84), sigilMask * 0.42);
       } else if (abs(uShaderMode - 0.0) < 0.5) {
         // mc_energy_mesh: subtle 3D Fresnel rim sheen ONLY on bright regions, never washing dark outline
         bodyCol += vPaletteRamp(0.72) * fresnel * smoothstep(0.38, 0.85, lum) * 0.16;
@@ -699,7 +720,7 @@ void main() {
     if (uPassInk > 0.5) discard;
     vec2 p = (vUv - vec2(0.5)) * 2.0;
     float r = length(p);
-    float a = atan(p.y, p.x);
+    float a = r > 0.0001 ? atan(p.y, p.x) : 0.0;
     float g1 = smoothstep(0.0, 0.25, uAge);
     float g2 = smoothstep(0.12, 0.45, uAge);
     float r1 = exp(-abs(r - 0.88 * g1) * 28.0);
@@ -753,6 +774,7 @@ uniform vec4 uLightCfg2;  // (groundRing, nearFade, 0, 0)
 uniform vec4 uOutlineCfg; // (enabled, strength, edgeThreshold, waveSpeed)
 uniform vec4 uOutlineCfg2;// (rangeBlocks, desaturate, 0, 0)
 uniform vec4 uDarkenCfg;  // (enabled, darken, pocketRadius, affectSky)
+uniform vec4 uDarkenCfg2; // (edgeSoftness, 0, 0, 0)
 uniform vec4 uWarpCfg;    // (enabled, mode, strength, radius)
 uniform vec4 uWarpCfg2;   // (chromatic, 0, 0, 0)
 uniform vec4 uImpactCfg;  // (enabled, strength, threshold, radialLines)
@@ -866,7 +888,10 @@ void main() {
   // Stage B: Spatial frontier darkening
   if (uDarkenCfg.x > 0.5 && !isFP) {
     float darkAmt = uDarkenCfg.y * intensity;
-    float pocket = isSky ? 0.0 : smoothstep(uDarkenCfg.z + 2.0, uDarkenCfg.z * 0.4, dist3D);
+    float soft = clamp(uDarkenCfg2.x, 0.05, 1.0);
+    float innerR = uDarkenCfg.z * (1.0 - soft * 0.65);
+    float outerR = max(innerR + 0.08, uDarkenCfg.z + soft * 4.5);
+    float pocket = isSky ? 0.0 : smoothstep(outerR, innerR, dist3D);
     float dMask = (isSky ? uDarkenCfg.w : (1.0 - pocket));
     float selfLit = max(entityBloom, smoothstep(0.84, 1.0, max(color.r, max(color.g, color.b))));
     dMask *= (1.0 - selfLit * 0.85);
@@ -920,8 +945,9 @@ void main() {
     float lum = dot(color, vec3(0.299, 0.587, 0.114));
     float bw = step(uImpactCfg.z, lum);
     vec2 dc = vUv - vec2(0.5);
-    float ang = atan(dc.y, dc.x);
-    float rays = smoothstep(0.72, 0.96, sin(ang * 28.0 + tSec * 12.0)) * smoothstep(0.22, 0.70, length(dc)) * uImpactCfg.w;
+    float dcLen = length(dc);
+    float ang = dcLen > 0.0001 ? atan(dc.y, dc.x) : 0.0;
+    float rays = smoothstep(0.72, 0.96, sin(ang * 28.0 + tSec * 12.0)) * smoothstep(0.22, 0.70, dcLen) * uImpactCfg.w;
     vec3 impCol = mix(vec3(0.04), vec3(0.95), clamp(bw + rays * 0.45, 0.0, 1.0));
     color = mix(color, impCol, impStr * 0.55);
   }
@@ -1034,6 +1060,7 @@ void main() {
 }
 `;
 
+// @section stage3d_class | 实时 WebGL1 三维体素舞台与五通道后处理渲染器
 export class Stage3D {
   constructor(canvas, deps = {}) {
     this.canvas = canvas;
@@ -1297,7 +1324,7 @@ export class Stage3D {
           "uAnchorAndTime", "uWorldUpInt", "uWorldEastPeak",
           "uHotCol", "uRimCol", "uBloomTint",
           "uLightCfg", "uLightCfg2", "uOutlineCfg", "uOutlineCfg2",
-          "uDarkenCfg", "uWarpCfg", "uWarpCfg2", "uImpactCfg"
+          "uDarkenCfg", "uDarkenCfg2", "uWarpCfg", "uWarpCfg2", "uImpactCfg"
         ]
       ),
       ppExtract: this._cacheProgramLocations(
@@ -2017,6 +2044,7 @@ export class Stage3D {
     gl.uniform4f(pmu.uOutlineCfg, ol.enabled ? 1 : 0, ol.strength ?? 0.8, ol.edgeThreshold ?? 0.48, ol.waveSpeed ?? 4.0);
     gl.uniform4f(pmu.uOutlineCfg2, ol.rangeBlocks ?? 18.0, ol.desaturate ?? 0.5, 0, 0);
     gl.uniform4f(pmu.uDarkenCfg, ed.enabled ? 1 : 0, ed.darken ?? 0.48, ed.pocketRadius ?? 3.0, ed.affectSky ?? 0.75);
+    gl.uniform4f(pmu.uDarkenCfg2, ed.edgeSoftness ?? 0.45, 0, 0, 0);
     const warpNum = sw.warpMode === "shock" ? 1 : sw.warpMode === "vortex" ? 2 : 0;
     gl.uniform4f(pmu.uWarpCfg, sw.enabled ? 1 : 0, warpNum, sw.strength ?? 0.45, sw.radiusBlocks ?? 7.0);
     gl.uniform4f(pmu.uWarpCfg2, sw.chromatic ?? 0.3, 0, 0, 0);

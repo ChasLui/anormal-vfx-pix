@@ -1537,7 +1537,7 @@ test("STATIC_CSP enables wasm-unsafe-eval and POST /api/inspect & /api/remix enf
       });
       assert.equal(insEscape.status, 403);
 
-      // 4. POST /api/remix works in-memory without writing files, and enforces count 1..16 + path checks
+      // 4. POST /api/remix works in-memory without writing files, and enforces count 1..24 + path checks
       const beforeEntries = fs.readdirSync(fullProbeDir);
       const rxRes = await request(port, "/api/remix", {
         method: "POST",
@@ -1554,7 +1554,7 @@ test("STATIC_CSP enables wasm-unsafe-eval and POST /api/inspect & /api/remix enf
       const rxTooMany = await request(port, "/api/remix", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ file: sampleFile, count: 17 })
+        body: JSON.stringify({ file: sampleFile, count: 25 })
       });
       assert.equal(rxTooMany.status, 400);
 
@@ -1582,4 +1582,178 @@ test("STATIC_CSP enables wasm-unsafe-eval and POST /api/inspect & /api/remix enf
   } finally {
     fs.rmSync(fullProbeDir, { recursive: true, force: true });
   }
+});
+
+test("HTTP routes cover fs tree/move/delete/put validation, templates, generated manifest, catalog, shapes, and mc3d export via path", async () => {
+  const probeDir = `server-routes-${Date.now().toString(36)}`;
+  const fullProbeDir = path.join(DIR, "projects", probeDir);
+  const exportsRoot = path.join(DIR, "projects", "_mc3d_exports");
+  const mc3dSubdir = `route_mc3d_${Date.now().toString(36)}`;
+  const fullMc3dOut = path.join(exportsRoot, mc3dSubdir);
+  const catalogPath = path.join(DIR, "projects", ".catalog.json");
+  const shapesPath = path.join(DIR, "projects", ".custom-shapes.json");
+
+  const readIfExists = p => {
+    try {
+      return fs.readFileSync(p, "utf8");
+    } catch (err) {
+      if (err?.code === "ENOENT") return null;
+      throw err;
+    }
+  };
+
+  await withSharedAiConfigLock(async () => {
+    const prevCatalog = readIfExists(catalogPath);
+    const prevShapes = readIfExists(shapesPath);
+    try {
+      await withServer(async port => {
+        // 1. PUT /api/fs/file rejects invalid assetId via server registry check
+        const badAssetFile = createVfxFile("impact", { name: "Invalid Asset Probe" });
+        badAssetFile.graph.nodes.find(n => n.type === "palette").data.assetId = "nonexistent_pal_srv";
+        const putBad = await request(port, `/api/fs/file?path=${encodeURIComponent(`${probeDir}/bad.vfx.json`)}`, {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ data: badAssetFile })
+        });
+        assert.equal(putBad.status, 400);
+        const putBadJson = JSON.parse(putBad.body);
+        assert.equal(putBadJson.ok, false);
+        assert.equal(putBadJson.error, "Validation failed");
+        assert.match(putBadJson.errors.join(" "), /nonexistent_pal_srv/);
+
+        // 2. Valid PUT -> GET /api/fs/tree -> POST /api/fs/move -> DELETE /api/fs/entry
+        const goodFile = createVfxFile("mc3d_slash", { name: "Route Slash", playback: { frames: 12, fps: 24 } });
+        const srcRel = `${probeDir}/orig.vfx.json`;
+        const movedRel = `${probeDir}/moved.vfx.json`;
+        const putOk = await request(port, `/api/fs/file?path=${encodeURIComponent(srcRel)}`, {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ data: goodFile })
+        });
+        assert.equal(putOk.status, 200, putOk.body);
+
+        const treeRes = await request(port, "/api/fs/tree");
+        assert.equal(treeRes.status, 200);
+        const treeJson = JSON.parse(treeRes.body);
+        assert.equal(treeJson.ok, true);
+        const dirNode = treeJson.entries.find(e => e.type === "folder" && e.name === probeDir);
+        assert.ok(dirNode, "GET /api/fs/tree should include probeDir");
+        assert.ok(dirNode.children.some(c => c.path === srcRel));
+
+        // Invalid move target extension -> 400
+        const badMove = await request(port, "/api/fs/move", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ from: srcRel, to: `${probeDir}/bad.txt` })
+        });
+        assert.equal(badMove.status, 400);
+
+        const moveOk = await request(port, "/api/fs/move", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ from: srcRel, to: movedRel })
+        });
+        assert.equal(moveOk.status, 200, moveOk.body);
+        assert.equal(JSON.parse(moveOk.body).to, movedRel);
+        assert.equal((await request(port, `/api/fs/file?path=${encodeURIComponent(srcRel)}`)).status, 404);
+        assert.equal((await request(port, `/api/fs/file?path=${encodeURIComponent(movedRel)}`)).status, 200);
+
+        // 3. POST /api/export/mc3d with body.path
+        const mc3dRes = await request(port, "/api/export/mc3d", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ path: movedRel, namespace: "srvpath", outSubdir: mc3dSubdir })
+        });
+        assert.equal(mc3dRes.status, 200, mc3dRes.body);
+        const mc3dJson = JSON.parse(mc3dRes.body);
+        assert.equal(mc3dJson.ok, true);
+        assert.equal(mc3dJson.namespace, "srvpath");
+        assert.equal(mc3dJson.effects.length, 1);
+
+        // DELETE /api/fs/entry removes moved file and returns 404 afterwards
+        const delOk = await request(port, `/api/fs/entry?path=${encodeURIComponent(movedRel)}`, { method: "DELETE" });
+        assert.equal(delOk.status, 200, delOk.body);
+        assert.equal(JSON.parse(delOk.body).deleted, movedRel);
+        assert.equal((await request(port, `/api/fs/file?path=${encodeURIComponent(movedRel)}`)).status, 404);
+
+        // 4. GET /api/templates and GET /api/generated/manifest
+        const tplRes = await request(port, "/api/templates");
+        assert.equal(tplRes.status, 200);
+        const tplJson = JSON.parse(tplRes.body);
+        assert.equal(tplJson.ok, true);
+        assert.ok(Array.isArray(tplJson.templates) && tplJson.templates.length >= 26);
+
+        const manRes = await request(port, "/api/generated/manifest");
+        assert.equal(manRes.status, 200);
+        const manJson = JSON.parse(manRes.body);
+        assert.equal(manJson.ok, true);
+        assert.ok(Array.isArray(manJson.assets));
+
+        // 5. GET / PUT /api/catalog happy path + invalid customPalette filtering
+        const putCat = await request(port, "/api/catalog", {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            hidden: ["body:hit_burst", "body:hit_burst", 42],
+            customPalettes: [
+              { id: "srv_cat_good", name: "  服务端色板  ", colors: ["#080810", "#181C30", "#2C385A", "#4A6294", "#7698CE", "#B4D0F4", "#F2F8FF"] },
+              { id: "srv_cat_bad", name: "Broken", colors: ["#111111"] }
+            ]
+          })
+        });
+        assert.equal(putCat.status, 200, putCat.body);
+        const putCatJson = JSON.parse(putCat.body);
+        assert.deepEqual(putCatJson.catalog.hidden, ["body:hit_burst"]);
+        assert.equal(putCatJson.catalog.customPalettes.length, 1);
+        assert.equal(putCatJson.catalog.customPalettes[0].id, "srv_cat_good");
+        assert.equal(putCatJson.catalog.customPalettes[0].name, "服务端色板");
+        assert.equal(putCatJson.catalog.customPalettes[0].colors[1], "#181c30");
+
+        const getCat = await request(port, "/api/catalog");
+        assert.equal(getCat.status, 200);
+        const getCatJson = JSON.parse(getCat.body);
+        assert.deepEqual(getCatJson.catalog, putCatJson.catalog);
+
+        // 6. GET / POST /api/shapes happy path + validation
+        const badShape = await request(port, "/api/shapes", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ name: "", curves: "not-array" })
+        });
+        assert.equal(badShape.status, 400);
+
+        const shapeId = `srv_shape_${Date.now().toString(36)}`;
+        const postShape = await request(port, "/api/shapes", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            shape: {
+              id: shapeId,
+              name: "服务端测试轨迹",
+              fps: 24,
+              frameCount: 16,
+              curves: [{ mode: "freehand", points: [[20, 64], [100, 64]], widthPeak: 12, frameStart: 0, frameEnd: 12 }]
+            }
+          })
+        });
+        assert.equal(postShape.status, 200, postShape.body);
+        const postShapeJson = JSON.parse(postShape.body);
+        assert.equal(postShapeJson.ok, true);
+        assert.equal(postShapeJson.shape.id, shapeId);
+
+        const getShapes = await request(port, "/api/shapes");
+        assert.equal(getShapes.status, 200);
+        const getShapesJson = JSON.parse(getShapes.body);
+        assert.equal(getShapesJson.ok, true);
+        assert.ok(getShapesJson.shapes.some(s => s.id === shapeId));
+      });
+    } finally {
+      fs.rmSync(fullProbeDir, { recursive: true, force: true });
+      fs.rmSync(fullMc3dOut, { recursive: true, force: true });
+      if (prevCatalog === null) fs.rmSync(catalogPath, { force: true });
+      else fs.writeFileSync(catalogPath, prevCatalog, "utf8");
+      if (prevShapes === null) fs.rmSync(shapesPath, { force: true });
+      else fs.writeFileSync(shapesPath, prevShapes, "utf8");
+    }
+  });
 });

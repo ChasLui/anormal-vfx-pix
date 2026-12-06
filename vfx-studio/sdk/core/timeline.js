@@ -5,6 +5,7 @@
  */
 import { clamp, easeInOutCubic } from "./math.js";
 
+// @section standard_timeline | 计算标准笔触的展开、停顿与蚀刻生命周期参数
 export function standardTimeline(life, revealFrac, o = {}) {
   const reveal = clamp(life / Math.max(0.02, revealFrac));
   const head = 1 - Math.pow(1 - reveal, o.headPow ?? 2.4);
