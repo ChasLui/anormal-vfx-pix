@@ -581,13 +581,20 @@ function traceStaticEsmGraph(entryAbsPath, outDir, htmlDir) {
     if (visited.has(abs)) continue;
     const relOut = path.relative(outDir, abs);
     if (relOut.startsWith("..") || path.isAbsolute(relOut)) continue;
-    let st;
+    let src;
+    let fd = -1;
     try {
-      st = fs.statSync(abs);
+      const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+      fd = fs.openSync(abs, openFlags);
+      if (!fs.fstatSync(fd).isFile()) continue;
+      src = fs.readFileSync(fd, "utf8");
     } catch {
       continue;
+    } finally {
+      if (fd !== -1) {
+        try { fs.closeSync(fd); } catch {}
+      }
     }
-    if (!st.isFile()) continue;
 
     visited.add(abs);
     if (depth > maxDepth) maxDepth = depth;
@@ -595,7 +602,6 @@ function traceStaticEsmGraph(entryAbsPath, outDir, htmlDir) {
     if (!relFromHtml.startsWith(".")) relFromHtml = `./${relFromHtml}`;
     ordered.push(relFromHtml);
 
-    const src = fs.readFileSync(abs, "utf8");
     const specs = extractStaticEsmSpecifiers(src);
     for (const spec of specs) {
       const cleanSpec = spec.split(/[?#]/)[0];
