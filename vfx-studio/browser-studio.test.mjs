@@ -1921,3 +1921,367 @@ test("Browser AI Engine: BYOK prompt stays compact (curated-only candidates, nev
     saveBrowserAiConfig({ provider: "offline", apiKey: "", anthropicApiKey: "" });
   }
 });
+
+test("Canvas 100x engine: SpatialGrid, Bezier hit-test, O(1) GraphStore index, virtualization, differential DOM, LOD & alphaBlend", async () => {
+  const { SpatialGrid, computeWireGeometry, hitTestCubicBezier, estimatePortOffset } = await import("./app/canvas-spatial.js");
+  const { GraphStore, buildGraphLookup, compileStandaloneCurveNode } = await import("./app/graph-state.js");
+  const { GraphCanvas, alphaBlend } = await import("./app/graph-canvas.js");
+
+  // 1. SpatialGrid insert, update, remove, queryRect, queryPoint & exactness
+  const grid = new SpatialGrid(256);
+  for (let i = 0; i < 400; i++) {
+    const x = (i % 20) * 300;
+    const y = Math.floor(i / 20) * 300;
+    grid.insert(`n${i}`, x, y, x + 220, y + 160);
+  }
+  assert.equal(grid.size, 400);
+  const q1 = grid.queryRect(0, 0, 500, 500);
+  assert.deepEqual(q1.sort(), ["n0", "n1", "n20", "n21"]);
+  // Move n0 far away and confirm old cell no longer returns it
+  grid.insert("n0", 9000, 9000, 9220, 9160);
+  assert.equal(grid.queryRect(0, 0, 250, 250).length, 0);
+  assert.deepEqual(grid.queryPoint(9100, 9080, 2), ["n0"]);
+  grid.remove("n0");
+  assert.equal(grid.size, 399);
+  assert.equal(grid.queryPoint(9100, 9080, 2).length, 0);
+
+  // 2. Wire Bezier geometry & point hit-test (forward & backward near-horizontal loop)
+  const gFwd = computeWireGeometry(100, 100, 400, 100);
+  assert.ok(hitTestCubicBezier(250, 100, gFwd, 8) < 1, "Midpoint on horizontal wire must hit");
+  assert.equal(hitTestCubicBezier(250, 200, gFwd, 8), Infinity, "Distant point must miss via AABB");
+  const gBack = computeWireGeometry(400, 120, 100, 124);
+  assert.ok(gBack.minY < 120, "Backward near-horizontal wire must arc away from center line");
+  assert.equal(estimatePortOffset({ type: "palette" }, "nonexistent", "in"), null);
+  assert.ok(estimatePortOffset({ type: "palette" }, "palette", "out")?.dx > 200);
+
+  // 3. GraphStore O(1) index stays exact across spawn, connect, removeWire, removeNodes, undo/redo, external mutations
+  const file = createVfxFile("curve", { name: "索引一致性测试" });
+  const store = new GraphStore(file);
+  const reg = createRegistry();
+  const initialCount = store.nodes.length;
+  const pal = store.spawnNode("palette", "azure", 40, 60, reg);
+  const rib = store.spawnNode("ribbon", "crescent_blade", 420, 60, reg);
+  assert.equal(store.getNode(pal.id), pal);
+  assert.equal(store.getNode(rib.id), rib);
+  assert.equal(store.connect(pal.id, "palette", rib.id), true);
+  assert.equal(store.getIncomingWires(rib.id).length, 1);
+  assert.equal(store.getOutgoingWires(pal.id).length, 1);
+  assert.equal(store.hasOutgoingWire(pal.id), true);
+  const wId = store.getIncomingWires(rib.id)[0].id;
+  store.removeWire(wId);
+  assert.equal(store.getIncomingWires(rib.id).length, 0);
+  assert.equal(store.hasOutgoingWire(pal.id), false);
+  store.undo();
+  assert.equal(store.getIncomingWires(rib.id).length, 1, "Undo must resync wire adjacency index");
+  store.removeNodes([pal.id]);
+  assert.equal(store.getNode(pal.id), null);
+  assert.equal(store.getIncomingWires(rib.id).length, 0);
+  store.undo();
+  assert.ok(store.getNode(pal.id), "Undo removeNodes must restore node index");
+  assert.equal(store.nodes.length, initialCount + 2);
+
+  // Shared lookup compile matches standalone compile bit-for-bit
+  const lookup = buildGraphLookup(store.graph);
+  assert.deepEqual(
+    compileStandaloneCurveNode(store.graph, rib, lookup),
+    compileStandaloneCurveNode(store.graph, rib)
+  );
+
+  // 4. alphaBlend 32-bit fast path matches reference Porter-Duff Over exactly
+  const refBlend = (dst, src, mul) => {
+    for (let i = 0; i < dst.length; i += 4) {
+      const sa = (src[i + 3] / 255) * mul;
+      if (sa <= 0) continue;
+      const da = dst[i + 3] / 255;
+      const oa = sa + da * (1 - sa);
+      if (oa <= 0) continue;
+      dst[i] = (src[i] * sa + dst[i] * da * (1 - sa)) / oa;
+      dst[i + 1] = (src[i + 1] * sa + dst[i + 1] * da * (1 - sa)) / oa;
+      dst[i + 2] = (src[i + 2] * sa + dst[i + 2] * da * (1 - sa)) / oa;
+      dst[i + 3] = oa * 255;
+    }
+  };
+  for (const mul of [1, 0.24, 0.5]) {
+    const src = new Uint8ClampedArray(64 * 4);
+    const dRef = new Uint8ClampedArray(64 * 4);
+    const dOpt = new Uint8ClampedArray(64 * 4);
+    for (let i = 0; i < 64; i++) {
+      const o = i * 4;
+      src[o] = (i * 37) & 255; src[o + 1] = (i * 73) & 255; src[o + 2] = (i * 19) & 255;
+      src[o + 3] = i % 4 === 0 ? 0 : (i % 4 === 1 ? 255 : (i * 13) & 255);
+      dRef[o] = (i * 11) & 255; dRef[o + 1] = (i * 29) & 255; dRef[o + 2] = (i * 53) & 255;
+      dRef[o + 3] = i % 3 === 0 ? 0 : (i % 3 === 1 ? 255 : 140);
+    }
+    dOpt.set(dRef);
+    refBlend(dRef, src, mul);
+    alphaBlend(dOpt, src, mul);
+    for (let i = 0; i < dRef.length; i++) {
+      assert.ok(Math.abs(dRef[i] - dOpt[i]) <= 1, `alphaBlend mismatch at mul=${mul} byte=${i}: ${dRef[i]} vs ${dOpt[i]}`);
+    }
+  }
+
+  // 5. GraphCanvas virtualization, differential DOM reuse, <details> preservation & overview LOD on 500 nodes
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  const origRaf = globalThis.requestAnimationFrame;
+  const origCancelRaf = globalThis.cancelAnimationFrame;
+
+  const fakeDoc = makeFakeDom();
+  let ctxDraws = 0;
+  const byId = new Map();
+  const makeEl = (id, tag = "div") => {
+    const el = fakeDoc.createElement(tag);
+    el.id = id;
+    el.clientWidth = 1200;
+    el.clientHeight = 800;
+    el.offsetWidth = 230;
+    el.offsetHeight = 150;
+    el.getBoundingClientRect = () => ({ left: 0, top: 0, right: 1200, bottom: 800, width: 1200, height: 800 });
+    el.setAttribute = (k, v) => el.attributes.set(k, String(v));
+    el.removeAttribute = k => el.attributes.delete(k);
+    el.getAttribute = k => (el.attributes.has(k) ? el.attributes.get(k) : null);
+    el.insertAdjacentHTML = () => {};
+    el.remove = () => {
+      if (!el.parentElement) return;
+      const i = el.parentElement.children.indexOf(el);
+      if (i >= 0) el.parentElement.children.splice(i, 1);
+      el.parentElement = null;
+    };
+    if (tag === "canvas") {
+      el.width = 1200;
+      el.height = 800;
+      el.getContext = kind => (kind === "2d" ? {
+        setTransform() {}, clearRect() {}, save() {}, restore() {}, translate() {},
+        fillRect() { ctxDraws++; }, beginPath() {}, moveTo() {}, lineTo() {},
+        quadraticCurveTo() {}, closePath() {}, bezierCurveTo() {},
+        stroke() { ctxDraws++; }, fill() { ctxDraws++; }, fillText() {},
+        setLineDash() {}, createPattern() { return {}; }
+      } : null);
+    }
+    byId.set(id, el);
+    return el;
+  };
+  const baseCreate = fakeDoc.createElement;
+  fakeDoc.createElement = tag => {
+    const el = baseCreate(tag);
+    el.offsetWidth = 230;
+    el.offsetHeight = 150;
+    el.setAttribute = (k, v) => el.attributes.set(k, String(v));
+    el.removeAttribute = k => el.attributes.delete(k);
+    el.getAttribute = k => (el.attributes.has(k) ? el.attributes.get(k) : null);
+    el.insertAdjacentHTML = () => {};
+    el.remove = () => {
+      if (!el.parentElement) return;
+      const i = el.parentElement.children.indexOf(el);
+      if (i >= 0) el.parentElement.children.splice(i, 1);
+      el.parentElement = null;
+    };
+    if (tag === "canvas") {
+      el.getContext = () => ({ putImageData() {}, clearRect() {}, fillRect() {} });
+    }
+    return el;
+  };
+  fakeDoc.getElementById = id => byId.get(id) || null;
+  fakeDoc.querySelector = () => null;
+  fakeDoc.createElementNS = (_ns, tag) => fakeDoc.createElement(tag);
+  fakeDoc.createDocumentFragment = () => ({
+    _isFrag: true,
+    children: [],
+    appendChild(c) { this.children.push(c); return c; }
+  });
+
+  const vp = makeEl("graph-viewport", "main");
+  const bg = makeEl("graph-canvas-layer", "canvas");
+  const world = makeEl("graph-world", "div");
+  const svg = makeEl("wires-svg", "svg");
+  const wg = makeEl("wires-group", "g");
+  const wd = makeEl("wire-draft", "path");
+  const nl = makeEl("nodes-layer", "div");
+  const origAppend = nl.appendChild.bind(nl);
+  nl.appendChild = child => {
+    if (child && child._isFrag) {
+      for (const c of child.children) origAppend(c);
+      child.children = [];
+      return child;
+    }
+    return origAppend(child);
+  };
+  makeEl("cam-zoom-val", "span");
+  makeEl("graph-drop-hint", "div");
+  makeEl("graph-drop-text", "span");
+  vp.appendChild(bg);
+  vp.appendChild(world);
+  world.appendChild(svg);
+  svg.appendChild(wg);
+  svg.appendChild(wd);
+  world.appendChild(nl);
+
+  globalThis.document = fakeDoc;
+  globalThis.window = { addEventListener() {}, removeEventListener() {} };
+  globalThis.requestAnimationFrame = () => 1;
+  globalThis.cancelAnimationFrame = () => {};
+
+  try {
+    const bigNodes = [];
+    const bigWires = [];
+    for (let i = 0; i < 500; i++) {
+      const col = i % 25;
+      const row = Math.floor(i / 25);
+      const isPal = col % 2 === 0;
+      bigNodes.push({
+        id: `bn_${i}`,
+        type: isPal ? "palette" : "element",
+        x: col * 320,
+        y: row * 280,
+        bypass: false,
+        data: { assetId: isPal ? "elem_fire" : "fire" }
+      });
+      if (!isPal) {
+        bigWires.push({ id: `bw_${i}`, from: `bn_${i - 1}`, to: `bn_${i}`, port: "palette" });
+      }
+    }
+    const bigStore = new GraphStore({
+      format: "vfx-file/1",
+      id: "big_500",
+      name: "500 节点测试",
+      pipeline: "pixel",
+      graph: { nodes: bigNodes, wires: bigWires }
+    });
+
+    const canvas = new GraphCanvas({
+      getRegistry: () => reg,
+      getRuntime: () => null,
+      onToast: () => {}
+    });
+    canvas.cam = { x: 0, y: 0, scale: 1.0 };
+    canvas.store = bigStore;
+    canvas.rebuildNodes();
+
+    const st1 = canvas.getPerfStats();
+    assert.equal(st1.useCanvas2d, true);
+    assert.equal(st1.totalNodes, 500);
+    assert.ok(st1.mountedNodes > 0 && st1.mountedNodes < 40, `Expected viewport virtualization (<40 mounted out of 500), got ${st1.mountedNodes}`);
+    assert.equal(nl.children.length, st1.mountedNodes);
+    assert.ok(ctxDraws > 0, "Canvas2D layer must render dot grid and culled wires");
+
+    // Differential rebuild: mutating 1 node preserves exact DOM references of untouched visible nodes
+    const mountedIds = [...canvas.nodeEls.keys()];
+    const untouchedId = mountedIds[0];
+    const targetId = mountedIds[1];
+    const untouchedElBefore = canvas.nodeEls.get(untouchedId);
+    const targetElBefore = canvas.nodeEls.get(targetId);
+    bigStore.getNode(targetId).bypass = true;
+    canvas.rebuildNodes();
+    assert.equal(canvas.nodeEls.get(untouchedId), untouchedElBefore, "Untouched visible node DOM must be reused without recreation");
+    assert.notEqual(canvas.nodeEls.get(targetId), targetElBefore, "Mutated visible node DOM must refresh");
+
+    // Overview LOD mode at low zoom renders 500 nodes with <=16 DOM nodes and >=480 Canvas2D LOD cards
+    canvas.cam = { x: 0, y: 0, scale: 0.14 };
+    canvas.applyCamera();
+    const stLod = canvas.getPerfStats();
+    assert.ok(stLod.mountedNodes <= 16, `Overview LOD must keep mounted DOM <=16, got ${stLod.mountedNodes}`);
+    assert.ok(stLod.lodNodes >= 480, `Overview LOD must draw remaining visible nodes on Canvas2D, got ${stLod.lodNodes}`);
+
+    // Wire hit-test in world space finds exact wire on bn_0 -> bn_1
+    const g0 = canvas._wireGeom.get("bw_1");
+    assert.ok(g0, "Wire geometry cache must contain bw_1");
+    const midX = (g0.x0 + g0.x1) * 0.5;
+    const midY = (g0.y0 + g0.y1) * 0.5;
+    assert.equal(canvas._hitTestWire(midX, midY), "bw_1");
+
+    // 6. Edge-case hardening regressions
+    // 6a. SpatialGrid guards non-finite coords, inverted rects, oversized spans & extreme coords
+    const edgeGrid = new SpatialGrid(256);
+    edgeGrid.insert("nan_box", NaN, 0, 100, 100);
+    edgeGrid.insert("inf_box", 0, 0, Infinity, 100);
+    assert.equal(edgeGrid.size, 0, "Non-finite boxes must be rejected without hanging");
+    edgeGrid.insert("inv_box", 200, 300, 100, 150);
+    assert.deepEqual(edgeGrid.queryRect(250, 350, 90, 140), ["inv_box"], "Inverted insert/query rects must normalize");
+    edgeGrid.insert("huge_wire", 0, 0, 200_000, 200_000);
+    assert.equal(edgeGrid._oversized.size, 1, "Huge spanning wire must route to _oversized bucket");
+    assert.ok(edgeGrid._cells.size <= 4, "Huge spanning wire must not explode grid cells");
+    assert.ok(edgeGrid.queryRect(50_000, 50_000, 50_100, 50_100).includes("huge_wire"));
+    edgeGrid.insert("far_box", 1e10, 1e10, 1e10 + 100, 1e10 + 100);
+    assert.ok(edgeGrid.queryRect(1e10 - 10, 1e10 - 10, 1e10 + 120, 1e10 + 120).includes("far_box"));
+    assert.deepEqual(edgeGrid.queryPoint(NaN, 0, 5), []);
+
+    // 6b. alphaBlend guards short src buffers, plain arrays, NaN mul, and mul > 1 clamping
+    const bigDst = new Uint8ClampedArray(32);
+    const shortSrc = new Uint8ClampedArray([200, 100, 50, 200, 10, 20, 30, 128]);
+    alphaBlend(bigDst, shortSrc, 1);
+    assert.equal(bigDst[0], 200);
+    assert.equal(bigDst[3], 200);
+    const plainDst = [10, 20, 30, 128];
+    const plainSrc = [200, 100, 50, 200];
+    alphaBlend(plainDst, plainSrc, 2.5);
+    assert.ok(plainDst[0] >= 0 && plainDst[0] <= 255 && plainDst[3] <= 255, "mul > 1 must clamp sa to [0,1]");
+    const beforeNan = [...plainDst];
+    alphaBlend(plainDst, plainSrc, NaN);
+    assert.deepEqual(plainDst, beforeNan, "NaN mul must be a safe no-op");
+
+    // 6c. GraphStore graphVersion bumps on param (not move), frozen adjacency arrays, safe duplicateNodes
+    const vBefore = store.graphVersion;
+    store.emit("move");
+    assert.equal(store.graphVersion, vBefore, "emit('move') must not invalidate graphVersion");
+    store.emit("param");
+    assert.equal(store.graphVersion, vBefore + 1, "emit('param') must bump graphVersion");
+    assert.ok(Object.isFrozen(store.getIncomingWires(rib.id)), "Adjacency wire list must be frozen");
+
+    // 6d. Ghost wire pruning when an invalid wire coexists with delete+add replacement
+    const wStore = new GraphStore({
+      format: "vfx-file/1",
+      id: "wire_edge",
+      name: "连线边界测试",
+      pipeline: "pixel",
+      graph: {
+        nodes: [
+          { id: "p1", type: "palette", x: "120", y: "80", bypass: false, data: { assetId: "elem_fire" } },
+          { id: "p2", type: "palette", x: 120, y: 260, bypass: false, data: { assetId: "elem_ice" } },
+          { id: "e1", type: "element", x: 460, y: 120, bypass: false, data: { assetId: "fire" } },
+          { id: "t1", type: "texture", x: 460, y: 320, bypass: false, data: { assetId: "crescent_blade" } }
+        ],
+        wires: [
+          { id: "w_valid", from: "p1", to: "e1", port: "palette" },
+          { id: "w_broken", from: "missing_node", to: "e1", port: "palette" }
+        ]
+      }
+    });
+    canvas.setStore(wStore);
+    // String numeric coords must resolve accurately in _portWorldPos (not fall back to 0)
+    const p1Out = canvas._portWorldPos("p1", "palette", "out");
+    assert.ok(p1Out && p1Out.x > 250 && p1Out.y >= 80, `String coords must position port near x>250, got ${JSON.stringify(p1Out)}`);
+    assert.equal(canvas._wireGeom.has("w_valid"), true);
+    assert.equal(canvas._wireGeom.has("w_broken"), false);
+    // Replace w_valid with a new wire (same wires.length = 2) -> old w_valid must be pruned, zero ghosts!
+    wStore.file.graph.wires = [
+      { id: "w_broken", from: "missing_node", to: "e1", port: "palette" },
+      { id: "w_new", from: "p2", to: "e1", port: "palette" }
+    ];
+    wStore.emit("wires");
+    canvas.renderWires();
+    assert.equal(canvas._wireGeom.has("w_valid"), false, "Replaced wire must be pruned even when broken wire exists");
+    assert.equal(canvas._wireGeom.has("w_new"), true, "renderWires() must detect 1-for-1 replacement via graphVersion");
+    assert.equal(canvas._wireGrid.size, 1);
+
+    // 6e. LOD hit-test respects top-most paint order & LOD wire drop enforces port compatibility
+    canvas.store = wStore;
+    const nBot = wStore.getNode("p1");
+    const nTop = wStore.getNode("t1");
+    nBot.x = 100; nBot.y = 100;
+    nTop.x = 100; nTop.y = 100;
+    canvas._nodeGrid.insert("p1", 100, 100, 320, 260);
+    canvas._nodeGrid.insert("t1", 100, 100, 320, 260);
+    canvas.nodeEls.clear();
+    canvas._lodVisibleNodes = [nBot, nTop];
+    assert.equal(canvas._hitTestLodNode(150, 150)?.id, "t1", "Overlapping LOD hit-test must return top-drawn node");
+    assert.equal(estimatePortOffset(nTop, "palette", "in"), null, "texture node must reject palette input port");
+    assert.ok(estimatePortOffset(wStore.getNode("e1"), "palette", "in") !== null, "element node accepts palette input port");
+
+    canvas.destroy();
+  } finally {
+    if (origDoc === undefined) delete globalThis.document; else globalThis.document = origDoc;
+    if (origWin === undefined) delete globalThis.window; else globalThis.window = origWin;
+    if (origRaf === undefined) delete globalThis.requestAnimationFrame; else globalThis.requestAnimationFrame = origRaf;
+    if (origCancelRaf === undefined) delete globalThis.cancelAnimationFrame; else globalThis.cancelAnimationFrame = origCancelRaf;
+  }
+});

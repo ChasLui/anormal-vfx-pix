@@ -10,7 +10,7 @@ import { BakePool } from "./bake-pool.js";
 import { ProjectFS } from "./project-fs.js";
 import { TabManager } from "./tabs.js";
 import { SidebarController } from "./file-tree.js";
-import { GraphStore, compileFile, compileStandaloneBodyNode, compileStandaloneCurveNode } from "./graph-state.js";
+import { GraphStore, buildGraphLookup, compileFile, compileStandaloneBodyNode, compileStandaloneCurveNode } from "./graph-state.js";
 import { GraphCanvas } from "./graph-canvas.js";
 import { StagePanel } from "./stage-panel.js";
 import { esc } from "./html.js";
@@ -316,7 +316,46 @@ function bakeRuntimeKey(key, compiled, opts = {}) {
   });
 }
 
-// @section rebake_active_file | 重新编译并烘焙当前激活标签页的主舞台与节点缩略预览
+const MAX_MINI_RUNTIMES = 48;
+
+// @section bake_mini_nodes_subset | 按共享图索引为指定可见缩略图节点列表执行按需烘焙并按 LRU 控制内存上限
+function bakeMiniNodeIds(store, nodeIds, { sync = false, lookup = null } = {}) {
+  if (!store || !nodeIds?.length) return;
+  const graphLookup = lookup || buildGraphLookup(store.graph);
+  const graphVer = store.graphVersion || 0;
+  for (let i = 0; i < nodeIds.length; i++) {
+    const id = nodeIds[i];
+    const n = store.getNode(id);
+    if (!n) continue;
+    const rt = runtimes.get(id);
+    if (rt) {
+      // Touch LRU order in Map
+      runtimes.delete(id);
+      runtimes.set(id, rt);
+    }
+    if (!sync && rt?.render && rt.bakedGraphVer === graphVer && rt.bakedWhitebox === whitebox) continue;
+    if (n.type === "ribbon" || n.type === "curve") {
+      bakeRuntimeKey(id, compileStandaloneCurveNode(store.graph, n, graphLookup), { sync });
+      const cur = runtimes.get(id);
+      if (cur) { cur.bakedGraphVer = graphVer; cur.bakedWhitebox = whitebox; }
+    } else if (n.type === "body") {
+      bakeRuntimeKey(id, compileStandaloneBodyNode(store.graph, n, registry, graphLookup), { sync });
+      const cur = runtimes.get(id);
+      if (cur) { cur.bakedGraphVer = graphVer; cur.bakedWhitebox = whitebox; }
+    }
+  }
+  // Evict oldest off-screen mini-node runtimes when browsing large graphs
+  if (runtimes.size > MAX_MINI_RUNTIMES + 1) {
+    for (const key of runtimes.keys()) {
+      if (runtimes.size <= MAX_MINI_RUNTIMES + 1) break;
+      if (key === "__file_stage__" || canvas?.nodeEls?.has(key)) continue;
+      runtimes.delete(key);
+      bakePool.cancel(key);
+    }
+  }
+}
+
+// @section rebake_active_file | 重新编译并烘焙当前激活标签页的主舞台与可见节点缩略预览
 function rebakeActiveFile(sync = false) {
   const tab = tabs.activeTab;
   if (!tab) return;
@@ -328,15 +367,39 @@ function rebakeActiveFile(sync = false) {
     sync,
     onDone: rt => stagePanel?.refreshMc3dScene(registry, rt?.render || null)
   });
-  for (const n of store.nodes) {
-    if (n.type === "ribbon" || n.type === "curve") {
-      activeKeys.add(n.id);
-      bakeRuntimeKey(n.id, compileStandaloneCurveNode(store.graph, n), { sync });
-    } else if (n.type === "body") {
-      activeKeys.add(n.id);
-      bakeRuntimeKey(n.id, compileStandaloneBodyNode(store.graph, n, registry), { sync });
+
+  const miniCandidates = [];
+  for (let i = 0; i < store.nodes.length; i++) {
+    const n = store.nodes[i];
+    if (n.type === "ribbon" || n.type === "curve" || n.type === "body") {
+      miniCandidates.push(n.id);
     }
   }
+
+  // For normal graphs (<=8 mini nodes) or sync requests, bake all mini nodes;
+  // for large graphs, only bake currently visible/mounted mini nodes and lazy-bake others on pan/zoom.
+  const targets = (sync || miniCandidates.length <= 8)
+    ? miniCandidates
+    : miniCandidates.filter(id => canvas?.nodeEls?.has(id));
+  for (let i = 0; i < targets.length; i++) activeKeys.add(targets[i]);
+
+  if (targets.length > 0) {
+    const lookup = buildGraphLookup(store.graph);
+    const graphVer = store.graphVersion || 0;
+    for (let i = 0; i < targets.length; i++) {
+      const id = targets[i];
+      const n = store.getNode(id);
+      if (!n) continue;
+      if (n.type === "ribbon" || n.type === "curve") {
+        bakeRuntimeKey(id, compileStandaloneCurveNode(store.graph, n, lookup), { sync });
+      } else if (n.type === "body") {
+        bakeRuntimeKey(id, compileStandaloneBodyNode(store.graph, n, registry, lookup), { sync });
+      }
+      const cur = runtimes.get(id);
+      if (cur) { cur.bakedGraphVer = graphVer; cur.bakedWhitebox = whitebox; }
+    }
+  }
+
   for (const key of runtimes.keys()) {
     if (!activeKeys.has(key)) {
       runtimes.delete(key);
@@ -553,6 +616,10 @@ const canvas = new GraphCanvas({
   getRegistry: () => registry,
   getCustomShapes: () => customShapes,
   getRuntime: id => getRuntime(id),
+  onVisibleMiniNodes: nodeIds => {
+    const store = tabs.activeTab?.store;
+    if (store && nodeIds?.length) bakeMiniNodeIds(store, nodeIds, { sync: false });
+  },
   onEnsureStore: async () => (await ensureActiveTab())?.store || null,
   onOpenCurveEditor: layerId => {
     void loadCurveEditorModal().then(m => {
@@ -1993,13 +2060,7 @@ async function exportCurrentMc3d() {
 function tidyActiveGraph() {
   const s = tabs.activeTab?.store;
   if (!s) return;
-  s.autoLayout(node => {
-    const el = canvas.nodeEls.get(node.id);
-    return {
-      w: el?.offsetWidth || 236,
-      h: el?.offsetHeight || 160
-    };
-  });
+  s.autoLayout(node => canvas.getNodeSize(node));
   requestAnimationFrame(() => {
     canvas.fitCamera();
     canvas.scheduleRenderWires();
@@ -2611,7 +2672,7 @@ function loop(now) {
   }
 
   canvas.paintMiniNodes(false);
-  stagePanel.tick(dt, now / 1000);
+  stagePanel.tick(dt, now / 1000, { canvasInteracting: canvas.isInteracting });
   if (_curveModal?.isOpen) _curveModal.tickPlayback();
 
   if (document.visibilityState !== "hidden") {

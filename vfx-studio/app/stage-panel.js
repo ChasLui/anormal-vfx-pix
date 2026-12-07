@@ -107,6 +107,12 @@ export class StagePanel {
     this._vfxScratchCtx = this._vfxScratch.getContext("2d");
     this._frameCanvasCache = new WeakMap();
     this._lastReadout = "";
+    this._lastWaveKey = "";
+    this._lastWaveBaked = null;
+    this._lastStageDrawKey = "";
+    this._lastStageRt = null;
+    this._lastBackdropDrawMs = 0;
+    this._workspaceEl = this.el?.closest?.("#workspace-3col") || document.getElementById("workspace-3col");
 
     this.viewMode = "2d";
     this.onionSkin = false;
@@ -502,6 +508,10 @@ export class StagePanel {
     this.pixelCtx.clearRect(0, 0, this.pixelCanvas.width, this.pixelCanvas.height);
     this.waveCtx.clearRect(0, 0, this.waveCanvas.width, this.waveCanvas.height);
     this._lastReadout = "帧 -- / --";
+    this._lastWaveKey = "";
+    this._lastWaveBaked = null;
+    this._lastStageDrawKey = "";
+    this._lastStageRt = null;
     if (this.frameReadoutEl) this.frameReadoutEl.textContent = this._lastReadout;
     this._lastInspectKey = "";
     this._lastInspection = null;
@@ -760,7 +770,7 @@ export class StagePanel {
     return true;
   }
 
-  tick(dt, nowSec) {
+  tick(dt, nowSec, opts = null) {
     if (this._destroyed) return;
     const store = this.cb.getStore();
     const rt = this.cb.getFileRuntime();
@@ -776,8 +786,10 @@ export class StagePanel {
     }
     this._hadRender = true;
 
-    // Skip expensive pixel/WebGL redraws when stage drawer is collapsed
-    if (this.el.closest(".stage-collapsed")) return;
+    // Skip expensive pixel/WebGL redraws when stage drawer is collapsed (O(1) cached check)
+    if (this._workspaceEl ? this._workspaceEl.classList.contains("stage-collapsed") : this.el.closest(".stage-collapsed")) {
+      return;
+    }
 
     const N = rt?.render?.frameCount || this.mc3dScene?.frameCount || 20;
     const fps = rt?.render?.fps || this.mc3dScene?.fps || 24;
@@ -788,20 +800,49 @@ export class StagePanel {
     const curF = rt
       ? clamp(rt.frame, 0, N - 1)
       : 0;
+    const isPlayingNow = Boolean(this.cb.isPlaying());
 
     if (has3d) {
       this.stage3d.render(curF, nowSec, rt?.render || null);
     } else if (has2d) {
-      this.renderFrameToCanvas(this.pixelCtx, this.pixelCanvas.width, this.pixelCanvas.height, curF, nowSec);
+      const f = store.file;
+      const sceneId = f.stage?.scene || "cathedral";
+      const anchor = f.anchor?.type || "weapon";
+      const anchorOff = Array.isArray(f.anchor?.offset) ? `${f.anchor.offset[0]},${f.anchor.offset[1]}` : "0,0";
+      const pw = this.pixelCanvas.width;
+      const ph = this.pixelCanvas.height;
+      const stageKey = `${rt.version}|${curF}|${pw}x${ph}|${sceneId}|${anchor}|${f.anchor?.scale ?? 1}|${anchorOff}|${f.stage?.zoom ?? 2}|${f.stage?.triggerFrame ?? 6}|${this.onionSkin ? 1 : 0}|${f.playback?.mode || "oneshot"}`;
+      const nowMs = nowSec * 1000;
+      const isDirty = stageKey !== this._lastStageDrawKey || rt !== this._lastStageRt;
+      const canvasBusy = Boolean(opts?.canvasInteracting);
+      const elapsedMs = nowMs - this._lastBackdropDrawMs;
+      const timeReset = elapsedMs < 0;
+      const shouldRedraw = isDirty
+        || (!canvasBusy && (timeReset || (isPlayingNow
+          ? elapsedMs >= 32
+          : (sceneId !== "dark" && elapsedMs >= 80))));
+      if (shouldRedraw) {
+        this.renderFrameToCanvas(this.pixelCtx, pw, ph, curF, nowSec);
+        this._lastStageDrawKey = stageKey;
+        this._lastStageRt = rt;
+        this._lastBackdropDrawMs = nowMs;
+      }
     }
 
     this._updateTelemetryHud(rt);
 
-    if (rt?.baked) {
-      const prog = ((curF + 0.5) / fps) / Math.max(0.01, rt.baked.durationSec);
-      this._paintWave(rt.baked.wetPeaks, prog, this.cb.isPlaying());
-    } else {
-      this._paintWave(null, 0, false);
+    const waveKey = rt?.baked
+      ? `${rt.version}|${curF}|${fps}|${isPlayingNow ? 1 : 0}|${rt.baked.durationSec || 0}`
+      : "empty";
+    if (waveKey !== this._lastWaveKey || rt?.baked !== this._lastWaveBaked) {
+      this._lastWaveKey = waveKey;
+      this._lastWaveBaked = rt?.baked || null;
+      if (rt?.baked) {
+        const prog = ((curF + 0.5) / fps) / Math.max(0.01, rt.baked.durationSec);
+        this._paintWave(rt.baked.wetPeaks, prog, isPlayingNow);
+      } else {
+        this._paintWave(null, 0, false);
+      }
     }
     const readout = `帧 ${String(curF + 1).padStart(2, "0")} / ${N} · ${fps} fps`;
     if (readout !== this._lastReadout) {

@@ -12,6 +12,7 @@ import { BEAM_DEFAULTS } from "../sdk/core/beam.js";
 import { EMITTER_DEFAULTS } from "../sdk/core/emitter.js";
 
 const MAX_HISTORY = 50;
+const EMPTY_WIRES = Object.freeze([]);
 let seq = 1;
 const uid = p => `${p}_${Date.now().toString(36)}_${(seq++).toString(36)}`;
 
@@ -49,9 +50,40 @@ function trimAssetId(v) {
   return (typeof v === "string" ? v.trim() : "") || null;
 }
 
+// @section build_graph_lookup | 为节点图构建 O(1) 节点字典与入边邻接索引
+export function buildGraphLookup(graph) {
+  const nodes = Array.isArray(graph?.nodes) ? graph.nodes : [];
+  const wires = Array.isArray(graph?.wires) ? graph.wires : [];
+  const byId = new Map();
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
+    if (n && n.id !== undefined) byId.set(n.id, n);
+  }
+  const inWiresByNode = new Map();
+  for (let i = 0; i < wires.length; i++) {
+    const w = wires[i];
+    if (!w || w.to === undefined) continue;
+    let list = inWiresByNode.get(w.to);
+    if (!list) {
+      list = [];
+      inWiresByNode.set(w.to, list);
+    }
+    list.push(w);
+  }
+  return { byId, inWiresByNode };
+}
+
 // @section resolve_element_palette | 解析元素节点上游绑定的独立色板标识与派生参数
-function resolveElementPalette(graph, byId, elemNodeId) {
-  const pw = graph.wires.find(x => x.to === elemNodeId && x.port === "palette");
+function resolveElementPalette(graph, byId, elemNodeId, inWiresByNode = null) {
+  const incoming = inWiresByNode ? (inWiresByNode.get(elemNodeId) || EMPTY_WIRES) : graph.wires;
+  let pw = null;
+  if (inWiresByNode) {
+    for (let i = 0; i < incoming.length; i++) {
+      if (incoming[i].port === "palette") { pw = incoming[i]; break; }
+    }
+  } else {
+    pw = graph.wires.find(x => x.to === elemNodeId && x.port === "palette") || null;
+  }
   const pn = pw ? byId.get(pw.from) : null;
   if (!pn || pn.bypass || pn.type !== "palette") return { id: null, derive: null };
   const derive = (pn.data?.derive && typeof pn.data.derive === "object" && !Array.isArray(pn.data.derive))
@@ -61,8 +93,10 @@ function resolveElementPalette(graph, byId, elemNodeId) {
 }
 
 // @section collect_layer_inputs | 收集单图层节点全部上游纹理色板元素与特性输入
-function collectLayerInputs(graph, byId, targetId) {
-  const incoming = graph.wires.filter(w => w.to === targetId);
+function collectLayerInputs(graph, byId, targetId, inWiresByNode = null) {
+  const incoming = inWiresByNode
+    ? (inWiresByNode.get(targetId) || EMPTY_WIRES)
+    : graph.wires.filter(w => w.to === targetId);
   let hasTexture = false;
   let textureId = "crescent_blade";
   let paletteId = null;
@@ -71,7 +105,8 @@ function collectLayerInputs(graph, byId, targetId) {
   let elementPaletteId = null;
   let elementPaletteDerive = null;
   const traits = [];
-  for (const w of incoming) {
+  for (let i = 0; i < incoming.length; i++) {
+    const w = incoming[i];
     const src = byId.get(w.from);
     if (!src || src.bypass) continue;
     if (w.port === "texture" && src.type === "texture") {
@@ -84,14 +119,22 @@ function collectLayerInputs(graph, byId, targetId) {
         : null;
     } else if (w.port === "element" && src.type === "element") {
       elementId = trimAssetId(src.data?.assetId);
-      const ep = resolveElementPalette(graph, byId, src.id);
+      const ep = resolveElementPalette(graph, byId, src.id, inWiresByNode);
       elementPaletteId = ep.id;
       elementPaletteDerive = ep.derive;
     } else if (w.port === "trait" && src.type === "trait") {
-      const ew = graph.wires.find(x => x.to === src.id && x.port === "element");
+      let ew = null;
+      if (inWiresByNode) {
+        const traitIn = inWiresByNode.get(src.id) || EMPTY_WIRES;
+        for (let j = 0; j < traitIn.length; j++) {
+          if (traitIn[j].port === "element") { ew = traitIn[j]; break; }
+        }
+      } else {
+        ew = graph.wires.find(x => x.to === src.id && x.port === "element") || null;
+      }
       const en = ew ? byId.get(ew.from) : null;
       const validEl = en && !en.bypass && en.type === "element";
-      const tp = validEl ? resolveElementPalette(graph, byId, en.id) : { id: null, derive: null };
+      const tp = validEl ? resolveElementPalette(graph, byId, en.id, inWiresByNode) : { id: null, derive: null };
       traits.push({
         instanceId: src.id,
         traitId: trimAssetId(src.data?.assetId),
@@ -143,9 +186,9 @@ export function compileFile(fileObj, registry) {
 }
 
 // @section compile_standalone_curve | 编译单个条带曲线节点用于节点卡缩略预览
-export function compileStandaloneCurveNode(graph, curveNode) {
-  const byId = new Map(graph.nodes.map(n => [n.id, n]));
-  const inp = collectLayerInputs(graph, byId, curveNode.id);
+export function compileStandaloneCurveNode(graph, curveNode, lookup = null) {
+  const { byId, inWiresByNode } = lookup || buildGraphLookup(graph);
+  const inp = collectLayerInputs(graph, byId, curveNode.id, inWiresByNode);
   const d = curveNode.data || {};
   const extras = pickStandaloneExtras(d, inp.paletteDerive);
   if (inp.elementPaletteDerive) extras.elementPaletteDerive = inp.elementPaletteDerive;
@@ -178,9 +221,9 @@ export function compileStandaloneCurveNode(graph, curveNode) {
 }
 
 // @section compile_standalone_body | 编译单个爆发主体节点用于节点卡缩略预览
-export function compileStandaloneBodyNode(graph, bodyNode, registry) {
-  const byId = new Map(graph.nodes.map(n => [n.id, n]));
-  const inp = collectLayerInputs(graph, byId, bodyNode.id);
+export function compileStandaloneBodyNode(graph, bodyNode, registry, lookup = null) {
+  const { byId, inWiresByNode } = lookup || buildGraphLookup(graph);
+  const inp = collectLayerInputs(graph, byId, bodyNode.id, inWiresByNode);
   const bodyId = trimAssetId(bodyNode.data?.assetId) || "hit_burst";
   const def = registry?.get("body", bodyId);
   const extras = pickStandaloneExtras(bodyNode.data, inp.paletteDerive);
@@ -233,12 +276,110 @@ export class GraphStore {
     this._undo = [];
     this._redo = [];
     this._listeners = new Set();
+
+    // O(1) self-validating lookup & wire adjacency indices
+    this._nodeById = new Map();
+    this._inWiresByNode = new Map();
+    this._outWiresByNode = new Map();
+    this._wireById = new Map();
+    this._idxNodesRef = null;
+    this._idxNodesLen = -1;
+    this._idxWiresRef = null;
+    this._idxWiresLen = -1;
+    this._idxNodesDirty = true;
+    this._idxWiresDirty = true;
+    this.graphVersion = 1;
   }
 
   get graph() { return this.file.graph; }
   get nodes() { return this.file.graph.nodes; }
   get wires() { return this.file.graph.wires; }
-  getNode(id) { return this.file.graph.nodes.find(n => n.id === id) || null; }
+
+  // @section invalidate_graph_index | 标记节点与连线 O(1) 索引缓存失效以按需重建
+  invalidateIndex(nodesDirty = true, wiresDirty = true) {
+    if (nodesDirty) this._idxNodesDirty = true;
+    if (wiresDirty) this._idxWiresDirty = true;
+    this.graphVersion++;
+  }
+
+  _ensureNodeIndex() {
+    const nodes = this.file.graph.nodes;
+    if (!this._idxNodesDirty && this._idxNodesRef === nodes && this._idxNodesLen === nodes.length) {
+      return this._nodeById;
+    }
+    this._nodeById.clear();
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      if (n && n.id !== undefined) this._nodeById.set(n.id, n);
+    }
+    this._idxNodesRef = nodes;
+    this._idxNodesLen = nodes.length;
+    this._idxNodesDirty = false;
+    return this._nodeById;
+  }
+
+  _ensureWireIndex() {
+    const wires = this.file.graph.wires;
+    if (!this._idxWiresDirty && this._idxWiresRef === wires && this._idxWiresLen === wires.length) {
+      return;
+    }
+    this._inWiresByNode.clear();
+    this._outWiresByNode.clear();
+    this._wireById.clear();
+    for (let i = 0; i < wires.length; i++) {
+      const w = wires[i];
+      if (!w) continue;
+      if (w.id !== undefined) this._wireById.set(w.id, w);
+      if (w.to !== undefined) {
+        let inList = this._inWiresByNode.get(w.to);
+        if (!inList) { inList = []; this._inWiresByNode.set(w.to, inList); }
+        inList.push(w);
+      }
+      if (w.from !== undefined) {
+        let outList = this._outWiresByNode.get(w.from);
+        if (!outList) { outList = []; this._outWiresByNode.set(w.from, outList); }
+        outList.push(w);
+      }
+    }
+    for (const list of this._inWiresByNode.values()) Object.freeze(list);
+    for (const list of this._outWiresByNode.values()) Object.freeze(list);
+    this._idxWiresRef = wires;
+    this._idxWiresLen = wires.length;
+    this._idxWiresDirty = false;
+  }
+
+  getNode(id) {
+    const map = this._ensureNodeIndex();
+    const hit = map.get(id);
+    if (hit && hit.id === id) return hit;
+    if (hit) {
+      // Defensive recovery if external caller mutated node.id in place
+      this._idxNodesDirty = true;
+      return this._ensureNodeIndex().get(id) || null;
+    }
+    return null;
+  }
+
+  getWire(id) {
+    this._ensureWireIndex();
+    return this._wireById.get(id) || null;
+  }
+
+  getIncomingWires(nodeId) {
+    this._ensureWireIndex();
+    return this._inWiresByNode.get(nodeId) || EMPTY_WIRES;
+  }
+
+  getOutgoingWires(nodeId) {
+    this._ensureWireIndex();
+    return this._outWiresByNode.get(nodeId) || EMPTY_WIRES;
+  }
+
+  hasOutgoingWire(nodeId) {
+    this._ensureWireIndex();
+    const list = this._outWiresByNode.get(nodeId);
+    return Boolean(list && list.length > 0);
+  }
 
   getLayerNodes() {
     return this.file.graph.nodes.filter(n => LAYER_NODE_TYPES.has(n.type));
@@ -250,6 +391,13 @@ export class GraphStore {
   }
 
   emit(reason = "all", payload = null) {
+    if (reason === "graph" || reason === "all") {
+      this.invalidateIndex(true, true);
+    } else if (reason === "wires") {
+      this.invalidateIndex(false, true);
+    } else if (reason !== "move") {
+      this.graphVersion++;
+    }
     this.onMutate(reason, payload);
     for (const fn of this._listeners) fn(reason, payload);
   }
@@ -409,6 +557,7 @@ export class GraphStore {
     }
 
     this.nodes.push(node);
+    this.invalidateIndex(true, false);
     this.selectedNodeId = node.id;
     this.selectedNodeIds = new Set([node.id]);
     this.emit("graph");
@@ -421,12 +570,22 @@ export class GraphStore {
   }
 
   duplicateNodes(nodeIds) {
-    const list = [...nodeIds].map(id => this.getNode(id)).filter(Boolean);
+    const list = [];
+    for (const id of nodeIds) {
+      const n = this.getNode(id);
+      if (n) list.push(n);
+    }
     if (!list.length) return [];
     this.pushHistory();
     const created = [];
-    for (const src of list) {
-      const copy = JSON.parse(JSON.stringify(src));
+    for (let i = 0; i < list.length; i++) {
+      const src = list[i];
+      let copy;
+      try {
+        copy = structuredClone(src);
+      } catch {
+        copy = JSON.parse(JSON.stringify(src));
+      }
       copy.id = uid("n");
       copy.x += 28;
       copy.y += 28;
@@ -435,6 +594,7 @@ export class GraphStore {
       this.nodes.push(copy);
       created.push(copy);
     }
+    this.invalidateIndex(true, false);
     this.setSelection(created.map(n => n.id));
     this.emit("graph");
     return created;
@@ -582,7 +742,10 @@ export class GraphStore {
       for (const n of comp) getRank(n.id);
 
       // Push pure sinks (layer nodes) to the rightmost column of this component
-      let maxRank = Math.max(0, ...rank.values());
+      let maxRank = 0;
+      for (const rv of rank.values()) {
+        if (rv > maxRank) maxRank = rv;
+      }
       for (const n of comp) {
         if (LAYER_NODE_TYPES.has(n.type) && outs.get(n.id).length === 0) {
           rank.set(n.id, maxRank);
@@ -603,18 +766,27 @@ export class GraphStore {
         cols.get(r).sort((a, b) => (ROLE_ORDER[a.type] ?? 9) - (ROLE_ORDER[b.type] ?? 9));
       }
 
-      // Barycenter sweep right-to-left to reduce wire crossings
+      // Barycenter sweep right-to-left to reduce wire crossings (precomputed O(K) scores)
       for (let i = sortedRanks.length - 2; i >= 0; i--) {
         const r = sortedRanks[i];
         const nextList = cols.get(sortedRanks[i + 1]);
-        const nextIdx = new Map(nextList.map((n, idx) => [n.id, idx]));
-        cols.get(r).sort((a, b) => {
-          const avg = n => {
-            const kids = outs.get(n.id).filter(k => nextIdx.has(k));
-            if (!kids.length) return (ROLE_ORDER[n.type] ?? 9) * 0.1;
-            return kids.reduce((s, k) => s + nextIdx.get(k), 0) / kids.length;
-          };
-          const d = avg(a) - avg(b);
+        const nextIdx = new Map();
+        for (let idx = 0; idx < nextList.length; idx++) nextIdx.set(nextList[idx].id, idx);
+        const colList = cols.get(r);
+        const scores = new Map();
+        for (let j = 0; j < colList.length; j++) {
+          const n = colList[j];
+          const kids = outs.get(n.id);
+          let sum = 0;
+          let cnt = 0;
+          for (let k = 0; k < kids.length; k++) {
+            const ni = nextIdx.get(kids[k]);
+            if (ni !== undefined) { sum += ni; cnt++; }
+          }
+          scores.set(n.id, cnt > 0 ? (sum / cnt) : (ROLE_ORDER[n.type] ?? 9) * 0.1);
+        }
+        colList.sort((a, b) => {
+          const d = scores.get(a.id) - scores.get(b.id);
           return Math.abs(d) > 1e-4 ? d : (ROLE_ORDER[a.type] ?? 9) - (ROLE_ORDER[b.type] ?? 9);
         });
       }
